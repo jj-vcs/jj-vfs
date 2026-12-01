@@ -14,6 +14,7 @@
 
 pub mod commit_tree_file;
 pub mod commits_directory;
+pub mod core_vfs;
 pub mod fuse;
 pub mod inode_map;
 pub mod jj_error;

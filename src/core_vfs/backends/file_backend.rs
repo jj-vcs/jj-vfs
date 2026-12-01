@@ -1,0 +1,152 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Backend trait and open-handle types for regular file inodes.
+
+use std::time::SystemTime;
+
+use crate::core_vfs::error::VfsError;
+use crate::core_vfs::error::VfsResult;
+use crate::core_vfs::fs_context::FsContext;
+use crate::core_vfs::types::BackendAttr;
+use crate::core_vfs::types::FileHandle;
+use crate::core_vfs::types::OpenFlags;
+
+/// Handle returned by [`FileBackend::open`] identifying how subsequent I/O
+/// operations access an opened file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileDescriptor {
+    /// For files without a backing file on the underlying filesystem.
+    /// Callers must invoke [`FileBackend::read`] and [`FileBackend::write`].
+    Stateless,
+
+    /// For files backed by the underlying filesystem.
+    ///
+    /// Transitional wrapper carrying a platform-native file handle value so
+    /// the transport layer can access or pass through the backing descriptor
+    /// directly without going through [`FileBackend::read`] /
+    /// [`FileBackend::write`].
+    NativeHandle(FileHandle),
+}
+
+/// Result returned by [`FileBackend::open`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenResult {
+    /// Descriptor representing the opened file instance.
+    pub fd: FileDescriptor,
+    /// Whether the kernel may cache this file's contents.
+    pub can_cache: bool,
+}
+
+/// Backend trait representing a single file in the virtual filesystem.
+pub trait FileBackend: Send {
+    /// Reads bytes starting at `offset` into `buffer`, returning the byte count
+    /// read.
+    fn read(
+        &mut self,
+        context: &FsContext<'_>,
+        fh: Option<FileDescriptor>,
+        offset: i64,
+        buffer: &mut [u8],
+    ) -> VfsResult<usize>;
+
+    /// Writes `data` starting at `offset`, returning the byte count written.
+    fn write(
+        &mut self,
+        context: &FsContext<'_>,
+        fh: Option<FileDescriptor>,
+        offset: i64,
+        data: &[u8],
+    ) -> VfsResult<u32>;
+
+    /// Returns the current backend-owned attributes for this file.
+    fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr>;
+
+    /// Applies attribute updates and returns the resulting attributes.
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(
+        &mut self,
+        context: &FsContext<'_>,
+        fh: Option<FileDescriptor>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
+    ) -> VfsResult<BackendAttr>;
+
+    /// Opens the file with `flags` and returns its [`OpenResult`].
+    fn open(&mut self, _context: &FsContext<'_>, _flags: OpenFlags) -> VfsResult<OpenResult> {
+        Ok(OpenResult {
+            fd: FileDescriptor::Stateless,
+            can_cache: true,
+        })
+    }
+
+    /// Releases a previously opened [`FileDescriptor`].
+    ///
+    /// Note: transports such as FUSE invoke `release` asynchronously, meaning
+    /// callers will not observe returned errors directly; propagating errors is
+    /// still recommended to aid debugging.
+    fn release(
+        &mut self,
+        _context: &FsContext<'_>,
+        _file_descriptor: FileDescriptor,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Manipulates allocated disk space for the range `[offset, offset +
+    /// length)`.
+    fn fallocate(
+        &mut self,
+        _context: &FsContext<'_>,
+        _fh: FileDescriptor,
+        _offset: u64,
+        _length: u64,
+        _mode: i32,
+    ) -> VfsResult<()> {
+        Err(VfsError::unimplemented("Not supported"))
+    }
+
+    /// Computes or retrieves the content digest string for this file.
+    fn get_digest(&mut self, _context: &FsContext<'_>) -> VfsResult<String> {
+        Err(VfsError::unimplemented("Not supported"))
+    }
+
+    /// Snapshots a file located in the scratch directory to local CAS.
+    /// Default implementation is a no-op for backends that do not use local
+    /// scratch storage.
+    fn snapshot_local_file(&mut self) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Returns the backend's saved state, encoded by the backend itself, if
+    /// supported. The bytes are opaque to the filesystem.
+    fn to_persisted_backend(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Returns `(mode, atime_ns, mtime_ns, ctime_ns)` for persistence if
+    /// available.
+    fn get_persisted_metadata(&self) -> Option<(u32, u64, u64, u64)> {
+        None
+    }
+
+    /// Returns true if this file has unpersisted/dirty modifications that need
+    /// to be snapshotted to local CAS when closed.
+    fn is_dirty(&self) -> bool {
+        false
+    }
+}

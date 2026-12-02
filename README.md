@@ -131,13 +131,13 @@ The planned storage architecture splits read and write paths behind separate, pl
 
 ### Architectural Principles
 
-The planned design follows five vendor-neutral principles:
+Detailed architectural principles are a work in progress, guided by five high-level goals:
 
-* **VCS-Agnostic Core:** The core VFS owns filesystem semantics, caching, and local mutable state. Commit graphs, repository layouts, and conflict logic stay in the VCS layer.
-* **Faithful POSIX Semantics:** Unmodified compilers, linkers, IDEs, and build tools rely on POSIX behavior. The core targets hardlinks and link counts, open files surviving `unlink` and ancestor `rename`, atomic inode-preserving renames, stable per-mount inode numbers, and monotonic nanosecond `mtime` and `ctime` semantics. Where POSIX leaves behavior unspecified, the core matches native filesystems such as ext4.
-* **Well-Defined API Boundaries:** Three contracts stay separate - an external API for build systems, IDEs, and CLIs covering discovery, change cursors, write barriers, and bulk metadata queries; an internal storage API using opaque content IDs; and an OS kernel transport boundary supporting caching and passthrough I/O.
-* **Cross-Platform Portability:** OS-specific kernel transports sit behind the pure-Rust core in [src/core_vfs/mod.rs](src/core_vfs/mod.rs), starting with Linux FUSE (`fuser`) and targeting macOS and Windows.
-* **Security and Multi-Tenant Isolation:** Workspace and project access boundaries stay enforced per caller identity, preventing data leaks across repositories or concurrent agent sandboxes.
+* **API-First and VCS-Agnostic:** Separate filesystem mechanics from VCS logic behind open backend and tool APIs.
+* **POSIX Compatibility:** Support unmodified compilers, editors, and build tools.
+* **Working-Set Scaling:** Scale startup, metadata, and memory with active files, not total repository size.
+* **Portability:** Isolate OS-specific transports behind the core VFS, starting with Linux FUSE and targeting macOS and Windows.
+* **Isolation:** Enforce workspace and repository access boundaries across concurrent users and agents.
 
 ## Documentation
 
@@ -149,7 +149,7 @@ Design and internals live alongside the core crate:
 
 Project and contributor guides live in `docs/` and the repository root:
 
-* **[Contributing](docs/contributing.md):** Contribution workflow, code review process, and Contributor License Agreement (CLA) requirements.
+* **[Contributing](docs/contributing.md):** Contribution status, review process, Contributor License Agreement (CLA) details, and required source-file headers.
 * **[Code of Conduct](docs/code-of-conduct.md):** Contributor Covenant 3.0 community guidelines.
 * **[Agent Instructions](AGENTS.md):** Coding-agent conventions, module invariant headers, and jj commit hygiene.
 * **[Documentation and RFC Instructions](docs/AGENTS.md):** Style, structure, linking, and Mermaid diagram conventions for repository docs.
@@ -158,24 +158,4 @@ For server setup, deployment guides, and the full Commit Cloud data model, see t
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
-
-### Source Code Headers
-
-Every source file must include the Apache 2.0 copyright and license header. The [.github/workflows/license-headers.yml](.github/workflows/license-headers.yml) workflow checks this header on changed `.rs`, `.proto`, and `.sql` files:
-
-```text
-Copyright 2026 Google LLC
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    https://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-```
+Licensed under the [Apache License, Version 2.0](LICENSE); see [Contributing](docs/contributing.md#source-code-headers) for the required source-file copyright header.

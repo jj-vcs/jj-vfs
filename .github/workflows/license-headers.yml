@@ -37,6 +37,6 @@ jobs:
             fi
           done < <(git diff --name-only --diff-filter=ACMR -z "$BASE_SHA...$HEAD_SHA")
           if [ "$missing" -ne 0 ]; then
-            echo "See the Source Code Headers section of the README for the required header."
+            echo "See the Source Code Headers section of the contributing guide (docs/contributing.md) for the required header."
             exit 1
           fi

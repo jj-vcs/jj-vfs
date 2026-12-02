@@ -1,6 +1,8 @@
 # How to Contribute
 
-We would love to accept your patches and contributions to this project.
+During initial development, external pull requests are not accepted. Open an
+issue to discuss problems or ideas. The process below applies once the project
+opens for community contributions.
 
 ## Before you begin
 
@@ -30,3 +32,22 @@ Guidelines](https://opensource.google/conduct/).
 All submissions, including submissions by project members, require review. We
 use [GitHub pull requests](https://docs.github.com/articles/about-pull-requests)
 for this purpose.
+
+## Source Code Headers
+
+Every file containing source code must include copyright and license
+information, including any JS/CSS files served to browsers:
+
+    Copyright 2026 Google LLC
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        https://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.

@@ -19,16 +19,16 @@ remain in progress; see [Project Status](#project-status).
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is jjfsd, the dashed outline marks jj-server as a companion project, and the dotted arrow is the optional direct jjfsd API path.
+- Mermaid flowchart with rounded nodes, curvy basis arrows, translucent 8-digit hex fills that adapt to GitHub Light and Dark modes (omitting theme override so text follows the page theme), and a simplified blue-only jj palette: solid indigo (#4051B5 / #6C7EE1, white text) for jjfsd, subtle blue (#4C7BD908 / #4C7BD9) for clients, transports, and jj-daemon, dashed subtle blue (#4C7BD908) for companion jj-server, airy tinted blue panels (#4C7BD908 / #4C7BD955) for subgraphs, medium blue cylinders (#4C7BD91E / #4C7BD9) for local storage, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 18, "rankSpacing": 26, "padding": 12, "subGraphTitleMargin": {"top": 6, "bottom": 14}}}}%%
 flowchart LR
-    classDef client fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef companion fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,stroke-dasharray:5 4,color:#0E254F,rx:10,ry:10;
-    classDef daemon fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef store fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F;
+    classDef client fill:#4C7BD908,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef companion fill:#4C7BD908,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef daemon fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef store fill:#4C7BD91E,stroke:#4C7BD9,stroke-width:1.5px;
 
     subgraph Machine["Each workstation, VM, or agent sandbox"]
         Tools("Editors, builds,<br/>and coding agents"):::client
@@ -51,12 +51,12 @@ flowchart LR
     Vfs <--> JjDaemon
     Cli --> JjDaemon
     JjDaemon --> LocalRepo
-    JjDaemon --> Server
+    JjDaemon ---> Server
 
-    style Machine rx:12,ry:12
-    style Service rx:12,ry:12
+    style Machine fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Service fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
-    linkStyle default stroke-width:1.5px
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Target jj-vfs architecture. Solid arrows show required filesystem, daemon, and
@@ -131,16 +131,16 @@ In local mode, jjfsd mounts workspaces from a local jj repository without a remo
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. The filled box is the shared project, tinted boxes are repositories and the shared mount, and white boxes are workspaces checked out into jj-vfs.
+- Mermaid flowchart with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): solid indigo (#4051B5 / #6C7EE1, white text) for the shared project, medium blue (#4C7BD91E / #4C7BD9) for repositories and the shared mount, subtle blue (#4C7BD908 / #4C7BD9) for workspace checkouts, airy tinted blue panels (#4C7BD908 / #4C7BD955) for subgraphs, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 44, "padding": 16, "subGraphTitleMargin": {"top": 8, "bottom": 12}}}}%%
 flowchart TD
-    classDef project fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef repo fill:#EDF2FA,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef ws fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef mount fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
+    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef repo fill:#4C7BD91E,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef ws fill:#4C7BD908,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef mount fill:#4C7BD91E,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
     subgraph Cloud["Commit Cloud service"]
         Project("Project<br/>shared commits, trees, and blobs"):::project
@@ -161,10 +161,10 @@ flowchart TD
     Ws1 --> Mount
     Ws2 --> Mount
 
-    style Cloud rx:12,ry:12
-    style Host rx:12,ry:12
+    style Cloud fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Host fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
-    linkStyle default stroke-width:1.5px
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Target multi-workspace layout. One project stores a codebase's history once,

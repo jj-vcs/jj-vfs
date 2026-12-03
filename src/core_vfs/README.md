@@ -29,49 +29,70 @@ Minimal trait for symbolic links:
 
 ## Inode Graph & Storage
 
+<!--
+Diagram styling and update instructions:
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): solid indigo (#4051B5 / #6C7EE1, white text) for vfs_core, subtle blue (#4C7BD908 / #4C7BD9) for FUSE entry and trait surface, medium blue (#4C7BD91E / #4C7BD9) for reusable directory implementations, soft violet (#8E6CC424 / #8E6CC4) for concurrency and handle multiplexing, warm amber (#E07A3824 / #D9732B) for mutable inode graph and store, sky blue (#2F9FDF24 / #2F9FDF) for core node trait boundaries, airy tinted blue panels (#4C7BD908 / #4C7BD955) for layer subgraphs, and #4C7BD9 arrows.
+- To update: edit the layer nodes or edges below, keep labels wrapped with <br/> so width stays under 850px, and preview in Markdown.
+-->
 ```mermaid
-flowchart TB
-  subgraph Layer5["5. FUSE Entry & Filesystem Orchestration"]
-    Fuser["FuserAdapter"]
-    FsTrait["Filesystem"]
-    CoreFs["vfs_core"]
-  end
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 52, "rankSpacing": 16, "padding": 8, "subGraphTitleMargin": {"top": 4, "bottom": 4}}}}%%
+flowchart LR
+    classDef entry fill:#4C7BD908,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef core fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef dirImpl fill:#4C7BD91E,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef conc fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
+    classDef inodeGraph fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef traits fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px,rx:10,ry:10;
 
-  subgraph Layer4["4. Reusable Directory Implementations"]
-    VDir["VirtualDirectory<br/>(virtual_dir.rs)"]
-    Hydrate["HydratingDirectoryBackend<br/>(hydrating_directory_backend.rs)"]
-  end
+    subgraph Layer5["5. FUSE Entry &<br/>Filesystem Orchestration"]
+        Fuser("FuserAdapter"):::entry
+        CoreFs("vfs_core"):::core
+        FsTrait("Filesystem"):::entry
+    end
 
-  subgraph Layer3["3. Concurrency & Handle Multiplexing"]
-    Locking["locking.rs<br/>(7-case canonical rename locking)"]
-    Handles["LogicalFileHandles<br/>(logical_file_handles.rs)"]
-  end
+    subgraph Layer3["3. Concurrency &<br/>Handle Multiplexing"]
+        Handles("LogicalFileHandles<br/>(logical_file_<br/>handles.rs)"):::conc
+        Locking("locking.rs<br/>(7-case canonical<br/>rename locking)"):::conc
+    end
 
-  subgraph Layer2["2. Inode Graph & Storage"]
-    Inode["Inode / InodeKind / PassthroughData<br/>(inode.rs)"]
-    Store["InodeStore<br/>(inode_store.rs)"]
-  end
+    subgraph Layer2["2. Inode Graph &<br/>Storage"]
+        Store("InodeStore<br/>(inode_store.rs)"):::inodeGraph
+        Inode("Inode / InodeKind<br/>/ PassthroughData<br/>(inode.rs)"):::inodeGraph
+    end
 
-  subgraph Layer1["1. Core Node Trait Boundaries"]
-    DirT["DirectoryBackend<br/>(directory_backend.rs)"]
-    FileT["FileBackend<br/>(file_backend.rs)"]
-    SymT["SymlinkBackend<br/>(symlink_backend.rs)"]
-  end
+    subgraph Layer4["4. Reusable Directory<br/>Implementations"]
+        VDir("VirtualDirectory<br/>(virtual_dir.rs)"):::dirImpl
+        Hydrate("HydratingDirectory<br/>Backend<br/>(hydrating_directory_<br/>backend.rs)"):::dirImpl
+    end
 
-  Fuser --> FsTrait
-  CoreFs --> FsTrait
-  CoreFs --> Locking
-  CoreFs --> Handles
-  CoreFs --> Store
-  VDir --> DirT
-  Hydrate --> DirT
-  Locking --> Store
-  Locking --> Inode
-  Handles --> Inode
-  Store --> Inode
-  Inode --> DirT
-  Inode --> FileT
-  Inode --> SymT
+    subgraph Layer1["1. Core Node Trait<br/>Boundaries"]
+        FileT("FileBackend<br/>(file_backend.rs)"):::traits
+        SymT("SymlinkBackend<br/>(symlink_backend.rs)"):::traits
+        DirT("DirectoryBackend<br/>(directory_backend.rs)"):::traits
+    end
+
+    Fuser --> FsTrait
+    CoreFs --> FsTrait
+    CoreFs ---> Handles
+    CoreFs ---> Locking
+    Handles --> Inode
+    Locking --> Inode
+    Locking --> Store
+    CoreFs ---> Store
+    Store --> Inode
+    Inode --> FileT
+    Inode --> SymT
+    Inode --> DirT
+    VDir --> DirT
+    Hydrate --> DirT
+
+    style Layer5 fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Layer4 fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Layer3 fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Layer2 fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Layer1 fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ### Inode

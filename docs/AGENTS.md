@@ -19,22 +19,27 @@ Apply these conventions alongside [AGENTS.md](../AGENTS.md) when drafting or edi
 
 ## Diagram Conventions (Mermaid)
 
-Use Mermaid (`mermaid` blocks) for timelines (`sequenceDiagram`) and layouts (`flowchart TD` or `flowchart LR`), inserting `<br/>` breaks and quoting labels so diagrams fit page width. Place an HTML comment (`<!-- ... -->`) above every diagram stating its palette and how to edit it:
+Keep Mermaid `flowchart` and `sequenceDiagram` blocks under 850px wide with `<br/>` wraps, matching [README.md](../README.md): rounded boxes (`rx:10,ry:10`), `basis` curves, `#4C7BD9` 1.5px arrows, and no green, yellow, or red fills. Omit `"theme"` on flowcharts (and `color:` on translucent nodes) so GitHub adapts Light/Dark text and edge labels; style subgraphs `fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12`. Use `-->` for primary paths, `-.->` for optional/planned paths, `stroke-dasharray:5 4` for companion/planned items, cylinders only for storage, and an HTML palette/edit comment above each diagram.
+
+* **Roles:** Indigo (#4051B5/#6C7EE1, white text) focal daemon/project; subtle blue (#4C7BD908/#4C7BD9) clients/transports/workspaces/entry; medium blue (#4C7BD91E/#4C7BD9) repos/mounts/directory backends/local stores; sky (#2F9FDF24/#2F9FDF) traits/object stores; amber (#E07A3824/#D9732B) mutable state; violet (#8E6CC424/#8E6CC4) concurrency/handles/caches.
+* **Sequences:** `"theme": "base"`, indigo actors, `#223052` notes/blocks (`#EDF2FA` text), `#4C7BD9` lifelines; no semicolons in `Note` lines.
 
 <!--
-Diagram styling and update instructions:
-- Uses Mermaid flowchart LR with quoted node labels, <br/> line breaks, and standard palette classes (#e1f5fe fill, #01579b border for active components; #e8f5e9 fill, #2e7d32 border for storage backends).
-- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
+Diagram styling: Mermaid flowchart LR with Light/Dark-adaptive jj palette and basis arrows. Edit below and preview in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 34, "padding": 10}}}%%
 flowchart LR
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD908,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef daemon fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef store fill:#4C7BD91E,stroke:#4C7BD9,stroke-width:1.5px;
 
-    App["Tools & jj CLI<br/>(POSIX File Ops)"]:::component
-    Fuse["Linux FUSE<br/>(/dev/fuse)"]:::component
-    Daemon["jjfsd<br/>(Inode Map & Blob CAS)"]:::component
-    Store["jj_lib Backend<br/>(Local Git or Commit Cloud)"]:::storage
+    App("Tools & jj CLI<br/>POSIX File Ops"):::client
+    Fuse("Linux FUSE<br/>/dev/fuse"):::client
+    Daemon("jjfsd<br/>Inode Map & Blob CAS"):::daemon
+    Store[("jj_lib Backend<br/>Local Git or<br/>Commit Cloud")]:::store
 
     App --> Fuse --> Daemon --> Store
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```

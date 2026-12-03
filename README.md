@@ -1,12 +1,12 @@
 # jj-vfs
 
-jj-vfs mounts a [jj](https://github.com/jj-vcs/jj) (Jujutsu) repository as a virtual filesystem without cloning or writing the full working tree to disk upfront. Compilers, editors, build systems, and coding agents access files through standard OS paths served by [jjfsd](src/main.rs). Directories and file contents hydrate on demand from a local repository or from [jj-commit-cloud](https://github.com/jj-vcs/jj-commit-cloud).
+jj-vfs mounts a [jj](https://github.com/jj-vcs/jj) (Jujutsu) repository as a virtual filesystem without cloning or writing the full working tree to disk upfront. Compilers, editors, build systems, and coding agents access files through standard OS paths served by [jjfsd](src/main.rs). Directories and file contents hydrate on demand from a local repository or from [jj-server](https://github.com/jj-vcs/jj-server).
 
 Unmodified tools read and edit a mounted workspace like any local directory, and jj commands operate on the same checkout without scanning untouched subtrees. jj-vfs separates its filesystem core in [src/core_vfs/mod.rs](src/core_vfs/mod.rs) from VCS metadata and storage backends. One daemon can host concurrent workspaces over local repositories or a shared Commit Cloud service. On `main` today, jjfsd mounts local jj workspaces read-only over Linux FUSE. Writable overlays, Commit Cloud integration, and cross-platform transports remain in progress; see [Project Status](#project-status).
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is jjfsd, dashed outlines are companion jj-commit-cloud components, and the dotted arrow is the optional direct jjfsd API path.
+- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is jjfsd, dashed outlines are companion jj-server components, and the dotted arrow is the optional direct jjfsd API path.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -46,7 +46,7 @@ flowchart LR
     linkStyle default stroke-width:1.5px
 ```
 
-Target jj-vfs architecture. Solid arrows show filesystem, daemon, and storage calls, and the dotted arrow shows optional direct calls to the jjfsd API. Cylinders represent local storage, the filled box is jjfsd, and dashed outlines mark companion jj-commit-cloud components.
+Target jj-vfs architecture. Solid arrows show filesystem, daemon, and storage calls, and the dotted arrow shows optional direct calls to the jjfsd API. Cylinders represent local storage, the filled box is jjfsd, and dashed outlines mark companion jj-server components.
 
 ## Project Status
 
@@ -72,13 +72,13 @@ jj-vfs keeps startup time, metadata operations, and local disk usage proportiona
 
 ### Projects, Repositories, and Workspaces
 
-When paired with [jj-commit-cloud](https://github.com/jj-vcs/jj-commit-cloud), jj-vfs fits into a three-level model that separates shared codebase history from each developer's or agent's active state:
+When paired with [jj-server](https://github.com/jj-vcs/jj-server), jj-vfs fits into a three-level model that separates shared codebase history from each developer's or agent's active state:
 
 * **Projects:** A project owns one isolated pool of immutable commits, directory trees, symlinks, and file blobs for a codebase. Unrelated codebases live in separate projects with disjoint histories.
-* **Repositories:** A repository belongs to a project and owns an independent operation log, operation heads, bookmarks, and working-copy pointers (`@`). Parallel writers append operations without repository locks, and jj-cc-server merges concurrent heads using jj's 3-way view merge and stored conflicts (`Merge<TreeId>`).
+* **Repositories:** A repository belongs to a project and owns an independent operation log, operation heads, bookmarks, and working-copy pointers (`@`). Parallel writers append operations without repository locks, and jj-server merges concurrent heads using jj's 3-way view merge and stored conflicts (`Merge<TreeId>`).
 * **Workspaces:** A workspace attaches to a repository and is the unit checked out into jj-vfs. Mounting a workspace projects its checked-out commit tree through a local directory on demand, pairing immutable repository objects with a per-workspace writable overlay. One host can mount multiple isolated workspaces over a shared read-only cache, and one repository can attach workspaces across separate hosts.
 
-In local mode, jjfsd mounts workspaces from a local jj repository without a remote server. See the [jj-commit-cloud README](https://github.com/jj-vcs/jj-commit-cloud/blob/main/README.md) for server storage options, deployment topologies, and Git import and export workflows.
+In local mode, jjfsd mounts workspaces from a local jj repository without a remote server. See the [jj-server README](https://github.com/jj-vcs/jj-server/blob/main/README.md) for server storage options, deployment topologies, and Git import and export workflows.
 
 <!--
 Diagram styling and update instructions:
@@ -154,7 +154,7 @@ Project and contributor guides live in `docs/` and the repository root:
 * **[Agent Instructions](AGENTS.md):** Coding-agent conventions, module invariant headers, and jj commit hygiene.
 * **[Documentation and RFC Instructions](docs/AGENTS.md):** Style, structure, linking, and Mermaid diagram conventions for repository docs.
 
-For server setup, deployment guides, and the full Commit Cloud data model, see the [jj-commit-cloud documentation](https://github.com/jj-vcs/jj-commit-cloud#documentation).
+For server setup, deployment guides, and the full Commit Cloud data model, see the [jj-server documentation](https://github.com/jj-vcs/jj-server#documentation).
 
 ## License
 

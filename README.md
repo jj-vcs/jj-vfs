@@ -6,7 +6,7 @@ Unmodified tools read and edit a mounted workspace like any local directory, and
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is jjfsd, dashed outlines are companion jj-commit-cloud components, and dotted arrows are the optional cached path.
+- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is jjfsd, dashed outlines are companion jj-commit-cloud components, and the dotted arrow is the optional direct jjfsd API path.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -19,34 +19,34 @@ flowchart LR
 
     subgraph Machine["Each workstation, VM, or agent sandbox"]
         Tools("Editors, builds,<br/>and coding agents"):::client
-        Cli("jj client"):::client
-        Transport("OS VFS transport<br/>Linux FUSE"):::client
+        Transport("OS API (FUSE)<br/><small>VCS-agnostic OS mount</small>"):::client
         Vfs("jjfsd<br/>VFS daemon"):::daemon
         LocalState[("Local cache and<br/>writable overlay")]:::store
-        CcDaemon("jj-cc-daemon<br/>optional local cache"):::companion
+        LocalRepo[("Local repository<br/>jj or Git store")]:::store
+        Cli("jj client"):::client
+        JjDaemon("jj-daemon"):::companion
     end
 
-    subgraph Storage["Backing storage"]
-        LocalRepo[("Local repository<br/>jj or Git store")]:::store
-        CcServer("jj-cc-server<br/>Commit Cloud"):::companion
+    subgraph Service["Commit Cloud service"]
+        Server("jj-server"):::companion
     end
 
     Tools --> Transport
-    Cli --> Transport
+    Tools -.->|"jjfsd API"| Vfs
     Transport --> Vfs
     Vfs --> LocalState
     Vfs --> LocalRepo
-    Vfs --> CcServer
-    Vfs -.-> CcDaemon
-    CcDaemon -.-> CcServer
+    Vfs --> JjDaemon
+    Cli --> JjDaemon
+    JjDaemon --> Server
 
     style Machine rx:12,ry:12
-    style Storage rx:12,ry:12
+    style Service rx:12,ry:12
 
     linkStyle default stroke-width:1.5px
 ```
 
-Target jj-vfs architecture. Solid arrows show direct filesystem and storage calls, and dotted arrows show the optional path through the Commit Cloud local cache. Cylinders represent local storage, the filled box is jjfsd, and dashed outlines mark companion jj-commit-cloud components.
+Target jj-vfs architecture. Solid arrows show filesystem, daemon, and storage calls, and the dotted arrow shows optional direct calls to the jjfsd API. Cylinders represent local storage, the filled box is jjfsd, and dashed outlines mark companion jj-commit-cloud components.
 
 ## Project Status
 

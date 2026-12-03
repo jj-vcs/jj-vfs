@@ -1,8 +1,21 @@
 # jj-vfs
 
-jj-vfs mounts a [jj](https://github.com/jj-vcs/jj) (Jujutsu) repository as a virtual filesystem without cloning or writing the full working tree to disk upfront. Compilers, editors, build systems, and coding agents access files through standard OS paths served by [jjfsd](src/main.rs). Directories and file contents hydrate on demand from a local repository or from [jj-server](https://github.com/jj-vcs/jj-server).
+jj-vfs mounts a [jj](https://github.com/jj-vcs/jj) repository as a virtual
+filesystem (VFS) without cloning or writing the full working tree to disk
+upfront. Compilers, editors, build systems, and coding agents can access files
+through standard OS paths served by [jjfsd](src/main.rs). Directories and file
+contents hydrate on demand from a local repository or from [jj-server](https://github.com/jj-vcs/jj-server).
 
-Unmodified tools read and edit a mounted workspace like any local directory, and jj commands operate on the same checkout without scanning untouched subtrees. jj-vfs separates its filesystem core in [src/core_vfs/mod.rs](src/core_vfs/mod.rs) from VCS metadata and storage backends. One daemon can host concurrent workspaces over local repositories or a shared Commit Cloud service. On `main` today, jjfsd mounts local jj workspaces read-only over Linux FUSE. Writable overlays, Commit Cloud integration, and cross-platform transports remain in progress; see [Project Status](#project-status).
+Unmodified tools can use jj-vfs to read and edit a mounted workspace like any
+local directory, and jj commands operate on the same checkout without scanning
+untouched subtrees. jj-vfs separates its filesystem core in
+[src/core_vfs/mod.rs](src/core_vfs/mod.rs) from VCS metadata and storage
+backends. One daemon can host concurrent workspaces over local repositories or a
+shared Commit Cloud service. 
+
+In the current PoC state, jjfsd mounts local jj workspaces read-only over Linux
+FUSE. Writable overlays, Commit Cloud integration, and cross-platform transports
+remain in progress; see [Project Status](#project-status).
 
 <!--
 Diagram styling and update instructions:
@@ -46,37 +59,73 @@ flowchart LR
     linkStyle default stroke-width:1.5px
 ```
 
-Target jj-vfs architecture. Solid arrows show required filesystem, daemon, and storage calls, and the dotted arrow shows optional direct calls to the jjfsd API. Cylinders represent local storage, the filled box is jjfsd, and the dashed outline marks jj-server as a companion project.
+Target jj-vfs architecture. Solid arrows show required filesystem, daemon, and
+storage calls, and the dotted arrow shows optional direct calls to the jjfsd
+API. Cylinders represent local storage, the filled box is jjfsd, and the dashed
+outline marks jj-server as a companion project.
 
 ## Project Status
 
-jj-vfs started as a proof-of-concept and is under active development. APIs, CLI flags, mount layouts, and performance characteristics still change without stability guarantees. Use jj-vfs to evaluate and experiment, and keep important work in another repository as well.
+jj-vfs started as a proof-of-concept and is under active development. APIs, CLI
+flags, mount layouts, and performance characteristics still change without
+stability guarantees. Use jj-vfs to evaluate and experiment, and keep important
+work in another repository as well.
 
-The repository separates implemented prototype features from planned work:
-
-* **Implemented on `main`:** [jjfsd](src/main.rs) runs as a read-only Linux FUSE prototype via `jjfsd <MOUNTPOINT> <WORKSPACE_ROOT>`, backed by `jj_lib`, exposing `commits/<commit_id>/` and `workspaces/<workspace_name>/` trees. The transport-agnostic core in [src/core_vfs/mod.rs](src/core_vfs/mod.rs) provides initial pure-Rust types along with the `FileBackend` and `SymlinkBackend` traits.
-* **In progress and planned:** Writable workspaces with a local crash-safe overlay, deadlock-free multi-inode locking, and `FUSE_PASSTHROUGH` I/O; Commit Cloud and local Git storage backends with shared caching tiers; background snapshot sync; ranged file reads and partial directory reads; and macOS and Windows transports.
+* **Proof of Concept on `main`:** [jjfsd](src/main.rs) runs as a read-only Linux FUSE prototype via
+`jjfsd <MOUNTPOINT> <WORKSPACE_ROOT>`, backed by `jj_lib`, exposing
+`commits/<commit_id>/` and `workspaces/<workspace_name>/` trees.
+* **In progress:** Writable workspaces with a local crash-safe
+overlay, deadlock-free multi-inode locking, and `FUSE_PASSTHROUGH` I/O;
+Commit Cloud and local Git storage backends with shared caching tiers;
+* **Planned:** Background snapshot sync; ranged file reads and partial directory
+reads; macOS and Windows support.
 
 ## Why VFS
 
-Materialized checkouts write a full copy of tracked files onto local disk for every workspace. That model fits a single repository on one laptop, yet runs into four bottlenecks as repositories grow and as developers, build farms, and coding agents work in parallel:
+Materialized checkouts write a full copy of tracked files onto local disk for
+every workspace. That model fits a single repository on one laptop, yet runs
+into multiple bottlenecks as repositories grow and as developers, build farms,
+and coding agents work in parallel:
 
-* **Duplicated Working Trees:** Spawning parallel workspaces or short-lived agent sandboxes copies tracked files once per checkout. Each extra copy multiplies disk usage, network transfer, and OS page-cache footprint before any tool reads a file.
-* **Full-Tree Snapshot Scans:** Discovering local edits on a materialized filesystem requires walking the directory tree or maintaining a separate file-watcher daemon. Status and snapshot latency scale with total repository size, not the edited working set.
-* **Checkout and Rebase Disk Churn:** Switching commits or rebasing a stack rewrites every differing file on disk before returning control. Materializing merge conflicts writes conflict marker files into the working tree.
-* **Slow Startup on Large Trees and Binaries:** Repositories with large directories, deep histories, or multi-gigabyte binary assets require long upfront downloads even when a build, editor, or agent reads a small set of files or byte ranges.
+* **Slow Startup on Large Trees and Binaries:** Repositories with large
+directories, deep histories, or multi-gigabyte binary assets require long upfront
+downloads even when a build, editor, or agent reads a small set of files or byte ranges.
+* **Duplicated Working Trees:** Spawning parallel workspaces or short-lived agent
+sandboxes copies tracked files once per checkout. Each extra copy multiplies disk
+usage, network transfer, and OS page-cache footprint before any tool reads a file.
+* **Full-Tree Snapshot Scans:** Discovering local edits on a materialized
+filesystem requires walking the directory tree or maintaining a separate
+file-watcher daemon. Status and snapshot latency scale with total repository
+size, not the edited working set.
+* **Checkout and Rebase Disk Churn:** Switching commits or rebasing a stack
+rewrites every differing file on disk before returning control. Materializing
+merge conflicts writes conflict marker files into the working tree.
 
-jj-vfs keeps startup time, metadata operations, and local disk usage proportional to the active working set. It hydrates trees and files on demand, shares one read-only cache across workspaces on a host, and records edits in a thin local overlay.
+jj-vfs keeps startup time, metadata operations, and local disk usage proportional
+to the active working set. It hydrates trees and files on demand, shares one
+read-only cache across workspaces on a host, and records edits in a thin local overlay.
 
 ## How jj-vfs Works
 
 ### Projects, Repositories, and Workspaces
 
-When paired with [jj-server](https://github.com/jj-vcs/jj-server), jj-vfs fits into a three-level model that separates shared codebase history from each developer's or agent's active state:
+When paired with [jj-server](https://github.com/jj-vcs/jj-server), jj-vfs fits
+into a three-level model that separates shared codebase history from each
+developer's or agent's active state:
 
-* **Projects:** A project owns one isolated pool of immutable commits, directory trees, symlinks, and file blobs for a codebase. Unrelated codebases live in separate projects with disjoint histories.
-* **Repositories:** A repository belongs to a project and owns an independent operation log, operation heads, bookmarks, and working-copy pointers (`@`). Parallel writers append operations without repository locks, and jj-server merges concurrent heads using jj's 3-way view merge and stored conflicts (`Merge<TreeId>`).
-* **Workspaces:** A workspace attaches to a repository and is the unit checked out into jj-vfs. Mounting a workspace projects its checked-out commit tree through a local directory on demand, pairing immutable repository objects with a per-workspace writable overlay. One host can mount multiple isolated workspaces over a shared read-only cache, and one repository can attach workspaces across separate hosts.
+* **Projects:** A project owns one isolated pool of immutable commits, directory
+trees, symlinks, and file blobs for a codebase. Unrelated codebases live in
+separate projects with disjoint histories.
+* **Repositories:** A repository belongs to a project and owns an independent
+operation log, operation heads, bookmarks, and working-copy pointers (`@`).
+Parallel writers append operations without repository locks, and jj-server
+merges concurrent heads using jj's 3-way view merge and stored conflicts.
+* **Workspaces:** A workspace attaches to a repository and is the unit checked
+out into jj-vfs. Mounting a workspace projects its checked-out commit tree
+through a local directory on demand, pairing immutable repository objects with
+a per-workspace writable overlay. One host can mount multiple isolated workspaces
+over a shared read-only cache, and one repository can attach workspaces across
+separate hosts.
 
 In local mode, jjfsd mounts workspaces from a local jj repository without a remote server. See the [jj-server README](https://github.com/jj-vcs/jj-server/blob/main/README.md) for server storage options, deployment topologies, and Git import and export workflows.
 
@@ -118,20 +167,14 @@ flowchart TD
     linkStyle default stroke-width:1.5px
 ```
 
-Target multi-workspace layout. One project stores a codebase's history once, each developer or agent owns a repository on top of it, and each workspace checks out into jj-vfs with its own local overlay under a shared mount with per-workspace directories.
-
-### Read-Only Hydration, Local Overlays, and Caching
-
-The planned storage architecture splits read and write paths behind separate, pluggable boundaries and layers caching across both paths:
-
-* **On-Demand Read Path:** Directory trees, file attributes, and file contents load only when accessed. Metadata operations (`lookup`, `stat`, and `readdir`) resolve without downloading file bytes. The target read boundary supports single-entry lookups, paginated directory reads for large directories, and byte-range reads for large files.
-* **Per-Workspace Local Overlay:** Uncommitted edits, deletions, and ignored build outputs stay in a thin local disk overlay for each workspace. Keeping writes local keeps network roundtrips and retries out of kernel write handlers and preserves uncommitted state across daemon restarts.
-* **Zero-Walk Snapshots and Background Sync:** Because jjfsd records every mutation passing through the overlay, working-copy snapshots inspect only modified paths instead of walking the full tree. With Commit Cloud, background uploads can store modified blobs in the shared content-addressed store so snapshots promote metadata references and another host can resume the same workspace.
-* **Layered Caching and Targeted Invalidation:** Warm reads use OS kernel page and attribute caches - plus `FUSE_PASSTHROUGH` where supported - backed by a shared per-host disk cache and optional cluster or CDN caches. Switching commits diffs the old and new trees and invalidates only changed kernel cache entries.
+Target multi-workspace layout. One project stores a codebase's history once,
+each developer or agent owns a repository on top of it, and each workspace
+checks out into jj-vfs with its own local overlay under a shared mount with
+per-workspace directories.
 
 ### Architectural Principles
 
-Detailed architectural principles are a work in progress, guided by five high-level goals:
+Detailed architectural principles are guided by high-level goals:
 
 * **API-First and VCS-Agnostic:** Separate filesystem mechanics from VCS logic behind open backend and tool APIs.
 * **POSIX Compatibility:** Support unmodified compilers, editors, and build tools.
@@ -141,20 +184,17 @@ Detailed architectural principles are a work in progress, guided by five high-le
 
 ## Documentation
 
-Additional VFS documentation - a quickstart guide, system design, backend and tool API specifications, and architectural principles - is a work in progress.
-
-Design and internals live alongside the core crate:
+Internals:
 
 * **[Core VFS Overview](src/core_vfs/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS, including node backends, inode locking, logical file handles, and known gaps.
 
-Project and contributor guides live in `docs/` and the repository root:
+Project and contributor guides:
 
-* **[Contributing](docs/contributing.md):** Contribution status, review process, Contributor License Agreement (CLA) details, and required source-file headers.
-* **[Code of Conduct](docs/code-of-conduct.md):** Contributor Covenant 3.0 community guidelines.
-* **[Agent Instructions](AGENTS.md):** Coding-agent conventions, module invariant headers, and jj commit hygiene.
-* **[Documentation and RFC Instructions](docs/AGENTS.md):** Style, structure, linking, and Mermaid diagram conventions for repository docs.
+* **[Contributing](docs/contributing.md)**
+* **[Code of Conduct](docs/code-of-conduct.md)**
 
-For server setup, deployment guides, and the full Commit Cloud data model, see the [jj-server documentation](https://github.com/jj-vcs/jj-server#documentation).
+For server setup, deployment guides, and the full Commit Cloud data model, see
+the [jj-server documentation](https://github.com/jj-vcs/jj-server#documentation).
 
 ## License
 

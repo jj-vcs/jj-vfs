@@ -82,7 +82,7 @@ In local mode, jjfsd mounts workspaces from a local jj repository without a remo
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. The filled box is the shared project, tinted boxes are repositories, white boxes are workspaces checked out into jj-vfs, the cylinder is the host-wide read-only cache, and dotted arrows show shared cache reads.
+- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. The filled box is the shared project, tinted boxes are repositories and the shared mount, and white boxes are workspaces checked out into jj-vfs.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -91,7 +91,7 @@ flowchart TD
     classDef project fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
     classDef repo fill:#EDF2FA,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
     classDef ws fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef store fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F;
+    classDef mount fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
 
     subgraph Cloud["Commit Cloud service"]
         Project("Project<br/>shared commits, trees, and blobs"):::project
@@ -102,15 +102,15 @@ flowchart TD
     subgraph Host["Host running jjfsd"]
         Ws1("Workspace checkout<br/>virtual tree and local overlay"):::ws
         Ws2("Workspace checkout<br/>virtual tree and local overlay"):::ws
-        Cache[("Shared read-only cache<br/>clean trees and blobs")]:::store
+        Mount("Shared mount<br/>per-workspace directories"):::mount
     end
 
     Project --> RepoA
     Project --> RepoB
     RepoA --> Ws1
     RepoB --> Ws2
-    Ws1 -.-> Cache
-    Ws2 -.-> Cache
+    Ws1 --> Mount
+    Ws2 --> Mount
 
     style Cloud rx:12,ry:12
     style Host rx:12,ry:12
@@ -118,7 +118,7 @@ flowchart TD
     linkStyle default stroke-width:1.5px
 ```
 
-Target multi-workspace layout. One project stores a codebase's history once, each developer or agent owns a repository on top of it, and each workspace checks out into jj-vfs with its own local overlay while sharing clean trees and blobs from one host cache.
+Target multi-workspace layout. One project stores a codebase's history once, each developer or agent owns a repository on top of it, and each workspace checks out into jj-vfs with its own local overlay under a shared mount with per-workspace directories.
 
 ### Read-Only Hydration, Local Overlays, and Caching
 

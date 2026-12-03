@@ -35,7 +35,7 @@ flowchart LR
         Transport("OS API (FUSE)<br/><small>VCS-agnostic OS mount</small>"):::client
         Vfs("jjfsd<br/>VFS daemon"):::daemon
         LocalState[("Local cache and<br/>writable overlay")]:::store
-        Cli("jj client"):::client
+        Cli("jj CLI"):::client
         JjDaemon("jj-daemon"):::client
         LocalRepo[("Local repository<br/>jj or Git store")]:::store
     end

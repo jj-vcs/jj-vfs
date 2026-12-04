@@ -19,8 +19,9 @@
 //!
 //! Startup order: connect and `Hello`; `ListWorkspaces` for the root tree;
 //! build the root (a `JjDirectory` plus the `.jj` marker), `VfsCore` and the
-//! mount; then run the `Control` stream. Until package A6 lands, the control
-//! handler answers every snapshot and checkout with "not implemented".
+//! mount; then run the `Control` stream with jjfsd's snapshot and checkout
+//! handler (package A6), whose overlay keeps the dirty state under
+//! `--state-dir`.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -39,47 +40,18 @@ use core_vfs::vfs_core::VfsCore;
 use jjfsd::backends::jj_directory::root_directory;
 use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::cas::CasClient;
-use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::cas_grpc::GrpcCasClient;
+use jjfsd::checkout::JjControlHandler;
 use jjfsd::cli::Args;
-use jjfsd::control::ControlFailure;
-use jjfsd::control::ControlHandler;
 use jjfsd::control::ControlOptions;
 use jjfsd::control::DirtySignal;
-use jjfsd::control::SnapshotOutcome;
 use jjfsd::control::run_control_with;
 use jjfsd::marker::MarkerConfig;
+use jjfsd::overlay::Overlay;
 
 /// The protocol major version this jjfsd speaks.
 const PROTOCOL_MAJOR: u32 = 1;
-
-/// Until package A6: no snapshot, no checkout, nothing dirty.
-struct NotImplementedHandler {
-    root: TreeId,
-}
-
-impl ControlHandler for NotImplementedHandler {
-    fn snapshot(&self) -> Result<SnapshotOutcome, ControlFailure> {
-        Err(ControlFailure::Internal(
-            "snapshot is not implemented yet".to_owned(),
-        ))
-    }
-
-    fn checkout(&self, _: &TreeId, _: Option<u64>) -> Result<(), ControlFailure> {
-        Err(ControlFailure::Internal(
-            "checkout is not implemented yet".to_owned(),
-        ))
-    }
-
-    fn current_root(&self) -> TreeId {
-        self.root.clone()
-    }
-
-    fn has_dirty_entries(&self) -> bool {
-        false
-    }
-}
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -195,21 +167,35 @@ fn run(args: Args) -> VfsResult<()> {
         daemon_socket: socket,
         workspace: args.workspace.clone(),
     };
-    let extensions = root_extensions(Arc::clone(&cas), args.workspace.clone(), Some(marker));
+    let (dirty_signal, dirty_receiver) = DirtySignal::new();
+    let overlay =
+        Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal).map_err(|error| {
+            VfsError::failed_precondition(format!(
+                "cannot use --state-dir {}: {error}",
+                state_dir.display()
+            ))
+        })?;
+    let overlay = Arc::new(overlay);
+    let mut extensions = root_extensions(Arc::clone(&cas), args.workspace.clone(), Some(marker));
+    extensions.insert(Arc::clone(&overlay));
     // SAFETY: getuid and getgid have no preconditions and cannot fail.
     let owner = UserContext::new(unsafe { libc::getuid() }, unsafe { libc::getgid() });
-    let core = VfsCore::new(
-        Box::new(root_directory(root_tree_id.clone())),
+    let core = Arc::new(VfsCore::new(
+        Box::new(root_directory(root_tree_id)),
         owner,
         extensions,
         Arc::new(RealClock),
         handle.clone(),
-    );
-    let session = FuserAdapter::new(Arc::new(core), AdapterConfig::default()).mount(&mount)?;
+    ));
+    let session = FuserAdapter::new(core.clone(), AdapterConfig::default()).mount(&mount)?;
     tracing::info!(workspace = %args.workspace, mount = %mount.display(), "mounted");
 
-    let (dirty_signal, dirty_receiver) = DirtySignal::new();
-    let handler = Arc::new(NotImplementedHandler { root: root_tree_id });
+    let handler = Arc::new(JjControlHandler::new(
+        core,
+        overlay,
+        Arc::clone(&cas),
+        args.workspace.clone(),
+    ));
     let mut control = handle.spawn(run_control_with(
         channel,
         args.workspace.clone(),
@@ -236,7 +222,6 @@ fn run(args: Args) -> VfsResult<()> {
             session.unmount().and(Err(error))
         }
     };
-    drop(dirty_signal);
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
 }

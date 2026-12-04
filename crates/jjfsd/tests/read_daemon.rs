@@ -363,3 +363,121 @@ fn bad_workspace_names_are_rejected_before_anything_is_created() {
         assert!(!state.exists());
     }
 }
+
+#[test]
+fn unsnapshotted_writes_survive_a_long_jj_daemon_outage() {
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::changed_entry;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &dir.path().join("state"));
+    wait_until_served(&mut child, &mount);
+    let _session = runtime.block_on(daemon.next_session());
+    fs::write(mount.join("before.txt"), "written before the outage\n").unwrap();
+
+    // jj-daemon dies and stays away for 4 s, many reconnect attempts; writes
+    // keep working meanwhile.
+    daemon.stop();
+    std::thread::sleep(Duration::from_secs(4));
+    assert_still_running(&mut child, "while jj-daemon was away");
+    fs::write(mount.join("during.txt"), "written during the outage\n").unwrap();
+    assert_eq!(
+        fs::read_to_string(mount.join("before.txt")).unwrap(),
+        "written before the outage\n"
+    );
+
+    // jj-daemon is back: jjfsd attaches, says it is dirty, and the next
+    // snapshot reports both writes with their content.
+    daemon.restart();
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id: 1,
+            workspace: Some(WorkspaceRef {
+                repository_id: "repo".to_owned(),
+                workspace_name: "ws".to_owned(),
+            }),
+        })),
+    });
+    let result = match runtime.block_on(session.next()).msg {
+        Some(Msg::SnapshotResult(result)) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    for (path, content) in [
+        ("before.txt", "written before the outage\n"),
+        ("during.txt", "written during the outage\n"),
+    ] {
+        let entry = result
+            .entries
+            .iter()
+            .find(|entry| entry.repo_path == path)
+            .unwrap_or_else(|| panic!("{path} missing from {:?}", result.entries));
+        let Some(changed_entry::Kind::File(file)) = &entry.kind else {
+            panic!("{path}: {:?}", entry.kind);
+        };
+        assert_eq!(
+            daemon
+                .fake
+                .files
+                .lock()
+                .unwrap()
+                .get(&file.file_id)
+                .cloned(),
+            Some(content.as_bytes().to_vec()),
+            "{path}"
+        );
+    }
+    // SAFETY: kill has no memory-safety preconditions.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(wait_for_exit(&mut child, Duration::from_secs(15)).success());
+}
+
+#[test]
+fn a_refusal_with_unsnapshotted_writes_keeps_the_mount() {
+    // jj-daemon refuses the workspace on re-attach (FAILED_PRECONDITION, as
+    // for a root it cannot reconcile) while a write is not yet snapshotted:
+    // jjfsd keeps the mount so the file can still be read and copied out.
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &dir.path().join("state"));
+    wait_until_served(&mut child, &mount);
+    let session = runtime.block_on(daemon.next_session());
+    fs::write(mount.join("keep.txt"), "not snapshotted\n").unwrap();
+
+    *daemon.fake.control_fail.lock().unwrap() = Some(tonic::Code::FailedPrecondition);
+    session.break_stream();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_still_running(&mut child, "after jj-daemon refused the workspace");
+    assert!(is_mounted(&mount));
+    assert_eq!(
+        fs::read_to_string(mount.join("keep.txt")).unwrap(),
+        "not snapshotted\n"
+    );
+
+    // SAFETY: kill has no memory-safety preconditions.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(wait_for_exit(&mut child, Duration::from_secs(15)).success());
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(stderr.contains("cannot be synced"), "{stderr}");
+}

@@ -25,9 +25,19 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 
 jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
 from outside, or jj-daemon refusing the workspace on the `Control` stream
-(`FAILED_PRECONDITION`, exit status 1), and unmounts when it exits. It refuses a
-`--mount` directory that is not empty, and creates the state directory with
-mode 0700.
+(`FAILED_PRECONDITION`, exit status 1) while no write is unsnapshotted, and
+unmounts when it exits. It refuses a `--mount` directory that is not empty, and
+creates the state directory with mode 0700.
+
+While jj-daemon is down or restarting, however long, the mount stays and jjfsd
+keeps reconnecting, at least every 2 s. Writes, and reads of what jjfsd already
+holds, keep working; anything that needs jj-daemon, such as a directory or file
+not read yet, fails with EIO; and jj commands in the mount fail until jj-daemon
+is back and jjfsd has attached again. If jj-daemon refuses the workspace while
+writes are unsnapshotted (for example, a root it cannot reconcile), jjfsd logs
+an error, keeps the mount so those files can be copied out, and asks again
+every 30 s. Writes not yet snapshotted live only in jjfsd's memory and state
+directory, so stopping jjfsd loses them.
 
 ## Registration With jj-daemon
 

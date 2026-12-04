@@ -11,10 +11,10 @@ local directory, and jj commands operate on the same checkout without scanning
 untouched subtrees. jj-vfs separates its filesystem core in
 [src/core_vfs/mod.rs](src/core_vfs/mod.rs) from VCS metadata and storage
 backends. One daemon can host concurrent workspaces over local repositories or a
-shared Commit Cloud service. 
+shared JJ Server instance.
 
 In the current PoC state, jjfsd mounts local jj workspaces read-only over Linux
-FUSE. Writable overlays, Commit Cloud integration, and cross-platform transports
+FUSE. Writable overlays, JJ Server integration, and cross-platform transports
 remain in progress; see [Project Status](#project-status).
 
 <!--
@@ -40,7 +40,7 @@ flowchart LR
         LocalRepo[("Local repository<br/>jj or Git store")]:::store
     end
 
-    subgraph Service["Commit Cloud service"]
+    subgraph Service["JJ Server"]
         Server("jj-server"):::companion
     end
 
@@ -76,7 +76,7 @@ work in another repository as well.
 `commits/<commit_id>/` and `workspaces/<workspace_name>/` trees.
 * **In progress:** Writable workspaces with a local crash-safe
 overlay, deadlock-free multi-inode locking, and `FUSE_PASSTHROUGH` I/O;
-Commit Cloud and local Git storage backends with shared caching tiers;
+JJ Server and local Git storage backends with shared caching tiers;
 * **Planned:** Background snapshot sync; ranged file reads and partial directory
 reads; macOS and Windows support.
 
@@ -142,7 +142,7 @@ flowchart TD
     classDef ws fill:#4C7BD908,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
     classDef mount fill:#4C7BD91E,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
-    subgraph Cloud["Commit Cloud service"]
+    subgraph Server["JJ Server"]
         Project("Project<br/>shared commits, trees, and blobs"):::project
         RepoA("Repository<br/>Alice's op log and bookmarks"):::repo
         RepoB("Repository<br/>agent's op log and bookmarks"):::repo
@@ -161,7 +161,7 @@ flowchart TD
     Ws1 --> Mount
     Ws2 --> Mount
 
-    style Cloud fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Server fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
     style Host fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
@@ -193,7 +193,7 @@ Project and contributor guides:
 * **[Contributing](docs/contributing.md)**
 * **[Code of Conduct](docs/code-of-conduct.md)**
 
-For server setup, deployment guides, and the full Commit Cloud data model, see
+For server setup, deployment guides, and the full JJ Server data model, see
 the [jj-server documentation](https://github.com/jj-vcs/jj-server#documentation).
 
 ## License

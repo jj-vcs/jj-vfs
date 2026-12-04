@@ -37,7 +37,7 @@ flowchart LR
     App("Tools & jj CLI<br/>POSIX File Ops"):::client
     Fuse("Linux FUSE<br/>/dev/fuse"):::client
     Daemon("jjfsd<br/>Inode Map & Blob CAS"):::daemon
-    Store[("jj_lib Backend<br/>Local Git or<br/>Commit Cloud")]:::store
+    Store[("jj_lib Backend<br/>Local Git or<br/>JJ Server")]:::store
 
     App --> Fuse --> Daemon --> Store
 

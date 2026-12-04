@@ -26,15 +26,20 @@
 
 use std::any::Any;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use core_vfs::backends::FileBackend;
 use core_vfs::backends::FileDescriptor;
+use core_vfs::error::VfsError;
 use core_vfs::error::VfsResult;
 use core_vfs::fs_context::FsContext;
 use core_vfs::types::BackendAttr;
+use core_vfs::types::FileType;
 
+use crate::cas::CasClient;
 use crate::cas::FileId;
+use crate::cas::WorkspaceRef;
 
 /// Where a file's content is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +60,11 @@ pub struct JjFile {
     executable: bool,
     /// Known size, if any (from the tree entry or `stat_file`).
     size: Option<u64>,
+    /// The whole content of a clean file, fetched by the first `read`.
+    content: Option<Vec<u8>>,
+    /// Synthetic timestamp for every time field: the clock at the first
+    /// `getattr`, then fixed.
+    time: Option<SystemTime>,
 }
 
 impl JjFile {
@@ -72,6 +82,8 @@ impl JjFile {
             },
             executable,
             size,
+            content: None,
+            time: None,
         }
     }
 
@@ -85,6 +97,8 @@ impl JjFile {
             },
             executable,
             size: None,
+            content: None,
+            time: None,
         }
     }
 
@@ -118,6 +132,38 @@ impl JjFile {
     }
 }
 
+/// The `CasClient` and the served workspace, from the context's extensions.
+fn cas_and_workspace<'a>(
+    context: &'a FsContext<'_>,
+) -> VfsResult<(&'a Arc<dyn CasClient>, &'a WorkspaceRef)> {
+    Ok((
+        context.extensions.require::<Arc<dyn CasClient>>()?,
+        context.extensions.require::<WorkspaceRef>()?,
+    ))
+}
+
+impl JjFile {
+    /// The content of a clean file; the first call fetches all of it with one
+    /// `ReadFile`, later calls reuse it. A failed fetch is not remembered.
+    fn clean_content(&mut self, context: &FsContext<'_>) -> VfsResult<&[u8]> {
+        if self.content.is_none() {
+            let JjFileState::Clean {
+                file_id,
+                origin_path,
+            } = &self.state
+            else {
+                return Err(VfsError::internal("content of a dirty file"));
+            };
+            let (cas, workspace) = cas_and_workspace(context)?;
+            let content =
+                context.block_on(cas.read_file(workspace, origin_path, file_id, 0, None))?;
+            self.size = Some(content.len() as u64);
+            self.content = Some(content);
+        }
+        Ok(self.content.as_deref().unwrap_or_default())
+    }
+}
+
 impl FileBackend for JjFile {
     fn read(
         &mut self,
@@ -126,8 +172,19 @@ impl FileBackend for JjFile {
         offset: i64,
         buffer: &mut [u8],
     ) -> VfsResult<usize> {
-        let _ = (context, fh, offset, buffer, self.size);
-        todo!("A5: JjFile::read")
+        let _ = fh;
+        let offset = usize::try_from(offset)
+            .map_err(|_| VfsError::invalid_argument("negative read offset"))?;
+        let JjFileState::Clean { .. } = &self.state else {
+            todo!("A6: reading a dirty file");
+        };
+        let content = self.clean_content(context)?;
+        let Some(rest) = content.get(offset..) else {
+            return Ok(0);
+        };
+        let n = rest.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
     }
 
     fn write(
@@ -142,8 +199,33 @@ impl FileBackend for JjFile {
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
-        let _ = context;
-        todo!("A5: JjFile::getattr")
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            todo!("A6: getattr of a dirty file");
+        };
+        let size = match (self.size, &self.content) {
+            (Some(size), _) => size,
+            (None, Some(content)) => content.len() as u64,
+            (None, None) => {
+                let (cas, workspace) = cas_and_workspace(context)?;
+                let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
+                self.size = Some(size);
+                size
+            }
+        };
+        let time = *self.time.get_or_insert_with(|| context.clock.now());
+        Ok(BackendAttr {
+            size,
+            blksize: 4096,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            perm: if self.executable { 0o755 } else { 0o644 },
+            kind: FileType::RegularFile,
+        })
     }
 
     fn setattr(

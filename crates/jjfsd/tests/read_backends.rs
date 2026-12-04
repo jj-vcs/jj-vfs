@@ -129,21 +129,122 @@ fn a_ten_mib_file_read_in_128_kib_pieces_calls_read_file_once() {
     assert_eq!(paths(&env, Rpc::ReadFile), ["big"]);
 }
 
+/// jj-daemon down (UNAVAILABLE) or slow (DEADLINE_EXCEEDED) is transient: the
+/// directory reads its tree again, at most once a second, instead of failing
+/// for ever, so the mount recovers when jj-daemon is back. Within that second
+/// the failure is returned without a call, so a slow jj-daemon does not cost
+/// a full call deadline on every access.
 #[test]
-fn an_injected_read_tree_error_gives_eio_and_is_cached() {
+fn a_read_tree_error_from_an_unavailable_daemon_is_retried_after_a_pause() {
+    for error in [
+        VfsError::unavailable("daemon is down"),
+        VfsError::new(VfsErrorKind::DeadlineExceeded, "daemon is slow").with_errno(libc::EIO),
+    ] {
+        let env = Env::new(Arc::new(FakeCas::new()));
+        let (root_id, _) = fixture(&env.cas);
+        env.cas.inject_error(Rpc::ReadTree, error.clone());
+        let mut root = env.root(root_id);
+        let ctx = env.context();
+        let first = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
+        assert_eq!(first.errno(), libc::EIO);
+        assert_eq!(first.kind(), error.kind());
+        // A stat after the failure needs no tree, and makes no call.
+        root.getattr(&ctx).unwrap();
+        // Right away: the same failure, without a call.
+        let second = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
+        assert_eq!(second.errno(), libc::EIO);
+        assert_eq!(env.cas.calls().read_tree, 1, "not retried at once");
+        // A second later: retried.
+        std::thread::sleep(RETRY_PAUSE);
+        let third = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
+        assert_eq!(third.errno(), libc::EIO);
+        assert_eq!(env.cas.calls().read_tree, 2, "retried");
+
+        env.cas.clear_error(Rpc::ReadTree);
+        std::thread::sleep(RETRY_PAUSE);
+        root.lookup(&ctx, "a.txt".as_ref()).unwrap();
+        assert_eq!(env.cas.calls().read_tree, 3);
+        root.lookup(&ctx, "run.sh".as_ref()).unwrap();
+        assert_eq!(env.cas.calls().read_tree, 3, "hydrated once it worked");
+    }
+}
+
+/// A slow jj-daemon: each ReadTree takes longer than the retry pause, then
+/// fails with DEADLINE_EXCEEDED. The pause counts from when the failure
+/// came back, not from when the call started, so an access right after the
+/// failed one gets the cached failure without waiting on jj-daemon again.
+#[test]
+fn a_slow_failed_read_tree_is_not_retried_right_after_it_failed() {
+    let cas = Arc::new(FakeCas::new());
+    let env = Env::with_client(
+        cas.clone(),
+        Arc::new(read_support::PagingCas {
+            inner: cas,
+            page_size: 0,
+            read_tree_delay: RETRY_PAUSE,
+        }),
+        None,
+    );
+    let (root_id, _) = fixture(&env.cas);
+    env.cas.inject_error(
+        Rpc::ReadTree,
+        VfsError::new(VfsErrorKind::DeadlineExceeded, "slow").with_errno(libc::EIO),
+    );
+    let mut root = env.root(root_id);
+    let ctx = env.context();
+    root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
+    assert_eq!(env.cas.calls().read_tree, 1);
+    let started = std::time::Instant::now();
+    let again = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
+    assert_eq!(again.kind(), VfsErrorKind::DeadlineExceeded);
+    assert_eq!(env.cas.calls().read_tree, 1, "not retried right away");
+    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+}
+
+/// Longer than jjfsd's pause between retries of a failed tree read.
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(1100);
+
+/// A failure that is not transient, such as a corrupt object reported as
+/// INTERNAL, is cached: retrying would fail the same way.
+#[test]
+fn a_read_tree_internal_error_is_cached() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let (root_id, _) = fixture(&env.cas);
+    env.cas.inject_error(
+        Rpc::ReadTree,
+        VfsError::internal("corrupt tree").with_errno(libc::EIO),
+    );
+    let mut root = env.root(root_id);
+    let ctx = env.context();
+    assert_eq!(
+        root.lookup(&ctx, "a.txt".as_ref()).err().unwrap().errno(),
+        libc::EIO
+    );
+    env.cas.clear_error(Rpc::ReadTree);
+    std::thread::sleep(RETRY_PAUSE);
+    assert_eq!(
+        root.lookup(&ctx, "a.txt".as_ref()).err().unwrap().errno(),
+        libc::EIO
+    );
+    assert_eq!(env.cas.calls().read_tree, 1, "the failure is cached");
+}
+
+/// Any other failure (here, a tree jj-daemon does not have) is cached: the
+/// same call would fail the same way.
+#[test]
+fn a_read_tree_error_that_is_not_transient_is_cached() {
     let env = Env::new(Arc::new(FakeCas::new()));
     let (root_id, _) = fixture(&env.cas);
     env.cas
-        .inject_error(Rpc::ReadTree, VfsError::unavailable("daemon is down"));
+        .inject_error(Rpc::ReadTree, VfsError::not_found_with_message("no tree"));
     let mut root = env.root(root_id);
     let ctx = env.context();
     let first = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
-    assert_eq!(first.errno(), libc::EIO);
-    assert_eq!(first.kind(), VfsErrorKind::Unavailable);
+    assert_eq!(first.kind(), VfsErrorKind::NotFound);
 
     env.cas.clear_error(Rpc::ReadTree);
     let second = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
-    assert_eq!(second.errno(), libc::EIO);
+    assert_eq!(second.kind(), VfsErrorKind::NotFound);
     assert_eq!(env.cas.calls().read_tree, 1, "the failure is cached");
 }
 
@@ -183,6 +284,7 @@ fn a_tree_larger_than_one_page_hydrates_through_every_page() {
         Arc::new(read_support::PagingCas {
             inner: cas,
             page_size: 2,
+            read_tree_delay: std::time::Duration::ZERO,
         }),
         None,
     );

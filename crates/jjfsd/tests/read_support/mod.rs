@@ -64,6 +64,8 @@ pub enum Node {
 pub struct PagingCas {
     pub inner: Arc<FakeCas>,
     pub page_size: u32,
+    /// How long each `read_tree` takes before it answers (or fails).
+    pub read_tree_delay: std::time::Duration,
 }
 
 #[async_trait::async_trait]
@@ -84,6 +86,7 @@ impl CasClient for PagingCas {
         page_token: &str,
         _page_size: u32,
     ) -> VfsResult<jjfsd::cas::TreePage> {
+        tokio::time::sleep(self.read_tree_delay).await;
         self.inner
             .read_tree(workspace, repo_path, tree_id, page_token, self.page_size)
             .await

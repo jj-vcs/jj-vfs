@@ -16,10 +16,11 @@
 //!
 //! * Connects with tonic over a Unix socket (`--daemon-socket`) and calls
 //!   `Hello` first; a different major version stops jjfsd.
-//! * Every call has a 10 s deadline. Status codes map to `VfsError` as the
-//!   proto documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
-//!   `InvalidArgument`, and everything else, including `UNAVAILABLE` and
-//!   `DEADLINE_EXCEEDED`, to an error with errno `EIO`.
+//! * Every call has a 10 s deadline; for `read_file` it is an idle deadline (10
+//!   s for the response and 10 s for each chunk). Status codes map to
+//!   `VfsError` as the proto documents: `NOT_FOUND` to `NotFound`,
+//!   `INVALID_ARGUMENT` to `InvalidArgument`, and everything else, including
+//!   `UNAVAILABLE` and `DEADLINE_EXCEEDED`, to an error with errno `EIO`.
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through; `read_file` collects
 //!   the stream of chunks; `write_file` sends the header and then chunks of at
@@ -27,55 +28,230 @@
 //!
 //! [`CasClient`]: crate::cas::CasClient
 
+use std::future::Future;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use core_vfs::error::VfsError;
+use core_vfs::error::VfsErrorKind;
 use core_vfs::error::VfsResult;
+use futures::FutureExt as _;
+use futures::StreamExt as _;
+use hyper_util::rt::TokioIo;
+use jjfsd_proto::MAX_CHUNK_BYTES;
+use jjfsd_proto::MAX_MESSAGE_BYTES;
+use jjfsd_proto::PROTOCOL_VERSION;
+use jjfsd_proto::v1alpha;
+use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
 use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt as _;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Code;
+use tonic::Request;
+use tonic::Status;
+use tonic::transport::Channel;
+use tonic::transport::Endpoint;
+use tonic::transport::Uri;
 
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::HelloInfo;
 use crate::cas::SymlinkId;
+use crate::cas::TreeEntry;
+use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::TreePage;
 use crate::cas::WorkspaceInfo;
 use crate::cas::WorkspaceRef;
 
+/// The deadline of every call.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A [`crate::cas::CasClient`] that talks to jj-daemon.
 pub struct GrpcCasClient {
-    channel: tonic::transport::Channel,
+    channel: Channel,
+    timeout: Duration,
 }
 
 impl GrpcCasClient {
     /// Connects to jj-daemon's socket and checks the protocol version with
     /// `Hello`.
     pub async fn connect(socket: &Path) -> VfsResult<Self> {
-        let _ = socket;
-        todo!("A4: GrpcCasClient::connect")
+        Self::connect_with_timeout(socket, CALL_TIMEOUT).await
+    }
+
+    /// Like [`Self::connect`], with another per-call deadline (for tests).
+    pub async fn connect_with_timeout(socket: &Path, timeout: Duration) -> VfsResult<Self> {
+        let socket: PathBuf = socket.to_owned();
+        // The URI is ignored: the connector always dials the socket.
+        let endpoint = Endpoint::try_from("http://[::]:50051")
+            .map_err(|err| VfsError::eio(format!("bad endpoint: {err}")))?;
+        let connecting = endpoint.connect_with_connector(tower::service_fn(move |_: Uri| {
+            let socket = socket.clone();
+            async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(socket).await?)) }
+        }));
+        let channel = tokio::time::timeout(timeout, connecting)
+            .await
+            .map_err(|_| {
+                VfsError::new(
+                    VfsErrorKind::DeadlineExceeded,
+                    "timed out connecting to jj-daemon",
+                )
+                .with_errno(libc::EIO)
+            })?
+            .map_err(|err| VfsError::eio(format!("cannot connect to jj-daemon: {err}")))?;
+        let client = Self { channel, timeout };
+        let hello = client.hello().await?;
+        if hello.major != PROTOCOL_VERSION.major {
+            return Err(VfsError::failed_precondition(format!(
+                "jj-daemon speaks jjfsd.v1alpha major version {}, this jjfsd speaks {}",
+                hello.major, PROTOCOL_VERSION.major
+            )));
+        }
+        Ok(client)
     }
 
     /// The underlying channel, shared with the `Control` stream.
-    pub fn channel(&self) -> tonic::transport::Channel {
+    pub fn channel(&self) -> Channel {
         self.channel.clone()
+    }
+
+    fn objects(&self) -> VfsObjectsClient<Channel> {
+        VfsObjectsClient::new(self.channel.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    fn request<T>(&self, message: T) -> Request<T> {
+        // The local deadline in `call` is authoritative. Not sending it as
+        // `grpc-timeout` keeps tonic's own timeout from racing it and
+        // surfacing as a different status.
+        Request::new(message)
+    }
+
+    /// Runs one call under the deadline and maps a failure.
+    async fn call<T>(&self, call: impl Future<Output = Result<T, Status>>) -> VfsResult<T> {
+        match tokio::time::timeout(self.timeout, call).await {
+            Ok(result) => result.map_err(|status| status_to_vfs_error(&status)),
+            Err(_) => Err(deadline_error()),
+        }
     }
 }
 
+fn deadline_error() -> VfsError {
+    VfsError::new(VfsErrorKind::DeadlineExceeded, "jj-daemon call timed out").with_errno(libc::EIO)
+}
+
 /// Maps a gRPC status to a `VfsError` as the proto documents.
-pub fn status_to_vfs_error(status: &tonic::Status) -> VfsError {
-    let _ = status;
-    todo!("A4: status mapping")
+pub fn status_to_vfs_error(status: &Status) -> VfsError {
+    let message = format!("jj-daemon: {}: {}", status.code(), status.message());
+    match status.code() {
+        Code::NotFound => VfsError::not_found_with_message(message),
+        Code::InvalidArgument => VfsError::invalid_argument(message),
+        // The proto reserves FAILED_PRECONDITION for Hello and unknown
+        // workspaces, never an errno for a filesystem call: EIO.
+        Code::FailedPrecondition => VfsError::failed_precondition(message).with_errno(libc::EIO),
+        Code::DeadlineExceeded => {
+            VfsError::new(VfsErrorKind::DeadlineExceeded, message).with_errno(libc::EIO)
+        }
+        _ => VfsError::eio(message),
+    }
+}
+
+fn proto_workspace(workspace: &WorkspaceRef) -> Option<v1alpha::WorkspaceRef> {
+    Some(v1alpha::WorkspaceRef {
+        repository_id: workspace.repository_id.clone(),
+        workspace_name: workspace.workspace_name.clone(),
+    })
+}
+
+fn workspace_from_proto(workspace: Option<v1alpha::WorkspaceRef>) -> VfsResult<WorkspaceRef> {
+    let workspace =
+        workspace.ok_or_else(|| VfsError::eio("jj-daemon sent a workspace without a name"))?;
+    Ok(WorkspaceRef::new(
+        workspace.repository_id,
+        workspace.workspace_name,
+    ))
+}
+
+fn entry_from_proto(entry: v1alpha::TreeEntry) -> Option<TreeEntry> {
+    use v1alpha::tree_entry::Kind;
+    let kind = match entry.kind {
+        Some(Kind::File(file)) => TreeEntryKind::File {
+            file_id: FileId::new(file.file_id),
+            executable: file.executable,
+            size: file.size,
+        },
+        Some(Kind::Symlink(symlink)) => TreeEntryKind::Symlink {
+            symlink_id: SymlinkId::new(symlink.symlink_id),
+            target: symlink.target,
+        },
+        Some(Kind::Tree(tree)) => TreeEntryKind::Tree {
+            tree_id: TreeId::new(tree.tree_id),
+        },
+        None => {
+            // A kind this version does not know (a later minor version).
+            tracing::warn!(name = entry.name, "skipping a tree entry of unknown kind");
+            return None;
+        }
+    };
+    Some(TreeEntry {
+        name: entry.name,
+        kind,
+    })
+}
+
+/// Aborts a spawned task when dropped, so a cancelled or failed call never
+/// leaves an upload running that could end as a complete file.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[async_trait]
 impl CasClient for GrpcCasClient {
     async fn hello(&self) -> VfsResult<HelloInfo> {
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::HelloRequest {
+            version: Some(PROTOCOL_VERSION),
+            features: vec![],
+        });
+        let response = self.call(self.objects().hello(request)).await?.into_inner();
+        let version = response
+            .version
+            .ok_or_else(|| VfsError::eio("jj-daemon's Hello carries no version"))?;
+        Ok(HelloInfo {
+            major: version.major,
+            minor: version.minor,
+            features: response.features,
+        })
     }
 
     async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>> {
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::ListWorkspacesRequest {});
+        let response = self
+            .call(self.objects().list_workspaces(request))
+            .await?
+            .into_inner();
+        response
+            .workspaces
+            .into_iter()
+            .map(|info| {
+                Ok(WorkspaceInfo {
+                    workspace: workspace_from_proto(info.workspace)?,
+                    root_tree_id: TreeId::new(info.root_tree_id),
+                    operation_id: info.operation_id,
+                })
+            })
+            .collect()
     }
 
     async fn read_tree(
@@ -86,8 +262,25 @@ impl CasClient for GrpcCasClient {
         page_token: &str,
         page_size: u32,
     ) -> VfsResult<TreePage> {
-        let _ = (workspace, repo_path, tree_id, page_token, page_size);
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::ReadTreeRequest {
+            workspace: proto_workspace(workspace),
+            repo_path: repo_path.to_owned(),
+            tree_id: tree_id.as_bytes().to_vec(),
+            page_token: page_token.to_owned(),
+            page_size,
+        });
+        let response = self
+            .call(self.objects().read_tree(request))
+            .await?
+            .into_inner();
+        Ok(TreePage {
+            entries: response
+                .entries
+                .into_iter()
+                .filter_map(entry_from_proto)
+                .collect(),
+            next_page_token: Some(response.next_page_token).filter(|token| !token.is_empty()),
+        })
     }
 
     async fn stat_file(
@@ -96,8 +289,16 @@ impl CasClient for GrpcCasClient {
         repo_path: &str,
         file_id: &FileId,
     ) -> VfsResult<u64> {
-        let _ = (workspace, repo_path, file_id);
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::StatFileRequest {
+            workspace: proto_workspace(workspace),
+            repo_path: repo_path.to_owned(),
+            file_id: file_id.as_bytes().to_vec(),
+        });
+        let response = self
+            .call(self.objects().stat_file(request))
+            .await?
+            .into_inner();
+        Ok(response.size)
     }
 
     async fn read_file(
@@ -108,8 +309,27 @@ impl CasClient for GrpcCasClient {
         offset: u64,
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
-        let _ = (workspace, repo_path, file_id, offset, length);
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::ReadFileRequest {
+            workspace: proto_workspace(workspace),
+            repo_path: repo_path.to_owned(),
+            file_id: file_id.as_bytes().to_vec(),
+            offset,
+            length,
+        });
+        let mut client = self.objects();
+        // An idle deadline: one for the response to arrive and one for each
+        // chunk, so a big file, or one that jj-daemon fetches lazily, can take
+        // longer than the deadline as long as it keeps coming.
+        let mut stream = self.call(client.read_file(request)).await?.into_inner();
+        let mut data = Vec::new();
+        loop {
+            match tokio::time::timeout(self.timeout, stream.message()).await {
+                Err(_) => return Err(deadline_error()),
+                Ok(Err(status)) => return Err(status_to_vfs_error(&status)),
+                Ok(Ok(None)) => return Ok(data),
+                Ok(Ok(Some(chunk))) => data.extend_from_slice(&chunk.data),
+            }
+        }
     }
 
     async fn write_file(
@@ -118,8 +338,94 @@ impl CasClient for GrpcCasClient {
         repo_path: &str,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
-        let _ = (workspace, repo_path, content);
-        todo!("A4: GrpcCasClient")
+        use v1alpha::write_file_request::Msg;
+        let (sender, receiver) = mpsc::channel(2);
+        let (done_sender, done_receiver) = tokio::sync::oneshot::channel::<()>();
+        // The request stream ends only after `done_sender` fired, and
+        // `ended` records that it did. A server that follows the protocol
+        // answers only after the end of the stream, so an answer that arrives
+        // while `ended` is false was given for part of the content.
+        //
+        // If this call fails or is cancelled before, the stream is left
+        // pending and dropping `upload` cancels the RPC. That is the best the
+        // client can do, not a guarantee: hyper turns a cancelled stream into
+        // a clean end of the body, so a server may still store the bytes that
+        // arrived (under their own content id; the call returns no id). Making
+        // a partial upload detectable needs a protocol change, such as a
+        // length in the header or a final commit message.
+        let ended = Arc::new(AtomicBool::new(false));
+        let requests = ReceiverStream::new(receiver).chain(
+            {
+                let ended = ended.clone();
+                async move {
+                    if done_receiver.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    ended.store(true, Ordering::SeqCst);
+                }
+            }
+            .into_stream()
+            .filter_map(|()| std::future::ready(None::<v1alpha::WriteFileRequest>)),
+        );
+        let mut client = self.objects();
+        let upload = AbortOnDrop(tokio::spawn({
+            let ended = ended.clone();
+            async move {
+                let result = client.write_file(Request::new(requests)).await;
+                // Read at the moment the answer arrived.
+                (result, ended.load(Ordering::SeqCst))
+            }
+        }));
+        let header = v1alpha::WriteFileRequest {
+            msg: Some(Msg::Header(v1alpha::WriteFileHeader {
+                workspace: proto_workspace(workspace),
+                repo_path: repo_path.to_owned(),
+            })),
+        };
+        // A failed send means the call already ended; its status is below.
+        let mut open = self.send(&sender, header).await?;
+        let mut buffer = vec![0u8; MAX_CHUNK_BYTES];
+        // Whether all of `content` was sent. An answer from the server before
+        // that is not an answer for this content.
+        let mut eof = false;
+        while open && !eof {
+            let mut filled = 0;
+            while filled < buffer.len() {
+                let read = content
+                    .read(&mut buffer[filled..])
+                    .await
+                    .map_err(|err| VfsError::eio(format!("cannot read upload content: {err}")))?;
+                if read == 0 {
+                    eof = true;
+                    break;
+                }
+                filled += read;
+            }
+            if filled > 0 {
+                let chunk = v1alpha::WriteFileRequest {
+                    msg: Some(Msg::Data(buffer[..filled].to_vec())),
+                };
+                open = self.send(&sender, chunk).await?;
+            }
+        }
+        let mut upload = upload;
+        // End the request stream, then wait for the answer.
+        let _ = done_sender.send(());
+        drop(sender);
+        let joined = tokio::time::timeout(self.timeout, &mut upload.0)
+            .await
+            .map_err(|_| deadline_error())?;
+        let (result, ended_before_answer) =
+            joined.map_err(|err| VfsError::eio(format!("upload task failed: {err}")))?;
+        let response = result
+            .map_err(|status| status_to_vfs_error(&status))?
+            .into_inner();
+        if !eof || !ended_before_answer {
+            return Err(VfsError::eio(
+                "jj-daemon answered WriteFile before the whole content was sent",
+            ));
+        }
+        Ok(FileId::new(response.file_id))
     }
 
     async fn read_symlink(
@@ -128,8 +434,16 @@ impl CasClient for GrpcCasClient {
         repo_path: &str,
         symlink_id: &SymlinkId,
     ) -> VfsResult<String> {
-        let _ = (workspace, repo_path, symlink_id);
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::ReadSymlinkRequest {
+            workspace: proto_workspace(workspace),
+            repo_path: repo_path.to_owned(),
+            symlink_id: symlink_id.as_bytes().to_vec(),
+        });
+        let response = self
+            .call(self.objects().read_symlink(request))
+            .await?
+            .into_inner();
+        Ok(response.target)
     }
 
     async fn write_symlink(
@@ -138,7 +452,30 @@ impl CasClient for GrpcCasClient {
         repo_path: &str,
         target: &str,
     ) -> VfsResult<SymlinkId> {
-        let _ = (workspace, repo_path, target);
-        todo!("A4: GrpcCasClient")
+        let request = self.request(v1alpha::WriteSymlinkRequest {
+            workspace: proto_workspace(workspace),
+            repo_path: repo_path.to_owned(),
+            target: target.to_owned(),
+        });
+        let response = self
+            .call(self.objects().write_symlink(request))
+            .await?
+            .into_inner();
+        Ok(SymlinkId::new(response.symlink_id))
+    }
+}
+
+impl GrpcCasClient {
+    /// Queues one upload message under the deadline. `Ok(false)` means the
+    /// call has already ended and nothing more should be sent.
+    async fn send(
+        &self,
+        sender: &mpsc::Sender<v1alpha::WriteFileRequest>,
+        message: v1alpha::WriteFileRequest,
+    ) -> VfsResult<bool> {
+        match tokio::time::timeout(self.timeout, sender.send(message)).await {
+            Ok(result) => Ok(result.is_ok()),
+            Err(_) => Err(deadline_error()),
+        }
     }
 }

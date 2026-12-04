@@ -2,6 +2,10 @@
 
 Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](https://github.com/jj-vcs/jj-vfs). When drafting or editing design documents, RFCs, or architecture guides under `docs/` or [README.md](README.md), also follow [docs/AGENTS.md](docs/AGENTS.md).
 
+## Target Branch Until 9 December 2026
+
+* **Open Pull Requests Against `develop`, Not `main`:** Until 9 December 2026, base every pull request on `develop`, and never push or merge to `main`. `develop` is merged into `main` after that date. Start new work from `develop@origin`, pass `--base develop` to `gh pr create`, and check the base branch before submitting. Retarget an open pull request that still points at `main` with `gh pr edit <number> --base develop`.
+
 ## Workspace Crates and Binary Surfaces
 
 * **VFS Library ([src/lib.rs](src/lib.rs), `jj-vfs`):** Implements virtual filesystem inode mapping, path routing, tree/blob hydration, and `fuser::Filesystem` handlers backed by `jj_lib` repositories.

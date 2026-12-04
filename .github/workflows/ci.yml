@@ -72,12 +72,14 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install protoc and FUSE 3
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
 
       - name: Run Tests
         env:
           # Fail, rather than skip, the check that the generated protobuf
           # code in jjfsd-proto matches its .proto file.
           JJFSD_PROTO_REQUIRE_PROTOC: "1"
+          # Fail, rather than skip, the FUSE mount tests of core_vfs.
+          JJ_VFS_REQUIRE_E2E: "1"
         run: cargo test --workspace --all-targets --all-features

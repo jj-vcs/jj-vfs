@@ -109,7 +109,8 @@ pub struct ReadTreeResponse {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TreeEntry {
-    /// One path component: non-empty UTF-8, no `/`.
+    /// One path component: non-empty UTF-8, not `.` or `..`, with no `/` and
+    /// no NUL. jjfsd fails the whole ReadTree call (EIO) on any other name.
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
     /// Contract note: jj tree entries that are none of these (git submodules)
@@ -1434,11 +1435,17 @@ pub mod vfs_control_client {
         /// time and waits for its answer; jjfsd handles requests in the order they
         /// arrive. jjfsd also sends WorkspaceDirty unprompted.
         ///
-        /// If the stream breaks, jjfsd reconnects once and attaches again; requests
-        /// in flight on the old stream are void. ControlAttach carries the root
-        /// tree jjfsd serves, so jj-daemon can tell whether a checkout it sent was
-        /// applied. After attaching, jjfsd sends WorkspaceDirty again if it holds
-        /// any dirty entry, whatever its `dirty_announced` flag says.
+        /// If the stream breaks or cannot be opened, jjfsd keeps reconnecting, with
+        /// a backoff capped at 2 s (30 s after an error status other than
+        /// UNAVAILABLE or DEADLINE_EXCEEDED), for as long as jj-daemon stays away,
+        /// and keeps serving its mount meanwhile; each new stream starts with Hello
+        /// and an attach. Requests in flight on the old stream are void.
+        /// FAILED_PRECONDITION ends it, and jjfsd unmounts, unless jjfsd holds
+        /// writes not yet snapshotted: then it keeps the mount, so they can be
+        /// copied out, and tries to attach again every 30 s. ControlAttach carries
+        /// the root tree jjfsd serves, so jj-daemon can tell whether a checkout it
+        /// sent was applied. After attaching, jjfsd sends WorkspaceDirty again if it
+        /// holds any dirty entry, whatever its `dirty_announced` flag says.
         pub async fn control(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::ControlFromJjfsd>,
@@ -1492,11 +1499,17 @@ pub mod vfs_control_server {
         /// time and waits for its answer; jjfsd handles requests in the order they
         /// arrive. jjfsd also sends WorkspaceDirty unprompted.
         ///
-        /// If the stream breaks, jjfsd reconnects once and attaches again; requests
-        /// in flight on the old stream are void. ControlAttach carries the root
-        /// tree jjfsd serves, so jj-daemon can tell whether a checkout it sent was
-        /// applied. After attaching, jjfsd sends WorkspaceDirty again if it holds
-        /// any dirty entry, whatever its `dirty_announced` flag says.
+        /// If the stream breaks or cannot be opened, jjfsd keeps reconnecting, with
+        /// a backoff capped at 2 s (30 s after an error status other than
+        /// UNAVAILABLE or DEADLINE_EXCEEDED), for as long as jj-daemon stays away,
+        /// and keeps serving its mount meanwhile; each new stream starts with Hello
+        /// and an attach. Requests in flight on the old stream are void.
+        /// FAILED_PRECONDITION ends it, and jjfsd unmounts, unless jjfsd holds
+        /// writes not yet snapshotted: then it keeps the mount, so they can be
+        /// copied out, and tries to attach again every 30 s. ControlAttach carries
+        /// the root tree jjfsd serves, so jj-daemon can tell whether a checkout it
+        /// sent was applied. After attaching, jjfsd sends WorkspaceDirty again if it
+        /// holds any dirty entry, whatever its `dirty_announced` flag says.
         async fn control(
             &self,
             request: tonic::Request<tonic::Streaming<super::ControlFromJjfsd>>,

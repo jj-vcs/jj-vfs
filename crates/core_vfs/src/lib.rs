@@ -14,7 +14,7 @@
 
 //! Transport-agnostic core VFS: node backend traits and the types they share.
 //!
-//! See `README.md` in this directory for the target layering.
+//! See `README.md` at the root of this crate for the target layering.
 //!
 //! * **Transport boundary:** nothing here depends on `fuser`. Inode numbers,
 //!   file handles, flags, and attributes are pure-Rust types in [`types`] so

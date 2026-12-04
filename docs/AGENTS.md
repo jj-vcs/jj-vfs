@@ -15,7 +15,7 @@ Apply these conventions alongside [AGENTS.md](../AGENTS.md) when drafting or edi
 * **Propose, Don't Oppose:** Open sentences with affirmative descriptions rather than opposition ("Rather than...", "Instead of...", "Unlike Git...").
 * **Headings, Lists, and Dashes:** Use unnumbered, unbolded headings (`# Title`, `## Section`), bold only short bullet lead-in labels (`* **Latency:** ...`) in flat lists, avoid stuffed parentheticals, and use spaced hyphens (`expression - expression`) instead of em dashes or unspaced clause hyphens.
 * **Naming and Backticks:** Refer to the VCS as jj (mention "Jujutsu" at most once in [README.md](../README.md)). Reserve backticks for CLI invocations (`jj status`, `jj fix -s @`), flags, environment variables, and literal code/file identifiers (`WorkingCopy`, `CommitId`, `Merge<TreeId>`, `fuser::Filesystem`). Write project and binary names without backticks (jj, jj-vfs, jjfsd, jj-server), linking first mentions.
-* **Relative In-Repo Links:** Link repository files with relative paths without backticks - such as [src/lib.rs](../src/lib.rs) - so links work across forks and branches. Never include `file:///` links.
+* **Relative In-Repo Links:** Link repository files with relative paths without backticks - such as [crates/jjfsd/src/lib.rs](../crates/jjfsd/src/lib.rs) - so links work across forks and branches. Never include `file:///` links.
 
 ## Diagram Conventions (Mermaid)
 

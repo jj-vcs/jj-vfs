@@ -19,8 +19,8 @@ use jj_lib::repo::StoreFactories;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace::default_working_copy_factories;
-use jjfsd::path_mapper_all_commits::AllCommitsPathMapper;
-use jjfsd::vfs::PathMappedVfs;
+use jjfsd_prototype::path_mapper_all_commits::AllCommitsPathMapper;
+use jjfsd_prototype::vfs::PathMappedVfs;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -69,7 +69,7 @@ fn main() {
 
     println!("Mounting JjVfs at {}...", mountpoint);
     let _session = fuser::spawn_mount(
-        jjfsd::fuse::JjFuse::new(Arc::new(filesystem), rt.handle().clone()),
+        jjfsd_prototype::fuse::JjFuse::new(Arc::new(filesystem), rt.handle().clone()),
         mountpoint,
         &config,
     )

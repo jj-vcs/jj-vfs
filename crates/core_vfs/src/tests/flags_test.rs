@@ -14,9 +14,9 @@
 
 use std::collections::HashSet;
 
-use crate::core_vfs::tests::support::debug_fmt::debug_string;
-use crate::core_vfs::types::OpenAccessMode;
-use crate::core_vfs::types::OpenFlags;
+use crate::tests::support::debug_fmt::debug_string;
+use crate::types::OpenAccessMode;
+use crate::types::OpenFlags;
 
 const _: () = {
     let ro = OpenFlags::new(0);

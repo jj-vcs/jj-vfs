@@ -28,9 +28,9 @@ use std::any::TypeId;
 use std::any::type_name;
 use std::fmt;
 
-use crate::core_vfs::error::VfsError;
-use crate::core_vfs::error::VfsErrorKind;
-use crate::core_vfs::error::VfsResult;
+use crate::error::VfsError;
+use crate::error::VfsErrorKind;
+use crate::error::VfsResult;
 
 /// An immutable, lock-free, type-indexed container of context extensions.
 ///

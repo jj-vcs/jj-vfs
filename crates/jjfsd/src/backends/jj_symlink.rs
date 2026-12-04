@@ -149,8 +149,14 @@ impl SymlinkBackend for JjSymlink {
         ctime: Option<SystemTime>,
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        let _ = (context, size, atime, mtime, ctime, perm);
-        todo!("A6: JjSymlink::setattr")
+        // jj records neither times nor permissions of a symlink, so nothing
+        // here dirties it; the times only show in this call's answer.
+        let _ = (size, perm);
+        let mut attr = self.getattr(context)?;
+        attr.atime = atime.unwrap_or(attr.atime);
+        attr.mtime = mtime.unwrap_or(attr.mtime);
+        attr.ctime = ctime.unwrap_or(attr.ctime);
+        Ok(attr)
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

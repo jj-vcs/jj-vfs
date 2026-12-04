@@ -1,0 +1,445 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// jjfsd.v1alpha: the protocol between jjfsd (the FUSE daemon) and jj-daemon.
+//
+// jj-daemon serves both services on its Unix socket. jjfsd is always the
+// gRPC client: it reads and writes objects through VfsObjects, and opens one
+// VfsControl.Control stream per workspace, over which jj-daemon asks it to
+// snapshot and to check out.
+//
+// Conventions
+// - Ids (tree, file, symlink, operation): opaque, immutable `bytes` minted by
+//   jj-daemon's backend. jjfsd never parses or builds them, and compares them
+//   only for equality. Hex appears only in logs. An empty id is invalid.
+// - Workspaces: every request names its workspace with a WorkspaceRef.
+// - Paths: `repo_path` is a UTF-8 string relative to the workspace root,
+//   `/`-separated, with no leading or trailing `/` and no `.` or `..`
+//   components. The root is "". Names that are not UTF-8 are rejected by
+//   jjfsd with EINVAL before they reach this protocol. `.jj` at the root is
+//   reserved for jjfsd's marker directory and never appears in a request or a
+//   snapshot.
+// - Origin paths: on every read (ReadTree, StatFile, ReadFile, ReadSymlink)
+//   `repo_path` is the ORIGIN path of the id: where it appears in the
+//   committed tree jjfsd hydrated it from (the ReadTree path plus the entry
+//   name), not the path it has in the mount now after a local rename. jjfsd
+//   records the origin path of every node when it hydrates the node.
+//   jj-daemon may use it for routing and access control; the id alone names
+//   the content. On writes (WriteFile, WriteSymlink) `repo_path` is the
+//   path the object is written for, at the time of the snapshot.
+// - Versions: Hello carries a major and a minor version. A peer with a
+//   different major version is refused; minor versions only add fields and
+//   features.
+// - Errors: every RPC fails with a standard gRPC status. jjfsd maps it to a
+//   core_vfs VfsErrorKind and from there to an errno:
+//     NOT_FOUND                           -> ENOENT
+//     INVALID_ARGUMENT                    -> EINVAL
+//     UNAVAILABLE, DEADLINE_EXCEEDED      -> EIO (jjfsd's deadline is 10 s)
+//     FAILED_PRECONDITION (Hello only)    -> the mount refuses to start
+//     anything else                       -> EIO
+//   Errnos that VfsErrorKind maps lossily (ENOTDIR, EISDIR, ENOTEMPTY) are
+//   decided by jjfsd from its own tree state, never sent over this protocol.
+//   A request naming a workspace this jj-daemon does not serve fails with
+//   FAILED_PRECONDITION, on every RPC including Control.
+// - Message size: SnapshotResult and a single-page ReadTree can exceed
+//   tonic's default 4 MiB decoding limit. Both sides raise
+//   max_decoding_message_size to jjfsd_proto::MAX_MESSAGE_BYTES (64 MiB).
+//   Contract note: provisional, until ReadTree pages and snapshots stream.
+// - Locking: no VfsObjects RPC takes jj-daemon's workspace lock, so jjfsd
+//   can call VfsObjects while jj-daemon waits for a SnapshotResult.
+// - Status: proposal for demo 3. All of it may still change.
+
+syntax = "proto3";
+
+package jjfsd.v1alpha;
+
+// ===========================================================================
+// Services
+// ===========================================================================
+
+// Read and write content-addressed objects. Served by jj-daemon. Every RPC is
+// idempotent and safe to retry: reads have no side effects, and writes of the
+// same bytes return the same id.
+service VfsObjects {
+  // Negotiates the protocol version. jjfsd calls it first on every
+  // connection. Fails with FAILED_PRECONDITION on a different major version.
+  rpc Hello(HelloRequest) returns (HelloResponse);
+
+  // Lists the workspaces this jj-daemon serves to jjfsd.
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
+
+  // Reads one page of a tree's entries, sorted by name (byte order).
+  rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
+
+  // Returns a file's size, for tree entries that carry none.
+  rpc StatFile(StatFileRequest) returns (StatFileResponse);
+
+  // Streams a byte range of a file in chunks of at most 1 MiB.
+  rpc ReadFile(ReadFileRequest) returns (stream ReadFileResponse);
+
+  // Stores a whole file from a stream of chunks and returns its id.
+  rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
+
+  // Reads a symlink's target.
+  rpc ReadSymlink(ReadSymlinkRequest) returns (ReadSymlinkResponse);
+
+  // Stores a symlink target and returns its id.
+  rpc WriteSymlink(WriteSymlinkRequest) returns (WriteSymlinkResponse);
+}
+
+// The control channel. Served by jj-daemon.
+service VfsControl {
+  // A two-way stream that jjfsd opens once per workspace, after Hello. The
+  // first message from jjfsd is ControlFromJjfsd.attach. jj-daemon sends
+  // requests; jjfsd answers each with exactly one message carrying the same
+  // request_id: SnapshotResult or Error for a SnapshotRequest, CheckoutDone
+  // or Error for a CheckoutRequest. jj-daemon sends at most one request at a
+  // time and waits for its answer; jjfsd handles requests in the order they
+  // arrive. jjfsd also sends WorkspaceDirty unprompted.
+  //
+  // If the stream breaks, jjfsd reconnects once and attaches again; requests
+  // in flight on the old stream are void. ControlAttach carries the root
+  // tree jjfsd serves, so jj-daemon can tell whether a checkout it sent was
+  // applied. After attaching, jjfsd sends WorkspaceDirty again if it holds
+  // any dirty entry, whatever its `dirty_announced` flag says.
+  rpc Control(stream ControlFromJjfsd) returns (stream ControlFromDaemon);
+}
+
+// ===========================================================================
+// Common messages
+// ===========================================================================
+
+// Names a workspace: the repository id and the workspace name, as given to
+// `jjfsd --workspace <repository_id>/<workspace_name>`.
+message WorkspaceRef {
+  string repository_id = 1;
+  string workspace_name = 2;
+}
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// ===========================================================================
+// VfsObjects
+// ===========================================================================
+
+message HelloRequest {
+  // The client's protocol version.
+  ProtocolVersion version = 1;
+  // Optional features the client supports. Unknown names are ignored.
+  repeated string features = 2;
+}
+
+message HelloResponse {
+  // The server's protocol version. Its major equals the request's.
+  ProtocolVersion version = 1;
+  // Optional features the server supports.
+  repeated string features = 2;
+}
+
+message ListWorkspacesRequest {}
+
+message ListWorkspacesResponse {
+  repeated WorkspaceInfo workspaces = 1;
+}
+
+message WorkspaceInfo {
+  WorkspaceRef workspace = 1;
+  // The tree of the workspace's `@` commit. Always conflict-free: jj-daemon
+  // flattens conflicts into files with conflict markers first.
+  bytes root_tree_id = 2;
+  // The operation the root tree was read at.
+  bytes operation_id = 3;
+}
+
+message ReadTreeRequest {
+  WorkspaceRef workspace = 1;
+  // The path of the directory this tree is mounted at.
+  string repo_path = 2;
+  bytes tree_id = 3;
+  // Empty for the first page; otherwise the previous response's
+  // next_page_token. Tokens are opaque and valid only for the same tree_id.
+  string page_token = 4;
+  // Maximum number of entries in the response. 0 lets jj-daemon choose.
+  // jj-daemon may return fewer entries, but at least one unless the tree is
+  // exhausted.
+  uint32 page_size = 5;
+}
+
+message ReadTreeResponse {
+  // Entries sorted by name in byte order. Across pages the order continues.
+  repeated TreeEntry entries = 1;
+  // Empty on the last page. v0 of jj-daemon always returns one page.
+  string next_page_token = 2;
+}
+
+message TreeEntry {
+  // One path component: non-empty UTF-8, no `/`.
+  string name = 1;
+  // Contract note: jj tree entries that are none of these (git submodules)
+  // are omitted by jj-daemon in v1alpha.
+  oneof kind {
+    FileEntry file = 2;
+    SymlinkEntry symlink = 3;
+    TreeRef tree = 4;
+  }
+}
+
+message FileEntry {
+  bytes file_id = 1;
+  bool executable = 2;
+  // The size in bytes, when jj-daemon knows it without reading the file. jj
+  // trees store none, so jjfsd calls StatFile when it is absent.
+  optional uint64 size = 3;
+}
+
+message SymlinkEntry {
+  bytes symlink_id = 1;
+  // The target, when jj-daemon has it at hand. Otherwise jjfsd calls
+  // ReadSymlink.
+  optional string target = 2;
+}
+
+message TreeRef {
+  bytes tree_id = 1;
+}
+
+message StatFileRequest {
+  WorkspaceRef workspace = 1;
+  string repo_path = 2;
+  bytes file_id = 3;
+}
+
+message StatFileResponse {
+  uint64 size = 1;
+}
+
+message ReadFileRequest {
+  WorkspaceRef workspace = 1;
+  string repo_path = 2;
+  bytes file_id = 3;
+  // The first byte to read.
+  uint64 offset = 4;
+  // The number of bytes to read; absent reads to the end of the file. The
+  // stream returns min(length, size - offset) bytes in total, and no bytes
+  // (an empty stream, not an error) when offset is at or past the end.
+  optional uint64 length = 5;
+}
+
+message ReadFileResponse {
+  // At most 1 MiB. Chunks arrive in order and are contiguous.
+  bytes data = 1;
+}
+
+message WriteFileRequest {
+  // The first message is the header; every later message is data.
+  oneof msg {
+    WriteFileHeader header = 1;
+    // At most 1 MiB per message.
+    bytes data = 2;
+  }
+}
+
+message WriteFileHeader {
+  WorkspaceRef workspace = 1;
+  // The path the file is written for. It does not place the file anywhere:
+  // that happens through a SnapshotResult.
+  string repo_path = 2;
+}
+
+message WriteFileResponse {
+  // The id of the stored content. Writing the same bytes again returns the
+  // same id.
+  bytes file_id = 1;
+}
+
+message ReadSymlinkRequest {
+  WorkspaceRef workspace = 1;
+  string repo_path = 2;
+  bytes symlink_id = 3;
+}
+
+message ReadSymlinkResponse {
+  string target = 1;
+}
+
+message WriteSymlinkRequest {
+  WorkspaceRef workspace = 1;
+  string repo_path = 2;
+  string target = 3;
+}
+
+message WriteSymlinkResponse {
+  bytes symlink_id = 1;
+}
+
+// ===========================================================================
+// VfsControl
+//
+// Snapshot semantics. Every mutation in jjfsd takes the next value of a
+// per-workspace counter `gen`. A snapshot walks jjfsd's overlay from the root,
+// uploads every dirty file with WriteFile, and returns the changed entries
+// plus `snapshot_gen`, the counter at the start of the walk. Snapshotting
+// clears nothing. After jj-daemon has written the commit, it sends
+// CheckoutRequest(new tree, keep_entries_after_gen = snapshot_gen); jjfsd
+// swaps its root to the new tree and drops every dirty entry with
+// gen <= snapshot_gen, keeping later entries on top of the new tree.
+//
+// What a snapshot carries (v1alpha):
+// - Every changed path, with no ignore filtering: jj-daemon commits every
+//   entry, so retiring never drops build outputs or other untracked files.
+// - No empty directories: jj trees cannot hold them. On a checkout, jjfsd
+//   keeps every directory that held no file or symlink at any depth before
+//   the checkout (created locally, or emptied locally), as a local
+//   directory, so it survives snapshot and checkout until it is removed.
+//   Such a directory is not a dirty entry: it never makes a checkout
+//   without keep_entries_after_gen fail with DIRTY.
+// - Deleted on a directory deletes it recursively. A directory rename is
+//   `Deleted` at the old path plus `Tree` (or the changed entries) at the
+//   new path.
+// - A File, Symlink or Tree entry replaces whatever is at its path,
+//   recursively. When a file or symlink became a directory, jjfsd sends
+//   Deleted at that path before the entries below it.
+// - Entries apply in order. An entry for a directory comes before entries
+//   below it; a Deleted or Tree entry at a directory followed by entries
+//   below it means "replace the directory, then apply those entries".
+//
+// WorkspaceDirty. jjfsd sends it on a mutation when its flag
+// `dirty_announced` is false, then sets the flag. The flag is cleared at the
+// start of the snapshot walk, under the same lock that assigns `gen`, so any
+// mutation after the walk starts announces itself again and no wake-up is
+// lost.
+// ===========================================================================
+
+message ControlFromJjfsd {
+  oneof msg {
+    ControlAttach attach = 1;
+    WorkspaceDirty workspace_dirty = 2;
+    SnapshotResult snapshot_result = 3;
+    CheckoutDone checkout_done = 4;
+    ControlError error = 5;
+  }
+}
+
+message ControlFromDaemon {
+  oneof msg {
+    SnapshotRequest snapshot_request = 1;
+    CheckoutRequest checkout_request = 2;
+  }
+}
+
+// The first message on a Control stream: binds the stream to one workspace.
+// Contract note: the plan opens one stream per workspace but names no
+// message that says which; this is the smallest one that does.
+message ControlAttach {
+  WorkspaceRef workspace = 1;
+  // The root tree jjfsd currently serves: the last checkout it applied, or
+  // the root from ListWorkspaces if none. Dirty entries sit on top of it.
+  bytes root_tree_id = 2;
+}
+
+// The workspace has mutations that no snapshot has seen yet.
+message WorkspaceDirty {
+  WorkspaceRef workspace = 1;
+}
+
+// Asks jjfsd to snapshot the workspace. jjfsd answers with SnapshotResult or
+// ControlError.
+message SnapshotRequest {
+  // Chosen by jj-daemon, unique on the stream.
+  uint64 request_id = 1;
+  WorkspaceRef workspace = 2;
+}
+
+message SnapshotResult {
+  uint64 request_id = 1;
+  // The value of the workspace's `gen` counter at the start of the walk.
+  // Every entry with gen <= snapshot_gen is reflected in `entries`.
+  uint64 snapshot_gen = 2;
+  // Changes relative to base_root_tree_id, in walk order: an entry for a
+  // directory comes before entries below it, so a Tree entry at `a`
+  // followed by a File entry at `a/x` means "take that tree, then replace
+  // x". Empty when nothing changed.
+  repeated ChangedEntry entries = 3;
+  // The root tree the entries apply to: the root jjfsd served when the
+  // walk started. jj-daemon refuses (and asks again) if it is not the tree
+  // of the commit it expects.
+  bytes base_root_tree_id = 4;
+}
+
+// Asks jjfsd to swap its root to another tree. jjfsd answers with
+// CheckoutDone or ControlError.
+message CheckoutRequest {
+  uint64 request_id = 1;
+  WorkspaceRef workspace = 2;
+  bytes root_tree_id = 3;
+  // Present after a snapshot: drop dirty entries with gen <= this value and
+  // keep later ones on top of the new tree.
+  // Absent for a checkout from a jj command (`jj new`, fetch): jjfsd drops
+  // nothing, and answers ControlError(DIRTY) without changing anything if it
+  // holds any dirty entry (empty local directories do not count).
+  // Contract note: the plan only says the field is optional; this is how the
+  // two cases it describes are told apart.
+  optional uint64 keep_entries_after_gen = 4;
+}
+
+message CheckoutDone {
+  uint64 request_id = 1;
+}
+
+message ControlError {
+  uint64 request_id = 1;
+  // Unknown values are treated as INTERNAL.
+  ControlErrorCode code = 2;
+  // For humans and logs only.
+  string message = 3;
+}
+
+enum ControlErrorCode {
+  CONTROL_ERROR_CODE_UNSPECIFIED = 0;
+  // The workspace has changes newer than the request allows. jj-daemon fails
+  // the command with "files changed during the command; retry".
+  CONTROL_ERROR_CODE_DIRTY = 1;
+  // Anything else, for example a failed upload during a snapshot.
+  // Contract note: the plan names only DIRTY; a snapshot can also fail.
+  CONTROL_ERROR_CODE_INTERNAL = 2;
+}
+
+// One changed path in a snapshot.
+message ChangedEntry {
+  string repo_path = 1;
+  oneof kind {
+    File file = 2;
+    Symlink symlink = 3;
+    // A whole clean subtree that moved, for example after a directory
+    // rename. Entries below it in the same snapshot apply on top of it.
+    TreeRef tree = 4;
+    // Removes a file, symlink or, recursively, a directory.
+    Deleted deleted = 5;
+  }
+
+  message File {
+    // From WriteFile, or an existing id for a clean file that moved.
+    bytes file_id = 1;
+    bool executable = 2;
+  }
+
+  message Symlink {
+    string target = 1;
+  }
+
+  message Deleted {}
+}

@@ -1,9 +1,21 @@
 [package]
 name = "jjfsd-proto"
-description = "jjfsd.v1alpha protocol between jjfsd and jj-daemon"
+description = "jjfsd.v1alpha protocol between jjfsd and jj-daemon: protobuf types and gRPC stubs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+prost = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+hyper-util = { workspace = true }
+tempfile = { workspace = true }
+tonic-prost-build = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tower = { workspace = true }

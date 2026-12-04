@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Backend trait for symbolic link inodes.
+//!
+//! Status: contract; change it only through Bogdan.
 
 use std::ffi::OsString;
 use std::time::SystemTime;
@@ -49,6 +51,18 @@ pub trait SymlinkBackend: Send {
     /// Returns `(mode, atime_ns, mtime_ns, ctime_ns)` for persistence if
     /// available.
     fn get_persisted_metadata(&self) -> Option<(u32, u64, u64, u64)> {
+        None
+    }
+
+    /// The concrete backend, so a product can reach its own backend types
+    /// behind `dyn` (for example jjfsd's snapshot walk). Default: not
+    /// exposed. README silent; chosen by us.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// Mutable form of `as_any`.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
     }
 }

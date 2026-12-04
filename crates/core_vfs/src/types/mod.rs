@@ -17,9 +17,17 @@
 pub mod attr;
 pub mod flags;
 pub mod id;
+pub mod inode_no;
 
 pub use attr::BackendAttr;
 pub use attr::FileType;
 pub use flags::OpenAccessMode;
 pub use flags::OpenFlags;
+pub use flags::RenameFlags;
 pub use id::FileHandle;
+pub use id::INodeNo;
+pub use inode_no::LOCAL_INO_BITS;
+pub use inode_no::LOCAL_INO_MASK;
+pub use inode_no::WorkspaceId;
+pub use inode_no::decode_inode;
+pub use inode_no::encode_inode;

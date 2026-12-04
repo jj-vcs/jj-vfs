@@ -30,6 +30,10 @@ pub struct FsContext<'a> {
 impl FsContext<'_> {
     /// Runs `fut` to completion on the context's runtime. Must not be called
     /// from async code.
+    ///
+    /// `rt` must be a handle to a multi-thread runtime: `Handle::block_on` on
+    /// a current-thread runtime does not drive its I/O and timer drivers, so
+    /// a gRPC call would never finish.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
         self.rt.block_on(fut)
     }

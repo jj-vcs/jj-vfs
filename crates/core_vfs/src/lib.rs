@@ -16,9 +16,9 @@
 //!
 //! See `README.md` at the root of this crate for the target layering.
 //!
-//! * **Transport boundary:** nothing here depends on `fuser`. Inode numbers,
-//!   file handles, flags, and attributes are pure-Rust types in [`types`] so
-//!   backends can be unit tested without a kernel mount.
+//! * **Transport boundary:** nothing here except [`fuser_adapter`] depends on
+//!   `fuser`. Inode numbers, file handles, flags, and attributes are pure-Rust
+//!   types in [`types`] so backends can be unit tested without a kernel mount.
 //! * **Ownership split:** backends own bytes and backend attributes
 //!   ([`types::BackendAttr`]); `uid`, `gid`, and `nlink` belong to the inode
 //!   layer that wraps a backend, not to the backend itself.
@@ -38,8 +38,18 @@ pub mod backends;
 pub mod clock;
 pub mod error;
 pub mod extensions;
+pub mod filesystem;
 pub mod fs_context;
+pub mod fuser_adapter;
+pub mod hydrating_directory_backend;
+pub mod inode;
+pub mod inode_store;
+pub mod locking;
+pub mod logical_file_handles;
+pub mod memory_nodes;
 #[cfg(test)]
 mod tests;
 pub mod types;
 pub mod user_context;
+pub mod vfs_core;
+pub mod virtual_dir;

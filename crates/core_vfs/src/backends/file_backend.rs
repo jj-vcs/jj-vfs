@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Backend trait and open-handle types for regular file inodes.
+//!
+//! Status: contract; change it only through Bogdan.
 
 use std::time::SystemTime;
 
@@ -148,5 +150,17 @@ pub trait FileBackend: Send {
     /// to be snapshotted to local CAS when closed.
     fn is_dirty(&self) -> bool {
         false
+    }
+
+    /// The concrete backend, so a product can reach its own backend types
+    /// behind `dyn` (for example jjfsd's snapshot walk). Default: not
+    /// exposed. README silent; chosen by us.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// Mutable form of `as_any`.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
     }
 }

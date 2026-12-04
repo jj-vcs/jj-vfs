@@ -23,12 +23,12 @@
 //! with the `InodeAllocator` from the context's extensions; vfs_core
 //! registers them, owned by the mount owner, on their first lookup.
 //!
-//! Once hydrated, the directory is core's plain `VirtualDirectory`: it keeps
-//! no tree id, origin path, removed names or generation, and clean files and
-//! symlinks carry no generation either. Package A6 records entry changes in
-//! the overlay's side table, keyed by inode, not in the nodes (see
-//! `overlay`). Contract note: the [`JjDirectory`] alias is provisional for
-//! A6, which may change it.
+//! [`JjDirectory`] (in `writable`) wraps that `HydratingDirectoryBackend`,
+//! or a bare `VirtualDirectory` for a directory created locally, and records
+//! its own entry changes: per changed name, the generation of the last change
+//! and what the base tree had there. Core's backend methods never learn their
+//! inode number, so the overlay cannot keep them in a side table keyed by
+//! inode. [`JjChildFactory`] makes the nodes created locally.
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -43,7 +43,6 @@ use core_vfs::error::VfsResult;
 use core_vfs::extensions::ExtensionsBuilder;
 use core_vfs::fs_context::FsContext;
 use core_vfs::hydrating_directory_backend::HydrateFuture;
-use core_vfs::hydrating_directory_backend::HydratingDirectoryBackend;
 use core_vfs::hydrating_directory_backend::Hydrator;
 use core_vfs::inode_store::InodeAllocator;
 use core_vfs::types::BackendAttr;
@@ -61,6 +60,7 @@ use crate::cas::WorkspaceRef;
 use crate::marker::MARKER_NAME;
 use crate::marker::MarkerConfig;
 use crate::marker::marker_directory;
+use crate::overlay::Overlay;
 
 /// What an unhydrated directory remembers: where its tree is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +153,14 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                     )?;
                 }
                 match page.next_page_token {
+                    // A server that hands back the token it was given would
+                    // make this loop forever.
+                    Some(token) if !token.is_empty() && token == page_token => {
+                        return Err(VfsError::eio(format!(
+                            "ReadTree of {} repeated page token {token:?}",
+                            state.origin_path
+                        )));
+                    }
                     Some(token) if !token.is_empty() => page_token = token,
                     _ => break,
                 }
@@ -208,45 +216,78 @@ fn join_path(directory: &str, name: &str) -> String {
     }
 }
 
-/// Makes the nodes created under a hydrated directory. Package A6 replaces
-/// the failures with writable files, local symlinks and plain directories;
-/// until then the mount is read-only.
+/// Makes the nodes created under a workspace directory (package A6): dirty
+/// files whose staging file is created by their first write (so a creation
+/// that core rolls back leaves nothing on disk), local symlinks and local
+/// directories,
+/// each taking one workspace generation. Only regular files, directories and
+/// symlinks exist in jj trees; other node types fail with `EPERM`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JjChildFactory;
 
 impl ChildFactory for JjChildFactory {
     fn new_file(
         &self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _ino: INodeNo,
-        _name: &OsStr,
-        _kind: FileType,
-        _perm: u16,
+        name: &OsStr,
+        kind: FileType,
+        perm: u16,
         _rdev: u32,
     ) -> VfsResult<Box<dyn FileBackend>> {
-        Err(VfsError::unimplemented("A6: creating files"))
+        writable::utf8_name(name)?;
+        if kind != FileType::RegularFile {
+            return Err(VfsError::permission_denied(
+                "jj trees hold only files, symlinks and directories",
+            )
+            .with_errno(libc::EPERM));
+        }
+        let overlay = context.extensions.require::<Arc<Overlay>>()?;
+        let staging = overlay.new_staging_path();
+        let generation = overlay.record_mutation();
+        Ok(Box::new(JjFile::new_empty(
+            staging,
+            generation,
+            perm & 0o111 != 0,
+        )))
     }
 
     fn new_directory(
         &self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _ino: INodeNo,
-        _name: &OsStr,
-        _perm: u16,
+        name: &OsStr,
+        perm: u16,
     ) -> VfsResult<Box<dyn DirectoryBackend>> {
-        Err(VfsError::unimplemented("A6: creating directories"))
+        writable::utf8_name(name)?;
+        let now = context.clock.now();
+        let attr = BackendAttr {
+            atime: now,
+            mtime: now,
+            ctime: now,
+            perm,
+            kind: FileType::Directory,
+            ..BackendAttr::default_for_file()
+        };
+        Ok(Box::new(JjDirectory::local(attr)))
     }
 
     fn new_symlink(
         &self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _ino: INodeNo,
-        _name: &OsStr,
-        _target: &OsStr,
+        name: &OsStr,
+        target: &OsStr,
     ) -> VfsResult<Box<dyn SymlinkBackend>> {
-        Err(VfsError::unimplemented("A6: creating symlinks"))
+        writable::utf8_name(name)?;
+        let target = writable::utf8_name(target)?.to_owned();
+        let overlay = context.extensions.require::<Arc<Overlay>>()?;
+        let generation = overlay.record_mutation();
+        Ok(Box::new(JjSymlink::local(target, generation)))
     }
 }
 
-/// A directory of the workspace tree, as the snapshot walk downcasts it.
-pub type JjDirectory = HydratingDirectoryBackend<JjNotHydrated, VirtualDirectory, JjHydrator>;
+mod writable;
+
+pub use writable::EntryChange;
+pub use writable::JjDirectory;

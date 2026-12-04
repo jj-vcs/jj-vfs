@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.91"
+clap = { version = "4.6.10", features = ["derive"] }
 fuser = "0.18.0"
 futures = "0.3.33"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
@@ -26,7 +27,10 @@ tonic = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "signal", "macros", "time"] }
+tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ustr = "1.1.0"
+
+core_vfs = { path = "crates/core_vfs" }
+jjfsd-proto = { path = "crates/jjfsd-proto" }

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 fuser = { workspace = true }
 libc = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

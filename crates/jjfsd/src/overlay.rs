@@ -14,14 +14,318 @@
 
 //! The per-workspace dirty state. Owner: package A6.
 //!
-//! * Every mutation takes the next value of the workspace's `gen` counter.
-//! * Entry changes are recorded in a side table keyed by inode, not in the
-//!   nodes: per directory its generation, the names removed from it and the
-//!   tree id it was hydrated from (core's `VirtualDirectory` keeps none of
-//!   these). Dirty files and local symlinks carry their own generation
-//!   (`JjFileState::Dirty`, `JjSymlinkState::Local`); clean ones carry none.
-//! * Written bytes live in staging files under the state directory; a crash
-//!   before a snapshot loses them (no write-ahead log for the demo).
+//! * Every mutation takes the next value of the workspace's `gen` counter
+//!   ([`Overlay::record_mutation`]). The counter starts at 0, so the first
+//!   mutation gets 1, and it never goes back. A later write-ahead log can reuse
+//!   it unchanged as its record sequence number.
+//! * Entry changes are recorded in the nodes that own them, not in the overlay:
+//!   each `JjDirectory` keeps, per changed name, the generation of its last
+//!   change and what its base tree had there; dirty files and local symlinks
+//!   carry their own generation (`JjFileState::Dirty`,
+//!   `JjSymlinkState::Local`). Core's backend methods never learn their own
+//!   inode number, so a side table keyed by inode could not be written from
+//!   them.
+//! * Written bytes live in staging files under `<state dir>/staging`; a crash
+//!   before a snapshot loses them from the workspace (no write-ahead log for
+//!   the demo). [`Overlay::new`] never deletes what a previous run left: it
+//!   moves it to `<state dir>/lost-<unix seconds>/` and logs the path, so a
+//!   user can still recover the bytes by hand.
+//! * One jjfsd per state directory: [`Overlay::new`] takes an exclusive `flock`
+//!   on `<state dir>/lock`, held as long as the overlay lives, and a second
+//!   instance fails instead of moving the live one's files away.
 //! * `dirty_announced`: on a mutation, if the flag is false, raise the
-//!   `DirtySignal` and set it. The snapshot walk clears it at its start, under
-//!   the same lock that assigns `gen`, so no wake-up is lost.
+//!   [`DirtySignal`] and set it. The snapshot walk clears it at its start
+//!   ([`Overlay::begin_snapshot`]), under the same mutex that assigns `gen`, so
+//!   no wake-up is lost.
+//! * Lock order: the inode store lock, then this overlay's mutex. Every
+//!   mutation runs inside a backend call that vfs_core makes with the store
+//!   locked, and the snapshot walk holds `lock_all`, so no mutation runs while
+//!   the walk reads the counter.
+//! * Unlinked files that are still open keep their staging file. Their inodes
+//!   are queued as orphans and their staging files deleted by the next snapshot
+//!   or checkout that finds them closed.
+
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+
+use core_vfs::inode::InodeKind;
+use core_vfs::locking::LockedInodes;
+use core_vfs::types::INodeNo;
+
+use crate::backends::jj_file::JjFile;
+use crate::cas::FileId;
+use crate::cas::TreeId;
+use crate::control::DirtySignal;
+
+/// What the snapshot walk reads at its start, atomically.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SnapshotStart {
+    /// The `gen` counter: every mutation so far has a generation at most
+    /// this value, every later one a higher value.
+    pub snapshot_gen: u64,
+    /// The root tree the dirty entries sit on.
+    pub base_root_tree_id: TreeId,
+}
+
+struct OverlayState {
+    generation: u64,
+    dirty_announced: bool,
+    root_tree_id: TreeId,
+    orphans: BTreeSet<INodeNo>,
+    /// Per file, the generation it had when a snapshot pinned it and the id
+    /// the upload returned. Checkout uses it to tell a file committed as it is
+    /// from one that a checkout gives other content.
+    uploads: HashMap<INodeNo, (u64, FileId)>,
+}
+
+/// The dirty state of one served workspace. jjfsd registers it in core_vfs's
+/// `Extensions` as `Arc<Overlay>`, next to the `CasClient`.
+pub struct Overlay {
+    state: Mutex<OverlayState>,
+    signal: DirtySignal,
+    staging_dir: PathBuf,
+    pins_dir: PathBuf,
+    next_file: AtomicU64,
+    /// Holds the `flock` on the state directory.
+    _lock: fs::File,
+}
+
+/// Takes an exclusive, non-blocking `flock` on `<state_dir>/lock`.
+fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
+    let path = state_dir.join("lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    // SAFETY: flock takes a valid open file descriptor and an int; it has no
+    // other preconditions.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "another jjfsd uses the state directory {}; stop it or pass another \
+                     --state-dir",
+                    state_dir.display()
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(file)
+}
+
+/// Moves every non-empty directory of `dirs` into a new
+/// `<state_dir>/lost-<unix seconds>/`, keeping its name.
+fn move_leftovers_aside(state_dir: &Path, dirs: &[&Path]) -> io::Result<()> {
+    let mut lost: Option<PathBuf> = None;
+    for dir in dirs {
+        let has_files = match fs::read_dir(dir) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !has_files {
+            continue;
+        }
+        let target = match &lost {
+            Some(target) => target.clone(),
+            None => {
+                let seconds = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs());
+                let mut target = state_dir.join(format!("lost-{seconds}"));
+                let mut suffix = 1;
+                while target.exists() {
+                    target = state_dir.join(format!("lost-{seconds}-{suffix}"));
+                    suffix += 1;
+                }
+                fs::create_dir(&target)?;
+                lost = Some(target.clone());
+                target
+            }
+        };
+        let name = dir.file_name().unwrap_or_default();
+        fs::rename(dir, target.join(name))?;
+    }
+    if let Some(lost) = lost {
+        tracing::warn!(
+            "an earlier jjfsd left writes no snapshot saw; they are in {}",
+            lost.display()
+        );
+    }
+    Ok(())
+}
+
+impl Overlay {
+    /// An overlay on `root_tree_id` with its files under `state_dir`, which is
+    /// created if missing. Fails if another overlay (another jjfsd) holds the
+    /// state directory. Files left by an earlier run are moved aside to a
+    /// `lost-<unix seconds>` directory, never deleted.
+    pub fn new(state_dir: &Path, root_tree_id: TreeId, signal: DirtySignal) -> io::Result<Self> {
+        fs::create_dir_all(state_dir)?;
+        let lock = lock_state_dir(state_dir)?;
+        let staging_dir = state_dir.join("staging");
+        let pins_dir = state_dir.join("pins");
+        move_leftovers_aside(state_dir, &[&staging_dir, &pins_dir])?;
+        for dir in [&staging_dir, &pins_dir] {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(Self {
+            state: Mutex::new(OverlayState {
+                generation: 0,
+                dirty_announced: false,
+                root_tree_id,
+                orphans: BTreeSet::new(),
+                uploads: HashMap::new(),
+            }),
+            signal,
+            staging_dir,
+            pins_dir,
+            next_file: AtomicU64::new(1),
+            _lock: lock,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, OverlayState> {
+        // The state stays consistent at every await-free step, so a panic
+        // elsewhere must not take the overlay down with it.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Assigns the next generation to a mutation and announces the workspace
+    /// dirty if no announcement is pending. Call it once per mutation, with
+    /// the inode store locked.
+    pub fn record_mutation(&self) -> u64 {
+        let mut state = self.state();
+        state.generation += 1;
+        if !state.dirty_announced {
+            state.dirty_announced = true;
+            self.signal.raise();
+        }
+        state.generation
+    }
+
+    /// Announces the workspace dirty again, after a snapshot that cleared
+    /// `dirty_announced` failed: the changes it saw are still there.
+    pub fn reannounce(&self) {
+        let mut state = self.state();
+        state.dirty_announced = true;
+        self.signal.raise();
+    }
+
+    /// The generation of the last mutation, 0 before any.
+    pub fn current_generation(&self) -> u64 {
+        self.state().generation
+    }
+
+    /// Starts a snapshot walk: clears `dirty_announced` and returns the
+    /// counter and the root tree, all under one lock.
+    pub fn begin_snapshot(&self) -> SnapshotStart {
+        let mut state = self.state();
+        state.dirty_announced = false;
+        SnapshotStart {
+            snapshot_gen: state.generation,
+            base_root_tree_id: state.root_tree_id.clone(),
+        }
+    }
+
+    /// The root tree currently served.
+    pub fn root_tree_id(&self) -> TreeId {
+        self.state().root_tree_id.clone()
+    }
+
+    /// Records the root tree a checkout switched to.
+    pub fn set_root_tree_id(&self, root_tree_id: TreeId) {
+        self.state().root_tree_id = root_tree_id;
+    }
+
+    /// A fresh path for a staging file. Nothing is created.
+    pub fn new_staging_path(&self) -> PathBuf {
+        self.staging_dir.join(self.next_file_name())
+    }
+
+    /// A fresh path for a pinned copy of a staging file, made by the
+    /// snapshot walk for an upload outside the store lock.
+    pub fn new_pin_path(&self) -> PathBuf {
+        self.pins_dir.join(self.next_file_name())
+    }
+
+    fn next_file_name(&self) -> String {
+        self.next_file.fetch_add(1, Ordering::Relaxed).to_string()
+    }
+
+    /// Queues an inode that lost a directory entry, so its staging file can be
+    /// deleted once it is unlinked and closed.
+    pub fn add_orphan(&self, ino: INodeNo) {
+        self.state().orphans.insert(ino);
+    }
+
+    /// Records that a snapshot uploaded the file `ino`, pinned at
+    /// `generation`, as `file_id`.
+    pub fn note_upload(&self, ino: INodeNo, generation: u64, file_id: FileId) {
+        self.state().uploads.insert(ino, (generation, file_id));
+    }
+
+    /// Takes every recorded upload, for a checkout.
+    pub fn take_uploads(&self) -> HashMap<INodeNo, (u64, FileId)> {
+        std::mem::take(&mut self.state().uploads)
+    }
+
+    /// Takes every queued orphan; the caller re-queues those still open.
+    pub fn take_orphans(&self) -> Vec<INodeNo> {
+        std::mem::take(&mut self.state().orphans)
+            .into_iter()
+            .collect()
+    }
+}
+
+impl Overlay {
+    /// Deletes the staging files of queued orphans that no entry and no
+    /// handle reaches any more, and re-queues those still open. Runs under
+    /// the snapshot's or checkout's `lock_all`.
+    pub fn clean_orphans(&self, locked: &mut LockedInodes<'_>) {
+        for ino in self.take_orphans() {
+            let Ok(inode) = locked.get_mut(ino) else {
+                continue;
+            };
+            if !inode.parents.is_empty() {
+                // Renamed, not removed.
+                continue;
+            }
+            let InodeKind::File {
+                backend,
+                open_count,
+                ..
+            } = &mut inode.kind
+            else {
+                continue;
+            };
+            if *open_count > 0 {
+                self.add_orphan(ino);
+                continue;
+            }
+            if let Some(file) = backend
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<JjFile>())
+            {
+                file.discard_staging();
+            }
+        }
+    }
+}

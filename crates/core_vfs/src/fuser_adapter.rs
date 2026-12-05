@@ -34,12 +34,49 @@
 //! [`UserContext`]: crate::user_context::UserContext
 //! [`InvalidationNotifier`]: crate::filesystem::InvalidationNotifier
 
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
 
+use fuser::BsdFileFlags;
+use fuser::Errno;
+use fuser::FopenFlags;
+use fuser::Generation;
+use fuser::KernelConfig;
+use fuser::LockOwner;
+use fuser::MountOption;
+use fuser::ReplyAttr;
+use fuser::ReplyCreate;
+use fuser::ReplyData;
+use fuser::ReplyDirectory;
+use fuser::ReplyEmpty;
+use fuser::ReplyEntry;
+use fuser::ReplyOpen;
+use fuser::ReplyStatfs;
+use fuser::ReplyWrite;
+use fuser::Request;
+use fuser::SessionACL;
+use fuser::TimeOrNow;
+use fuser::WriteFlags;
+
+use crate::clock::Clock;
+use crate::error::VfsError;
 use crate::error::VfsResult;
+use crate::filesystem::FileAttr;
 use crate::filesystem::Filesystem;
+use crate::filesystem::InvalidationNotifier;
+use crate::filesystem::Opened;
+use crate::filesystem::SetAttrRequest;
+use crate::types::FileHandle;
+use crate::types::FileType;
+use crate::types::INodeNo;
+use crate::types::OpenFlags;
+use crate::types::RenameFlags;
+use crate::user_context::UserContext;
 
 /// Kernel cache timeouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,15 +115,13 @@ impl MountSession {
     /// Waits until the filesystem is unmounted from outside (for example
     /// with `fusermount -u`). Mirrors `fuser::BackgroundSession::join`.
     pub fn join(self) -> VfsResult<()> {
-        let _ = self.session;
-        todo!("A3: MountSession::join")
+        Ok(self.session.join()?)
     }
 
     /// Unmounts and waits for the request threads to finish. Mirrors
     /// `fuser::BackgroundSession::umount_and_join`.
     pub fn unmount(self) -> VfsResult<()> {
-        let _ = self.session;
-        todo!("A3: MountSession::unmount")
+        Ok(self.session.umount_and_join()?)
     }
 }
 
@@ -97,7 +132,545 @@ impl FuserAdapter {
 
     /// Mounts on `mountpoint` and serves requests on background threads.
     pub fn mount(self, mountpoint: &Path) -> VfsResult<MountSession> {
-        let _ = (mountpoint, &self.fs, &self.config);
-        todo!("A3: FuserAdapter::mount")
+        let mut options = fuser::Config::default();
+        options.mount_options = vec![
+            MountOption::FSName("jjfsd".to_owned()),
+            MountOption::DefaultPermissions,
+        ];
+        // Only the user who mounts may use the mount (no `allow_other`).
+        options.acl = SessionACL::Owner;
+        options.n_threads = Some(self.config.n_threads.max(1));
+        let fs = Arc::clone(&self.fs);
+        let session = fuser::spawn_mount(self, mountpoint, &options)?;
+        fs.set_notifier(Arc::new(FuserNotifier(session.notifier())));
+        Ok(MountSession { session })
+    }
+
+    fn reply_entry(&self, reply: ReplyEntry, result: VfsResult<FileAttr>, op: &str) {
+        match result {
+            Ok(attr) => reply.entry_with_ttls(
+                &self.config.attr_ttl,
+                &self.config.entry_ttl,
+                &to_fuser_attr(&attr),
+                Generation(0),
+            ),
+            Err(error) => reply.error(errno(op, &error)),
+        }
+    }
+
+    fn reply_empty(&self, reply: ReplyEmpty, result: VfsResult<()>, op: &str) {
+        match result {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno(op, &error)),
+        }
+    }
+
+    fn reply_attr(&self, reply: ReplyAttr, result: VfsResult<FileAttr>, op: &str) {
+        match result {
+            Ok(attr) => reply.attr(&self.config.attr_ttl, &to_fuser_attr(&attr)),
+            Err(error) => reply.error(errno(op, &error)),
+        }
+    }
+}
+
+/// [`InvalidationNotifier`] over the session's `fuser::Notifier`.
+struct FuserNotifier(fuser::Notifier);
+
+impl InvalidationNotifier for FuserNotifier {
+    fn inval_entry(&self, parent: INodeNo, name: &OsStr) -> VfsResult<()> {
+        Ok(self.0.inval_entry(fuser_ino(parent), name)?)
+    }
+
+    fn inval_inode(&self, ino: INodeNo, offset: i64, len: i64) -> VfsResult<()> {
+        Ok(self.0.inval_inode(fuser_ino(ino), offset, len)?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------
+
+fn user(req: &Request) -> UserContext {
+    UserContext::with_pid(req.uid(), req.gid(), req.pid())
+}
+
+fn ino(ino: fuser::INodeNo) -> INodeNo {
+    INodeNo::new(ino.0)
+}
+
+fn fuser_ino(ino: INodeNo) -> fuser::INodeNo {
+    fuser::INodeNo(ino.as_u64())
+}
+
+fn fh(fh: fuser::FileHandle) -> FileHandle {
+    FileHandle::new(fh.0)
+}
+
+fn fuser_fh(fh: FileHandle) -> fuser::FileHandle {
+    fuser::FileHandle(fh.as_u64())
+}
+
+fn fuser_kind(kind: FileType) -> fuser::FileType {
+    match kind {
+        FileType::NamedPipe => fuser::FileType::NamedPipe,
+        FileType::CharDevice => fuser::FileType::CharDevice,
+        FileType::BlockDevice => fuser::FileType::BlockDevice,
+        FileType::Directory => fuser::FileType::Directory,
+        FileType::RegularFile => fuser::FileType::RegularFile,
+        FileType::Symlink => fuser::FileType::Symlink,
+        FileType::Socket => fuser::FileType::Socket,
+    }
+}
+
+fn to_fuser_attr(attr: &FileAttr) -> fuser::FileAttr {
+    fuser::FileAttr {
+        ino: fuser_ino(attr.ino),
+        size: attr.size,
+        blocks: attr.blocks,
+        atime: attr.atime,
+        mtime: attr.mtime,
+        ctime: attr.ctime,
+        crtime: attr.ctime,
+        kind: fuser_kind(attr.kind),
+        perm: attr.perm,
+        nlink: attr.nlink,
+        uid: attr.uid,
+        gid: attr.gid,
+        rdev: attr.rdev,
+        blksize: attr.blksize,
+        flags: 0,
+    }
+}
+
+/// The flags of an open reply. A file the kernel may cache keeps its page
+/// cache across opens; jjfsd invalidates it when a checkout changes the
+/// file. Directories never get `FOPEN_CACHE_DIR` (see `Filesystem::opendir`).
+fn fopen_flags(opened: &Opened) -> FopenFlags {
+    if opened.can_cache {
+        FopenFlags::FOPEN_KEEP_CACHE
+    } else {
+        FopenFlags::empty()
+    }
+}
+
+/// Resolves a `setattr` time; "now" is the filesystem's injected clock
+/// (`FsContext::clock`), so tests with a fixed clock see fixed times.
+fn resolve_time(time: Option<TimeOrNow>, clock: &dyn Clock) -> Option<SystemTime> {
+    time.map(|time| match time {
+        TimeOrNow::SpecificTime(time) => time,
+        TimeOrNow::Now => clock.now(),
+    })
+}
+
+/// The errno for `error`, logging the ones that point at a bug or an outage
+/// rather than at an ordinary failed call.
+fn errno(op: &str, error: &VfsError) -> Errno {
+    let errno = error.errno();
+    let expected = matches!(
+        errno,
+        libc::ENOENT
+            | libc::EEXIST
+            | libc::ENOTDIR
+            | libc::EISDIR
+            | libc::ENOTEMPTY
+            | libc::EINVAL
+            | libc::EPERM
+            | libc::EACCES
+            | libc::ELOOP
+            | libc::ENOSYS
+            | libc::EOPNOTSUPP
+    );
+    if expected {
+        tracing::debug!(op, errno, error = %error, "FUSE request failed");
+    } else {
+        tracing::warn!(op, errno, error = %error, "FUSE request failed unexpectedly");
+    }
+    Errno::from_i32(errno)
+}
+
+impl fuser::Filesystem for FuserAdapter {
+    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> io::Result<()> {
+        Ok(self.fs.init()?)
+    }
+
+    fn lookup(&self, req: &Request, parent: fuser::INodeNo, name: &OsStr, reply: ReplyEntry) {
+        match self.fs.lookup(user(req), ino(parent), name) {
+            Ok(attr) => self.reply_entry(reply, Ok(attr), "lookup"),
+            // A negative entry with a timeout: node id 0 (see the FUSE
+            // protocol); the kernel caches the absence for `negative_ttl`.
+            Err(error) if error.errno() == libc::ENOENT && !self.config.negative_ttl.is_zero() => {
+                let mut attr = to_fuser_attr(&FileAttr {
+                    ino: INodeNo::new(0),
+                    size: 0,
+                    blocks: 0,
+                    atime: SystemTime::UNIX_EPOCH,
+                    mtime: SystemTime::UNIX_EPOCH,
+                    ctime: SystemTime::UNIX_EPOCH,
+                    kind: FileType::RegularFile,
+                    perm: 0,
+                    nlink: 0,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    blksize: 4096,
+                });
+                attr.ino = fuser::INodeNo(0);
+                reply.entry_with_ttls(
+                    &Duration::ZERO,
+                    &self.config.negative_ttl,
+                    &attr,
+                    Generation(0),
+                );
+            }
+            Err(error) => reply.error(errno("lookup", &error)),
+        }
+    }
+
+    // fuser's default `batch_forget` calls this once per node.
+    fn forget(&self, _req: &Request, ino_: fuser::INodeNo, nlookup: u64) {
+        self.fs.forget(ino(ino_), nlookup);
+    }
+
+    fn getattr(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: Option<fuser::FileHandle>,
+        reply: ReplyAttr,
+    ) {
+        let result = self.fs.getattr(user(req), ino(ino_), fh_.map(fh));
+        self.reply_attr(reply, result, "getattr");
+    }
+
+    fn setattr(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
+        fh_: Option<fuser::FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        reply: ReplyAttr,
+    ) {
+        let context = self.fs.create_context(user(req));
+        let clock = context.clock;
+        let changes = SetAttrRequest {
+            // Masked to 12 bits, so the cast is lossless.
+            perm: mode.map(|mode| (mode & 0o7777) as u16),
+            uid,
+            gid,
+            size,
+            atime: resolve_time(atime, clock),
+            mtime: resolve_time(mtime, clock),
+            ctime,
+        };
+        let result = self.fs.setattr(user(req), ino(ino_), fh_.map(fh), changes);
+        self.reply_attr(reply, result, "setattr");
+    }
+
+    fn readlink(&self, req: &Request, ino_: fuser::INodeNo, reply: ReplyData) {
+        match self.fs.readlink(user(req), ino(ino_)) {
+            Ok(target) => reply.data(target.as_bytes()),
+            Err(error) => reply.error(errno("readlink", &error)),
+        }
+    }
+
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: fuser::INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let result = self
+            .fs
+            .mknod(user(req), ino(parent), name, mode, umask, rdev);
+        self.reply_entry(reply, result, "mknod");
+    }
+
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: fuser::INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let result = self.fs.mkdir(user(req), ino(parent), name, mode, umask);
+        self.reply_entry(reply, result, "mkdir");
+    }
+
+    fn unlink(&self, req: &Request, parent: fuser::INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let result = self.fs.unlink(user(req), ino(parent), name);
+        self.reply_empty(reply, result, "unlink");
+    }
+
+    fn rmdir(&self, req: &Request, parent: fuser::INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let result = self.fs.rmdir(user(req), ino(parent), name);
+        self.reply_empty(reply, result, "rmdir");
+    }
+
+    fn symlink(
+        &self,
+        req: &Request,
+        parent: fuser::INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let result = self
+            .fs
+            .symlink(user(req), ino(parent), link_name, target.as_os_str());
+        self.reply_entry(reply, result, "symlink");
+    }
+
+    fn rename(
+        &self,
+        req: &Request,
+        parent: fuser::INodeNo,
+        name: &OsStr,
+        newparent: fuser::INodeNo,
+        newname: &OsStr,
+        flags: fuser::RenameFlags,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.fs.rename(
+            user(req),
+            ino(parent),
+            name,
+            ino(newparent),
+            newname,
+            RenameFlags::new(flags.bits()),
+        );
+        self.reply_empty(reply, result, "rename");
+    }
+
+    fn link(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        newparent: fuser::INodeNo,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let result = self.fs.link(user(req), ino(ino_), ino(newparent), newname);
+        self.reply_entry(reply, result, "link");
+    }
+
+    fn open(&self, req: &Request, ino_: fuser::INodeNo, flags: fuser::OpenFlags, reply: ReplyOpen) {
+        match self.fs.open(user(req), ino(ino_), OpenFlags::new(flags.0)) {
+            Ok(opened) => reply.opened(fuser_fh(opened.fh), fopen_flags(&opened)),
+            Err(error) => reply.error(errno("open", &error)),
+        }
+    }
+
+    fn read(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: fuser::OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        match self.fs.read(user(req), ino(ino_), fh(fh_), offset, size) {
+            Ok(data) => reply.data(&data),
+            Err(error) => reply.error(errno("read", &error)),
+        }
+    }
+
+    fn write(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: fuser::OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        match self.fs.write(user(req), ino(ino_), fh(fh_), offset, data) {
+            Ok(written) => reply.written(written),
+            Err(error) => reply.error(errno("write", &error)),
+        }
+    }
+
+    fn flush(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.fs.flush(user(req), ino(ino_), fh(fh_));
+        self.reply_empty(reply, result, "flush");
+    }
+
+    fn release(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        _flags: fuser::OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.fs.release(user(req), ino(ino_), fh(fh_));
+        self.reply_empty(reply, result, "release");
+    }
+
+    fn fsync(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.fs.fsync(user(req), ino(ino_), fh(fh_), datasync);
+        self.reply_empty(reply, result, "fsync");
+    }
+
+    fn opendir(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        flags: fuser::OpenFlags,
+        reply: ReplyOpen,
+    ) {
+        match self
+            .fs
+            .opendir(user(req), ino(ino_), OpenFlags::new(flags.0))
+        {
+            // Never `FOPEN_CACHE_DIR` for the demo (see `Filesystem::opendir`).
+            Ok(opened) => reply.opened(fuser_fh(opened.fh), FopenFlags::empty()),
+            Err(error) => reply.error(errno("opendir", &error)),
+        }
+    }
+
+    fn readdir(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let result = self.fs.readdir(
+            user(req),
+            ino(ino_),
+            fh(fh_),
+            offset,
+            &mut |child, next_offset, kind, name| {
+                reply.add(fuser_ino(child), next_offset, fuser_kind(kind), name)
+            },
+        );
+        match result {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno("readdir", &error)),
+        }
+    }
+
+    fn releasedir(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        _flags: fuser::OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.fs.releasedir(user(req), ino(ino_), fh(fh_));
+        self.reply_empty(reply, result, "releasedir");
+    }
+
+    fn fsyncdir(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.fs.fsyncdir(user(req), ino(ino_), fh(fh_), datasync);
+        self.reply_empty(reply, result, "fsyncdir");
+    }
+
+    fn statfs(&self, req: &Request, ino_: fuser::INodeNo, reply: ReplyStatfs) {
+        match self.fs.statfs(user(req), ino(ino_)) {
+            Ok(statfs) => reply.statfs(
+                statfs.blocks,
+                statfs.bfree,
+                statfs.bavail,
+                statfs.files,
+                statfs.ffree,
+                statfs.bsize,
+                statfs.namelen,
+                statfs.frsize,
+            ),
+            Err(error) => reply.error(errno("statfs", &error)),
+        }
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: fuser::INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        match self.fs.create(
+            user(req),
+            ino(parent),
+            name,
+            mode,
+            umask,
+            OpenFlags::new(flags),
+        ) {
+            Ok((attr, opened)) => reply.created(
+                &self.config.entry_ttl,
+                &to_fuser_attr(&attr),
+                Generation(0),
+                fuser_fh(opened.fh),
+                fopen_flags(&opened),
+            ),
+            Err(error) => reply.error(errno("create", &error)),
+        }
+    }
+
+    fn fallocate(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        let result = self
+            .fs
+            .fallocate(user(req), ino(ino_), fh(fh_), offset, length, mode);
+        self.reply_empty(reply, result, "fallocate");
     }
 }

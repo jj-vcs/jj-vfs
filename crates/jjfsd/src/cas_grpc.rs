@@ -17,12 +17,15 @@
 //! * Connects with tonic over a Unix socket (`--daemon-socket`) and calls
 //!   `Hello` first; a different major version stops jjfsd.
 //! * Every call has a 10 s deadline; for `read_file` it is an idle deadline (10
-//!   s for the response and 10 s for each chunk). Status codes map to
-//!   `VfsError` as the proto documents: `NOT_FOUND` to `NotFound`,
-//!   `INVALID_ARGUMENT` to `InvalidArgument`, and everything else to an error
-//!   with errno `EIO`. Its kind tells transient failures apart, so callers can
-//!   retry them: `Unavailable` for `UNAVAILABLE` and for any status tonic built
-//!   from a local transport error (a broken connection, whatever its code),
+//!   s for the response and 10 s for each chunk). `write_file` has 10 s for
+//!   each chunk it sends, and then for the answer 10 s plus one second per
+//!   [`ANSWER_BYTES_PER_SECOND`] sent, because jj-daemon answers only once it
+//!   stored the whole content. Status codes map to `VfsError` as the proto
+//!   documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
+//!   `InvalidArgument`, and everything else to an error with errno `EIO`. Its
+//!   kind tells transient failures apart, so callers can retry them:
+//!   `Unavailable` for `UNAVAILABLE` and for any status tonic built from a
+//!   local transport error (a broken connection, whatever its code),
 //!   `DeadlineExceeded` for a deadline, `Internal` for the rest.
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through and fails with
@@ -78,6 +81,16 @@ use crate::cas::WorkspaceRef;
 
 /// The deadline of every call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The slowest rate at which `write_file` expects jj-daemon to store what
+/// it received before answering: the wait for the answer is the call
+/// deadline plus the bytes sent divided by this (2 min 8 s more for 1 GiB).
+pub const ANSWER_BYTES_PER_SECOND: u64 = 8 << 20;
+
+/// How long `write_file` waits for the answer after sending `sent` bytes.
+fn answer_deadline(timeout: Duration, sent: u64) -> Duration {
+    timeout + Duration::from_secs_f64(sent as f64 / ANSWER_BYTES_PER_SECOND as f64)
+}
 
 /// A [`crate::cas::CasClient`] that talks to jj-daemon.
 pub struct GrpcCasClient {
@@ -424,6 +437,7 @@ impl CasClient for GrpcCasClient {
         // Whether all of `content` was sent. An answer from the server before
         // that is not an answer for this content.
         let mut eof = false;
+        let mut sent: u64 = 0;
         while open && !eof {
             let mut filled = 0;
             while filled < buffer.len() {
@@ -438,6 +452,7 @@ impl CasClient for GrpcCasClient {
                 filled += read;
             }
             if filled > 0 {
+                sent += filled as u64;
                 let chunk = v1alpha::WriteFileRequest {
                     msg: Some(Msg::Data(buffer[..filled].to_vec())),
                 };
@@ -448,7 +463,7 @@ impl CasClient for GrpcCasClient {
         // End the request stream, then wait for the answer.
         let _ = done_sender.send(());
         drop(sender);
-        let joined = tokio::time::timeout(self.timeout, &mut upload)
+        let joined = tokio::time::timeout(answer_deadline(self.timeout, sent), &mut upload)
             .await
             .map_err(|_| deadline_error())?;
         let (result, ended_before_answer) =

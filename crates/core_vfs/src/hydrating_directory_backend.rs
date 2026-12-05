@@ -28,6 +28,15 @@
 //!   panic or cancellation leaves an error rather than a half state, then runs
 //!   `context.block_on(hydrator.hydrate(context, not_hydrated))` (README). The
 //!   caller holds the store lock; see `locking` for why that is allowed.
+//! * **Calling context.** The hydrator runs under `tokio::task::block_in_place`
+//!   around `FsContext::block_on`, so hydration works from a plain thread (FUSE
+//!   callbacks), from a `spawn_blocking` thread (jjfsd's Control handlers) and
+//!   from a multi-thread runtime worker. It is refused, with an `Internal`
+//!   error and the directory left `NotHydrated`, when the calling thread
+//!   belongs to a current-thread runtime: `block_in_place` would panic there,
+//!   and `block_on` would not drive the I/O of that runtime. Checking first
+//!   means that case never reaches `block_in_place`. A hydrator must not call
+//!   back into the VFS: the caller holds the store lock.
 //! * `as_any` exposes the wrapper, so a product can skip unhydrated subtrees
 //!   (jjfsd's snapshot walk) without hydrating them.
 //! * Persistence before hydration (`with_persistence`) is optional in the
@@ -44,6 +53,7 @@ use crate::backends::FileBackend;
 use crate::backends::LookupResult;
 use crate::backends::OpendirResult;
 use crate::backends::ReaddirCallback;
+use crate::backends::RegisteredFile;
 use crate::backends::SymlinkBackend;
 use crate::error::VfsError;
 use crate::error::VfsResult;
@@ -148,8 +158,37 @@ where
     /// Hydrates if needed and returns the hydrated backend, or the cached
     /// error (README, `ensure_hydrated`).
     pub fn ensure_hydrated(&mut self, context: &FsContext<'_>) -> VfsResult<&mut Hydrated> {
-        let _ = (context, &mut self.hydrator, &self.not_hydrated_attr);
-        todo!("A2: ensure_hydrated")
+        if matches!(self.state, HydratingState::NotHydrated(_)) {
+            // Checked before the swap, so a refusal leaves the directory
+            // usable. `block_in_place` panics on a current-thread runtime.
+            if let Ok(handle) = tokio::runtime::Handle::try_current()
+                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+            {
+                return Err(VfsError::internal(
+                    "cannot hydrate on a current-thread tokio runtime",
+                ));
+            }
+            let interrupted = HydratingState::Error(VfsError::internal("Hydration interrupted"));
+            let HydratingState::NotHydrated(not_hydrated) =
+                std::mem::replace(&mut self.state, interrupted)
+            else {
+                unreachable!("checked above");
+            };
+            self.state = match self.hydrator.take() {
+                Some(hydrator) => match tokio::task::block_in_place(|| {
+                    context.block_on(hydrator.hydrate(context, not_hydrated))
+                }) {
+                    Ok(hydrated) => HydratingState::Hydrated(hydrated),
+                    Err(error) => HydratingState::Error(error),
+                },
+                None => HydratingState::Error(VfsError::internal("Hydrator already used")),
+            };
+        }
+        match &mut self.state {
+            HydratingState::Hydrated(hydrated) => Ok(hydrated),
+            HydratingState::Error(error) => Err(error.clone()),
+            HydratingState::NotHydrated(_) => unreachable!("hydrated above"),
+        }
     }
 }
 
@@ -173,23 +212,20 @@ where
     }
 
     fn is_empty(&mut self, context: &FsContext<'_>) -> VfsResult<bool> {
-        let _ = context;
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?.is_empty(context)
     }
 
     fn lookup(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<LookupResult> {
-        let _ = (context, name);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?.lookup(context, name)
     }
 
     fn find_name_by_inode(&mut self, context: &FsContext<'_>, ino: INodeNo) -> VfsResult<OsString> {
-        let _ = (context, ino);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .find_name_by_inode(context, ino)
     }
 
     fn get_children_count(&mut self, context: &FsContext<'_>) -> VfsResult<u64> {
-        let _ = context;
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?.get_children_count(context)
     }
 
     fn add_child(
@@ -199,18 +235,16 @@ where
         ino: INodeNo,
         kind: FileType,
     ) -> VfsResult<()> {
-        let _ = (context, name, ino, kind);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .add_child(context, name, ino, kind)
     }
 
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
-        let _ = (context, name);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?.remove_child(context, name)
     }
 
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
-        let _ = (context, flags);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?.opendir(context, flags)
     }
 
     fn readdir(
@@ -220,8 +254,8 @@ where
         offset: u64,
         callback: &mut ReaddirCallback<'_>,
     ) -> VfsResult<()> {
-        let _ = (context, directory_handle, offset, callback);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .readdir(context, directory_handle, offset, callback)
     }
 
     fn releasedir(
@@ -229,8 +263,12 @@ where
         context: &FsContext<'_>,
         directory_handle: FileHandle,
     ) -> VfsResult<()> {
-        let _ = (context, directory_handle);
-        todo!("A2: HydratingDirectoryBackend")
+        match &mut self.state {
+            HydratingState::Hydrated(hydrated) => hydrated.releasedir(context, directory_handle),
+            // Nothing was opened without hydrating, and a failed hydration
+            // has nothing to release.
+            _ => Ok(()),
+        }
     }
 
     fn mknod(
@@ -242,8 +280,8 @@ where
         perm: u16,
         rdev: u32,
     ) -> VfsResult<Box<dyn FileBackend>> {
-        let _ = (context, name, ino, kind, perm, rdev);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .mknod(context, name, ino, kind, perm, rdev)
     }
 
     fn mkdir(
@@ -253,8 +291,8 @@ where
         ino: INodeNo,
         perm: u16,
     ) -> VfsResult<Box<dyn DirectoryBackend>> {
-        let _ = (context, name, ino, perm);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .mkdir(context, name, ino, perm)
     }
 
     fn symlink(
@@ -264,13 +302,16 @@ where
         ino: INodeNo,
         target: &OsStr,
     ) -> VfsResult<Box<dyn SymlinkBackend>> {
-        let _ = (context, name, ino, target);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .symlink(context, name, ino, target)
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
-        let _ = context;
-        todo!("A2: HydratingDirectoryBackend")
+        match &mut self.state {
+            HydratingState::NotHydrated(_) => Ok(self.not_hydrated_attr),
+            HydratingState::Hydrated(hydrated) => hydrated.getattr(context),
+            HydratingState::Error(error) => Err(error.clone()),
+        }
     }
 
     fn setattr(
@@ -282,7 +323,22 @@ where
         ctime: Option<SystemTime>,
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        let _ = (context, size, atime, mtime, ctime, perm);
-        todo!("A2: HydratingDirectoryBackend")
+        self.ensure_hydrated(context)?
+            .setattr(context, size, atime, mtime, ctime, perm)
+    }
+
+    fn register_file(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        file: RegisteredFile,
+    ) -> VfsResult<Box<dyn FileBackend>> {
+        self.ensure_hydrated(context)?
+            .register_file(context, name, ino, file)
+    }
+
+    fn get_digest(&mut self, context: &FsContext<'_>) -> VfsResult<String> {
+        self.ensure_hydrated(context)?.get_digest(context)
     }
 }

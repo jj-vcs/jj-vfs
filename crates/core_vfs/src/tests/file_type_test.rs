@@ -15,8 +15,8 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-use crate::core_vfs::tests::support::debug_fmt::debug_string;
-use crate::core_vfs::types::FileType;
+use crate::tests::support::debug_fmt::debug_string;
+use crate::types::FileType;
 
 const _: () = {
     assert!(matches!(

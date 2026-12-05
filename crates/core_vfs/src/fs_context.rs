@@ -14,9 +14,9 @@
 
 //! Per-operation context passed to inode backends.
 
-use crate::core_vfs::clock::Clock;
-use crate::core_vfs::extensions::Extensions;
-use crate::core_vfs::user_context::UserContext;
+use crate::clock::Clock;
+use crate::extensions::Extensions;
+use crate::user_context::UserContext;
 
 /// What an inode backend gets for one filesystem operation: who is calling, the
 /// clock, the product's extensions, and the runtime to block on for async work.

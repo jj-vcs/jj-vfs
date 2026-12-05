@@ -1,0 +1,11 @@
+[package]
+name = "core_vfs"
+description = "Transport-agnostic core of a FUSE virtual filesystem: node backend traits and shared types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+tokio = { workspace = true }

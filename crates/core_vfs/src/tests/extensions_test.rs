@@ -15,9 +15,9 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use crate::core_vfs::error::VfsErrorKind;
-use crate::core_vfs::extensions::Extensions;
-use crate::core_vfs::extensions::ExtensionsBuilder;
+use crate::error::VfsErrorKind;
+use crate::extensions::Extensions;
+use crate::extensions::ExtensionsBuilder;
 
 trait SampleService: Send + Sync {
     fn value(&self) -> u32;

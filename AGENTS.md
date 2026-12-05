@@ -8,8 +8,10 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 
 ## Workspace Crates and Binary Surfaces
 
-* **VFS Library ([src/lib.rs](src/lib.rs), `jj-vfs`):** Implements virtual filesystem inode mapping, path routing, tree/blob hydration, and `fuser::Filesystem` handlers backed by `jj_lib` repositories.
-* **FUSE Daemon Binary ([src/main.rs](src/main.rs), `jjfsd`):** Mounts and serves on-demand virtual checkouts over Linux FUSE.
+* **Core VFS ([crates/core_vfs](crates/core_vfs/src/lib.rs), `core_vfs`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs/README.md) is binding.
+* **Protocol ([crates/jjfsd-proto](crates/jjfsd-proto/src/lib.rs), `jjfsd-proto`):** The `jjfsd.v1alpha` gRPC protocol between jjfsd and jj-daemon.
+* **FUSE Daemon ([crates/jjfsd](crates/jjfsd/src/lib.rs), `jjfsd`):** Serves one jj workspace from jj-daemon over Linux FUSE. Links no `jj_lib`.
+* **Prototype ([crates/jjfsd-prototype](crates/jjfsd-prototype/src/lib.rs), `jjfsd-prototype`):** The earlier read-only FUSE prototype backed by `jj_lib` repositories, kept until `jjfsd` replaces it.
 
 ## Codebase and Comment Conventions
 

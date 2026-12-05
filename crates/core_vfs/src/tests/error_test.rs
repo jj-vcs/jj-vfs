@@ -16,8 +16,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::io;
 
-use crate::core_vfs::error::VfsError;
-use crate::core_vfs::error::VfsErrorKind;
+use crate::error::VfsError;
+use crate::error::VfsErrorKind;
 
 #[derive(Debug)]
 struct LeafTestError(&'static str);

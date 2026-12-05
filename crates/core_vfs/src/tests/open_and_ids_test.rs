@@ -15,8 +15,8 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-use crate::core_vfs::tests::support::debug_fmt::debug_string;
-use crate::core_vfs::types::FileHandle;
+use crate::tests::support::debug_fmt::debug_string;
+use crate::types::FileHandle;
 
 const _: () = {
     assert!(FileHandle::new(7).as_u64() == 7);

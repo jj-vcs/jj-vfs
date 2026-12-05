@@ -16,12 +16,12 @@
 
 use std::time::SystemTime;
 
-use crate::core_vfs::error::VfsError;
-use crate::core_vfs::error::VfsResult;
-use crate::core_vfs::fs_context::FsContext;
-use crate::core_vfs::types::BackendAttr;
-use crate::core_vfs::types::FileHandle;
-use crate::core_vfs::types::OpenFlags;
+use crate::error::VfsError;
+use crate::error::VfsResult;
+use crate::fs_context::FsContext;
+use crate::types::BackendAttr;
+use crate::types::FileHandle;
+use crate::types::OpenFlags;
 
 /// Handle returned by [`FileBackend::open`] identifying how subsequent I/O
 /// operations access an opened file.

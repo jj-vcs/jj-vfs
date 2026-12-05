@@ -12,17 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod commit_tree_file;
-pub mod commits_directory;
-pub mod core_vfs;
-pub mod fuse;
-pub mod inode_map;
-pub mod jj_error;
-pub mod path_mapper;
-pub mod path_mapper_all_commits;
-pub mod static_directory;
-#[cfg(test)]
-pub mod test_helpers;
-pub mod vfs;
-pub mod virtual_file;
-pub mod workspaces_directory;
+//! jjfsd: the FUSE daemon that serves one jj workspace from jj-daemon.
+//!
+//! jjfsd links no jj-lib. It builds on `core_vfs` for the FUSE layer and
+//! talks to jj-daemon over the `jjfsd.v1alpha` protocol (crate
+//! `jjfsd-proto`). This crate is a placeholder until the protocol and the
+//! client land.

@@ -317,3 +317,198 @@ fn writes_snapshot_and_checkout_through_a_mount() {
 
     session.unmount().unwrap();
 }
+
+/// The fixture served through a real FUSE mount with the default kernel
+/// cache timeouts, and the handler that snapshots and checks it out.
+struct Mounted {
+    cas: Arc<jjfsd::fake_cas::FakeCas>,
+    handler: JjControlHandler,
+    session: Option<core_vfs::fuser_adapter::MountSession>,
+    mount_dir: tempfile::TempDir,
+    _state_dir: tempfile::TempDir,
+    _receiver: jjfsd::control::DirtyReceiver,
+    _rt: tokio::runtime::Runtime,
+}
+
+impl Mounted {
+    fn fixture() -> Option<Self> {
+        Self::fixture_with(AdapterConfig::default())
+    }
+
+    fn fixture_with(config: AdapterConfig) -> Option<Self> {
+        if !can_mount() {
+            return None;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cas, root) = write_support_dirs::fixture();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (signal, receiver) = DirtySignal::new();
+        let overlay = Arc::new(Overlay::new(state_dir.path(), root.clone(), signal).unwrap());
+        let client: Arc<dyn CasClient> = cas.clone();
+        let mut extensions = root_extensions(client.clone(), write_support::workspace(), None);
+        extensions.insert(overlay.clone());
+        // SAFETY: getuid and getgid have no preconditions and cannot fail.
+        let owner = UserContext::new(unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        let core = Arc::new(VfsCore::new(
+            Box::new(root_directory(root)),
+            owner,
+            extensions,
+            Arc::new(RealClock),
+            rt.handle().clone(),
+        ));
+        let handler =
+            JjControlHandler::new(core.clone(), overlay, client, write_support::workspace());
+        let mount_dir = tempfile::tempdir().unwrap();
+        let session = FuserAdapter::new(core, config)
+            .mount(mount_dir.path())
+            .unwrap();
+        Some(Self {
+            cas,
+            handler,
+            session: Some(session),
+            mount_dir,
+            _state_dir: state_dir,
+            _receiver: receiver,
+            _rt: rt,
+        })
+    }
+
+    fn path(&self, path: &str) -> std::path::PathBuf {
+        self.mount_dir.path().join(path)
+    }
+
+    fn len(&self, path: &str) -> u64 {
+        fs::metadata(self.path(path)).unwrap().len()
+    }
+
+    fn mode(&self, path: &str) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(self.path(path)).unwrap().permissions().mode()
+    }
+
+    fn link(&self, path: &str) -> std::path::PathBuf {
+        fs::read_link(self.path(path)).unwrap()
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.unmount().unwrap();
+        }
+    }
+}
+
+fn executable(name: &str, id: jjfsd::cas::FileId) -> jjfsd::cas::TreeEntry {
+    jjfsd::cas::TreeEntry {
+        name: name.to_owned(),
+        kind: jjfsd::cas::TreeEntryKind::File {
+            file_id: id,
+            executable: true,
+            size: None,
+        },
+    }
+}
+
+/// The kernel keeps entries and attributes for the whole timeout of
+/// `AdapterConfig`; only checkout's invalidations make it ask again. Every
+/// check below runs right after the checkout, well within the timeout.
+#[test]
+fn a_checkout_leaves_no_stale_kernel_cache() {
+    // Negative entries kept as long as positive ones, so a missing
+    // invalidation of the added name fails however slow the test runs.
+    let config = AdapterConfig {
+        negative_ttl: AdapterConfig::default().entry_ttl,
+        ..AdapterConfig::default()
+    };
+    let Some(m) = Mounted::fixture_with(config) else {
+        return;
+    };
+    // Fill every kernel cache: attributes, pages, a symlink target, a
+    // positive and a negative entry.
+    assert_eq!(m.len("a.txt"), 5);
+    assert_eq!(cat(&m.path("a.txt")), b"alpha");
+    assert_eq!(m.link("link"), std::path::Path::new("a.txt"));
+    assert_eq!(m.mode("src/main.rs") & 0o111, 0);
+    assert_eq!(m.len("src/lib.rs"), 3);
+    assert_eq!(m.len("src/deep/x"), 1);
+    assert!(!m.path("b.txt").exists());
+
+    let cas = &m.cas;
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"xyz"))]);
+    let other = cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"a longer alpha")),
+        file("b.txt", cas.insert_file(b"bee")),
+        tree(
+            "src",
+            cas.insert_tree(vec![
+                executable("main.rs", cas.insert_file(b"main")),
+                tree("deep", deep),
+            ]),
+        ),
+        symlink("link", cas.insert_symlink("src/main.rs")),
+    ]);
+    m.handler.checkout(&other, None).unwrap();
+
+    // Stat before any read: a read makes the kernel fetch the attributes
+    // again for the access time, which would hide a missing invalidation.
+    assert_eq!(m.len("src/deep/x"), 3);
+    assert_eq!(m.len("a.txt"), 14);
+    assert_eq!(cat(&m.path("a.txt")), b"a longer alpha");
+    assert_eq!(m.link("link"), std::path::Path::new("src/main.rs"));
+    assert_eq!(m.mode("src/main.rs") & 0o111, 0o111);
+    assert!(!m.path("src/lib.rs").exists());
+    assert_eq!(cat(&m.path("b.txt")), b"bee");
+}
+
+/// A snapshot's checkout retires what was written through the mount: files
+/// and symlinks committed as they are, and ones the new tree gives other
+/// content (`jj new` right after the snapshot).
+#[test]
+fn retiring_a_snapshot_leaves_no_stale_kernel_cache() {
+    let Some(m) = Mounted::fixture() else {
+        return;
+    };
+    fs::write(m.path("a.txt"), b"written").unwrap();
+    fs::write(m.path("src/main.rs"), b"local main").unwrap();
+    std::os::unix::fs::symlink("a.txt", m.path("kept")).unwrap();
+    std::os::unix::fs::symlink("a.txt", m.path("moved")).unwrap();
+    assert_eq!(cat(&m.path("src/main.rs")), b"local main");
+    // Stat after the read, so the kernel holds these attributes.
+    assert_eq!(m.len("a.txt"), 7);
+    assert_eq!(m.len("src/main.rs"), 10);
+    assert_eq!(m.link("moved"), std::path::Path::new("a.txt"));
+
+    let outcome = m.handler.snapshot().unwrap();
+    let cas = &m.cas;
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let new_root = cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"written")),
+        symlink("kept", cas.insert_symlink("a.txt")),
+        symlink("link", cas.insert_symlink("a.txt")),
+        symlink("moved", cas.insert_symlink("src")),
+        tree(
+            "src",
+            cas.insert_tree(vec![
+                file("lib.rs", cas.insert_file(b"lib")),
+                file("main.rs", cas.insert_file(b"the tree's main")),
+                tree("deep", deep),
+            ]),
+        ),
+    ]);
+    m.handler
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+
+    assert_eq!(m.len("a.txt"), 7);
+    assert_eq!(cat(&m.path("a.txt")), b"written");
+    assert_eq!(m.link("kept"), std::path::Path::new("a.txt"));
+    assert_eq!(m.len("src/main.rs"), 15);
+    assert_eq!(cat(&m.path("src/main.rs")), b"the tree's main");
+    assert_eq!(m.link("moved"), std::path::Path::new("src"));
+    assert!(m.handler.snapshot().unwrap().entries.is_empty());
+}

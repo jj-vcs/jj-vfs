@@ -52,6 +52,10 @@ pub struct JjSymlink {
     /// Synthetic timestamp for every time field: the clock at the first
     /// `getattr`, then fixed.
     time: Option<SystemTime>,
+    /// Times set with `setattr` (atime, mtime, ctime). jj records none of
+    /// them, but the kernel may show them for the whole attribute timeout,
+    /// so `getattr` must keep answering them.
+    set_times: [Option<SystemTime>; 3],
 }
 
 impl JjSymlink {
@@ -63,6 +67,7 @@ impl JjSymlink {
                 target,
             },
             time: None,
+            set_times: [None; 3],
         }
     }
 
@@ -70,6 +75,7 @@ impl JjSymlink {
         Self {
             state: JjSymlinkState::Local { target, generation },
             time: None,
+            set_times: [None; 3],
         }
     }
 
@@ -129,12 +135,13 @@ impl SymlinkBackend for JjSymlink {
         }
         let size = self.target().map_or(0, |target| target.len() as u64);
         let time = *self.time.get_or_insert_with(|| context.clock.now());
+        let [atime, mtime, ctime] = self.set_times;
         Ok(BackendAttr {
             size,
             blksize: 4096,
-            atime: time,
-            mtime: time,
-            ctime: time,
+            atime: atime.unwrap_or(time),
+            mtime: mtime.unwrap_or(time),
+            ctime: ctime.unwrap_or(time),
             perm: 0o777,
             kind: FileType::Symlink,
         })
@@ -150,13 +157,18 @@ impl SymlinkBackend for JjSymlink {
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
         // jj records neither times nor permissions of a symlink, so nothing
-        // here dirties it; the times only show in this call's answer.
+        // here dirties it; the times are kept in memory only.
         let _ = (size, perm);
-        let mut attr = self.getattr(context)?;
-        attr.atime = atime.unwrap_or(attr.atime);
-        attr.mtime = mtime.unwrap_or(attr.mtime);
-        attr.ctime = ctime.unwrap_or(attr.ctime);
-        Ok(attr)
+        let [old_atime, old_mtime, old_ctime] = self.set_times;
+        let changed = atime.is_some() || mtime.is_some();
+        self.set_times = [
+            atime.or(old_atime),
+            mtime.or(old_mtime),
+            ctime
+                .or_else(|| changed.then(|| context.clock.now()))
+                .or(old_ctime),
+        ];
+        self.getattr(context)
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

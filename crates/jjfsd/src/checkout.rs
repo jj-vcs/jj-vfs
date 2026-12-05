@@ -25,7 +25,10 @@
 //! * Without `keep_entries_after_gen`, any dirty entry fails the checkout with
 //!   `DIRTY` and changes nothing.
 //! * Live inodes whose content changed are invalidated in the kernel after the
-//!   store lock is released, never inside a FUSE callback.
+//!   store lock is released, never inside a FUSE callback. The kernel keeps
+//!   entries and attributes for an hour (`AdapterConfig`), so every entry and
+//!   attribute a checkout changes must be invalidated here: a miss stays
+//!   visible for that hour.
 //! * Staging files of dropped entries are deleted when their last open handle
 //!   closes.
 //! * Merges in place, under `lock_all`, so live inodes keep their numbers: a
@@ -198,14 +201,44 @@ pub fn checkout(
         // them for the next one.
         merge.uploads = overlay.take_uploads();
         merge.apply = true;
-        merge.merge_root(root_tree_id).map_err(internal)?;
+        let applied = merge.merge_root(root_tree_id);
         let invalidations = std::mem::take(&mut merge.invalidations);
+        if let Err(error) = applied {
+            // What changed before the failure must reach the kernel too.
+            drop(locked);
+            invalidations.send(fs);
+            return Err(internal(error));
+        }
         overlay.set_root_tree_id(root_tree_id.clone());
         overlay.clean_orphans(&mut locked);
         invalidations
     };
     invalidations.send(fs);
     Ok(())
+}
+
+/// Sends one invalidation, again a few times while the kernel answers
+/// `EBUSY`. `ENOENT` (the kernel never looked the node up, or forgot it) is
+/// expected; any other failure is a warning, since the kernel may then serve
+/// stale data for the whole attribute timeout.
+fn notify(what: &dyn Fn() -> String, mut send: impl FnMut() -> VfsResult<()>) {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..=ATTEMPTS {
+        match send() {
+            Ok(()) => return,
+            Err(error) if error.errno() == libc::EBUSY && attempt < ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt)));
+            }
+            Err(error) if error.errno() == libc::ENOENT => {
+                tracing::debug!("{}: {error}", what());
+                return;
+            }
+            Err(error) => {
+                tracing::warn!("{}: {error}", what());
+                return;
+            }
+        }
+    }
 }
 
 /// Kernel caches to drop once the store lock is released.
@@ -221,14 +254,15 @@ impl Invalidations {
             return;
         };
         for (parent, name) in self.entries {
-            if let Err(error) = notifier.inval_entry(parent, &name) {
-                tracing::debug!("inval_entry {parent} {}: {error}", name.to_string_lossy());
-            }
+            notify(
+                &|| format!("inval_entry {parent} {}", name.to_string_lossy()),
+                || notifier.inval_entry(parent, &name),
+            );
         }
         for ino in self.inodes {
-            if let Err(error) = notifier.inval_inode(ino, 0, -1) {
-                tracing::debug!("inval_inode {ino}: {error}");
-            }
+            notify(&|| format!("inval_inode {ino}"), || {
+                notifier.inval_inode(ino, 0, -1)
+            });
         }
     }
 }

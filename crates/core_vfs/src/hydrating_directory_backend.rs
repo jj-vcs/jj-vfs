@@ -27,7 +27,10 @@
 //!   ...). It swaps the state for `Error("Hydration interrupted")` first, so a
 //!   panic or cancellation leaves an error rather than a half state, then runs
 //!   `context.block_on(hydrator.hydrate(context, not_hydrated))` (README). The
-//!   caller holds the store lock; see `locking` for why that is allowed.
+//!   caller holds the store lock; see `locking` for why that is allowed. The
+//!   hydrated backend then takes the times of `not_hydrated_attr` (a read-only
+//!   one that refuses keeps its own): the kernel may hold them for the whole
+//!   attribute timeout, and nothing tells it that hydration happened.
 //! * **Calling context.** The hydrator runs under `tokio::task::block_in_place`
 //!   around `FsContext::block_on`, so hydration works from a plain thread (FUSE
 //!   callbacks), from a `spawn_blocking` thread (jjfsd's Control handlers) and
@@ -178,7 +181,19 @@ where
                 Some(hydrator) => match tokio::task::block_in_place(|| {
                     context.block_on(hydrator.hydrate(context, not_hydrated))
                 }) {
-                    Ok(hydrated) => HydratingState::Hydrated(hydrated),
+                    Ok(mut hydrated) => {
+                        let attr = self.not_hydrated_attr;
+                        // A read-only backend refuses; it has fixed times.
+                        let _ = hydrated.setattr(
+                            context,
+                            None,
+                            Some(attr.atime),
+                            Some(attr.mtime),
+                            Some(attr.ctime),
+                            None,
+                        );
+                        HydratingState::Hydrated(hydrated)
+                    }
                     Err(error) => HydratingState::Error(error),
                 },
                 None => HydratingState::Error(VfsError::internal("Hydrator already used")),

@@ -69,6 +69,21 @@ pub(super) struct LocalAttrs {
     unwritten: bool,
 }
 
+impl LocalAttrs {
+    /// `attr` with the permission bits and times set locally, which a clean
+    /// file keeps too until a checkout gives it other content: the kernel
+    /// may show them for the whole attribute timeout.
+    pub(super) fn apply(&self, attr: BackendAttr) -> BackendAttr {
+        BackendAttr {
+            perm: self.perm.unwrap_or(attr.perm),
+            atime: self.atime.unwrap_or(attr.atime),
+            mtime: self.mtime.unwrap_or(attr.mtime),
+            ctime: self.ctime.unwrap_or(attr.ctime),
+            ..attr
+        }
+    }
+}
+
 fn overlay(context: &FsContext<'_>) -> VfsResult<Arc<Overlay>> {
     context.extensions.require::<Arc<Overlay>>().cloned()
 }
@@ -250,16 +265,10 @@ impl JjFile {
         }
         if let Some(ctime) = ctime {
             self.local.ctime = Some(ctime);
+        } else if perm.is_some() || atime.is_some() || mtime.is_some() {
+            self.local.ctime = Some(context.clock.now());
         }
-        let mut attr = self.getattr(context)?;
-        // A clean file reports the tree's attributes; show this call's
-        // changes in its answer all the same.
-        if !self.is_dirty() {
-            attr.atime = atime.unwrap_or(attr.atime);
-            attr.mtime = mtime.unwrap_or(attr.mtime);
-            attr.ctime = ctime.unwrap_or(attr.ctime);
-        }
-        Ok(attr)
+        self.getattr(context)
     }
 
     pub(super) fn read_dirty(&self, offset: usize, buffer: &mut [u8]) -> VfsResult<usize> {
@@ -354,15 +363,32 @@ impl JjFile {
             }
             JjFileState::Clean { .. } => {}
         }
+        // Only a clean file whose content stays (a rename or a change of the
+        // executable bit) keeps the times set on it, and the mode only if
+        // the executable bit stays too: a kept mode must not hide the bit
+        // the new tree gives.
+        let same_clean =
+            matches!(&self.state, JjFileState::Clean { file_id: old, .. } if *old == file_id);
         self.discard_staging();
         self.state = JjFileState::Clean {
             file_id,
             origin_path,
         };
-        self.executable = executable;
         self.size = size;
         self.content = None;
-        self.local = LocalAttrs::default();
+        let same_bit = self.executable == executable;
+        self.executable = executable;
+        self.local = if same_clean {
+            LocalAttrs {
+                perm: self.local.perm.filter(|_| same_bit),
+                atime: self.local.atime,
+                mtime: self.local.mtime,
+                ctime: self.local.ctime,
+                ..LocalAttrs::default()
+            }
+        } else {
+            LocalAttrs::default()
+        };
     }
 
     /// A new, empty file whose staging file `staging` its first write creates,

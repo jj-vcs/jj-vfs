@@ -18,7 +18,13 @@
 //! * Builds a [`UserContext`] from each `fuser::Request`, calls the filesystem,
 //!   and turns a `VfsError` into its errno, logging unexpected ones.
 //! * Replies with the entry, attribute and negative-entry timeouts of
-//!   [`AdapterConfig`] (provisional: 10 s, 10 s and 1 s).
+//!   [`AdapterConfig`]: 1 hour, 1 hour and 1 s. The long timeouts are safe only
+//!   because nothing changes a node behind the kernel's back except jjfsd's
+//!   checkout, which invalidates every entry and inode it changes.
+//! * Asks for `FUSE_CACHE_SYMLINKS`, so the kernel answers repeated `readlink`
+//!   itself, and not for `FUSE_AUTO_INVAL_DATA` (see `init`). A symlink's
+//!   target never changes in place: checkout replaces a changed symlink with a
+//!   new inode and invalidates its entry.
 //! * Mounts with `default_permissions` and without `allow_other` (C-D).
 //! * Implements [`InvalidationNotifier`] over `fuser::Notifier` and installs it
 //!   with `Filesystem::set_notifier` once the session runs.
@@ -46,6 +52,7 @@ use fuser::BsdFileFlags;
 use fuser::Errno;
 use fuser::FopenFlags;
 use fuser::Generation;
+use fuser::InitFlags;
 use fuser::KernelConfig;
 use fuser::LockOwner;
 use fuser::MountOption;
@@ -89,11 +96,15 @@ pub struct AdapterConfig {
 }
 
 impl Default for AdapterConfig {
-    /// The provisional values from the plan: 10 s, 10 s, 1 s.
+    /// 1 hour for entries and attributes, 1 s for negative entries. Without
+    /// a long timeout the kernel looks up and stats every node again each
+    /// time it expires, one call per node. Negative entries keep 1 s:
+    /// checkout invalidates the names it adds, and a short timeout bounds
+    /// any case it might miss.
     fn default() -> Self {
         Self {
-            entry_ttl: Duration::from_secs(10),
-            attr_ttl: Duration::from_secs(10),
+            entry_ttl: Duration::from_secs(60 * 60),
+            attr_ttl: Duration::from_secs(60 * 60),
             negative_ttl: Duration::from_secs(1),
             n_threads: 1,
         }
@@ -289,7 +300,13 @@ fn errno(op: &str, error: &VfsError) -> Errno {
 }
 
 impl fuser::Filesystem for FuserAdapter {
-    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> io::Result<()> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // Not FUSE_AUTO_INVAL_DATA: the kernel's own mtime after a write
+        // never matches the one jjfsd reports, so it would drop a written
+        // file's pages at the first getattr. Checkout invalidates instead.
+        if let Err(unsupported) = config.add_capabilities(InitFlags::FUSE_CACHE_SYMLINKS) {
+            tracing::warn!("the kernel refuses {unsupported:?}; every readlink will reach jjfsd");
+        }
         Ok(self.fs.init()?)
     }
 

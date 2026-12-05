@@ -41,6 +41,12 @@
 //!   mutation runs inside a backend call that vfs_core makes with the store
 //!   locked, and the snapshot walk holds `lock_all`, so no mutation runs while
 //!   the walk reads the counter.
+//! * `clean_through`: the generation through which a checkout retired every
+//!   change, so a counter still at that value means nothing changed since and a
+//!   snapshot can skip its walk. It starts at 0 (a new overlay has no change),
+//!   a checkout clears it before it changes anything and sets it once it
+//!   succeeded, so a failed checkout leaves it unknown. A walk that finds
+//!   nothing sets it too.
 //! * Unlinked files that are still open keep their staging file. Their inodes
 //!   are queued as orphans and their staging files deleted by the next snapshot
 //!   or checkout that finds them closed.
@@ -86,6 +92,8 @@ struct OverlayState {
     /// the upload returned. Checkout uses it to tell a file committed as it is
     /// from one that a checkout gives other content.
     uploads: HashMap<INodeNo, (u64, FileId)>,
+    /// See the module documentation; `None` while unknown.
+    clean_through: Option<u64>,
 }
 
 /// The dirty state of one served workspace. jjfsd registers it in core_vfs's
@@ -191,6 +199,7 @@ impl Overlay {
                 root_tree_id,
                 orphans: BTreeSet::new(),
                 uploads: HashMap::new(),
+                clean_through: Some(0),
             }),
             signal,
             staging_dir,
@@ -243,6 +252,50 @@ impl Overlay {
             snapshot_gen: state.generation,
             base_root_tree_id: state.root_tree_id.clone(),
         }
+    }
+
+    /// Starts a snapshot that needs no walk, if no mutation happened since a
+    /// checkout retired everything (or since the start): clears
+    /// `dirty_announced` like [`Self::begin_snapshot`] and returns the
+    /// counter and the root tree. `None` when the walk must run.
+    pub fn begin_clean_snapshot(&self) -> Option<SnapshotStart> {
+        let mut state = self.state();
+        if state.clean_through != Some(state.generation) {
+            return None;
+        }
+        state.dirty_announced = false;
+        Some(SnapshotStart {
+            snapshot_gen: state.generation,
+            base_root_tree_id: state.root_tree_id.clone(),
+        })
+    }
+
+    /// Whether no mutation happened since everything was retired; `false`
+    /// means "maybe dirty", so callers walk to find out.
+    pub fn is_known_clean(&self) -> bool {
+        let state = self.state();
+        state.clean_through == Some(state.generation)
+    }
+
+    /// Called under the store lock by a walk that found nothing to report
+    /// at `generation`.
+    pub fn mark_clean(&self, generation: u64) {
+        let mut state = self.state();
+        if state.generation == generation {
+            state.clean_through = Some(generation);
+        }
+    }
+
+    /// Called by a checkout before it changes anything, under the store lock.
+    pub fn begin_checkout(&self) {
+        self.state().clean_through = None;
+    }
+
+    /// Called by a checkout that succeeded, under the store lock: it retired
+    /// every change with a generation up to `keep`.
+    pub fn end_checkout(&self, keep: u64) {
+        let mut state = self.state();
+        state.clean_through = Some(keep.min(state.generation));
     }
 
     /// The root tree currently served.

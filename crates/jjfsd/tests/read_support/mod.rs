@@ -19,6 +19,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs;
+use std::process::Command;
 use std::sync::Arc;
 
 use core_vfs::backends::DirectoryBackend;
@@ -26,23 +28,23 @@ use core_vfs::backends::FileBackend;
 use core_vfs::backends::NewChild;
 use core_vfs::backends::SymlinkBackend;
 use core_vfs::clock::RealClock;
+use core_vfs::error::VfsResult;
 use core_vfs::extensions::Extensions;
-use core_vfs::extensions::ExtensionsBuilder;
 use core_vfs::fs_context::FsContext;
 use core_vfs::inode_store::InodeAllocator;
-use core_vfs::types::BackendAttr;
 use core_vfs::types::FileType;
 use core_vfs::types::OpenFlags;
 use core_vfs::user_context::UserContext;
 use jjfsd::backends::jj_directory::JjDirectory;
-use jjfsd::backends::jj_directory::JjHydrator;
-use jjfsd::backends::jj_directory::JjNotHydrated;
+use jjfsd::backends::jj_directory::root_directory;
+use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::TreeEntry;
 use jjfsd::cas::TreeEntryKind;
 use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::fake_cas::FakeCas;
+use jjfsd::marker::MarkerConfig;
 
 /// What the walker found at a path.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +58,89 @@ pub enum Node {
     Symlink(String),
 }
 
+/// A `CasClient` that forces a small page size on `read_tree`, so hydration
+/// pages through every tree (the hydrator itself asks for the server's
+/// default).
+pub struct PagingCas {
+    pub inner: Arc<FakeCas>,
+    pub page_size: u32,
+}
+
+#[async_trait::async_trait]
+impl CasClient for PagingCas {
+    async fn hello(&self) -> VfsResult<jjfsd::cas::HelloInfo> {
+        self.inner.hello().await
+    }
+
+    async fn list_workspaces(&self) -> VfsResult<Vec<jjfsd::cas::WorkspaceInfo>> {
+        self.inner.list_workspaces().await
+    }
+
+    async fn read_tree(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        tree_id: &TreeId,
+        page_token: &str,
+        _page_size: u32,
+    ) -> VfsResult<jjfsd::cas::TreePage> {
+        self.inner
+            .read_tree(workspace, repo_path, tree_id, page_token, self.page_size)
+            .await
+    }
+
+    async fn stat_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &jjfsd::cas::FileId,
+    ) -> VfsResult<u64> {
+        self.inner.stat_file(workspace, repo_path, file_id).await
+    }
+
+    async fn read_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &jjfsd::cas::FileId,
+        offset: u64,
+        length: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        self.inner
+            .read_file(workspace, repo_path, file_id, offset, length)
+            .await
+    }
+
+    async fn write_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        content: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+    ) -> VfsResult<jjfsd::cas::FileId> {
+        self.inner.write_file(workspace, repo_path, content).await
+    }
+
+    async fn read_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        symlink_id: &jjfsd::cas::SymlinkId,
+    ) -> VfsResult<String> {
+        self.inner
+            .read_symlink(workspace, repo_path, symlink_id)
+            .await
+    }
+
+    async fn write_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        target: &str,
+    ) -> VfsResult<jjfsd::cas::SymlinkId> {
+        self.inner.write_symlink(workspace, repo_path, target).await
+    }
+}
+
 pub struct Env {
     pub rt: tokio::runtime::Runtime,
     pub cas: Arc<FakeCas>,
@@ -66,18 +151,29 @@ pub struct Env {
 
 impl Env {
     pub fn new(cas: Arc<FakeCas>) -> Self {
+        Self::with_marker(cas, None)
+    }
+
+    pub fn with_marker(cas: Arc<FakeCas>, marker: Option<MarkerConfig>) -> Self {
+        let client: Arc<dyn CasClient> = cas.clone();
+        Self::with_client(cas, client, marker)
+    }
+
+    /// `cas` is where tests look at the call log; `client` is what the
+    /// backends call (a wrapper around `cas`, or `cas` itself).
+    pub fn with_client(
+        cas: Arc<FakeCas>,
+        client: Arc<dyn CasClient>,
+        marker: Option<MarkerConfig>,
+    ) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
         let workspace = WorkspaceRef::new("repo", "ws");
-        let client: Arc<dyn CasClient> = cas.clone();
-        let mut builder = ExtensionsBuilder::new();
-        builder
-            .insert(client)
-            .insert(workspace.clone())
-            .insert(InodeAllocator::new());
+        let mut builder = root_extensions(client, workspace.clone(), marker);
+        builder.insert(InodeAllocator::new());
         Self {
             rt,
             cas,
@@ -97,19 +193,7 @@ impl Env {
     }
 
     pub fn root(&self, tree_id: TreeId) -> JjDirectory {
-        let attr = BackendAttr {
-            kind: FileType::Directory,
-            perm: 0o755,
-            ..BackendAttr::default_for_file()
-        };
-        JjDirectory::new(
-            JjNotHydrated {
-                origin_path: String::new(),
-                tree_id,
-            },
-            attr,
-            JjHydrator,
-        )
+        root_directory(tree_id)
     }
 }
 
@@ -260,4 +344,29 @@ pub fn walk(
             }
         }
     }
+}
+
+/// Whether the test may mount; panics instead of skipping when e2e is required.
+pub fn can_mount() -> bool {
+    let fuse = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_ok();
+    let fusermount = ["fusermount3", "fusermount"].iter().any(|name| {
+        Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    });
+    if fuse && fusermount {
+        return true;
+    }
+    assert!(
+        std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"),
+        "FUSE is unavailable (/dev/fuse: {fuse}, fusermount: {fusermount}) and \
+         JJ_VFS_REQUIRE_E2E=1"
+    );
+    eprintln!("skipping: FUSE is unavailable");
+    false
 }

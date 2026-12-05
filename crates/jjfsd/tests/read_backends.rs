@@ -174,3 +174,28 @@ fn a_file_and_a_symlink_work_without_a_directory() {
     assert_eq!(link.readlink().unwrap(), "../t");
     assert_eq!(paths(&env, Rpc::ReadSymlink), ["l"]);
 }
+
+#[test]
+fn a_tree_larger_than_one_page_hydrates_through_every_page() {
+    let cas = Arc::new(FakeCas::new());
+    let env = Env::with_client(
+        cas.clone(),
+        Arc::new(read_support::PagingCas {
+            inner: cas,
+            page_size: 2,
+        }),
+        None,
+    );
+    let (root_id, expected) = fixture(&env.cas);
+    let mut root = env.root(root_id);
+    let mut found = BTreeMap::new();
+    walk(&mut root, &env.context(), "", &mut found);
+    assert_eq!(found, expected);
+    // The root has four entries: two pages of two. "sub" has two, "deep" two.
+    let root_pages = calls(&env, Rpc::ReadTree)
+        .iter()
+        .filter(|record| record.repo_path.as_deref() == Some(""))
+        .count();
+    assert_eq!(root_pages, 2);
+    assert_eq!(env.cas.calls().read_tree, 2 + 1 + 1);
+}

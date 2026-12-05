@@ -19,14 +19,19 @@
 
 use std::any::Any;
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use core_vfs::backends::SymlinkBackend;
+use core_vfs::error::VfsError;
 use core_vfs::error::VfsResult;
 use core_vfs::fs_context::FsContext;
 use core_vfs::types::BackendAttr;
+use core_vfs::types::FileType;
 
+use crate::cas::CasClient;
 use crate::cas::SymlinkId;
+use crate::cas::WorkspaceRef;
 
 /// Where a symlink comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +49,9 @@ pub enum JjSymlinkState {
 /// A symlink of the workspace.
 pub struct JjSymlink {
     state: JjSymlinkState,
+    /// Synthetic timestamp for every time field: the clock at the first
+    /// `getattr`, then fixed.
+    time: Option<SystemTime>,
 }
 
 impl JjSymlink {
@@ -54,12 +62,14 @@ impl JjSymlink {
                 origin_path,
                 target,
             },
+            time: None,
         }
     }
 
     pub fn local(target: String, generation: u64) -> Self {
         Self {
             state: JjSymlinkState::Local { target, generation },
+            time: None,
         }
     }
 
@@ -98,12 +108,36 @@ impl JjSymlink {
 
 impl SymlinkBackend for JjSymlink {
     fn readlink(&self) -> VfsResult<OsString> {
-        todo!("A5: JjSymlink::readlink")
+        // `readlink` has no context, so a target that the tree did not inline
+        // is fetched by `getattr`, which the kernel's lookup always runs first.
+        self.target()
+            .map(OsString::from)
+            .ok_or_else(|| VfsError::internal("symlink target not loaded; getattr comes first"))
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
-        let _ = context;
-        todo!("A5: JjSymlink::getattr")
+        if let JjSymlinkState::Clean {
+            symlink_id,
+            origin_path,
+            target: target @ None,
+        } = &mut self.state
+        {
+            let cas = context.extensions.require::<Arc<dyn CasClient>>()?;
+            let workspace = context.extensions.require::<WorkspaceRef>()?;
+            *target =
+                Some(context.block_on(cas.read_symlink(workspace, origin_path, symlink_id))?);
+        }
+        let size = self.target().map_or(0, |target| target.len() as u64);
+        let time = *self.time.get_or_insert_with(|| context.clock.now());
+        Ok(BackendAttr {
+            size,
+            blksize: 4096,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            perm: 0o777,
+            kind: FileType::Symlink,
+        })
     }
 
     fn setattr(

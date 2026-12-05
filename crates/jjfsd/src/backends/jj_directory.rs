@@ -30,13 +30,33 @@
 //! `overlay`). Contract note: the [`JjDirectory`] alias is provisional for
 //! A6, which may change it.
 
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::sync::Arc;
+
+use core_vfs::backends::DirectoryBackend;
+use core_vfs::backends::FileBackend;
+use core_vfs::backends::NewChild;
+use core_vfs::backends::SymlinkBackend;
+use core_vfs::error::VfsError;
+use core_vfs::error::VfsResult;
 use core_vfs::fs_context::FsContext;
 use core_vfs::hydrating_directory_backend::HydrateFuture;
 use core_vfs::hydrating_directory_backend::HydratingDirectoryBackend;
 use core_vfs::hydrating_directory_backend::Hydrator;
+use core_vfs::inode_store::InodeAllocator;
+use core_vfs::types::BackendAttr;
+use core_vfs::types::FileType;
+use core_vfs::types::INodeNo;
+use core_vfs::virtual_dir::ChildFactory;
 use core_vfs::virtual_dir::VirtualDirectory;
 
+use crate::backends::jj_file::JjFile;
+use crate::backends::jj_symlink::JjSymlink;
+use crate::cas::CasClient;
+use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
+use crate::cas::WorkspaceRef;
 
 /// What an unhydrated directory remembers: where its tree is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,8 +78,122 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
         context: &'a FsContext<'a>,
         state: JjNotHydrated,
     ) -> HydrateFuture<'a, VirtualDirectory> {
-        let _ = (context, state);
-        todo!("A5: JjHydrator")
+        Box::pin(async move {
+            let cas = Arc::clone(context.extensions.require::<Arc<dyn CasClient>>()?);
+            let workspace = context.extensions.require::<WorkspaceRef>()?;
+            let allocator = context.extensions.require::<InodeAllocator>()?;
+            let now = context.clock.now();
+            let attr = BackendAttr {
+                atime: now,
+                mtime: now,
+                ctime: now,
+                perm: DIRECTORY_PERM,
+                kind: FileType::Directory,
+                ..BackendAttr::default_for_file()
+            };
+            let mut directory = VirtualDirectory::new(attr, Arc::new(JjChildFactory));
+            let mut page_token = String::new();
+            loop {
+                let page = cas
+                    .read_tree(
+                        workspace,
+                        &state.origin_path,
+                        &state.tree_id,
+                        &page_token,
+                        0,
+                    )
+                    .await?;
+                for entry in page.entries {
+                    let origin_path = join_path(&state.origin_path, &entry.name);
+                    let (kind, child) = match entry.kind {
+                        TreeEntryKind::Tree { tree_id } => {
+                            let not_hydrated = JjNotHydrated {
+                                origin_path,
+                                tree_id,
+                            };
+                            let child: Box<dyn DirectoryBackend> =
+                                Box::new(JjDirectory::new(not_hydrated, attr, JjHydrator));
+                            (FileType::Directory, NewChild::Directory(child))
+                        }
+                        TreeEntryKind::File {
+                            file_id,
+                            executable,
+                            size,
+                        } => {
+                            let file = JjFile::clean(file_id, origin_path, executable, size);
+                            (FileType::RegularFile, NewChild::File(Box::new(file)))
+                        }
+                        TreeEntryKind::Symlink { symlink_id, target } => {
+                            let symlink = JjSymlink::clean(symlink_id, origin_path, target);
+                            (FileType::Symlink, NewChild::Symlink(Box::new(symlink)))
+                        }
+                    };
+                    directory.insert_new_child(
+                        OsString::from(entry.name),
+                        allocator.next_for_workspace(None),
+                        kind,
+                        child,
+                    )?;
+                }
+                match page.next_page_token {
+                    Some(token) if !token.is_empty() => page_token = token,
+                    _ => break,
+                }
+            }
+            Ok(directory)
+        })
+    }
+}
+
+/// Permission bits of every directory read from the tree.
+const DIRECTORY_PERM: u16 = 0o755;
+
+/// The path of the entry `name` of the directory at `directory`.
+fn join_path(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+/// Makes the nodes created under a hydrated directory. Package A6 replaces
+/// the failures with writable files, local symlinks and plain directories;
+/// until then the mount is read-only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JjChildFactory;
+
+impl ChildFactory for JjChildFactory {
+    fn new_file(
+        &self,
+        _context: &FsContext<'_>,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _kind: FileType,
+        _perm: u16,
+        _rdev: u32,
+    ) -> VfsResult<Box<dyn FileBackend>> {
+        Err(VfsError::unimplemented("A6: creating files"))
+    }
+
+    fn new_directory(
+        &self,
+        _context: &FsContext<'_>,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _perm: u16,
+    ) -> VfsResult<Box<dyn DirectoryBackend>> {
+        Err(VfsError::unimplemented("A6: creating directories"))
+    }
+
+    fn new_symlink(
+        &self,
+        _context: &FsContext<'_>,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _target: &OsStr,
+    ) -> VfsResult<Box<dyn SymlinkBackend>> {
+        Err(VfsError::unimplemented("A6: creating symlinks"))
     }
 }
 

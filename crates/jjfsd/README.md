@@ -106,3 +106,31 @@ loses unsnapshotted writes.
 
 Until jj-daemon loads workspaces from jj-server, tests use a local backing
 repository registered with `workspace add-vfs --backing`.
+
+## Testing Against jj-daemon
+
+Two checks run the real jj-daemon from the jj fork (`cargo build -p jj-cli -p
+jj-daemon` there) on a local backing repository:
+
+* The conformance test, `crates/jjfsd/tests/conformance.rs`: every `VfsObjects`
+  RPC, the `Control` stream with a scripted handler, and a FUSE mount through
+  the `jjfsd` binary.
+
+  ```sh
+  JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon JJ_VFS_REQUIRE_DAEMON=1 \
+      JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test conformance
+  ```
+
+  `JJ_BIN` names the fork's `jj`; by default, the `jj` next to `JJ_DAEMON_BIN`.
+  Without `JJ_DAEMON_BIN`, the test passes without checking anything.
+* The end-to-end smoke script, `scripts/e2e-smoke.sh`: a fixture with a 10 MiB
+  file and a directory of 1,500 entries, edits and their snapshots, editor
+  saves, throttling, `jj status`, `jj describe`, `jj new` and `jj log` in the
+  mount, and jj-daemon going away and coming back.
+
+  ```sh
+  JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon scripts/e2e-smoke.sh
+  ```
+
+  It needs `jq` and `fusermount3`. It keeps its work directory (logs, backing
+  repository) when it exits non-zero, or with `KEEP=1`.

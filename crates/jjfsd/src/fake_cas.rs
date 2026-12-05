@@ -1,0 +1,384 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `FakeCas`: an in-memory [`CasClient`] for unit tests only (C-B). Owner:
+//! the contracts (base stack).
+//!
+//! It behaves like `VfsObjects` as the proto describes it: trees list their
+//! entries sorted by name and page through them, file reads honour offset
+//! and length, and writes return ids that depend only on the content. Ids
+//! are numbered per kind in insertion order, prefixed with a kind byte, so
+//! ids of different kinds never collide. It also counts and logs calls per
+//! RPC, with their workspace and path, so tests can assert that an operation
+//! made no call (for example, that `stat` reads no file content) or which
+//! origin path it read, and it can fail one RPC on demand
+//! ([`FakeCas::inject_error`]).
+//!
+//! Workspace and path arguments are logged but do not change the result, as
+//! with a content store.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+
+use async_trait::async_trait;
+use core_vfs::error::VfsError;
+use core_vfs::error::VfsResult;
+use jjfsd_proto::PROTOCOL_VERSION;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt as _;
+
+use crate::cas::CasClient;
+use crate::cas::FileId;
+use crate::cas::HelloInfo;
+use crate::cas::SymlinkId;
+use crate::cas::TreeEntry;
+use crate::cas::TreeId;
+use crate::cas::TreePage;
+use crate::cas::WorkspaceInfo;
+use crate::cas::WorkspaceRef;
+
+const FILE_TAG: u8 = b'f';
+const SYMLINK_TAG: u8 = b's';
+const TREE_TAG: u8 = b't';
+
+/// One `VfsObjects` RPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rpc {
+    Hello,
+    ListWorkspaces,
+    ReadTree,
+    StatFile,
+    ReadFile,
+    WriteFile,
+    ReadSymlink,
+    WriteSymlink,
+}
+
+/// One logged call. `workspace` and `repo_path` are `None` for RPCs that
+/// take none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallRecord {
+    pub rpc: Rpc,
+    pub workspace: Option<WorkspaceRef>,
+    pub repo_path: Option<String>,
+}
+
+/// The number of calls made to each RPC since the `FakeCas` was created.
+/// Fixture inserts are not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallCounts {
+    pub hello: u64,
+    pub list_workspaces: u64,
+    pub read_tree: u64,
+    pub stat_file: u64,
+    pub read_file: u64,
+    pub write_file: u64,
+    pub read_symlink: u64,
+    pub write_symlink: u64,
+}
+
+impl CallCounts {
+    pub fn total(&self) -> u64 {
+        self.hello
+            + self.list_workspaces
+            + self.read_tree
+            + self.stat_file
+            + self.read_file
+            + self.write_file
+            + self.read_symlink
+            + self.write_symlink
+    }
+}
+
+/// Content-addressed objects of one kind: content to id and back.
+struct Objects<T> {
+    tag: u8,
+    by_content: HashMap<T, Vec<u8>>,
+    by_id: HashMap<Vec<u8>, T>,
+}
+
+impl<T: Clone + Eq + std::hash::Hash> Objects<T> {
+    fn new(tag: u8) -> Self {
+        Self {
+            tag,
+            by_content: HashMap::new(),
+            by_id: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, content: T) -> Vec<u8> {
+        if let Some(id) = self.by_content.get(&content) {
+            return id.clone();
+        }
+        let mut id = vec![self.tag];
+        id.extend_from_slice(&(self.by_id.len() as u64).to_be_bytes());
+        self.by_content.insert(content.clone(), id.clone());
+        self.by_id.insert(id.clone(), content);
+        id
+    }
+
+    fn get(&self, id: &[u8], what: &str) -> VfsResult<&T> {
+        self.by_id.get(id).ok_or_else(|| {
+            VfsError::not_found_with_message(format!("{what} {} not found", hex(id)))
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct State {
+    files: Objects<Vec<u8>>,
+    symlinks: Objects<String>,
+    trees: Objects<Vec<TreeEntry>>,
+    workspaces: Vec<WorkspaceInfo>,
+    calls: CallCounts,
+    log: Vec<CallRecord>,
+    errors: HashMap<Rpc, VfsError>,
+}
+
+/// In-memory content store implementing [`CasClient`].
+pub struct FakeCas {
+    state: Mutex<State>,
+}
+
+impl Default for FakeCas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeCas {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                files: Objects::new(FILE_TAG),
+                symlinks: Objects::new(SYMLINK_TAG),
+                trees: Objects::new(TREE_TAG),
+                workspaces: Vec::new(),
+                calls: CallCounts::default(),
+                log: Vec::new(),
+                errors: HashMap::new(),
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // A panicking test thread must not hide the state from the others.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Stores file content without counting a call.
+    pub fn insert_file(&self, content: &[u8]) -> FileId {
+        FileId::new(self.state().files.insert(content.to_vec()))
+    }
+
+    /// Stores a symlink target without counting a call.
+    pub fn insert_symlink(&self, target: &str) -> SymlinkId {
+        SymlinkId::new(self.state().symlinks.insert(target.to_owned()))
+    }
+
+    /// Stores a tree, sorting its entries by name. Entries must have
+    /// distinct names.
+    pub fn insert_tree(&self, mut entries: Vec<TreeEntry>) -> TreeId {
+        entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        TreeId::new(self.state().trees.insert(entries))
+    }
+
+    /// Adds a workspace for `list_workspaces`.
+    pub fn add_workspace(
+        &self,
+        workspace: WorkspaceRef,
+        root_tree_id: TreeId,
+        operation_id: Vec<u8>,
+    ) {
+        self.state().workspaces.push(WorkspaceInfo {
+            workspace,
+            root_tree_id,
+            operation_id,
+        });
+    }
+
+    /// Calls made so far.
+    pub fn calls(&self) -> CallCounts {
+        self.state().calls
+    }
+
+    /// Every call made so far, in order, including failed ones.
+    pub fn call_log(&self) -> Vec<CallRecord> {
+        self.state().log.clone()
+    }
+
+    /// Makes every later call to `rpc` fail with `error` (still counted and
+    /// logged) until [`Self::clear_error`].
+    pub fn inject_error(&self, rpc: Rpc, error: VfsError) {
+        self.state().errors.insert(rpc, error);
+    }
+
+    /// Stops failing `rpc`.
+    pub fn clear_error(&self, rpc: Rpc) {
+        self.state().errors.remove(&rpc);
+    }
+
+    /// Counts and logs a call, then fails it if an error is injected.
+    fn begin(
+        &self,
+        rpc: Rpc,
+        workspace: Option<&WorkspaceRef>,
+        repo_path: Option<&str>,
+    ) -> VfsResult<MutexGuard<'_, State>> {
+        let mut state = self.state();
+        let calls = &mut state.calls;
+        *match rpc {
+            Rpc::Hello => &mut calls.hello,
+            Rpc::ListWorkspaces => &mut calls.list_workspaces,
+            Rpc::ReadTree => &mut calls.read_tree,
+            Rpc::StatFile => &mut calls.stat_file,
+            Rpc::ReadFile => &mut calls.read_file,
+            Rpc::WriteFile => &mut calls.write_file,
+            Rpc::ReadSymlink => &mut calls.read_symlink,
+            Rpc::WriteSymlink => &mut calls.write_symlink,
+        } += 1;
+        state.log.push(CallRecord {
+            rpc,
+            workspace: workspace.cloned(),
+            repo_path: repo_path.map(str::to_owned),
+        });
+        match state.errors.get(&rpc) {
+            Some(error) => Err(error.clone()),
+            None => Ok(state),
+        }
+    }
+}
+
+#[async_trait]
+impl CasClient for FakeCas {
+    async fn hello(&self) -> VfsResult<HelloInfo> {
+        drop(self.begin(Rpc::Hello, None, None)?);
+        Ok(HelloInfo {
+            major: PROTOCOL_VERSION.major,
+            minor: PROTOCOL_VERSION.minor,
+            features: Vec::new(),
+        })
+    }
+
+    async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>> {
+        let state = self.begin(Rpc::ListWorkspaces, None, None)?;
+        Ok(state.workspaces.clone())
+    }
+
+    async fn read_tree(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        tree_id: &TreeId,
+        page_token: &str,
+        page_size: u32,
+    ) -> VfsResult<TreePage> {
+        let state = self.begin(Rpc::ReadTree, Some(workspace), Some(repo_path))?;
+        let entries = state.trees.get(tree_id.as_bytes(), "tree")?;
+        // The token is the index of the first entry of the page.
+        let start = if page_token.is_empty() {
+            0
+        } else {
+            match page_token.parse::<usize>() {
+                Ok(start) if start <= entries.len() => start,
+                _ => {
+                    return Err(VfsError::invalid_argument(format!(
+                        "invalid page token {page_token:?}"
+                    )));
+                }
+            }
+        };
+        let end = if page_size == 0 {
+            entries.len()
+        } else {
+            entries.len().min(start + page_size as usize)
+        };
+        Ok(TreePage {
+            entries: entries[start..end].to_vec(),
+            next_page_token: (end < entries.len()).then(|| end.to_string()),
+        })
+    }
+
+    async fn stat_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+    ) -> VfsResult<u64> {
+        let state = self.begin(Rpc::StatFile, Some(workspace), Some(repo_path))?;
+        Ok(state.files.get(file_id.as_bytes(), "file")?.len() as u64)
+    }
+
+    async fn read_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        let state = self.begin(Rpc::ReadFile, Some(workspace), Some(repo_path))?;
+        let content = state.files.get(file_id.as_bytes(), "file")?;
+        let size = content.len() as u64;
+        let start = offset.min(size);
+        let end = match length {
+            Some(length) => start.saturating_add(length).min(size),
+            None => size,
+        };
+        // Both bounds are at most the length of an in-memory buffer.
+        Ok(content[start as usize..end as usize].to_vec())
+    }
+
+    async fn write_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        content: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> VfsResult<FileId> {
+        // Release the lock before reading: `content` may be slow.
+        drop(self.begin(Rpc::WriteFile, Some(workspace), Some(repo_path))?);
+        let mut bytes = Vec::new();
+        content.read_to_end(&mut bytes).await?;
+        Ok(FileId::new(self.state().files.insert(bytes)))
+    }
+
+    async fn read_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        symlink_id: &SymlinkId,
+    ) -> VfsResult<String> {
+        let state = self.begin(Rpc::ReadSymlink, Some(workspace), Some(repo_path))?;
+        Ok(state
+            .symlinks
+            .get(symlink_id.as_bytes(), "symlink")?
+            .clone())
+    }
+
+    async fn write_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        target: &str,
+    ) -> VfsResult<SymlinkId> {
+        let mut state = self.begin(Rpc::WriteSymlink, Some(workspace), Some(repo_path))?;
+        Ok(SymlinkId::new(state.symlinks.insert(target.to_owned())))
+    }
+}

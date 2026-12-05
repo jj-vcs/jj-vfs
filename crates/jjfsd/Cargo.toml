@@ -11,3 +11,19 @@ name = "jjfsd"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = { workspace = true }
+clap = { workspace = true }
+core_vfs = { workspace = true }
+fuser = { workspace = true }
+futures = { workspace = true }
+hyper-util = { workspace = true }
+jjfsd-proto = { workspace = true }
+libc = { workspace = true }
+prost = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

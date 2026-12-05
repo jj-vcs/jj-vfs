@@ -119,6 +119,59 @@ impl fmt::Debug for OpenFlags {
     }
 }
 
+/// Flags of `renameat2(2)` as delivered by FUSE (`u32`). README, "vfs_core":
+/// rename supports `RENAME_EXCHANGE` and `RENAME_NOREPLACE`. Values are
+/// Linux's; parity with `libc` is asserted in the tests.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RenameFlags(u32);
+
+impl RenameFlags {
+    /// Fail with `EEXIST` instead of replacing an existing target.
+    pub const NOREPLACE: RenameFlags = RenameFlags(1);
+    /// Atomically exchange source and target; both must exist.
+    pub const EXCHANGE: RenameFlags = RenameFlags(2);
+
+    /// Wraps raw flag bits.
+    #[inline]
+    pub const fn new(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw flag bits.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns whether every bit of `flag` is set. An empty `flag` is never
+    /// contained, as with [`OpenFlags::contains`].
+    #[inline]
+    pub const fn contains(self, flag: RenameFlags) -> bool {
+        flag.0 != 0 && (self.0 & flag.0) == flag.0
+    }
+}
+
+impl From<u32> for RenameFlags {
+    #[inline]
+    fn from(bits: u32) -> Self {
+        Self::new(bits)
+    }
+}
+
+impl From<RenameFlags> for u32 {
+    #[inline]
+    fn from(flags: RenameFlags) -> Self {
+        flags.bits()
+    }
+}
+
+impl fmt::Debug for RenameFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RenameFlags({:#x})", self.0)
+    }
+}
+
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::O_ACCMODE;

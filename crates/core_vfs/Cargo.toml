@@ -7,5 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+fuser = { workspace = true }
 libc = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

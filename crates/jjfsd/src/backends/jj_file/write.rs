@@ -1,0 +1,395 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The write side of [`JjFile`]. Owner: package A6.
+//!
+//! * The first write, truncate or change of the executable bit makes a clean
+//!   file dirty: its whole content (the cached copy, or one `ReadFile`) goes
+//!   into a new staging file under the overlay's state directory, which then
+//!   serves every read and write. A failed fetch leaves the file clean.
+//! * Every change takes the next workspace generation
+//!   (`Overlay::record_mutation`), which also raises the dirty signal. Changes
+//!   only to times or to permission bits other than the executable bits do not
+//!   dirty a file: jj records neither.
+//! * The snapshot walk pins a dirty file by hard-linking its staging file into
+//!   the overlay's pin directory, under the store lock, and uploads the pin
+//!   after releasing the lock. The next change to a pinned file first replaces
+//!   the staging file with a copy (rename over the old path), so the pin keeps
+//!   exactly what the walk saw and a write never waits for an upload.
+//! * Staging files are opened for each call, never kept open, so retiring or
+//!   discarding a file can delete its staging file at once.
+
+use std::fs;
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use core_vfs::backends::FileBackend as _;
+use core_vfs::error::VfsError;
+use core_vfs::error::VfsResult;
+use core_vfs::fs_context::FsContext;
+use core_vfs::types::BackendAttr;
+use core_vfs::types::FileType;
+
+use super::JjFile;
+use super::JjFileState;
+use crate::cas::FileId;
+use crate::overlay::Overlay;
+
+/// What a file records about local changes besides its content.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LocalAttrs {
+    /// Permission bits from the last chmod, if any.
+    perm: Option<u16>,
+    atime: Option<SystemTime>,
+    mtime: Option<SystemTime>,
+    ctime: Option<SystemTime>,
+    /// The staging file is hard-linked into a pin for an upload.
+    pinned: bool,
+    /// The id the last snapshot's upload returned for this content, if it
+    /// still is the content.
+    uploaded: Option<FileId>,
+    /// Created empty and not written yet: the staging file may not exist.
+    unwritten: bool,
+}
+
+fn overlay(context: &FsContext<'_>) -> VfsResult<Arc<Overlay>> {
+    context.extensions.require::<Arc<Overlay>>().cloned()
+}
+
+fn offset_of(offset: i64) -> VfsResult<u64> {
+    u64::try_from(offset).map_err(|_| VfsError::invalid_argument("negative file offset"))
+}
+
+/// Removes `path`; a file that is already gone is fine.
+fn remove_if_present(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!("cannot delete staging file {}: {error}", path.display()),
+    }
+}
+
+impl JjFile {
+    /// Turns an I/O error on the staging file into a `VfsError`. A staging
+    /// file missing after the first write was lost outside jjfsd: that is
+    /// `EIO`, never an empty file to recreate or upload.
+    fn staging_error(&self, error: io::Error) -> VfsError {
+        if error.kind() == io::ErrorKind::NotFound && !self.local.unwritten {
+            VfsError::eio(format!(
+                "staging file {} is gone; its unsnapshotted writes are lost",
+                self.staging_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            ))
+        } else {
+            error.into()
+        }
+    }
+
+    /// Opens the staging file for writing; only a file never written may
+    /// create it.
+    fn open_staging_for_write(&self) -> VfsResult<fs::File> {
+        OpenOptions::new()
+            .write(true)
+            .create(self.local.unwritten)
+            .truncate(false)
+            .open(self.staging_path()?)
+            .map_err(|error| self.staging_error(error))
+    }
+
+    fn staging_path(&self) -> VfsResult<&Path> {
+        match &self.state {
+            JjFileState::Dirty { staging, .. } => Ok(staging),
+            JjFileState::Clean { .. } => {
+                Err(VfsError::internal("a clean file has no staging file"))
+            }
+        }
+    }
+
+    /// Moves a clean file's content into a new staging file. Takes no
+    /// generation: the caller records the mutation right after, before any
+    /// I/O that may fail, so a dirty file never goes unannounced.
+    fn make_dirty(&mut self, context: &FsContext<'_>, overlay: &Overlay) -> VfsResult<()> {
+        if self.is_dirty() {
+            return Ok(());
+        }
+        self.clean_content(context)?;
+        let content = self.content.take().unwrap_or_default();
+        let staging = overlay.new_staging_path();
+        let written = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .and_then(|file| file.write_all_at(&content, 0));
+        if let Err(error) = written {
+            remove_if_present(&staging);
+            self.content = Some(content);
+            return Err(error.into());
+        }
+        self.state = JjFileState::Dirty {
+            staging,
+            generation: 0,
+        };
+        self.size = None;
+        self.local.pinned = false;
+        Ok(())
+    }
+
+    /// Gives a pinned staging file a private copy before it changes, unless
+    /// the upload already deleted its pin (the staging file has one link).
+    fn unpin(&mut self, overlay: &Overlay) -> VfsResult<()> {
+        if !self.local.pinned {
+            return Ok(());
+        }
+        let staging = self.staging_path()?.to_owned();
+        let links = match fs::metadata(&staging) {
+            Ok(metadata) => metadata.nlink(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => 0,
+            Err(error) => return Err(self.staging_error(error)),
+        };
+        if links <= 1 {
+            self.local.pinned = false;
+            return Ok(());
+        }
+        let copy = overlay.new_staging_path();
+        let copied = fs::copy(&staging, &copy).and_then(|_| fs::rename(&copy, &staging));
+        if let Err(error) = copied {
+            remove_if_present(&copy);
+            return Err(self.staging_error(error));
+        }
+        self.local.pinned = false;
+        Ok(())
+    }
+
+    /// Records one mutation of a dirty file.
+    fn record(&mut self, context: &FsContext<'_>, overlay: &Overlay, content_changed: bool) {
+        let next = overlay.record_mutation();
+        if let JjFileState::Dirty { generation, .. } = &mut self.state {
+            *generation = next;
+        }
+        let now = context.clock.now();
+        self.local.ctime = Some(now);
+        if content_changed {
+            self.local.mtime = Some(now);
+            self.local.uploaded = None;
+        }
+    }
+
+    pub(super) fn write_local(
+        &mut self,
+        context: &FsContext<'_>,
+        offset: i64,
+        data: &[u8],
+    ) -> VfsResult<u32> {
+        let offset = offset_of(offset)?;
+        let written = u32::try_from(data.len())
+            .map_err(|_| VfsError::invalid_argument("write larger than 4 GiB"))?;
+        let overlay = overlay(context)?;
+        self.make_dirty(context, &overlay)?;
+        self.record(context, &overlay, true);
+        self.unpin(&overlay)?;
+        self.open_staging_for_write()?
+            .write_all_at(data, offset)
+            .map_err(|error| self.staging_error(error))?;
+        self.local.unwritten = false;
+        Ok(written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn setattr_local(
+        &mut self,
+        context: &FsContext<'_>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        let executable = perm.map(|perm| perm & 0o111 != 0);
+        let executable_changes = executable.is_some_and(|executable| executable != self.executable);
+        if size.is_some() || executable_changes {
+            let overlay = overlay(context)?;
+            self.make_dirty(context, &overlay)?;
+            self.record(context, &overlay, size.is_some());
+            if let Some(executable) = executable {
+                self.executable = executable;
+            }
+            if let Some(size) = size {
+                self.unpin(&overlay)?;
+                self.open_staging_for_write()?
+                    .set_len(size)
+                    .map_err(|error| self.staging_error(error))?;
+                self.local.unwritten = false;
+            }
+        }
+        if let Some(perm) = perm {
+            self.local.perm = Some(perm & 0o7777);
+        }
+        if let Some(atime) = atime {
+            self.local.atime = Some(atime);
+        }
+        if let Some(mtime) = mtime {
+            self.local.mtime = Some(mtime);
+        }
+        if let Some(ctime) = ctime {
+            self.local.ctime = Some(ctime);
+        }
+        let mut attr = self.getattr(context)?;
+        // A clean file reports the tree's attributes; show this call's
+        // changes in its answer all the same.
+        if !self.is_dirty() {
+            attr.atime = atime.unwrap_or(attr.atime);
+            attr.mtime = mtime.unwrap_or(attr.mtime);
+            attr.ctime = ctime.unwrap_or(attr.ctime);
+        }
+        Ok(attr)
+    }
+
+    pub(super) fn read_dirty(&self, offset: usize, buffer: &mut [u8]) -> VfsResult<usize> {
+        let offset = offset as u64;
+        let file = match fs::File::open(self.staging_path()?) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => {
+                return Ok(0);
+            }
+            Err(error) => return Err(self.staging_error(error)),
+        };
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read_at(&mut buffer[filled..], offset + filled as u64) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(filled)
+    }
+
+    pub(super) fn dirty_attr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
+        let size = match fs::metadata(self.staging_path()?) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => 0,
+            Err(error) => return Err(self.staging_error(error)),
+        };
+        let fallback = *self.time.get_or_insert_with(|| context.clock.now());
+        let mtime = self.local.mtime.unwrap_or(fallback);
+        let perm = self
+            .local
+            .perm
+            .unwrap_or(if self.executable { 0o755 } else { 0o644 });
+        Ok(BackendAttr {
+            size,
+            blksize: 4096,
+            atime: self.local.atime.unwrap_or(mtime),
+            mtime,
+            ctime: self.local.ctime.unwrap_or(mtime),
+            perm,
+            kind: FileType::RegularFile,
+        })
+    }
+
+    /// Pins a dirty file's content for an upload outside the store lock: a
+    /// hard link to the staging file, which later changes leave alone. The
+    /// caller deletes the pin after the upload. `None` for a clean file.
+    pub fn pin_for_upload(&mut self, overlay: &Overlay) -> VfsResult<Option<PathBuf>> {
+        let JjFileState::Dirty { staging, .. } = &self.state else {
+            return Ok(None);
+        };
+        let pin = overlay.new_pin_path();
+        if self.local.unwritten {
+            // A new file never written has no staging file yet.
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(staging)?;
+        }
+        fs::hard_link(staging, &pin).map_err(|error| self.staging_error(error))?;
+        self.local.pinned = true;
+        Ok(Some(pin))
+    }
+
+    /// Makes the file clean again after a checkout committed its content as
+    /// `file_id`, at `origin_path` in the new tree, and deletes the staging
+    /// file. No handle keeps the staging file open, so open handles go on
+    /// reading through `ReadFile`.
+    pub fn retire(
+        &mut self,
+        file_id: FileId,
+        origin_path: String,
+        executable: bool,
+        size: Option<u64>,
+    ) {
+        // The times tools compare: a dirty file committed as it is (the new id
+        // is the one its upload returned) keeps its local mtime; any other new
+        // content gets a new one (the clock at the next getattr), so make and
+        // editors notice.
+        match &self.state {
+            JjFileState::Dirty { .. } if self.local.uploaded.as_ref() == Some(&file_id) => {
+                self.time = self.local.mtime.or(self.time);
+            }
+            JjFileState::Dirty { .. } => {
+                self.time = None;
+            }
+            JjFileState::Clean { file_id: old, .. } if *old != file_id => {
+                self.time = None;
+            }
+            JjFileState::Clean { .. } => {}
+        }
+        self.discard_staging();
+        self.state = JjFileState::Clean {
+            file_id,
+            origin_path,
+        };
+        self.executable = executable;
+        self.size = size;
+        self.content = None;
+        self.local = LocalAttrs::default();
+    }
+
+    /// A new, empty file whose staging file `staging` its first write creates,
+    /// so a creation that core rolls back leaves nothing on disk.
+    pub fn new_empty(staging: PathBuf, generation: u64, executable: bool) -> Self {
+        let mut file = Self::dirty(staging, generation, executable);
+        file.local.unwritten = true;
+        file
+    }
+
+    /// Records the id the snapshot's upload returned for the current content.
+    /// A later change of the content forgets it.
+    pub fn note_upload(&mut self, file_id: FileId) {
+        self.local.uploaded = Some(file_id);
+    }
+
+    /// Deletes the staging file of a dirty file that no entry and no handle
+    /// reaches any more. The file stays dirty, without content.
+    ///
+    /// Never called when the store drops a file: a shutdown drops every node,
+    /// and its unsnapshotted bytes must survive for the next run's `lost-`
+    /// directory. Once `forget` evicts inodes, eviction must not delete
+    /// staging files either.
+    pub fn discard_staging(&mut self) {
+        if let JjFileState::Dirty { staging, .. } = &self.state {
+            remove_if_present(staging);
+        }
+        self.local.pinned = false;
+    }
+}

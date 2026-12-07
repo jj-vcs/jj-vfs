@@ -16,8 +16,8 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use crate::core_vfs::clock::Clock;
-use crate::core_vfs::clock::RealClock;
+use crate::clock::Clock;
+use crate::clock::RealClock;
 
 struct FixedClock(SystemTime);
 

@@ -16,9 +16,9 @@ use std::collections::HashSet;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use crate::core_vfs::tests::support::debug_fmt::debug_string;
-use crate::core_vfs::types::BackendAttr;
-use crate::core_vfs::types::FileType;
+use crate::tests::support::debug_fmt::debug_string;
+use crate::types::BackendAttr;
+use crate::types::FileType;
 
 const _: () = {
     let attr = BackendAttr::default_for_file();

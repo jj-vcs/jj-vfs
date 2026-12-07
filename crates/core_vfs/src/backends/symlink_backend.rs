@@ -17,9 +17,9 @@
 use std::ffi::OsString;
 use std::time::SystemTime;
 
-use crate::core_vfs::error::VfsResult;
-use crate::core_vfs::fs_context::FsContext;
-use crate::core_vfs::types::BackendAttr;
+use crate::error::VfsResult;
+use crate::fs_context::FsContext;
+use crate::types::BackendAttr;
 
 /// Backend trait representing a symbolic link in the virtual filesystem.
 pub trait SymlinkBackend: Send {

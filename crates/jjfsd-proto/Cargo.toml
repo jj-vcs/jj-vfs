@@ -1,0 +1,9 @@
+[package]
+name = "jjfsd-proto"
+description = "jjfsd.v1alpha protocol between jjfsd and jj-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

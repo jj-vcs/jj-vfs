@@ -87,6 +87,8 @@ pub struct CallCounts {
     pub write_file: u64,
     pub read_symlink: u64,
     pub write_symlink: u64,
+    /// Bytes all `ReadFile` calls returned; not a call, so not in `total`.
+    pub read_file_bytes: u64,
 }
 
 impl CallCounts {
@@ -148,6 +150,8 @@ struct State {
     calls: CallCounts,
     log: Vec<CallRecord>,
     errors: HashMap<Rpc, VfsError>,
+    /// The most bytes one `ReadFile` returns, to fake a short reply.
+    read_file_cap: Option<u64>,
 }
 
 /// In-memory content store implementing [`CasClient`].
@@ -172,6 +176,7 @@ impl FakeCas {
                 calls: CallCounts::default(),
                 log: Vec::new(),
                 errors: HashMap::new(),
+                read_file_cap: None,
             }),
         }
     }
@@ -222,6 +227,12 @@ impl FakeCas {
     /// Every call made so far, in order, including failed ones.
     pub fn call_log(&self) -> Vec<CallRecord> {
         self.state().log.clone()
+    }
+
+    /// Makes every later `ReadFile` return at most `cap` bytes, fewer than
+    /// asked for if need be, as a broken daemon might; `None` stops it.
+    pub fn cap_read_file(&self, cap: Option<u64>) {
+        self.state().read_file_cap = cap;
     }
 
     /// Makes every later call to `rpc` fail with `error` (still counted and
@@ -334,7 +345,7 @@ impl CasClient for FakeCas {
         offset: u64,
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
-        let state = self.begin(Rpc::ReadFile, Some(workspace), Some(repo_path))?;
+        let mut state = self.begin(Rpc::ReadFile, Some(workspace), Some(repo_path))?;
         let content = state.files.get(file_id.as_bytes(), "file")?;
         let size = content.len() as u64;
         let start = offset.min(size);
@@ -342,8 +353,14 @@ impl CasClient for FakeCas {
             Some(length) => start.saturating_add(length).min(size),
             None => size,
         };
+        let end = match state.read_file_cap {
+            Some(cap) => end.min(start.saturating_add(cap)),
+            None => end,
+        };
         // Both bounds are at most the length of an in-memory buffer.
-        Ok(content[start as usize..end as usize].to_vec())
+        let bytes = content[start as usize..end as usize].to_vec();
+        state.calls.read_file_bytes += bytes.len() as u64;
+        Ok(bytes)
     }
 
     async fn write_file(

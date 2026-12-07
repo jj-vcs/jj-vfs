@@ -105,6 +105,157 @@ fn truncate_dirties_and_resizes() {
     assert_eq!(file.generation(), Some(2));
 }
 
+/// `open(O_TRUNC)` (`> file` in a shell, an editor's in-place save) reaches
+/// the backend as a truncate to 0. The old content is about to be thrown
+/// away, so it should not be downloaded first.
+#[test]
+fn truncate_to_zero_does_not_fetch_the_old_content() {
+    let env = env();
+    let mut file = clean_file(&env, &vec![b'x'; 1 << 20]);
+    file.setattr(&env.context(), None, Some(0), None, None, None, None)
+        .unwrap();
+    assert!(file.is_dirty());
+    assert_eq!(file.getattr(&env.context()).unwrap().size, 0);
+    assert_eq!(
+        env.cas.calls().read_file,
+        0,
+        "truncating to 0 downloaded the whole old content"
+    );
+}
+
+/// A truncate keeps only the first `size` bytes, so only those are fetched.
+#[test]
+fn truncate_to_a_smaller_size_fetches_only_the_bytes_it_keeps() {
+    let env = env();
+    let content: Vec<u8> = (0..1u32 << 20).map(|i| i as u8).collect();
+    let mut file = clean_file(&env, &content);
+    let attr = file
+        .setattr(&env.context(), None, Some(3), None, None, None, None)
+        .unwrap();
+    assert!(file.is_dirty());
+    assert_eq!(attr.size, 3);
+    assert_eq!(read_all(&env, &mut file), [0, 1, 2]);
+    assert_eq!(env.cas.calls().read_file, 1);
+    assert_eq!(
+        env.cas.calls().read_file_bytes,
+        3,
+        "truncating to 3 bytes downloaded more than it keeps"
+    );
+}
+
+/// With jj-daemon down, `> file` on a committed file still works: it needs
+/// none of the old content.
+#[test]
+fn truncate_to_zero_works_while_the_cas_is_unavailable() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"hello");
+    for rpc in [Rpc::ReadFile, Rpc::StatFile] {
+        env.cas
+            .inject_error(rpc, VfsError::unavailable("daemon gone"));
+    }
+    let attr = file
+        .setattr(&env.context(), None, Some(0), None, None, None, None)
+        .unwrap();
+    assert_eq!(attr.size, 0);
+    assert!(file.is_dirty());
+    file.write(&env.context(), None, 0, b"new").unwrap();
+    assert_eq!(read_all(&env, &mut file), b"new");
+    assert_eq!(env.drain_signals(), 1, "the change is announced");
+}
+
+/// A reply shorter than the prefix a truncate keeps, from a file known to
+/// be longer, is an error, never bytes silently replaced by zeros.
+#[test]
+fn a_short_reply_to_a_truncate_fails_and_leaves_the_file_clean() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"hello");
+    env.cas.cap_read_file(Some(1));
+    let error = file
+        .setattr(&env.context(), None, Some(3), None, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    env.cas.cap_read_file(None);
+    assert_eq!(read_all(&env, &mut file), b"hello");
+}
+
+/// A clean file whose tree entry carried no size.
+fn clean_file_of_unknown_size(env: &Env, content: &[u8]) -> JjFile {
+    JjFile::clean(
+        env.cas.insert_file(content),
+        "dir/a.txt".to_owned(),
+        false,
+        None,
+    )
+}
+
+/// Without a known size, a truncate still asks for only the bytes it keeps
+/// (and no `StatFile` first).
+#[test]
+fn truncate_of_a_file_of_unknown_size_fetches_only_the_bytes_it_keeps() {
+    let env = env();
+    let content: Vec<u8> = (0..1u32 << 20).map(|i| i as u8).collect();
+    let mut file = clean_file_of_unknown_size(&env, &content);
+    file.setattr(&env.context(), None, Some(3), None, None, None, None)
+        .unwrap();
+    assert_eq!(read_all(&env, &mut file), [0, 1, 2]);
+    let calls = env.cas.calls();
+    assert_eq!((calls.read_file, calls.read_file_bytes), (1, 3));
+    assert_eq!(calls.stat_file, 0);
+}
+
+/// Without a known size, a shorter reply that `StatFile` confirms is the
+/// whole file: a truncate past its end, or a shrink and then a growth,
+/// fills with zeros.
+#[test]
+fn truncate_of_a_file_of_unknown_size_pads_with_zeros() {
+    let env = env();
+    let mut file = clean_file_of_unknown_size(&env, b"hello");
+    file.setattr(&env.context(), None, Some(8), None, None, None, None)
+        .unwrap();
+    assert_eq!(read_all(&env, &mut file), b"hello\0\0\0");
+
+    let mut file = clean_file_of_unknown_size(&env, b"hello");
+    file.setattr(&env.context(), None, Some(2), None, None, None, None)
+        .unwrap();
+    file.setattr(&env.context(), None, Some(4), None, None, None, None)
+        .unwrap();
+    assert_eq!(read_all(&env, &mut file), b"he\0\0");
+}
+
+/// Without a known size, a reply shorter than the prefix a truncate keeps
+/// may be the whole file or a broken reply: `StatFile` tells them apart.
+/// A checkout that swaps in a five-byte file without its size, then a
+/// truncate to 3 that gets one byte back, is an error, never `h\0\0`.
+#[test]
+fn a_short_reply_to_a_truncate_of_a_file_of_unknown_size_fails() {
+    let mut env = env();
+    let mut file = clean_file_of_unknown_size(&env, b"hello");
+    env.cas.cap_read_file(Some(1));
+    let error = file
+        .setattr(&env.context(), None, Some(3), None, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    assert_eq!(env.cas.calls().stat_file, 1);
+    env.cas.cap_read_file(None);
+    assert_eq!(read_all(&env, &mut file), b"hello");
+}
+
+/// A cached clean content serves a truncate without a new fetch.
+#[test]
+fn truncate_after_a_read_uses_the_cached_content() {
+    let env = env();
+    let mut file = clean_file(&env, b"hello");
+    assert_eq!(read_all(&env, &mut file), b"hello");
+    file.setattr(&env.context(), None, Some(2), None, None, None, None)
+        .unwrap();
+    assert_eq!(read_all(&env, &mut file), b"he");
+    assert_eq!(env.cas.calls().read_file, 1);
+}
+
 #[test]
 fn chmod_of_the_executable_bit_dirties_the_file() {
     let env = env();

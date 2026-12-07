@@ -668,3 +668,46 @@ fn a_name_a_checkout_adds_is_found_at_once() {
         assert_eq!(cat(&m.path("new.txt")), b"new");
     }
 }
+
+/// `> file` (and an editor's in-place save) on a committed file reaches
+/// jjfsd as a truncate to 0, which needs none of the old content: it works
+/// while jj-daemon is down, once the file's attributes are known.
+#[test]
+fn overwriting_a_committed_file_needs_no_daemon() {
+    let Some(m) = Mounted::fixture() else {
+        return;
+    };
+    assert_eq!(m.len("a.txt"), 5);
+    for rpc in [
+        jjfsd::fake_cas::Rpc::ReadFile,
+        jjfsd::fake_cas::Rpc::StatFile,
+    ] {
+        m.cas.inject_error(
+            rpc,
+            core_vfs::error::VfsError::unavailable("jj-daemon is down"),
+        );
+    }
+    fs::write(m.path("a.txt"), b"offline").unwrap();
+    assert_eq!(cat(&m.path("a.txt")), b"offline");
+    assert_eq!(m.cas.calls().read_file, 0);
+}
+
+/// A partial truncate of a committed file whose pages the kernel holds: the
+/// size and the content read after it are the kept prefix only.
+#[test]
+fn a_partial_truncate_after_a_read_shows_the_kept_prefix() {
+    let Some(m) = Mounted::fixture() else {
+        return;
+    };
+    assert_eq!(cat(&m.path("a.txt")), b"alpha");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(m.path("a.txt"))
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    assert_eq!(m.len("a.txt"), 2);
+    assert_eq!(cat(&m.path("a.txt")), b"al");
+    // The read's 5 bytes, dropped at its release, then the 2 kept.
+    assert_eq!(m.cas.calls().read_file_bytes, 5 + 2);
+}

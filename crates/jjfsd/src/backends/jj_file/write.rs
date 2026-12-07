@@ -15,9 +15,11 @@
 //! The write side of [`JjFile`]. Owner: package A6.
 //!
 //! * The first write, truncate or change of the executable bit makes a clean
-//!   file dirty: its whole content (the cached copy, or one `ReadFile`) goes
-//!   into a new staging file under the overlay's state directory, which then
-//!   serves every read and write. A failed fetch leaves the file clean.
+//!   file dirty: its content (the cached copy, or one `ReadFile`) goes into a
+//!   new staging file under the overlay's state directory, which then serves
+//!   every read and write. A content cached by an earlier read is reused; a
+//!   truncate otherwise fetches only the bytes it keeps (none for a truncate to
+//!   0) and caches none of them. A failed fetch leaves the file clean.
 //! * Every change takes the next workspace generation
 //!   (`Overlay::record_mutation`), which also raises the dirty signal. Changes
 //!   only to times or to permission bits other than the executable bits do not
@@ -138,24 +140,57 @@ impl JjFile {
         }
     }
 
-    /// Moves a clean file's content into a new staging file. Takes no
-    /// generation: the caller records the mutation right after, before any
-    /// I/O that may fail, so a dirty file never goes unannounced.
-    fn make_dirty(&mut self, context: &FsContext<'_>, overlay: &Overlay) -> VfsResult<()> {
+    /// Moves a clean file's content into a new staging file. `keep` is how
+    /// many leading bytes a truncate keeps: only those are fetched, none for
+    /// a truncate to 0, so `> file` needs no jj-daemon. `None` keeps all.
+    /// The staging file gets its final length here (`keep`, padded with
+    /// zeros past the end of the old content) before the file turns dirty,
+    /// so a truncate's failure leaves the file clean.
+    /// Takes no generation: the caller records the mutation right after,
+    /// before any I/O that may fail, so a dirty file never goes unannounced.
+    fn make_dirty(
+        &mut self,
+        context: &FsContext<'_>,
+        overlay: &Overlay,
+        keep: Option<u64>,
+    ) -> VfsResult<()> {
         if self.is_dirty() {
             return Ok(());
         }
-        self.clean_content(context)?;
-        let content = self.content.take().unwrap_or_default();
+        // Only the whole content is cached, and only a cached one goes back
+        // to the cache when the staging file cannot be written.
+        let (content, whole) = match (self.content.take(), keep) {
+            (Some(content), _) => (content, true),
+            (None, Some(0)) => (Vec::new(), false),
+            (None, Some(keep)) if self.size.is_none_or(|size| keep < size) => {
+                (self.fetch_checked(context, Some(keep))?, false)
+            }
+            (None, _) => {
+                self.clean_content(context)?;
+                (self.content.take().unwrap_or_default(), true)
+            }
+        };
+        let kept = match keep.and_then(|keep| usize::try_from(keep).ok()) {
+            Some(keep) if keep < content.len() => &content[..keep],
+            _ => &content[..],
+        };
         let staging = overlay.new_staging_path();
         let written = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staging)
-            .and_then(|file| file.write_all_at(&content, 0));
+            .and_then(|file| {
+                file.write_all_at(kept, 0)?;
+                match keep {
+                    Some(keep) => file.set_len(keep),
+                    None => Ok(()),
+                }
+            });
         if let Err(error) = written {
             remove_if_present(&staging);
-            self.content = Some(content);
+            if whole {
+                self.content = Some(content);
+            }
             return Err(error.into());
         }
         self.state = JjFileState::Dirty {
@@ -165,6 +200,47 @@ impl JjFile {
         self.size = None;
         self.local.pinned = false;
         Ok(())
+    }
+
+    /// The first `length` bytes of a clean file (all of it for `None`) with
+    /// one `ReadFile`, not cached here. A reply shorter than asked for is
+    /// either the whole file or a broken reply; without a known size,
+    /// `StatFile` tells them apart (and the size is kept). A reply short of
+    /// `min(length, size)` is `EIO`, never bytes to pad with zeros.
+    pub(super) fn fetch_checked(
+        &mut self,
+        context: &FsContext<'_>,
+        length: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            return Err(VfsError::internal("content of a dirty file"));
+        };
+        let (cas, workspace) = super::cas_and_workspace(context)?;
+        let bytes = context.block_on(cas.read_file(workspace, origin_path, file_id, 0, length))?;
+        let got = bytes.len() as u64;
+        let size = match self.size {
+            Some(size) => size,
+            None if length.is_some_and(|length| got >= length) => return Ok(bytes),
+            None => {
+                let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
+                self.size = Some(size);
+                size
+            }
+        };
+        let expected = length.map_or(size, |length| length.min(size));
+        if got < expected {
+            tracing::error!(
+                "ReadFile of {origin_path} returned {got} bytes, not the expected {expected}"
+            );
+            return Err(VfsError::eio(format!(
+                "jj-daemon returned {got} bytes of {origin_path}, not the expected {expected}"
+            )));
+        }
+        Ok(bytes)
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless
@@ -217,7 +293,7 @@ impl JjFile {
         let written = u32::try_from(data.len())
             .map_err(|_| VfsError::invalid_argument("write larger than 4 GiB"))?;
         let overlay = overlay(context)?;
-        self.make_dirty(context, &overlay)?;
+        self.make_dirty(context, &overlay, None)?;
         self.record(context, &overlay, true);
         self.unpin(&overlay)?;
         self.open_staging_for_write()?
@@ -241,12 +317,15 @@ impl JjFile {
         let executable_changes = executable.is_some_and(|executable| executable != self.executable);
         if size.is_some() || executable_changes {
             let overlay = overlay(context)?;
-            self.make_dirty(context, &overlay)?;
+            // A truncate keeps at most `size` bytes of the old content, and
+            // a clean file's new staging file already has the new length.
+            let was_dirty = self.is_dirty();
+            self.make_dirty(context, &overlay, size)?;
             self.record(context, &overlay, size.is_some());
             if let Some(executable) = executable {
                 self.executable = executable;
             }
-            if let Some(size) = size {
+            if let Some(size) = size.filter(|_| was_dirty) {
                 self.unpin(&overlay)?;
                 self.open_staging_for_write()?
                     .set_len(size)

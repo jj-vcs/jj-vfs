@@ -216,17 +216,21 @@ because the performance concerns can outweigh the isolation benefits.
 
 ### CLI Packaging
 
-Standalone thin jj CLI without `jj_lib`; standard upstream jj continues to serve
-daemon-free workflows.
+A dual-mode jj CLI:
 
-*   **Alternative:** A single dual-mode binary retaining `jj_lib` with daemon
-    delegation.
-*   **Benefit:** Keeps one client execution path and avoids linking `jj_lib`
-    into the thin binary. Centralizing execution in jj-daemon keeps one
-    coordinator for repository and jjfsd state, avoids cold-starting `jj_lib` on
-    short-lived invocations, and reuses warm caches and jj-server connections.
-*   **Cost:** Requires distributing two binaries during migration (reversible if
-    packaging needs warrant a dual-mode CLI).
+*   Runs as stock jj outside of workspaces served by `jj-vfs`
+*   Execution via `jj-daemon` for VFS workspaces.
+
+*   **Alternative:** Standalone thin jj CLI without `jj_lib`, standard upstream
+    jj continues to serve daemon-free workflows.
+
+*   **Benefit:** One single binary for all workflows. For VFS workflow all
+    execution is centralized in jj-daemon which keeps one coordinator for
+    repository and jjfsd state, avoids cold-starting `jj_lib` on short-lived
+    invocations, and reuses warm caches and jj-server connections.
+
+*   **Cost:** Linking `jj_lib` within CLI, CLI must keep dispatching logic to
+    decide which workflow is currently used.
 
 ### Large-File Chunking
 

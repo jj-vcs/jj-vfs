@@ -1,0 +1,90 @@
+# jjfsd
+
+jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
+content through jj-daemon over the `jjfsd.v1alpha` protocol
+([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
+links no `jj_lib`. jj-daemon owns the repository, the operation log and the
+commits; jjfsd owns the mount, the inodes and the writes not yet snapshotted.
+
+Status: proposal for demo 3. Everything here may still change.
+
+## Command Line
+
+```text
+jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
+      --mount <dir> [--state-dir <dir>]
+```
+
+* `--daemon-socket`: jj-daemon's Unix socket. jjfsd connects, calls `Hello`,
+  and exits if the protocol's major version differs.
+* `--workspace`: the workspace to serve, as jj-daemon registered it. Exactly
+  one `/` separates the repository id from the workspace name.
+* `--mount`: an existing, empty directory to mount on.
+* `--state-dir`: where jjfsd keeps staging files for written content. The
+  default is a directory under `$XDG_STATE_HOME`.
+
+jjfsd runs in the foreground and unmounts when it exits.
+
+## Registration With jj-daemon
+
+jj-daemon today has `serve [--socket] [--registry]` and
+`workspace add DEST --backing DIR ...`. The VFS needs one new command:
+
+```text
+jj-daemon workspace add-vfs --repository-id <id> --workspace-name <name> \
+    --mount <dir> [--backing <dir>]
+```
+
+* It writes a registry entry whose `client_root` is the mount path, and writes
+  nothing into the mount.
+* `--backing` names a local backing repository. It is used until jj-daemon can
+  load workspaces from jj-server; after that, the workspace lives in
+  jj-server.
+
+Then `jjfsd --mount <dir> ...` serves that workspace, and jj commands run
+inside the mount reach jj-daemon through the `.jj` marker.
+
+## The `.jj` Marker
+
+jjfsd serves a read-only `.jj` directory at the mount root:
+
+| Path | Content |
+|---|---|
+| `.jj/working_copy/type` | `jj_daemon` |
+| `.jj/working_copy/workspace` | TOML with `repository_id` and `workspace_name` |
+| `.jj/daemon.sock` | a symlink to jj-daemon's absolute socket path |
+| `.jj/repo/store/type` | `jj_daemon` |
+
+Every write under `.jj` fails with `EPERM`. `.jj` is never part of a snapshot,
+and the name `.jj` at the root is reserved in every protocol message.
+
+## Permissions
+
+* The mount uses `default_permissions`, so the kernel checks modes, and does
+  not use `allow_other`: only the user who mounts it can enter it.
+* The mount is owned by the user who runs jjfsd.
+* jj-daemon's socket directory has mode 0700, and jj-daemon checks the
+  caller's uid.
+
+## Writes and Snapshots
+
+Writes go to local staging files and an in-memory dirty set. jj-daemon asks
+for a snapshot over the `Control` stream, writes the commit, and then sends a
+checkout that retires what the snapshot saw (see "Snapshot semantics" in the
+proto). There is no write-ahead log yet, so a jjfsd crash before a snapshot
+loses unsnapshotted writes.
+
+* A snapshot carries every changed path: v1alpha has no ignore filtering, so
+  build outputs are committed too and never dropped by a checkout.
+* jj trees hold no empty directories. An empty directory is not in a
+  snapshot, and a checkout keeps every directory that held no file or symlink
+  at any depth before the checkout (created locally, or emptied locally) as a
+  local directory until it is removed. Such a directory is not a dirty entry,
+  so it never makes a checkout from a jj command fail with "files changed".
+* Reads name the origin path of an object (where it is in the committed
+  tree), even after a local rename.
+
+## Test Data
+
+Until jj-daemon loads workspaces from jj-server, tests use a local backing
+repository registered with `workspace add-vfs --backing`.

@@ -116,8 +116,60 @@ impl Inode {
         add: Option<INodeNo>,
         remove: Option<INodeNo>,
     ) -> crate::error::VfsResult<()> {
-        let _ = (add, remove);
-        todo!("A1: inode parent links")
+        // Check the removal first so a failure leaves `parents` untouched.
+        let removed_at = match remove {
+            Some(parent) => Some(
+                self.parents
+                    .iter()
+                    .position(|linked| *linked == parent)
+                    .ok_or_else(|| {
+                        crate::error::VfsError::internal(format!(
+                            "inode {} has no parent link to {parent}",
+                            self.id
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+        if add == remove {
+            // A rename within one directory: the link set is unchanged, and
+            // so is its order.
+            return Ok(());
+        }
+        if let Some(position) = removed_at {
+            self.parents.remove(position);
+        }
+        if let Some(parent) = add {
+            self.parents.push(parent);
+        }
+        Ok(())
+    }
+
+    /// Counts `n` more kernel lookups of this inode. vfs_core calls it for
+    /// every reply that gives the kernel this inode: `lookup`, and the
+    /// `mknod`, `mkdir`, `symlink` and `create` replies. `link` and
+    /// `readdirplus` would also hand the kernel an inode and must call it
+    /// too; neither is in use yet. The locking functions only register
+    /// handed-over children and do not count.
+    pub fn add_lookup(&mut self, n: u64) {
+        self.lookup_count = self.lookup_count.saturating_add(n);
+    }
+
+    /// Drops `n` kernel references (`forget` and each entry of
+    /// `batch_forget`) and returns the count left. Saturates at 0 instead of
+    /// failing on an over-forget in release builds; a debug build panics,
+    /// because an over-forget means a reply that gave the kernel this inode
+    /// did not call [`Inode::add_lookup`]. Never evicts: the inode stays in the
+    /// store at 0 (see the module docs).
+    pub fn forget_lookup(&mut self, n: u64) -> u64 {
+        debug_assert!(
+            n <= self.lookup_count,
+            "inode {} forgotten {n} times with only {} lookups counted",
+            self.id,
+            self.lookup_count
+        );
+        self.lookup_count = self.lookup_count.saturating_sub(n);
+        self.lookup_count
     }
 
     /// Builds the kernel-facing attributes from the backend's: `ino` from

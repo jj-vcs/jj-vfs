@@ -51,6 +51,8 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::backends::DirectoryBackend;
 use crate::backends::FileDescriptor;
@@ -102,6 +104,9 @@ pub struct VfsCore {
     /// directory handle as `FileDescriptor::NativeHandle`.
     directory_handles: LogicalFileHandles,
     notifier: RwLock<Option<Arc<dyn InvalidationNotifier>>>,
+    /// `lookup` calls so far, so tests can tell a kernel-cached entry from
+    /// one the kernel asked for again.
+    lookups: AtomicU64,
 }
 
 impl VfsCore {
@@ -132,7 +137,15 @@ impl VfsCore {
             file_handles: LogicalFileHandles::new(),
             directory_handles: LogicalFileHandles::new(),
             notifier: RwLock::new(None),
+            lookups: AtomicU64::new(0),
         }
+    }
+
+    /// How many `lookup` calls reached this filesystem, for tests that
+    /// check what the kernel answered from its own cache.
+    #[doc(hidden)]
+    pub fn lookup_count(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
     }
 
     /// The inode store, for jjfsd's snapshot walk and checkout.
@@ -572,6 +585,7 @@ impl Filesystem for VfsCore {
     }
 
     fn lookup(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<FileAttr> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         check_name(name)?;
         let context = self.create_context(user);
         let (child, mut locked) = lock_for_lookup(&self.store, &context, parent, name)?;

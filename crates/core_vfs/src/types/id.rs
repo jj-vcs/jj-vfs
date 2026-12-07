@@ -69,3 +69,19 @@ define_u64_id!(
     /// Opaque numeric handle identifying an open file or directory stream.
     FileHandle
 );
+
+define_u64_id!(
+    /// Inode number as seen by the kernel: a 20-bit [`WorkspaceId`] in the
+    /// upper bits (`0` means no workspace) and a 44-bit local number in the
+    /// lower bits. Built and taken apart with [`encode_inode`] and
+    /// [`decode_inode`]. README, "Inode": "`id: INodeNo` packs a 20-bit
+    /// `WorkspaceId` ... and a 44-bit local inode number".
+    ///
+    /// Contract note: the README reads the raw value as `INodeNo::ROOT.0`;
+    /// here it is [`INodeNo::as_u64`], like [`FileHandle`].
+    ///
+    /// [`WorkspaceId`]: super::WorkspaceId
+    /// [`encode_inode`]: super::encode_inode
+    /// [`decode_inode`]: super::decode_inode
+    INodeNo
+);

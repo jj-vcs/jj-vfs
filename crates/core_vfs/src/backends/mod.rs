@@ -13,10 +13,20 @@
 // limitations under the License.
 
 //! Backend traits and implementations for virtual filesystem inodes.
+//!
+//! Status: contract; change it only through Bogdan.
 
+pub mod directory_backend;
 pub mod file_backend;
 pub mod symlink_backend;
 
+pub use directory_backend::DirectoryBackend;
+pub use directory_backend::LookupResult;
+pub use directory_backend::NewChild;
+pub use directory_backend::OpendirResult;
+pub use directory_backend::PullUrgency;
+pub use directory_backend::ReaddirCallback;
+pub use directory_backend::RegisteredFile;
 pub use file_backend::FileBackend;
 pub use file_backend::FileDescriptor;
 pub use file_backend::OpenResult;

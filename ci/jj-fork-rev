@@ -1,0 +1,29 @@
+# The commit of the jj fork (https://github.com/pashadia/jj) whose jj-daemon
+# and jj the conformance job in .github/workflows/ci.yml builds and tests
+# against. The fork's dependency on jjfsd-proto is patched to this checkout of
+# jj-vfs, so the job tests this tree's protocol against that jj-daemon.
+#
+# The pinned commit must stay reachable in the fork, or the job's checkout
+# fails for every jj-vfs PR once GitHub collects it. The fork's branch
+# pashadia/jj-vfs-ci-pin exists for that: it points at the pinned commit, and
+# nothing else moves it or deletes it. The job warns when the two differ.
+# Today the pin is a commit of the fork's VFS stack still in review
+# (`jj-daemon debug stats` is in pashadia/jj#58); once that stack merges, pin
+# a commit on the fork's main.
+#
+# To bump it:
+#
+# 1. If the new jj-daemon needs a jjfsd-proto change from jj-vfs, push the
+#    fork's commit that adapts to it first, then bump the pin in the same
+#    jj-vfs PR as the proto change; the job only passes once both match.
+# 2. Point the fork's pashadia/jj-vfs-ci-pin at the new commit and push it.
+#    If the old pin is not an ancestor of the new one, jj-vfs PRs that still
+#    name the old pin get the job's warning, and fail at the checkout once
+#    GitHub collects the old commit; rebasing onto the bump fixes both.
+# 3. Replace the line below with the branch's commit:
+#
+#      gh api repos/pashadia/jj/branches/pashadia/jj-vfs-ci-pin --jq .commit.sha
+#
+# The pin moves the cache key too, so the first run after a bump builds the
+# fork from scratch.
+2986ee596ccc2730b3550f59e272d3dbec26847d

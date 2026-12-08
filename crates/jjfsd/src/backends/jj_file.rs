@@ -154,16 +154,7 @@ impl JjFile {
     /// `ReadFile`, later calls reuse it. A failed fetch is not remembered.
     fn clean_content(&mut self, context: &FsContext<'_>) -> VfsResult<&[u8]> {
         if self.content.is_none() {
-            let JjFileState::Clean {
-                file_id,
-                origin_path,
-            } = &self.state
-            else {
-                return Err(VfsError::internal("content of a dirty file"));
-            };
-            let (cas, workspace) = cas_and_workspace(context)?;
-            let content =
-                context.block_on(cas.read_file(workspace, origin_path, file_id, 0, None))?;
+            let content = self.fetch_checked(context, None)?;
             self.size = Some(content.len() as u64);
             self.content = Some(content);
         }

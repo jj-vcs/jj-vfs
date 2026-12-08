@@ -16,6 +16,8 @@
 
 use std::time::SystemTime;
 
+use crate::core_vfs::types::InodeId;
+
 // Portable POSIX `st_mode` file-type mask and constants. Defined explicitly as
 // `u32` octal literals rather than referencing `libc::S_IF*` directly because
 // `libc::S_IF*` is `u16` on macOS and several constants (`S_IFLNK`, `S_IFSOCK`,
@@ -133,6 +135,71 @@ impl BackendAttr {
             ctime: SystemTime::UNIX_EPOCH,
             perm: 0o644,
             kind: FileType::RegularFile,
+        }
+    }
+}
+
+/// Complete cross-platform filesystem entry attributes (`stat` metadata).
+///
+/// Retains creation time (`crtime`), device ID (`rdev`), and platform flags
+/// (`flags`) alongside POSIX fields so Unix, macOS, and Windows adapters map
+/// cleanly without data loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileAttr {
+    /// Inode identifier.
+    pub ino: InodeId,
+    /// Size in bytes.
+    pub size: u64,
+    /// Allocated size in 512-byte blocks.
+    pub blocks: u64,
+    /// Time of last access.
+    pub atime: SystemTime,
+    /// Time of last modification.
+    pub mtime: SystemTime,
+    /// Time of last metadata status change.
+    pub ctime: SystemTime,
+    /// Time of creation (used on platforms such as macOS and Windows).
+    pub crtime: SystemTime,
+    /// Kind of filesystem entry.
+    pub kind: FileType,
+    /// POSIX permission bits.
+    pub perm: u16,
+    /// Number of hard links.
+    pub nlink: u32,
+    /// Owner user ID.
+    pub uid: u32,
+    /// Owner group ID.
+    pub gid: u32,
+    /// Device ID for special files.
+    pub rdev: u32,
+    /// Preferred I/O block size reported by `stat()`.
+    pub blksize: u32,
+    /// Platform-specific file flags (e.g., BSD/macOS `chflags(2)`).
+    pub flags: u32,
+}
+
+impl FileAttr {
+    /// Returns a zero-initialized [`FileAttr`] (`ino = InodeId::INVALID`,
+    /// `UNIX_EPOCH` timestamps, `kind = FileType::RegularFile`, all numeric
+    /// fields `0`).
+    #[inline]
+    pub const fn zero() -> Self {
+        Self {
+            ino: InodeId::INVALID,
+            size: 0,
+            blocks: 0,
+            atime: SystemTime::UNIX_EPOCH,
+            mtime: SystemTime::UNIX_EPOCH,
+            ctime: SystemTime::UNIX_EPOCH,
+            crtime: SystemTime::UNIX_EPOCH,
+            kind: FileType::RegularFile,
+            perm: 0,
+            nlink: 0,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            blksize: 0,
+            flags: 0,
         }
     }
 }

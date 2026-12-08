@@ -15,6 +15,7 @@
 //! Transport-agnostic file open and rename flag types.
 
 use std::fmt;
+use std::ops;
 
 // Portable POSIX access-mode mask and values. Defined explicitly as `i32`
 // literals because Windows `libc` omits `O_ACCMODE`. Parity with `libc` is
@@ -119,6 +120,84 @@ impl fmt::Debug for OpenFlags {
     }
 }
 
+/// Portable `renameat2`-style rename operation flags.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RenameFlags(u32);
+
+impl RenameFlags {
+    /// No rename flags set (standard POSIX overwrite semantics).
+    pub const EMPTY: Self = Self(0);
+
+    /// Fail with `EEXIST` instead of overwriting an existing destination.
+    pub const NOREPLACE: Self = Self(1 << 0);
+
+    /// Atomically exchange the source and destination directory entries.
+    pub const EXCHANGE: Self = Self(1 << 1);
+
+    /// Create a whiteout entry at the source path (union/overlay semantics).
+    pub const WHITEOUT: Self = Self(1 << 2);
+
+    /// Returns an empty flag set ([`Self::EMPTY`]).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    /// Constructs a [`RenameFlags`] value preserving all bits from `bits`,
+    /// including any unknown platform-specific bits.
+    #[inline]
+    pub const fn from_bits_retain(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw `u32` bitmask.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if no flag bits are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if all bits set in `other` are also set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl ops::BitOr for RenameFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl ops::BitOrAssign for RenameFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl fmt::Display for RenameFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Debug for RenameFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RenameFlags({:#x})", self.0)
+    }
+}
+
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::O_ACCMODE;
@@ -137,5 +216,17 @@ mod unix_tests {
         assert_eq!(O_RDONLY, libc::O_RDONLY);
         assert_eq!(O_WRONLY, libc::O_WRONLY);
         assert_eq!(O_RDWR, libc::O_RDWR);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::RenameFlags;
+
+    #[test]
+    fn rename_flags_constants_match_libc() {
+        assert_eq!(RenameFlags::NOREPLACE.bits(), libc::RENAME_NOREPLACE);
+        assert_eq!(RenameFlags::EXCHANGE.bits(), libc::RENAME_EXCHANGE);
+        assert_eq!(RenameFlags::WHITEOUT.bits(), libc::RENAME_WHITEOUT);
     }
 }

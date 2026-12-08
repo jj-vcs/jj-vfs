@@ -18,6 +18,8 @@ use std::io;
 
 use crate::core_vfs::error::VfsError;
 use crate::core_vfs::error::VfsErrorKind;
+use crate::core_vfs::error::VfsResult;
+use crate::core_vfs::error::VfsResultExt;
 
 #[derive(Debug)]
 struct LeafTestError(&'static str);
@@ -170,4 +172,40 @@ fn plain_io_error_maps_os_errno_and_error_kind() {
     assert_eq!(kind_err.kind(), VfsErrorKind::DeadlineExceeded);
     assert_eq!(kind_err.errno(), libc::ETIMEDOUT);
     assert!(kind_err.to_string().contains("socket timed out"));
+}
+
+#[test]
+fn context_chaining_propagates_kind_and_errno_without_duplicate_causes() {
+    fn read_entry() -> VfsResult<()> {
+        Err(VfsError::permission_denied("read blocked")
+            .with_errno(libc::EPERM)
+            .with_source(LeafTestError("filesystem acl denied")))
+    }
+
+    let chained = read_entry()
+        .context("failed to open parent directory")
+        .with_context(|| format!("lookup failed for inode {}", 42))
+        .expect_err("expected error");
+
+    assert_eq!(chained.kind(), VfsErrorKind::PermissionDenied);
+    assert_eq!(chained.errno(), libc::EPERM);
+
+    let rendered = chained.to_string();
+    assert!(
+        rendered.contains("lookup failed for inode 42"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("caused by: [EPERM (1)] failed to open parent directory"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("caused by: [EPERM (1)] read blocked"),
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("filesystem acl denied").count(),
+        1,
+        "leaf cause must appear exactly once:\n{rendered}"
+    );
 }

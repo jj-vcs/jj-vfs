@@ -18,10 +18,21 @@ mod support {
     pub mod debug_fmt;
 }
 
+mod atomic_file_writer_test;
 mod backend_attr_test;
+mod cas_id_test;
 mod clock_test;
 mod error_test;
 mod extensions_test;
+mod file_attr_test;
 mod file_type_test;
 mod flags_test;
+mod fs_observer_test;
+mod inode_id_test;
+mod locking_test;
+mod logical_file_handles_test;
 mod open_and_ids_test;
+mod path_utils_test;
+mod static_file_test;
+mod time_test;
+mod vfs_core_test;

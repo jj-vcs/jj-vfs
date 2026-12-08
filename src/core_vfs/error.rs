@@ -544,3 +544,54 @@ impl From<VfsError> for io::Error {
         io::Error::new(err.kind.io_error_kind(), err)
     }
 }
+
+/// Extension trait adding zero-overhead static and lazy context chaining to
+/// `Result<T, E>` where `E: Into<VfsError>`.
+pub trait VfsResultExt<T> {
+    /// Attaches a static context message without heap allocation on either the
+    /// happy or error path.
+    fn context(self, message: &'static str) -> VfsResult<T>;
+
+    /// Attaches a dynamically formatted context message evaluated only on
+    /// `Err`.
+    fn with_context<F, M>(self, f: F) -> VfsResult<T>
+    where
+        F: FnOnce() -> M,
+        M: Into<Cow<'static, str>>;
+}
+
+impl<T, E: Into<VfsError>> VfsResultExt<T> for Result<T, E> {
+    #[track_caller]
+    fn context(self, message: &'static str) -> VfsResult<T> {
+        let caller = Location::caller();
+        self.map_err(|err| {
+            let cause: VfsError = err.into();
+            VfsError {
+                kind: cause.kind,
+                errno: cause.errno,
+                message: Some(Cow::Borrowed(message)),
+                location: Some(caller),
+                source: Some(Arc::new(cause)),
+            }
+        })
+    }
+
+    #[track_caller]
+    fn with_context<F, M>(self, f: F) -> VfsResult<T>
+    where
+        F: FnOnce() -> M,
+        M: Into<Cow<'static, str>>,
+    {
+        let caller = Location::caller();
+        self.map_err(|err| {
+            let cause: VfsError = err.into();
+            VfsError {
+                kind: cause.kind,
+                errno: cause.errno,
+                message: Some(f().into()),
+                location: Some(caller),
+                source: Some(Arc::new(cause)),
+            }
+        })
+    }
+}

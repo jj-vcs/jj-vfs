@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use crate::core_vfs::tests::support::debug_fmt::debug_string;
 use crate::core_vfs::types::OpenAccessMode;
 use crate::core_vfs::types::OpenFlags;
+use crate::core_vfs::types::RenameFlags;
 
 const _: () = {
     let ro = OpenFlags::new(0);
@@ -28,6 +29,13 @@ const _: () = {
     assert!(matches!(rw.access_mode(), OpenAccessMode::ReadWrite));
     assert!(rw.contains(0x400));
     assert!(!rw.contains(0x800));
+
+    assert!(RenameFlags::empty().is_empty());
+    assert!(RenameFlags::NOREPLACE.bits() == 1);
+    assert!(RenameFlags::EXCHANGE.bits() == 2);
+    assert!(RenameFlags::WHITEOUT.bits() == 4);
+    assert!(RenameFlags::from_bits_retain(3).contains(RenameFlags::NOREPLACE));
+    assert!(RenameFlags::from_bits_retain(3).contains(RenameFlags::EXCHANGE));
 };
 
 #[test]
@@ -116,4 +124,52 @@ fn open_flags_interop_with_unix_libc_constants() {
     assert_eq!(rw.access_mode(), OpenAccessMode::ReadWrite);
     assert!(rw.contains(libc::O_APPEND));
     assert!(!rw.contains(libc::O_TRUNC));
+}
+
+#[test]
+fn rename_flags_operations_and_formatting() {
+    assert_eq!(RenameFlags::default(), RenameFlags::EMPTY);
+    assert_eq!(RenameFlags::empty(), RenameFlags::EMPTY);
+    assert!(RenameFlags::EMPTY.is_empty());
+    assert_eq!(RenameFlags::EMPTY.bits(), 0);
+    assert_eq!(RenameFlags::EMPTY.to_string(), "0");
+    assert_eq!(debug_string(&RenameFlags::EMPTY), "RenameFlags(0x0)");
+
+    let combined = RenameFlags::NOREPLACE | RenameFlags::EXCHANGE;
+    assert!(!combined.is_empty());
+    assert_eq!(combined.bits(), 0b11);
+    assert!(combined.contains(RenameFlags::EMPTY));
+    assert!(combined.contains(RenameFlags::NOREPLACE));
+    assert!(combined.contains(RenameFlags::EXCHANGE));
+    assert!(combined.contains(combined));
+    assert!(!combined.contains(RenameFlags::WHITEOUT));
+    assert!(!combined.contains(RenameFlags::NOREPLACE | RenameFlags::WHITEOUT));
+    assert_eq!(combined.to_string(), "3");
+    assert_eq!(debug_string(&combined), "RenameFlags(0x3)");
+
+    let mut assigned = RenameFlags::EMPTY;
+    assigned |= RenameFlags::WHITEOUT;
+    assert_eq!(assigned, RenameFlags::WHITEOUT);
+    assigned |= RenameFlags::NOREPLACE;
+    assert_eq!(assigned, RenameFlags::WHITEOUT | RenameFlags::NOREPLACE);
+
+    // Unknown high bits are retained cleanly.
+    let unknown = RenameFlags::from_bits_retain(0x8000_0001);
+    assert_eq!(unknown.bits(), 0x8000_0001);
+    assert!(unknown.contains(RenameFlags::NOREPLACE));
+    assert!(!unknown.contains(RenameFlags::EXCHANGE));
+
+    let mut set = HashSet::new();
+    set.insert(combined);
+    set.insert(assigned);
+    set.insert(RenameFlags::EMPTY);
+    assert_eq!(set.len(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rename_flags_match_linux_libc_constants() {
+    assert_eq!(RenameFlags::NOREPLACE.bits(), libc::RENAME_NOREPLACE);
+    assert_eq!(RenameFlags::EXCHANGE.bits(), libc::RENAME_EXCHANGE);
+    assert_eq!(RenameFlags::WHITEOUT.bits(), libc::RENAME_WHITEOUT);
 }

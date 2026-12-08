@@ -66,6 +66,38 @@ macro_rules! define_u64_id {
 }
 
 define_u64_id!(
+    /// Unique numeric identifier for a VFS inode.
+    InodeId
+);
+
+impl InodeId {
+    /// Filesystem root inode identifier (`1`).
+    pub const ROOT: Self = Self::new(1);
+
+    /// Sentinel invalid inode identifier (`0`), used for negative lookup
+    /// results or missing parent fallbacks.
+    pub const INVALID: Self = Self::new(0);
+
+    /// Returns `true` if this identifier equals [`InodeId::INVALID`].
+    #[inline]
+    pub const fn is_invalid(self) -> bool {
+        self.0 == Self::INVALID.0
+    }
+}
+
+define_u64_id!(
     /// Opaque numeric handle identifying an open file or directory stream.
     FileHandle
 );
+
+define_u64_id!(
+    /// Inode generation number distinguishing reused inode identifiers.
+    Generation
+);
+
+impl Default for Generation {
+    #[inline]
+    fn default() -> Self {
+        Self::new(0)
+    }
+}

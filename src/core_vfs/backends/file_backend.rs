@@ -128,7 +128,7 @@ pub trait FileBackend: Send {
     /// Snapshots a file located in the scratch directory to local CAS.
     /// Default implementation is a no-op for backends that do not use local
     /// scratch storage.
-    fn snapshot_local_file(&mut self) -> VfsResult<()> {
+    fn snapshot_local_file(&mut self, _context: &FsContext<'_>) -> VfsResult<()> {
         Ok(())
     }
 

@@ -32,14 +32,31 @@
 //! * **Release:** FUSE delivers `release` asynchronously, so errors returned
 //!   from [`backends::FileBackend::release`] are never observed by the caller.
 
-#![deny(clippy::use_debug, clippy::result_unit_err, clippy::map_err_ignore)]
+#![deny(unsafe_code)]
+#![deny(
+    clippy::use_debug,
+    clippy::result_unit_err,
+    clippy::map_err_ignore,
+    clippy::undocumented_unsafe_blocks
+)]
 
+pub mod atomic_file_writer;
 pub mod backends;
+pub mod cas;
 pub mod clock;
 pub mod error;
 pub mod extensions;
 pub mod fs_context;
+pub mod fs_observer;
+pub mod inode;
+pub mod inode_id_allocator;
+pub mod inode_store;
+pub mod locking;
+pub mod logical_file_handles;
+pub mod op_context;
+pub mod path_utils;
 #[cfg(test)]
 mod tests;
 pub mod types;
 pub mod user_context;
+pub mod vfs_core;

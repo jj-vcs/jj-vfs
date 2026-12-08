@@ -55,16 +55,16 @@ impl InodeLockGuard {
     fn lock(arc: Arc<Mutex<Inode>>) -> Self {
         let ptr = Arc::as_ptr(&arc);
         // SAFETY:
-        // - `arc` owns a strong reference to a heap-allocated `Mutex<Inode>` at a
-        //   stable address, and `Arc::as_ptr` derives a raw pointer without creating a
-        //   reference tied to the local `arc` binding.
-        // - Moving `arc` into `Self._arc` copies its `NonNull` pointer without moving
-        //   or invalidating the heap allocation.
-        // - If `lock().expect(...)` panics on a poisoned mutex, `expect` drops the
-        //   `PoisonError` (and its guard) and exits its frame before unwinding out to
-        //   drop `arc`.
-        // - `Drop::drop` drops `guard` before field drop glue drops `_arc`, and both
-        //   fields are private so callers cannot separate them.
+        // - `arc` owns a strong reference to a heap-allocated `Mutex<Inode>` at
+        //   a stable address, and `Arc::as_ptr` derives a raw pointer without
+        //   creating a reference tied to the local `arc` binding.
+        // - Moving `arc` into `Self._arc` copies its `NonNull` pointer without
+        //   moving or invalidating the heap allocation.
+        // - If `lock().expect(...)` panics on a poisoned mutex, `expect` drops
+        //   the `PoisonError` (and its guard) and exits its frame before
+        //   unwinding out to drop `arc`.
+        // - `Drop::drop` drops `guard` before field drop glue drops `_arc`, and
+        //   both fields are private so callers cannot separate them.
         #[allow(unsafe_code)]
         let guard = MaybeUninit::new(unsafe { &*ptr }.lock().expect("inode mutex poisoned"));
         Self { guard, _arc: arc }

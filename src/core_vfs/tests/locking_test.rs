@@ -452,7 +452,8 @@ fn lock_for_rename_all_320_aliasing_partitions_never_panic_or_leak_locks() {
                         assert_eq!(sorted.len(), held_ids.len());
 
                         // Exactly the returned inodes must be locked; no unused
-                        // guard (e.g., target child in IntoSelf) may remain held.
+                        // guard (e.g., target child in IntoSelf) may remain
+                        // held.
                         for &id in &all_ids {
                             let arc = h.store.get_inode(id).unwrap();
                             let is_locked = arc.try_lock().is_err();
@@ -708,7 +709,8 @@ fn concurrent_locking_stress_no_deadlock_or_uaf() {
             });
         }
 
-        // Thread 4: oscillates between cross-dir hardlink NoOp and DistinctOverwrite.
+        // Thread 4: oscillates between cross-dir hardlink NoOp and
+        // DistinctOverwrite.
         s.spawn(|| {
             let ctx = h.ctx();
             barrier.wait();

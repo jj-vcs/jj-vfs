@@ -122,7 +122,8 @@ fn test_non_utf8_path_handling() {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    // Create an invalid UTF-8 OsStr containing non-UTF-8 bytes (e.g. 0xff, 0xfe)
+    // Create an invalid UTF-8 OsStr containing non-UTF-8 bytes (e.g. 0xff,
+    // 0xfe)
     let non_utf8_bytes = b"foo/\xff\xfe/bar";
     let non_utf8_os_str = OsStr::from_bytes(non_utf8_bytes);
     let path = Path::new(non_utf8_os_str);

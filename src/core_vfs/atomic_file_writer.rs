@@ -163,7 +163,8 @@ pub fn write_atomic_synced(path: &Path, reader: impl Read) -> VfsResult<()> {
 /// is created). Returns the first error; on error nothing may be assumed
 /// durable. TODO: add throttling if there is disk starvation.
 pub fn group_fsync(files: &[PathBuf], extra_dirs: &[&Path]) -> VfsResult<()> {
-    // The same blob can be listed twice (e.g. identical directories in one pass).
+    // The same blob can be listed twice (e.g. identical directories in one
+    // pass).
     let files: Vec<&Path> = files
         .iter()
         .map(PathBuf::as_path)
@@ -192,8 +193,8 @@ fn fsync_concurrently(paths: &[&Path]) -> VfsResult<()> {
             .chunks(chunk_size)
             .map(|chunk| scope.spawn(move || chunk.iter().try_for_each(fsync)))
             .collect();
-        // Join every thread before returning: an unjoined thread that panicked would
-        // make the scope panic on exit instead of returning an error.
+        // Join every thread before returning: an unjoined thread that panicked
+        // would make the scope panic on exit instead of returning an error.
         let results: Vec<VfsResult<()>> = handles
             .into_iter()
             .map(|handle| {
@@ -244,7 +245,8 @@ impl TmpPath {
 impl Drop for TmpPath {
     fn drop(&mut self) {
         if !self.persisted {
-            // It may not exist (its creation failed); nothing else can be done on error.
+            // It may not exist (its creation failed); nothing else can be done
+            // on error.
             let _ = fs::remove_file(&self.path);
         }
     }

@@ -429,6 +429,15 @@ pub(crate) fn has_changes(
     Ok(!walk(locked, context, owner, None)?.0.is_empty())
 }
 
+/// How many entries a snapshot would report.
+pub(crate) fn count_changes(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: UserContext,
+) -> VfsResult<usize> {
+    Ok(walk(locked, context, owner, None)?.0.len())
+}
+
 fn internal(error: VfsError) -> ControlFailure {
     ControlFailure::Internal(error.to_string())
 }

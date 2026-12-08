@@ -20,6 +20,24 @@
 //! refuses a workspace with such writes, the mount stays and the `Control`
 //! stream keeps reconnecting: unmounting would lose those writes.
 //!
+//! On the first signal with such writes, or an unmount from outside, while
+//! the `Control` stream is attached, jjfsd announces them again
+//! (`WorkspaceDirty`), says on stderr that it waits, and keeps serving until
+//! jj-daemon's snapshot and checkout retire them and the checkout's answer
+//! has left, for at most `--shutdown-wait` (default 5 s: jj-daemon starts at
+//! most one snapshot every 2 s). The wait is extended, up to three times as
+//! long, while a request is unanswered or a snapshot that reported changes
+//! still waits for its checkout. A second signal, the end of that wait, or
+//! no attached stream stops the wait with an error that counts the changes
+//! left behind, and jjfsd exits with status 3: their staging files stay
+//! under `--state-dir` and the next start moves them to `lost-*`, because
+//! staging files carry no path and cannot be adopted again. From then on no
+//! checkout may start retiring entries (`Overlay::close_checkouts`), since
+//! nothing would deliver its answer and staging is all that is left; one
+//! retiring entries, or whose answer has not left, gets a few seconds to
+//! finish. The unmount is lazy, so writes made until the last process lets
+//! go of the mount are settled the same way after it.
+//!
 //! Startup order: connect and `Hello`; `ListWorkspaces` for the root tree;
 //! build the root (a `JjDirectory` plus the `.jj` marker), `VfsCore` and the
 //! mount; then run the `Control` stream with jjfsd's snapshot and checkout
@@ -43,6 +61,7 @@ use core_vfs::vfs_core::VfsCore;
 use jjfsd::backends::jj_directory::root_directory;
 use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::cas::CasClient;
+use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::cas_grpc::GrpcCasClient;
 use jjfsd::checkout::JjControlHandler;
@@ -51,7 +70,10 @@ use jjfsd::control::ControlOptions;
 use jjfsd::control::DirtySignal;
 use jjfsd::control::run_control_with;
 use jjfsd::marker::MarkerConfig;
+use jjfsd::overlay::CheckoutPhase;
 use jjfsd::overlay::Overlay;
+use tokio::signal::unix::Signal;
+use tokio::signal::unix::SignalKind;
 
 /// The protocol major version this jjfsd speaks.
 const PROTOCOL_MAJOR: u32 = 1;
@@ -63,12 +85,24 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     match run(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Stopped::Clean) => ExitCode::SUCCESS,
+        Ok(Stopped::ChangesLeft) => ExitCode::from(EXIT_CHANGES_LEFT),
         Err(error) => {
             eprintln!("jjfsd: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The exit status of a stop that left changes no snapshot has seen; they go
+/// to `lost-*` on the next start.
+const EXIT_CHANGES_LEFT: u8 = 3;
+
+/// How serving ended, when it ended without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    Clean,
+    ChangesLeft,
 }
 
 /// `$XDG_STATE_HOME/jjfsd/<repository_id>/<workspace_name>`, falling back to
@@ -106,7 +140,7 @@ fn is_mounted(mountpoint: &Path) -> bool {
         .any(|line| line.split(' ').nth(4) == Some(wanted.as_str()))
 }
 
-fn run(args: Args) -> VfsResult<()> {
+fn run(args: Args) -> VfsResult<Stopped> {
     validate_workspace(&args.workspace)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -171,6 +205,7 @@ fn run(args: Args) -> VfsResult<()> {
         workspace: args.workspace.clone(),
     };
     let (dirty_signal, dirty_receiver) = DirtySignal::new();
+    let attach_state = dirty_signal.clone();
     let overlay =
         Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal).map_err(|error| {
             VfsError::failed_precondition(format!(
@@ -190,27 +225,46 @@ fn run(args: Args) -> VfsResult<()> {
         Arc::new(RealClock),
         handle.clone(),
     ));
+    // Before mounting, so a failure leaves nothing to unmount.
+    let mut signals = {
+        let _guard = runtime.enter();
+        Signals::install().map_err(|error| {
+            VfsError::internal("cannot install signal handlers").with_source(error)
+        })?
+    };
     let session = FuserAdapter::new(core.clone(), AdapterConfig::default()).mount(&mount)?;
     tracing::info!(workspace = %args.workspace, mount = %mount.display(), "mounted");
 
     let handler = Arc::new(JjControlHandler::new(
         core,
-        overlay,
+        Arc::clone(&overlay),
         Arc::clone(&cas),
         args.workspace.clone(),
     ));
     let mut control = handle.spawn(run_control_with(
         channel,
         args.workspace.clone(),
-        handler,
+        handler.clone(),
         dirty_receiver,
         ControlOptions::default(),
     ));
 
-    let exit = handle.block_on(wait_for_exit(&mount, &mut control));
-    // A snapshot handler may still be running on a blocking thread, so do not
-    // wait for the task: abort it and bound the runtime shutdown below.
-    control.abort();
+    let exit = handle.block_on(wait_for_exit(&mount, &mut control, &mut signals));
+    let settle = |signals: &mut Signals| {
+        handle.block_on(settle_before_unmount(Settle {
+            handler: &handler,
+            overlay: &overlay,
+            attach_state: &attach_state,
+            state_dir: &state_dir,
+            wait: args.shutdown_wait,
+            signals,
+        }))
+    };
+    // Settled: every write snapshotted, and the checkout's answer gone.
+    let settled_now = || is_settled(&overlay, &attach_state);
+    // An unmount from outside (`fusermount -u`) is a stop like a signal: the
+    // store still holds the writes, so jj-daemon can still snapshot them.
+    let mut settled = !matches!(exit, Exit::Signal | Exit::Unmounted) || settle(&mut signals);
     let result = match exit {
         Exit::Unmounted => {
             tracing::info!("unmounted from outside");
@@ -218,15 +272,53 @@ fn run(args: Args) -> VfsResult<()> {
         }
         Exit::Signal => {
             tracing::info!("shutting down");
-            session.unmount()
+            let result = session.unmount();
+            // The unmount is lazy: a process with its cwd or an open file in
+            // the mount wrote until it let go. Settle those writes too, unless
+            // the first settle was cut short or timed out (it has warned).
+            if settled && !settled_now() {
+                settled = settle(&mut signals);
+            }
+            result
         }
         Exit::ControlEnded(error) => {
             tracing::error!(%error, "the Control stream ended; shutting down");
             session.unmount().and(Err(error))
         }
     };
+    // Nothing waits for jj-daemon from here on: a checkout that retired
+    // entries now would delete their staging files while its answer, and so
+    // the operation that records them, is dropped with the stream.
+    match handle.block_on(close_checkouts(&overlay, &attach_state, &mut signals)) {
+        Closed::Settled => {}
+        // The transport took the answer only just now: let it reach the
+        // socket before the abort below drops the connection.
+        Closed::Answered => handle.block_on(tokio::time::sleep(ANSWER_GRACE)),
+        // A settle that gave up has said so already.
+        Closed::Pending if !settled => {}
+        Closed::Pending => {
+            tracing::error!(
+                "stopping while jj-daemon's checkout of {tree} retires writes, or before its \
+                 answer left: jj-daemon publishes that operation only on the answer and drops it \
+                 on the next attach, so those writes may be lost",
+                tree = checkout_tree(&overlay),
+            );
+            settled = false;
+        }
+    }
+    // Only after unmounting, which gives the connection time to write out an
+    // answer the transport took. A snapshot handler may still be running on a
+    // blocking thread, so do not wait for the task: abort it and bound the
+    // runtime shutdown below.
+    control.abort();
     runtime.shutdown_timeout(Duration::from_secs(2));
-    result
+    result.map(|()| {
+        if settled {
+            Stopped::Clean
+        } else {
+            Stopped::ChangesLeft
+        }
+    })
 }
 
 /// Why the daemon stops serving.
@@ -285,38 +377,48 @@ fn create_private_dir(dir: &Path) -> VfsResult<()> {
     Ok(())
 }
 
-/// Waits for a termination signal, an unmount from outside (`mount` is no
-/// longer a mount point), or the end of the `Control` stream task.
-async fn wait_for_exit(mount: &Path, control: &mut tokio::task::JoinHandle<VfsResult<()>>) -> Exit {
-    use tokio::signal::unix::SignalKind;
-    use tokio::signal::unix::signal;
+/// The termination signals jjfsd handles: SIGINT, SIGTERM, SIGHUP, SIGQUIT.
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+    hangup: Signal,
+    quit: Signal,
+}
 
-    let kinds = [
-        SignalKind::interrupt(),
-        SignalKind::terminate(),
-        SignalKind::hangup(),
-        SignalKind::quit(),
-    ];
-    let mut signals = Vec::new();
-    for kind in kinds {
-        match signal(kind) {
-            Ok(stream) => signals.push(stream),
-            Err(error) => {
-                return Exit::ControlEnded(
-                    VfsError::internal("cannot install signal handlers").with_source(error),
-                );
-            }
+impl Signals {
+    /// Installs the handlers; call within the runtime.
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::signal;
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+
+    /// Waits for the next of them.
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+            _ = self.quit.recv() => {}
         }
     }
-    let [mut interrupt, mut terminate, mut hangup, mut quit] =
-        <[_; 4]>::try_from(signals).unwrap_or_else(|_| unreachable!("four signals"));
+}
+
+/// Waits for a termination signal, an unmount from outside (`mount` is no
+/// longer a mount point), or the end of the `Control` stream task.
+async fn wait_for_exit(
+    mount: &Path,
+    control: &mut tokio::task::JoinHandle<VfsResult<()>>,
+    signals: &mut Signals,
+) -> Exit {
     let mut poll = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
-            _ = interrupt.recv() => return Exit::Signal,
-            _ = terminate.recv() => return Exit::Signal,
-            _ = hangup.recv() => return Exit::Signal,
-            _ = quit.recv() => return Exit::Signal,
+            () = signals.recv() => return Exit::Signal,
             ended = &mut *control => {
                 return Exit::ControlEnded(match ended {
                     Ok(Ok(())) => VfsError::unavailable("the Control stream ended"),
@@ -329,6 +431,328 @@ async fn wait_for_exit(mount: &Path, control: &mut tokio::task::JoinHandle<VfsRe
                     return Exit::Unmounted;
                 }
             }
+        }
+    }
+}
+
+/// What [`settle_before_unmount`] works with.
+struct Settle<'a> {
+    handler: &'a Arc<JjControlHandler>,
+    overlay: &'a Overlay,
+    attach_state: &'a DirtySignal,
+    state_dir: &'a Path,
+    wait: Duration,
+    signals: &'a mut Signals,
+}
+
+/// After a shutdown signal, gives jj-daemon a bounded chance to snapshot the
+/// writes no snapshot has seen, so they reach a commit instead of `lost-*`.
+/// The mount keeps serving meanwhile. Returns at once when there are none,
+/// when no `Control` stream is attached or it detaches, or on a second
+/// signal. The wait ends after `wait`, but not while jj-daemon's request is
+/// unanswered or a snapshot it answered still waits for its checkout (jj-daemon
+/// publishes on the checkout's answer); that extension stops at three times
+/// `wait`. Returns whether every write was snapshotted and answered; otherwise
+/// it has closed checkouts (see [`give_up`]) and warned.
+async fn settle_before_unmount(settle: Settle<'_>) -> bool {
+    let Settle {
+        handler,
+        overlay,
+        attach_state,
+        state_dir,
+        wait,
+        signals,
+    } = settle;
+    // The checkout that retires a snapshot's entries makes the overlay clean
+    // before its `CheckoutDone` leaves, and jj-daemon publishes only on
+    // receipt: settled means both.
+    let settled = || is_settled(overlay, attach_state);
+    if settled() {
+        return true;
+    }
+    let give_up = async |known, reason, signals: &mut Signals| {
+        give_up(
+            handler,
+            overlay,
+            attach_state,
+            state_dir,
+            known,
+            reason,
+            signals,
+        )
+        .await
+    };
+    // Nothing will ever send that answer: waiting for it is useless.
+    if checkout_answer_lost(overlay, attach_state) {
+        return give_up(None, ANSWER_LOST, signals).await;
+    }
+    // An earlier stop closed checkouts, so no snapshot can settle now.
+    if overlay.checkouts_closed() {
+        return give_up(None, "an earlier wait already gave up", signals).await;
+    }
+    let started = tokio::time::Instant::now();
+    let deadline = started + wait;
+    let hard_deadline = started + wait * 3;
+    // The count walks the store under its lock, which a checkout holds
+    // across its `ReadTree` calls: bound it like the wait.
+    let known = tokio::select! {
+        counted = count_changes(handler) => counted,
+        () = signals.recv() => return give_up(None, SECOND_SIGNAL, signals).await,
+        () = tokio::time::sleep_until(deadline) => {
+            return give_up(None, TIMED_OUT, signals).await;
+        }
+    };
+    if settled() {
+        return true;
+    }
+    if !attach_state.is_attached() {
+        return give_up(known, "jj-daemon is not attached", signals).await;
+    }
+    // On stderr whatever the log filter: a user who stopped jjfsd sees why
+    // it has not exited yet, and how to stop it at once.
+    if known == Some(0) {
+        // Every write is in a snapshot already; jj-daemon is still busy with
+        // it, or its checkout's answer has not left.
+        eprintln!(
+            "jjfsd: waiting up to {}s for jj-daemon to finish recording the last snapshot; signal \
+             again to unmount at once",
+            wait.as_secs_f64(),
+        );
+    } else {
+        // jj-daemon may already have this announcement queued behind its
+        // throttle; a repeat costs nothing, as reports while one waits make
+        // a single snapshot, and covers one lost with a broken stream.
+        overlay.reannounce();
+        eprintln!(
+            "jjfsd: waiting up to {}s for jj-daemon to snapshot the {} that no snapshot has seen; \
+             signal again to unmount at once",
+            wait.as_secs_f64(),
+            changes(known),
+        );
+    }
+    // jj-daemon is busy with this workspace: a request unanswered, or a
+    // snapshot answered whose checkout has not arrived yet.
+    let busy = || attach_state.unanswered_requests() > 0 || attach_state.checkout_due();
+    let mut poll = tokio::time::interval(Duration::from_millis(50));
+    let reason = loop {
+        tokio::select! {
+            () = signals.recv() => break SECOND_SIGNAL,
+            () = tokio::time::sleep_until(deadline), if !busy() => break TIMED_OUT,
+            () = tokio::time::sleep_until(hard_deadline) => {
+                break if attach_state.checkout_due() {
+                    "jj-daemon snapshotted them, but its checkout did not come in time"
+                } else if busy() {
+                    "jj-daemon's snapshot or checkout did not finish in time"
+                } else {
+                    TIMED_OUT
+                };
+            }
+            _ = poll.tick() => {
+                if !attach_state.is_attached() {
+                    break "jj-daemon detached";
+                }
+                if checkout_answer_lost(overlay, attach_state) {
+                    break ANSWER_LOST;
+                }
+                if settled() {
+                    tracing::info!("jj-daemon snapshotted every write; unmounting");
+                    return true;
+                }
+            }
+        }
+    };
+    give_up(known, reason, signals).await
+}
+
+/// Ends a wait that did not settle: closes checkouts, so none starts retiring
+/// entries that nothing will publish, lets one that is retiring them finish
+/// and its answer leave (see [`close_checkouts`]), and then says what is left
+/// and where. Returns whether everything was settled after all.
+async fn give_up(
+    handler: &Arc<JjControlHandler>,
+    overlay: &Overlay,
+    attach_state: &DirtySignal,
+    state_dir: &Path,
+    known: Option<usize>,
+    reason: &str,
+    signals: &mut Signals,
+) -> bool {
+    if close_checkouts(overlay, attach_state, signals).await == Closed::Pending {
+        // At error level: jjfsd's default log filter shows nothing less.
+        tracing::error!(
+            "unmounting ({reason}) while jj-daemon's checkout of {tree} retires the writes no \
+             snapshot had seen, or before its answer left: jj-daemon publishes that operation \
+             only on the answer and drops it on the next attach, so the writes it retired may be \
+             lost. What is left stays in {staging}, and the next jjfsd start moves it to {lost}.",
+            tree = checkout_tree(overlay),
+            staging = state_dir.join("staging").display(),
+            lost = state_dir.join("lost-<unix seconds>").display(),
+        );
+        return false;
+    }
+    if is_settled(overlay, attach_state) {
+        tracing::info!("jj-daemon snapshotted every write; unmounting");
+        return true;
+    }
+    // A second signal asks for a stop at once: no new count then.
+    let known = if reason == SECOND_SIGNAL {
+        known
+    } else {
+        tokio::select! {
+            counted = count_changes(handler) => counted,
+            () = tokio::time::sleep(FINAL_COUNT_WAIT) => None,
+        }
+    };
+    if known == Some(0) {
+        return true;
+    }
+    warn_left_behind(known, reason, state_dir);
+    false
+}
+
+/// Every write snapshotted and recorded: the overlay is clean, no request is
+/// unanswered, and a checkout that retired entries had its answer taken by
+/// the transport, on this stream or not at all.
+fn is_settled(overlay: &Overlay, attach_state: &DirtySignal) -> bool {
+    overlay.is_known_clean()
+        && attach_state.unanswered_requests() == 0
+        && checkout_answered(overlay, attach_state)
+}
+
+/// Whether the latest checkout's retired entries are recorded, as far as
+/// jjfsd can tell: none is retiring, and one that retired had its answer
+/// taken. An answer lost with its stream never counts.
+fn checkout_answered(overlay: &Overlay, attach_state: &DirtySignal) -> bool {
+    match overlay.checkout_phase() {
+        CheckoutPhase::Retiring => false,
+        CheckoutPhase::Retired => attach_state.checkout_answer_sent(),
+        CheckoutPhase::Idle | CheckoutPhase::Reading => true,
+    }
+}
+
+/// Whether the latest checkout retired entries and its answer will never be
+/// sent: it was not taken, and nothing is unanswered, so it went with a
+/// broken stream (the current stream, if any, does not owe it).
+fn checkout_answer_lost(overlay: &Overlay, attach_state: &DirtySignal) -> bool {
+    if overlay.checkout_phase() != CheckoutPhase::Retired {
+        return false;
+    }
+    // In this order: the outbound side marks an answer sent before it counts
+    // it taken, so one taken between the two reads reads as sent.
+    let unanswered = attach_state.unanswered_requests();
+    unanswered == 0 && !attach_state.checkout_answer_sent()
+}
+
+/// Why a stop gives up when [`checkout_answer_lost`].
+const ANSWER_LOST: &str = "the answer of jj-daemon's last checkout was lost with its stream";
+
+/// The tree a checkout pending at a stop switches to, for messages.
+fn checkout_tree(overlay: &Overlay) -> TreeId {
+    overlay
+        .checkout_target()
+        .unwrap_or_else(|| overlay.root_tree_id())
+}
+
+/// How [`close_checkouts`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    /// No checkout was pending.
+    Settled,
+    /// A pending checkout finished and its answer was taken just now.
+    Answered,
+    /// A checkout is still retiring, or its answer will not reach jj-daemon.
+    Pending,
+}
+
+/// Stops checkouts from retiring entries (see [`Overlay::close_checkouts`]).
+/// A checkout that is retiring entries, or has retired them and whose answer
+/// has not been taken, gets at most [`APPLY_WAIT`] to finish and answer: its
+/// staging files are gone, so only that answer records the writes. A signal,
+/// or the stream gone with the answer untaken, ends that wait at once.
+async fn close_checkouts(
+    overlay: &Overlay,
+    attach_state: &DirtySignal,
+    signals: &mut Signals,
+) -> Closed {
+    overlay.close_checkouts();
+    if checkout_answered(overlay, attach_state) {
+        return Closed::Settled;
+    }
+    let deadline = tokio::time::Instant::now() + APPLY_WAIT;
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    loop {
+        if checkout_answered(overlay, attach_state) {
+            return Closed::Answered;
+        }
+        if checkout_answer_lost(overlay, attach_state) {
+            return Closed::Pending;
+        }
+        tokio::select! {
+            () = signals.recv() => break,
+            () = tokio::time::sleep_until(deadline) => break,
+            _ = poll.tick() => {}
+        }
+    }
+    if checkout_answered(overlay, attach_state) {
+        Closed::Answered
+    } else {
+        Closed::Pending
+    }
+}
+
+/// How long the stop lets an answer the transport just took reach the socket
+/// before it drops the connection.
+const ANSWER_GRACE: Duration = Duration::from_millis(200);
+
+/// How long a stop waits for a checkout that is retiring entries, or for its
+/// answer. Retiring is local work under the store lock, with no RPC.
+const APPLY_WAIT: Duration = Duration::from_secs(5);
+
+const SECOND_SIGNAL: &str = "a second signal cut the wait short";
+const TIMED_OUT: &str = "jj-daemon did not snapshot them in time";
+
+/// How long the count after an unsuccessful wait may take.
+const FINAL_COUNT_WAIT: Duration = Duration::from_secs(1);
+
+/// "1 change", "3 changes", or "changes" when the count is unknown.
+fn changes(count: Option<usize>) -> String {
+    match count {
+        Some(1) => "1 change".to_owned(),
+        Some(count) => format!("{count} changes"),
+        None => "changes".to_owned(),
+    }
+}
+
+/// Says how many changes leave the workspace, and where their bytes go.
+fn warn_left_behind(count: Option<usize>, reason: &str, state_dir: &Path) {
+    let count = match count {
+        None => "an unknown number of changes".to_owned(),
+        known => changes(known),
+    };
+    // At error level: jjfsd's default log filter shows nothing less.
+    tracing::error!(
+        "unmounting with {count} that no snapshot has seen ({reason}); they leave the workspace. \
+         The written bytes stay in {staging}, and the next jjfsd start moves them to {lost} where \
+         they can be copied back by hand; deletions and renames among them are lost.",
+        staging = state_dir.join("staging").display(),
+        lost = state_dir.join("lost-<unix seconds>").display(),
+    );
+}
+
+/// The number of changes a snapshot would report now, or `None` if the walk
+/// failed. The walk keeps its blocking thread if the caller stops waiting.
+async fn count_changes(handler: &Arc<JjControlHandler>) -> Option<usize> {
+    let handler = Arc::clone(handler);
+    // The walk locks the inode store, so it leaves the runtime threads.
+    match tokio::task::spawn_blocking(move || handler.changed_entry_count()).await {
+        Ok(Ok(count)) => Some(count),
+        Ok(Err(error)) => {
+            tracing::error!(%error, "cannot count the changes no snapshot has seen");
+            None
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot count the changes no snapshot has seen");
+            None
         }
     }
 }

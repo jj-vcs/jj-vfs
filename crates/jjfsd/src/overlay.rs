@@ -94,6 +94,28 @@ struct OverlayState {
     uploads: HashMap<INodeNo, (u64, FileId)>,
     /// See the module documentation; `None` while unknown.
     clean_through: Option<u64>,
+    /// Set by a shutdown that stops waiting for jj-daemon: no checkout may
+    /// start retiring entries from then on.
+    checkouts_closed: bool,
+    /// Where the latest checkout stands.
+    checkout_phase: CheckoutPhase,
+    /// The root tree the latest checkout switches to.
+    checkout_target: Option<TreeId>,
+}
+
+/// Where the latest checkout stands, for a shutdown deciding what to wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckoutPhase {
+    /// None runs, or the last one's answer is no longer pending: a snapshot
+    /// has started since.
+    Idle,
+    /// Reading the new trees; nothing retired yet.
+    Reading,
+    /// Retiring entries, under the store lock.
+    Retiring,
+    /// Retired its entries; its answer, which jj-daemon publishes on, may
+    /// not have left yet.
+    Retired,
 }
 
 /// The dirty state of one served workspace. jjfsd registers it in core_vfs's
@@ -200,6 +222,9 @@ impl Overlay {
                 orphans: BTreeSet::new(),
                 uploads: HashMap::new(),
                 clean_through: Some(0),
+                checkouts_closed: false,
+                checkout_phase: CheckoutPhase::Idle,
+                checkout_target: None,
             }),
             signal,
             staging_dir,
@@ -248,6 +273,9 @@ impl Overlay {
     pub fn begin_snapshot(&self) -> SnapshotStart {
         let mut state = self.state();
         state.dirty_announced = false;
+        // jj-daemon sends one request at a time: the last checkout's answer
+        // has gone.
+        state.checkout_phase = CheckoutPhase::Idle;
         SnapshotStart {
             snapshot_gen: state.generation,
             base_root_tree_id: state.root_tree_id.clone(),
@@ -264,6 +292,7 @@ impl Overlay {
             return None;
         }
         state.dirty_announced = false;
+        state.checkout_phase = CheckoutPhase::Idle;
         Some(SnapshotStart {
             snapshot_gen: state.generation,
             base_root_tree_id: state.root_tree_id.clone(),
@@ -287,8 +316,30 @@ impl Overlay {
     }
 
     /// Called by a checkout before it changes anything, under the store lock.
-    pub fn begin_checkout(&self) {
-        self.state().clean_through = None;
+    /// `false` once [`Self::close_checkouts`] ran: the checkout must then
+    /// change nothing, so the entries it would retire keep their staging
+    /// files.
+    pub fn begin_checkout(&self) -> bool {
+        let mut state = self.state();
+        if state.checkouts_closed {
+            return false;
+        }
+        state.clean_through = None;
+        state.checkout_phase = CheckoutPhase::Retiring;
+        true
+    }
+
+    /// Called by a checkout of `target` when it starts, before it reads any
+    /// tree.
+    pub fn start_checkout(&self, target: &TreeId) {
+        let mut state = self.state();
+        state.checkout_phase = CheckoutPhase::Reading;
+        state.checkout_target = Some(target.clone());
+    }
+
+    /// The root tree the latest checkout switches to, for messages.
+    pub fn checkout_target(&self) -> Option<TreeId> {
+        self.state().checkout_target.clone()
     }
 
     /// Called by a checkout that succeeded, under the store lock: it retired
@@ -296,6 +347,45 @@ impl Overlay {
     pub fn end_checkout(&self, keep: u64) {
         let mut state = self.state();
         state.clean_through = Some(keep.min(state.generation));
+        state.checkout_phase = CheckoutPhase::Retired;
+    }
+
+    /// Called by a checkout that ends without [`Self::end_checkout`]: it
+    /// failed, or panicked, after it started.
+    pub fn fail_checkout(&self) {
+        let mut state = self.state();
+        if matches!(
+            state.checkout_phase,
+            CheckoutPhase::Reading | CheckoutPhase::Retiring
+        ) {
+            state.checkout_phase = CheckoutPhase::Idle;
+        }
+    }
+
+    /// Stops later checkouts from retiring anything, for a shutdown that no
+    /// longer waits for jj-daemon: a checkout that ran on after the process
+    /// stopped serving would delete staging files whose answer, and so the
+    /// operation that records them, never reaches jj-daemon. Returns where
+    /// the latest checkout stands; one retiring entries runs to its end.
+    pub fn close_checkouts(&self) -> CheckoutPhase {
+        let mut state = self.state();
+        state.checkouts_closed = true;
+        state.checkout_phase
+    }
+
+    /// Whether [`Self::close_checkouts`] ran.
+    pub fn checkouts_closed(&self) -> bool {
+        self.state().checkouts_closed
+    }
+
+    /// Where the latest checkout stands.
+    pub fn checkout_phase(&self) -> CheckoutPhase {
+        self.state().checkout_phase
+    }
+
+    /// Whether a checkout is retiring entries right now.
+    pub fn is_checkout_applying(&self) -> bool {
+        self.checkout_phase() == CheckoutPhase::Retiring
     }
 
     /// The root tree currently served.

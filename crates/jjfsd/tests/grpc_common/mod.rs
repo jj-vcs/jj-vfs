@@ -125,6 +125,16 @@ pub struct Fake {
     pub hang_read_symlink: Mutex<bool>,
     /// The sizes of the data messages of every completed `WriteFile`.
     pub write_chunks: Mutex<Vec<Vec<usize>>>,
+    /// The header's `length` of every `WriteFile`, in arrival order.
+    pub write_lengths: Mutex<Vec<Option<u64>>>,
+    /// The data bytes each `WriteFile` stream carried when it ended, however
+    /// the call then answered, in the order the streams ended.
+    pub write_stream_ends: Mutex<Vec<usize>>,
+    /// The number of `WriteFile` calls the server has started and finished
+    /// handling, and a notification each time one finishes.
+    pub writes_started: AtomicUsize,
+    pub writes_finished: AtomicUsize,
+    pub write_finished: tokio::sync::Notify,
     /// `repo_path` and workspace of each request: "<rpc> <repo>/<ws> <path>".
     pub seen: Mutex<Vec<String>>,
     /// Makes the next `Control` call fail with this status.
@@ -169,6 +179,28 @@ impl Fake {
             "{rpc} {}/{} {path}",
             ws.repository_id, ws.workspace_name
         ));
+    }
+
+    /// Waits until the server has finished handling every `WriteFile` call
+    /// it started, cancelled ones too. A call the client cancels before its
+    /// request leaves never starts; one that did leave arrives on the same
+    /// connection before any later call, so a completed later call makes
+    /// this wait cover it.
+    pub async fn wait_for_writes_to_settle(&self) {
+        let wait = async {
+            loop {
+                let finished = self.write_finished.notified();
+                if self.writes_finished.load(Ordering::SeqCst)
+                    == self.writes_started.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                finished.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the server did not finish the WriteFile calls");
     }
 
     pub fn seen(&self) -> Vec<String> {
@@ -314,6 +346,16 @@ impl VfsObjects for Objects {
         &self,
         request: Request<Streaming<WriteFileRequest>>,
     ) -> Result<Response<WriteFileResponse>, Status> {
+        /// Counts the call as finished however it returns.
+        struct Finished<'a>(&'a Fake);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.writes_finished.fetch_add(1, Ordering::SeqCst);
+                self.0.write_finished.notify_waiters();
+            }
+        }
+        self.0.writes_started.fetch_add(1, Ordering::SeqCst);
+        let _finished = Finished(&self.0);
         let mut stream = request.into_inner();
         let first = stream
             .message()
@@ -324,6 +366,7 @@ impl VfsObjects for Objects {
         };
         self.0
             .note("write_file", &header.workspace, &header.repo_path);
+        self.0.write_lengths.lock().unwrap().push(header.length);
         if *self.0.write_answers_early.lock().unwrap() {
             return Ok(Response::new(WriteFileResponse {
                 file_id: b"early".to_vec(),
@@ -338,14 +381,25 @@ impl VfsObjects for Objects {
             sizes.push(bytes.len());
             data.extend(bytes);
         }
-        // Whatever ends the stream is stored, including a client that cancels:
-        // hyper turns a CANCEL reset into a clean end of the body, so the
-        // server cannot tell a partial upload from a complete one.
-        let delay = *self.0.write_answer_delay.lock().unwrap();
-        tokio::time::sleep(delay).await;
+        self.0.write_stream_ends.lock().unwrap().push(data.len());
+        // Hyper turns a client's CANCEL reset into a clean end of the body, so
+        // only the header's length tells a partial upload from a complete one;
+        // without it, whatever ends the stream is stored.
+        if let Some(length) = header.length
+            && length != data.len() as u64
+        {
+            return Err(Status::invalid_argument(format!(
+                "the header announced {length} bytes, the stream carried {}",
+                data.len()
+            )));
+        }
+        // Stored before any await, as soon as the stream ended: a cancelled
+        // call drops this future at its next await.
         let id = id_of(&data);
         self.0.files.lock().unwrap().insert(id.clone(), data);
         self.0.write_chunks.lock().unwrap().push(sizes);
+        let delay = *self.0.write_answer_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         Ok(Response::new(WriteFileResponse { file_id: id }))
     }
 

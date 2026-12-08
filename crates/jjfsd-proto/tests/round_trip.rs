@@ -187,6 +187,7 @@ fn file_rpcs_round_trip() {
         msg: Some(write_file_request::Msg::Header(WriteFileHeader {
             workspace: workspace(),
             repo_path: "new.txt".to_owned(),
+            length: Some(10),
         })),
     });
     round_trip(&WriteFileRequest {

@@ -322,6 +322,7 @@ impl CasClient for UploadHook {
         &self,
         workspace: &WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
         let hook = self.hook.lock().unwrap().take();
@@ -329,7 +330,9 @@ impl CasClient for UploadHook {
             // FUSE writes come from other threads; this one is the snapshot's.
             std::thread::spawn(hook).join().unwrap();
         }
-        self.inner.write_file(workspace, repo_path, content).await
+        self.inner
+            .write_file(workspace, repo_path, length, content)
+            .await
     }
 
     async fn read_symlink(
@@ -633,13 +636,17 @@ impl CasClient for SlowUploads {
         &self,
         workspace: &WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
         use std::sync::atomic::Ordering;
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let result = self.inner.write_file(workspace, repo_path, content).await;
+        let result = self
+            .inner
+            .write_file(workspace, repo_path, length, content)
+            .await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         result
     }
@@ -828,12 +835,15 @@ impl CasClient for ByteCounter {
         &self,
         _workspace: &WorkspaceRef,
         _repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
         use tokio::io::AsyncReadExt as _;
         let mut bytes = Vec::new();
         content.read_to_end(&mut bytes).await?;
         let len = bytes.len() as u64;
+        // The snapshot announces each upload's length.
+        assert_eq!(length, Some(len));
         {
             let mut in_flight = self.in_flight.lock().unwrap();
             in_flight.0 += 1;

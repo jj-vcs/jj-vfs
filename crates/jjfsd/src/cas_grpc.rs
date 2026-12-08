@@ -30,8 +30,10 @@
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through and fails with
 //!   `Internal` (EIO) on an entry name that is not one path component;
-//!   `read_file` collects the stream of chunks; `write_file` sends the header
-//!   and then chunks of at most `jjfsd_proto::MAX_CHUNK_BYTES`.
+//!   `read_file` collects the stream of chunks; `write_file` sends the header,
+//!   with the content's length when the caller knows it, and then chunks of at
+//!   most `jjfsd_proto::MAX_CHUNK_BYTES`. Content that turns out longer or
+//!   shorter than that length fails the call before the stream ends.
 //!
 //! [`CasClient`]: crate::cas::CasClient
 
@@ -40,6 +42,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -96,6 +99,8 @@ fn answer_deadline(timeout: Duration, sent: u64) -> Duration {
 pub struct GrpcCasClient {
     channel: Channel,
     timeout: Duration,
+    /// Data bytes every `write_file` has queued on its request stream.
+    queued_upload_bytes: Arc<AtomicU64>,
 }
 
 impl GrpcCasClient {
@@ -125,7 +130,11 @@ impl GrpcCasClient {
                 .with_errno(libc::EIO)
             })?
             .map_err(|err| VfsError::eio(format!("cannot connect to jj-daemon: {err}")))?;
-        let client = Self { channel, timeout };
+        let client = Self {
+            channel,
+            timeout,
+            queued_upload_bytes: Arc::default(),
+        };
         let hello = client.hello().await?;
         if hello.major != PROTOCOL_VERSION.major {
             return Err(VfsError::failed_precondition(format!(
@@ -134,6 +143,13 @@ impl GrpcCasClient {
             )));
         }
         Ok(client)
+    }
+
+    /// The data bytes all `write_file` calls have queued on their request
+    /// streams so far, for tests that check what an upload has let go of.
+    #[doc(hidden)]
+    pub fn queued_upload_bytes(&self) -> u64 {
+        self.queued_upload_bytes.load(Ordering::SeqCst)
     }
 
     /// The underlying channel, shared with the `Control` stream.
@@ -383,6 +399,7 @@ impl CasClient for GrpcCasClient {
         &self,
         workspace: &WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
         use v1alpha::write_file_request::Msg;
@@ -397,9 +414,10 @@ impl CasClient for GrpcCasClient {
         // pending and dropping `upload` cancels the RPC. That is the best the
         // client can do, not a guarantee: hyper turns a cancelled stream into
         // a clean end of the body, so a server may still store the bytes that
-        // arrived (under their own content id; the call returns no id). Making
-        // a partial upload detectable needs a protocol change, such as a
-        // length in the header or a final commit message.
+        // arrived (under their own content id; the call returns no id). The
+        // header's `length` lets a server refuse such a partial upload:
+        // content that no longer matches `length` fails the call here while
+        // the stream is still short of `length`.
         let ended = Arc::new(AtomicBool::new(false));
         let requests = ReceiverStream::new(receiver).chain(
             {
@@ -429,27 +447,53 @@ impl CasClient for GrpcCasClient {
             msg: Some(Msg::Header(v1alpha::WriteFileHeader {
                 workspace: proto_workspace(workspace),
                 repo_path: repo_path.to_owned(),
+                length,
             })),
         };
-        // A failed send means the call already ended; its status is below.
-        let mut open = self.send(&sender, header).await?;
-        let mut buffer = vec![0u8; MAX_CHUNK_BYTES];
         // Whether all of `content` was sent. An answer from the server before
         // that is not an answer for this content.
         let mut eof = false;
+        // With a length of 0 the header alone completes the stream, so the
+        // content must be known to be empty before it leaves (see below).
+        if length == Some(0) {
+            if read_upload(content, &mut [0u8]).await? > 0 {
+                return Err(length_mismatch(repo_path, 0, "more"));
+            }
+            eof = true;
+        }
+        // A failed send means the call already ended; its status is below.
+        let mut open = self.send(&sender, header).await?;
+        let mut buffer = vec![0u8; MAX_CHUNK_BYTES];
         let mut sent: u64 = 0;
         while open && !eof {
+            // Never read past the announced length into a chunk.
+            let room = match length {
+                Some(length) => usize::try_from(length - sent)
+                    .unwrap_or(usize::MAX)
+                    .min(buffer.len()),
+                None => buffer.len(),
+            };
             let mut filled = 0;
-            while filled < buffer.len() {
-                let read = content
-                    .read(&mut buffer[filled..])
-                    .await
-                    .map_err(|err| VfsError::eio(format!("cannot read upload content: {err}")))?;
+            while filled < room {
+                let read = read_upload(content, &mut buffer[filled..room]).await?;
                 if read == 0 {
                     eof = true;
                     break;
                 }
                 filled += read;
+            }
+            // Before the message that completes the announced length leaves,
+            // make sure the content ends there. Content that goes on fails
+            // the call with the stream still short of the length, which the
+            // server refuses even when the cancel reaches it as a clean end.
+            if let Some(length) = length
+                && !eof
+                && sent + filled as u64 == length
+            {
+                if read_upload(content, &mut [0u8]).await? > 0 {
+                    return Err(length_mismatch(repo_path, length, "more"));
+                }
+                eof = true;
             }
             if filled > 0 {
                 sent += filled as u64;
@@ -458,6 +502,12 @@ impl CasClient for GrpcCasClient {
                 };
                 open = self.send(&sender, chunk).await?;
             }
+        }
+        if let Some(length) = length
+            && eof
+            && sent != length
+        {
+            return Err(length_mismatch(repo_path, length, "fewer"));
         }
         let mut upload = upload;
         // End the request stream, then wait for the answer.
@@ -516,6 +566,29 @@ impl CasClient for GrpcCasClient {
     }
 }
 
+/// Reads upload content into `buf`; 0 means its end.
+async fn read_upload(
+    content: &mut (dyn AsyncRead + Send + Unpin),
+    buf: &mut [u8],
+) -> VfsResult<usize> {
+    content
+        .read(buf)
+        .await
+        .map_err(|err| VfsError::eio(format!("cannot read upload content: {err}")))
+}
+
+/// The error for upload content that no longer matches the length announced
+/// in its header, as when the file changed while it was read. The call ends
+/// with the stream short of the length (longer content is caught before its
+/// last announced byte is sent), so a server that checks the length refuses
+/// it and stores nothing for this upload.
+fn length_mismatch(repo_path: &str, length: u64, which: &str) -> VfsError {
+    VfsError::eio(format!(
+        "the content of {repo_path} changed during its upload: {which} bytes than the {length} \
+         announced; run the command again to upload it anew"
+    ))
+}
+
 impl GrpcCasClient {
     /// Queues one upload message under the deadline. `Ok(false)` means the
     /// call has already ended and nothing more should be sent.
@@ -524,8 +597,17 @@ impl GrpcCasClient {
         sender: &mpsc::Sender<v1alpha::WriteFileRequest>,
         message: v1alpha::WriteFileRequest,
     ) -> VfsResult<bool> {
+        let data = match &message.msg {
+            Some(v1alpha::write_file_request::Msg::Data(data)) => data.len() as u64,
+            _ => 0,
+        };
         match tokio::time::timeout(self.timeout, sender.send(message)).await {
-            Ok(result) => Ok(result.is_ok()),
+            Ok(result) => {
+                if result.is_ok() {
+                    self.queued_upload_bytes.fetch_add(data, Ordering::SeqCst);
+                }
+                Ok(result.is_ok())
+            }
             Err(_) => Err(deadline_error()),
         }
     }

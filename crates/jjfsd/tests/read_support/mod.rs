@@ -118,9 +118,12 @@ impl CasClient for PagingCas {
         &self,
         workspace: &WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
     ) -> VfsResult<jjfsd::cas::FileId> {
-        self.inner.write_file(workspace, repo_path, content).await
+        self.inner
+            .write_file(workspace, repo_path, length, content)
+            .await
     }
 
     async fn read_symlink(

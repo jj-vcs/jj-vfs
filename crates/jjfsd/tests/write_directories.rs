@@ -288,9 +288,12 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         &self,
         workspace: &jjfsd::cas::WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
     ) -> core_vfs::error::VfsResult<jjfsd::cas::FileId> {
-        self.0.write_file(workspace, repo_path, content).await
+        self.0
+            .write_file(workspace, repo_path, length, content)
+            .await
     }
 
     async fn read_symlink(

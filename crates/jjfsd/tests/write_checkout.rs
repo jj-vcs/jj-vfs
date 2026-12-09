@@ -650,3 +650,141 @@ fn checkout_over_a_root_whose_read_failed_completes() {
     assert_eq!(m.handler().current_root(), other);
     assert_eq!(m.read("a.txt"), b"other alpha");
 }
+
+/// The kernel keeps a directory's attributes for an hour, so hydrating it
+/// (its first lookup or listing) must not change the times `stat` already
+/// showed.
+#[test]
+fn hydrating_a_directory_keeps_its_times() {
+    let m = Mount::fixture();
+    let src = m.ino("src");
+    let before = m.fs.getattr(owner(), src, None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(m.read("src/lib.rs"), b"lib");
+    let after = m.fs.getattr(owner(), src, None).unwrap();
+    assert_eq!(
+        (after.atime, after.mtime, after.ctime),
+        (before.atime, before.mtime, before.ctime)
+    );
+}
+
+/// `touch -d` and `chmod` on a clean file or a symlink answer with what
+/// later `stat` calls show too, not with times jjfsd then forgets.
+#[test]
+fn times_and_modes_set_on_clean_nodes_stay() {
+    use core_vfs::filesystem::SetAttrRequest;
+
+    let m = Mount::fixture();
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    for path in ["a.txt", "link"] {
+        let ino = m.ino(path);
+        let set = SetAttrRequest {
+            atime: Some(time),
+            mtime: Some(time),
+            ..Default::default()
+        };
+        let answer = m.fs.setattr(owner(), ino, None, set).unwrap();
+        let later = m.fs.getattr(owner(), ino, None).unwrap();
+        assert_eq!(answer, later, "{path}");
+        assert_eq!((later.atime, later.mtime), (time, time), "{path}");
+    }
+    let a = m.ino("a.txt");
+    let set = SetAttrRequest {
+        perm: Some(0o600),
+        ..Default::default()
+    };
+    let answer = m.fs.setattr(owner(), a, None, set).unwrap();
+    let later = m.fs.getattr(owner(), a, None).unwrap();
+    assert_eq!(answer, later);
+    assert_eq!(later.perm, 0o600);
+    // jj records neither, so the workspace stays clean.
+    assert!(m.handler().snapshot().unwrap().entries.is_empty());
+}
+
+/// A notifier whose `inval_inode` fails with `EBUSY` a few times first.
+struct Busy {
+    failures: Mutex<u32>,
+    calls: Mutex<u32>,
+}
+
+impl InvalidationNotifier for Busy {
+    fn inval_entry(&self, _parent: INodeNo, _name: &std::ffi::OsStr) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn inval_inode(&self, _ino: INodeNo, _offset: i64, _len: i64) -> VfsResult<()> {
+        *self.calls.lock().unwrap() += 1;
+        let mut failures = self.failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(core_vfs::error::VfsError::eio("busy").with_errno(libc::EBUSY));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn an_invalidation_the_kernel_refuses_as_busy_is_sent_again() {
+    let m = Mount::fixture();
+    let busy = Arc::new(Busy {
+        failures: Mutex::new(2),
+        calls: Mutex::new(0),
+    });
+    m.fs.set_notifier(busy.clone());
+    m.read("a.txt");
+    let other = root_with(&m, b"other", b"main");
+    m.handler().checkout(&other, None).unwrap();
+    assert_eq!(*busy.calls.lock().unwrap(), 3, "two refusals, then success");
+}
+
+/// The fixture's root with `a.txt` as "alpha", executable or not.
+fn root_with_alpha(m: &Mount, executable: bool) -> TreeId {
+    let cas = &m.env.cas;
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"main")),
+        tree("deep", deep),
+    ]);
+    cas.insert_tree(vec![
+        jjfsd::cas::TreeEntry {
+            name: "a.txt".to_owned(),
+            kind: jjfsd::cas::TreeEntryKind::File {
+                file_id: cas.insert_file(b"alpha"),
+                executable,
+                size: None,
+            },
+        },
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+/// A mode set on a clean file survives a checkout that keeps its content,
+/// but never hides the executable bit the new tree gives it.
+#[test]
+fn a_kept_mode_follows_the_executable_bit_of_a_checkout() {
+    use core_vfs::filesystem::SetAttrRequest;
+
+    for (from, to) in [(false, true), (true, false)] {
+        let m = Mount::fixture();
+        let start = root_with_alpha(&m, from);
+        m.handler().checkout(&start, None).unwrap();
+        let a = m.ino("a.txt");
+        // chmod to the mode it already has: the executable bit is unchanged,
+        // so the file stays clean and keeps the mode.
+        let mode = if from { 0o755 } else { 0o644 };
+        let set = SetAttrRequest {
+            perm: Some(mode),
+            ..Default::default()
+        };
+        m.fs.setattr(owner(), a, None, set).unwrap();
+        assert!(m.handler().snapshot().unwrap().entries.is_empty());
+
+        let flipped = root_with_alpha(&m, to);
+        m.handler().checkout(&flipped, None).unwrap();
+        let perm = m.fs.getattr(owner(), a, None).unwrap().perm;
+        let expected = if to { 0o111 } else { 0 };
+        assert_eq!(perm & 0o111, expected, "{from} -> {to}: {perm:o}");
+    }
+}

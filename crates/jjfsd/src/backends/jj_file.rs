@@ -224,7 +224,7 @@ impl FileBackend for JjFile {
             }
         };
         let time = *self.time.get_or_insert_with(|| context.clock.now());
-        Ok(BackendAttr {
+        Ok(self.local.apply(BackendAttr {
             size,
             blksize: 4096,
             atime: time,
@@ -232,7 +232,7 @@ impl FileBackend for JjFile {
             ctime: time,
             perm: if self.executable { 0o755 } else { 0o644 },
             kind: FileType::RegularFile,
-        })
+        }))
     }
 
     fn setattr(

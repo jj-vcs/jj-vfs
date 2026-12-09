@@ -93,6 +93,9 @@ pub struct ReadTreeRequest {
     /// Maximum number of entries in the response. 0 lets jj-daemon choose.
     /// jj-daemon may return fewer entries, but at least one unless the tree is
     /// exhausted.
+    /// Deviation, until jj-daemon pages: v0 of jj-daemon ignores page_size and
+    /// returns the whole tree in one page, so a page may hold more entries
+    /// than asked for. Clients must accept that.
     #[prost(uint32, tag = "5")]
     pub page_size: u32,
 }

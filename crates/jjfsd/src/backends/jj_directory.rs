@@ -40,6 +40,7 @@ use core_vfs::backends::NewChild;
 use core_vfs::backends::SymlinkBackend;
 use core_vfs::error::VfsError;
 use core_vfs::error::VfsResult;
+use core_vfs::extensions::ExtensionsBuilder;
 use core_vfs::fs_context::FsContext;
 use core_vfs::hydrating_directory_backend::HydrateFuture;
 use core_vfs::hydrating_directory_backend::HydratingDirectoryBackend;
@@ -57,6 +58,9 @@ use crate::cas::CasClient;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::marker::MARKER_NAME;
+use crate::marker::MarkerConfig;
+use crate::marker::marker_directory;
 
 /// What an unhydrated directory remembers: where its tree is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +96,15 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                 ..BackendAttr::default_for_file()
             };
             let mut directory = VirtualDirectory::new(attr, Arc::new(JjChildFactory));
+            let at_root = state.origin_path.is_empty();
+            if at_root && let Some(config) = context.extensions.get::<MarkerConfig>() {
+                directory.insert_new_child(
+                    OsString::from(MARKER_NAME),
+                    allocator.next_for_workspace(None),
+                    FileType::Directory,
+                    NewChild::Directory(Box::new(marker_directory(config))),
+                )?;
+            }
             let mut page_token = String::new();
             loop {
                 let page = cas
@@ -104,6 +117,10 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                     )
                     .await?;
                 for entry in page.entries {
+                    if at_root && entry.name == MARKER_NAME {
+                        // The name is reserved for the marker.
+                        continue;
+                    }
                     let origin_path = join_path(&state.origin_path, &entry.name);
                     let (kind, child) = match entry.kind {
                         TreeEntryKind::Tree { tree_id } => {
@@ -143,6 +160,40 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
             Ok(directory)
         })
     }
+}
+
+/// The root directory of a workspace whose tree is `tree_id`. With a
+/// [`MarkerConfig`] in the extensions, its hydrated form also holds `.jj`.
+pub fn root_directory(tree_id: TreeId) -> JjDirectory {
+    let attr = BackendAttr {
+        perm: DIRECTORY_PERM,
+        kind: FileType::Directory,
+        ..BackendAttr::default_for_file()
+    };
+    JjDirectory::new(
+        JjNotHydrated {
+            origin_path: String::new(),
+            tree_id,
+        },
+        attr,
+        JjHydrator,
+    )
+}
+
+/// The extensions every jjfsd backend needs: the client, the served workspace
+/// and, to get the `.jj` marker, its configuration. `VfsCore` adds the inode
+/// allocator.
+pub fn root_extensions(
+    cas: Arc<dyn CasClient>,
+    workspace: WorkspaceRef,
+    marker: Option<MarkerConfig>,
+) -> ExtensionsBuilder {
+    let mut builder = ExtensionsBuilder::new();
+    builder.insert(cas).insert(workspace);
+    if let Some(marker) = marker {
+        builder.insert(marker);
+    }
+    builder
 }
 
 /// Permission bits of every directory read from the tree.

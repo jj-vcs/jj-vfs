@@ -23,7 +23,11 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 * `--state-dir`: where jjfsd keeps staging files for written content. The
   default is a directory under `$XDG_STATE_HOME`.
 
-jjfsd runs in the foreground and unmounts when it exits.
+jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
+from outside, or jj-daemon refusing the workspace on the `Control` stream
+(`FAILED_PRECONDITION`, exit status 1), and unmounts when it exits. It refuses a
+`--mount` directory that is not empty, and creates the state directory with
+mode 0700.
 
 ## Registration With jj-daemon
 
@@ -46,7 +50,8 @@ inside the mount reach jj-daemon through the `.jj` marker.
 
 ## The `.jj` Marker
 
-jjfsd serves a read-only `.jj` directory at the mount root:
+jjfsd serves a `.jj` directory at the mount root whose contents cannot be
+changed:
 
 | Path | Content |
 |---|---|
@@ -55,7 +60,10 @@ jjfsd serves a read-only `.jj` directory at the mount root:
 | `.jj/daemon.sock` | a symlink to jj-daemon's absolute socket path |
 | `.jj/repo/store/type` | `jj_daemon` |
 
-Every write under `.jj` fails with `EPERM`. `.jj` is never part of a snapshot,
+Every write under `.jj` fails with `EACCES` or `EPERM`: the files are mode 0444
+and the directories 0555, so the kernel (`default_permissions`) usually answers
+`EACCES` before jjfsd is asked, and jjfsd answers `EPERM` for whatever reaches
+it. `.jj` is never part of a snapshot,
 and the name `.jj` at the root is reserved in every protocol message.
 
 ## Permissions

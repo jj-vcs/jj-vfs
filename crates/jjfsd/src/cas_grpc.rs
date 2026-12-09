@@ -30,10 +30,12 @@
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through and fails with
 //!   `Internal` (EIO) on an entry name that is not one path component;
-//!   `read_file` collects the stream of chunks; `write_file` sends the header,
-//!   with the content's length when the caller knows it, and then chunks of at
-//!   most `jjfsd_proto::MAX_CHUNK_BYTES`. Content that turns out longer or
-//!   shorter than that length fails the call before the stream ends.
+//!   `read_file` collects the stream of chunks, and fails with `Internal` on
+//!   one over `jjfsd_proto::MAX_CHUNK_BYTES` or past the `length` asked for;
+//!   `write_file` sends the header, with the content's length when the caller
+//!   knows it, and then chunks of at most `jjfsd_proto::MAX_CHUNK_BYTES`.
+//!   Content that turns out longer or shorter than that length fails the call
+//!   before the stream ends.
 //!
 //! [`CasClient`]: crate::cas::CasClient
 
@@ -386,12 +388,29 @@ impl CasClient for GrpcCasClient {
         let mut stream = self.call(client.read_file(request)).await?.into_inner();
         let mut data = Vec::new();
         loop {
-            match tokio::time::timeout(self.timeout, stream.message()).await {
+            let chunk = match tokio::time::timeout(self.timeout, stream.message()).await {
                 Err(_) => return Err(deadline_error()),
                 Ok(Err(status)) => return Err(status_to_vfs_error(&status)),
                 Ok(Ok(None)) => return Ok(data),
-                Ok(Ok(Some(chunk))) => data.extend_from_slice(&chunk.data),
+                Ok(Ok(Some(chunk))) => chunk.data,
+            };
+            // Both checks bound the buffer: a server that sends too much, or
+            // never ends the stream, gets an error, not all of our memory.
+            if chunk.len() > MAX_CHUNK_BYTES {
+                return Err(VfsError::internal(format!(
+                    "jj-daemon sent a ReadFile chunk of {} bytes for {repo_path}, over the \
+                     {MAX_CHUNK_BYTES}-byte limit",
+                    chunk.len()
+                )));
             }
+            if let Some(length) = length
+                && (data.len() + chunk.len()) as u64 > length
+            {
+                return Err(VfsError::internal(format!(
+                    "jj-daemon sent more than the {length} bytes asked for of {repo_path}"
+                )));
+            }
+            data.extend_from_slice(&chunk);
         }
     }
 

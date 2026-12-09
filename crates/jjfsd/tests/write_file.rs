@@ -180,6 +180,99 @@ fn a_short_reply_to_a_truncate_fails_and_leaves_the_file_clean() {
     assert_eq!(read_all(&env, &mut file), b"hello");
 }
 
+/// The whole-content path (a write, a chmod, a truncate past the end) has
+/// the same rule: a reply shorter than a known size is an error, never
+/// content silently padded with zeros.
+#[test]
+fn a_short_reply_on_the_whole_content_path_fails_and_leaves_the_file_clean() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"hello");
+    env.cas.cap_read_file(Some(1));
+    let error = file
+        .setattr(&env.context(), None, Some(8), None, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "truncate: {error}");
+    let error = file.write(&env.context(), None, 0, b"J").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "write: {error}");
+    let error = file
+        .setattr(&env.context(), None, None, None, None, None, Some(0o755))
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "chmod: {error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    env.cas.cap_read_file(None);
+    assert_eq!(read_all(&env, &mut file), b"hello");
+}
+
+/// A plain read of a clean file whose reply is shorter than its known size
+/// is an error, and nothing is cached.
+#[test]
+fn a_short_reply_to_a_read_fails() {
+    let env = env();
+    let mut file = clean_file(&env, b"hello");
+    env.cas.cap_read_file(Some(1));
+    let mut buffer = [0; 16];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    env.cas.cap_read_file(None);
+    assert_eq!(read_all(&env, &mut file), b"hello");
+}
+
+/// A known-size file truncated past its end, with no earlier read, is
+/// fetched whole and padded with zeros.
+#[test]
+fn truncate_past_the_end_of_a_file_of_known_size_pads_with_zeros() {
+    let env = env();
+    let mut file = clean_file(&env, b"hello");
+    let attr = file
+        .setattr(&env.context(), None, Some(8), None, None, None, None)
+        .unwrap();
+    assert_eq!(attr.size, 8);
+    assert_eq!(read_all(&env, &mut file), b"hello\0\0\0");
+    assert_eq!(env.cas.calls().read_file, 1);
+}
+
+/// A truncate to exactly the known size keeps every byte: no download, and
+/// the file stays clean. Like any truncate it sets the mtime and ctime.
+#[test]
+fn truncate_to_the_known_size_downloads_nothing_and_stays_clean() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"hello");
+    let before = file.getattr(&env.context()).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let attr = file
+        .setattr(&env.context(), None, Some(5), None, None, None, None)
+        .unwrap();
+    assert_eq!(attr.size, 5);
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    assert_eq!(env.cas.calls().read_file, 0, "a same-size truncate fetched");
+    assert!(attr.mtime > before.mtime);
+    assert!(attr.ctime > before.ctime);
+    assert_eq!(read_all(&env, &mut file), b"hello");
+}
+
+/// When the staging file cannot be created, the cached whole content goes
+/// back to the cache, so the next call needs no new `ReadFile`.
+#[test]
+fn a_staging_failure_restores_the_cached_content() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"hello");
+    assert_eq!(read_all(&env, &mut file), b"hello");
+    let staging_dir = env.state_dir.path().join("staging");
+    let moved = env.state_dir.path().join("staging-moved");
+    std::fs::rename(&staging_dir, &moved).unwrap();
+    file.setattr(&env.context(), None, Some(2), None, None, None, None)
+        .unwrap_err();
+    file.write(&env.context(), None, 0, b"J").unwrap_err();
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    std::fs::rename(&moved, &staging_dir).unwrap();
+    file.write(&env.context(), None, 0, b"J").unwrap();
+    assert_eq!(read_all(&env, &mut file), b"Jello");
+    assert_eq!(env.cas.calls().read_file, 1, "the cached content was lost");
+}
+
 /// A clean file whose tree entry carried no size.
 fn clean_file_of_unknown_size(env: &Env, content: &[u8]) -> JjFile {
     JjFile::clean(
@@ -580,4 +673,126 @@ fn a_pinned_file_whose_staging_file_vanished_fails_too() {
     let error = file.write(&env.context(), None, 0, b"x").unwrap_err();
     assert_eq!(error.errno(), libc::EIO, "{error}");
     assert!(!staging(&file).exists());
+}
+
+/// A file whose size is unknown (a checkout swapped in new content without
+/// it) and that is written before the next `getattr`: the whole-content
+/// download must still be checked against the size, from `StatFile`, so a
+/// short reply is `EIO`, never a one-byte file that loses the suffix the
+/// write did not touch.
+#[test]
+fn a_short_whole_content_reply_for_a_file_of_unknown_size_fails() {
+    let mut env = env();
+    let mut file = clean_file_of_unknown_size(&env, b"hello");
+    env.cas.cap_read_file(Some(1));
+    let error = file.write(&env.context(), None, 0, b"J").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "write: {error}");
+    let error = file
+        .setattr(&env.context(), None, None, None, None, None, Some(0o755))
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "chmod: {error}");
+    let mut buffer = [0; 16];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "read: {error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    env.cas.cap_read_file(None);
+    file.write(&env.context(), None, 0, b"J").unwrap();
+    assert_eq!(read_all(&env, &mut file), b"Jello");
+}
+
+/// `> file` on a committed empty file needs none of the old content either:
+/// with jj-daemon down, the truncate to 0 and the write that follows work
+/// and make no `ReadFile` call.
+#[test]
+fn overwriting_an_empty_file_works_while_the_cas_is_unavailable() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"");
+    // jj-daemon is gone: any download would fail.
+    for rpc in [Rpc::ReadFile, Rpc::StatFile] {
+        env.cas
+            .inject_error(rpc, VfsError::unavailable("daemon gone"));
+    }
+    file.setattr(&env.context(), None, Some(0), None, None, None, None)
+        .unwrap();
+    file.write(&env.context(), None, 0, b"new").unwrap();
+    assert_eq!(read_all(&env, &mut file), b"new");
+    assert_eq!(env.drain_signals(), 1, "the change is announced");
+}
+
+/// A reply longer than the file's known size is an error on every download
+/// path, never extra bytes served, nor a size that changes after the first
+/// read; the file stays clean.
+#[test]
+fn a_reply_longer_than_the_known_size_fails() {
+    let mut env = env();
+    let mut file = clean_file(&env, b"hello");
+    env.cas.extend_read_file(b"world");
+    let mut buffer = [0; 16];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "read: {error}");
+    let error = file.write(&env.context(), None, 0, b"J").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "write: {error}");
+    let error = file
+        .setattr(&env.context(), None, None, None, None, None, Some(0o755))
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "chmod: {error}");
+    let error = file
+        .setattr(&env.context(), None, Some(8), None, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "truncate past the end: {error}");
+    let error = file
+        .setattr(&env.context(), None, Some(3), None, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "truncate to a prefix: {error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    assert_eq!(file.getattr(&env.context()).unwrap().size, 5);
+    env.cas.extend_read_file(b"");
+    assert_eq!(read_all(&env, &mut file), b"hello");
+}
+
+/// A file just one byte longer than its tree size: the whole content is
+/// asked for with one byte to spare, so the extra byte shows and fails the
+/// download, never served nor turned into a new size.
+#[test]
+fn a_file_one_byte_longer_than_its_size_fails() {
+    let mut env = env();
+    let mut file = JjFile::clean(
+        env.cas.insert_file(b"hello!"),
+        "dir/a.txt".to_owned(),
+        false,
+        Some(5),
+    );
+    let mut buffer = [0; 16];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "read: {error}");
+    let error = file.write(&env.context(), None, 0, b"J").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "write: {error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    assert_eq!(file.getattr(&env.context()).unwrap().size, 5);
+}
+
+/// Without a known size, the reply to a truncate's prefix download may not
+/// be longer than the prefix asked for, and a whole-content download is
+/// checked against the size `StatFile` gives.
+#[test]
+fn a_reply_longer_than_asked_for_fails_for_a_file_of_unknown_size() {
+    let mut env = env();
+    let mut file = clean_file_of_unknown_size(&env, b"hello");
+    env.cas.extend_read_file(b"world");
+    let error = file
+        .setattr(&env.context(), None, Some(3), None, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "truncate to a prefix: {error}");
+    let error = file.write(&env.context(), None, 0, b"J").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "write: {error}");
+    let mut buffer = [0; 16];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "read: {error}");
+    assert!(!file.is_dirty());
+    assert_eq!(env.drain_signals(), 0);
+    env.cas.extend_read_file(b"");
+    assert_eq!(read_all(&env, &mut file), b"hello");
 }

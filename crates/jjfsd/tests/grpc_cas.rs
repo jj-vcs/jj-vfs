@@ -436,6 +436,68 @@ async fn read_file_whole_range_and_past_the_end() {
     );
 }
 
+/// A reply with more bytes than asked for is EIO, not data to serve: the
+/// client stops reading at the length, so a server that never ends the
+/// stream cannot grow the buffer without bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_file_refuses_more_bytes_than_asked_for() {
+    let daemon = Daemon::start();
+    let data = pattern(3 * FAKE_READ_CHUNK);
+    put_file(&daemon, b"f", data.clone());
+    *daemon.fake.read_ignores_length.lock().unwrap() = true;
+    let client = connect(&daemon).await;
+    let id = FileId::new(b"f".to_vec());
+    for (offset, length) in [(0, 0), (0, 10), (10, 1500), (0, 2999)] {
+        let error = client
+            .read_file(&ws(), "f", &id, offset, Some(length))
+            .await
+            .map(|data| data.len())
+            .expect_err(&format!("offset {offset}, length {length} accepted"));
+        assert_eq!(error.errno(), libc::EIO, "{error}");
+        assert_eq!(error.kind(), VfsErrorKind::Internal, "{error}");
+        assert!(error.to_string().contains("more than"), "{error}");
+    }
+    // Exactly the length asked for, or no length at all, is fine.
+    assert_eq!(
+        client
+            .read_file(&ws(), "f", &id, 0, Some(3000))
+            .await
+            .unwrap(),
+        data
+    );
+    assert_eq!(
+        client.read_file(&ws(), "f", &id, 0, None).await.unwrap(),
+        data
+    );
+}
+
+/// A chunk over `MAX_CHUNK_BYTES` breaks the protocol: EIO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_file_refuses_a_chunk_over_the_limit() {
+    let daemon = Daemon::start();
+    put_file(&daemon, b"f", pattern(CHUNK + 1));
+    *daemon.fake.read_chunk.lock().unwrap() = Some(CHUNK + 1);
+    let client = connect(&daemon).await;
+    let error = client
+        .read_file(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None)
+        .await
+        .map(|data| data.len())
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert_eq!(error.kind(), VfsErrorKind::Internal, "{error}");
+    assert!(error.to_string().contains("chunk"), "{error}");
+    // A chunk of exactly the limit is fine.
+    *daemon.fake.read_chunk.lock().unwrap() = Some(CHUNK);
+    put_file(&daemon, b"g", pattern(CHUNK));
+    assert_eq!(
+        client
+            .read_file(&ws(), "g", &FileId::new(b"g".to_vec()), 0, None)
+            .await
+            .unwrap(),
+        pattern(CHUNK)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_file_of_a_missing_file_is_not_found() {
     let daemon = Daemon::start();
@@ -762,6 +824,7 @@ async fn read_file_that_stalls_mid_stream_hits_the_idle_deadline() {
     let error = client
         .read_file(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None)
         .await
+        .map(|data| data.len())
         .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);

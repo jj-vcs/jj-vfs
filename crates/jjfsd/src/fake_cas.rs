@@ -152,6 +152,9 @@ struct State {
     errors: HashMap<Rpc, VfsError>,
     /// The most bytes one `ReadFile` returns, to fake a short reply.
     read_file_cap: Option<u64>,
+    /// Bytes added to every `ReadFile` reply, past what was asked for, to
+    /// fake a reply that is too long.
+    read_file_extra: Vec<u8>,
 }
 
 /// In-memory content store implementing [`CasClient`].
@@ -177,6 +180,7 @@ impl FakeCas {
                 log: Vec::new(),
                 errors: HashMap::new(),
                 read_file_cap: None,
+                read_file_extra: Vec::new(),
             }),
         }
     }
@@ -233,6 +237,12 @@ impl FakeCas {
     /// asked for if need be, as a broken daemon might; `None` stops it.
     pub fn cap_read_file(&self, cap: Option<u64>) {
         self.state().read_file_cap = cap;
+    }
+
+    /// Makes every later `ReadFile` reply end with `extra`, more than asked
+    /// for, as a broken daemon might; an empty `extra` stops it.
+    pub fn extend_read_file(&self, extra: &[u8]) {
+        self.state().read_file_extra = extra.to_vec();
     }
 
     /// Makes every later call to `rpc` fail with `error` (still counted and
@@ -358,7 +368,8 @@ impl CasClient for FakeCas {
             None => end,
         };
         // Both bounds are at most the length of an in-memory buffer.
-        let bytes = content[start as usize..end as usize].to_vec();
+        let mut bytes = content[start as usize..end as usize].to_vec();
+        bytes.extend_from_slice(&state.read_file_extra);
         state.calls.read_file_bytes += bytes.len() as u64;
         Ok(bytes)
     }

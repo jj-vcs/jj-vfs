@@ -19,7 +19,11 @@
 //!   new staging file under the overlay's state directory, which then serves
 //!   every read and write. A content cached by an earlier read is reused; a
 //!   truncate otherwise fetches only the bytes it keeps (none for a truncate to
-//!   0) and caches none of them. A failed fetch leaves the file clean.
+//!   0) and caches none of them. A failed fetch, or a reply shorter or longer
+//!   than the bytes wanted (the prefix, or the size, known or asked with
+//!   `StatFile`), leaves the file clean (`EIO`). An empty file needs no fetch,
+//!   so it can be overwritten while jj-daemon is away. A truncate to exactly
+//!   the known size changes no content: no fetch, the file stays clean.
 //! * Every change takes the next workspace generation
 //!   (`Overlay::record_mutation`), which also raises the dirty signal. Changes
 //!   only to times or to permission bits other than the executable bits do not
@@ -203,10 +207,18 @@ impl JjFile {
     }
 
     /// The first `length` bytes of a clean file (all of it for `None`) with
-    /// one `ReadFile`, not cached here. A reply shorter than asked for is
-    /// either the whole file or a broken reply; without a known size,
-    /// `StatFile` tells them apart (and the size is kept). A reply short of
-    /// `min(length, size)` is `EIO`, never bytes to pad with zeros.
+    /// one `ReadFile`, not cached here. Nothing is asked for when no byte is
+    /// needed (an empty file, or a length of 0), so `> file` on an empty file
+    /// works while jj-daemon is away.
+    ///
+    /// The reply must be exactly `min(length, size)` bytes: a short one is
+    /// `EIO`, never bytes to pad with zeros, and a long one is `EIO`, never
+    /// bytes past the size the tree gave. The whole content is asked for
+    /// with one byte more than its size, so a longer file shows and the
+    /// reply stays bounded; without a known size, `StatFile` gives it first
+    /// (and it is kept). A prefix of a file of unknown size is asked for
+    /// as is; a reply shorter than the prefix is either the whole file or a
+    /// broken reply, and `StatFile` tells them apart.
     pub(super) fn fetch_checked(
         &mut self,
         context: &FsContext<'_>,
@@ -219,12 +231,35 @@ impl JjFile {
         else {
             return Err(VfsError::internal("content of a dirty file"));
         };
+        // Nothing to download: an empty file, or no bytes asked for.
+        if self.size == Some(0) || length == Some(0) {
+            return Ok(Vec::new());
+        }
         let (cas, workspace) = super::cas_and_workspace(context)?;
-        let bytes = context.block_on(cas.read_file(workspace, origin_path, file_id, 0, length))?;
+        if self.size.is_none() && length.is_none() {
+            let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
+            self.size = Some(size);
+        }
+        let ask = match (length, self.size) {
+            (Some(length), Some(size)) if length < size => Some(length),
+            (_, Some(size)) => Some(size.saturating_add(1)),
+            (length, None) => length,
+        };
+        let bytes = context.block_on(cas.read_file(workspace, origin_path, file_id, 0, ask))?;
         let got = bytes.len() as u64;
+        if let Some(ask) = ask
+            && got > ask
+        {
+            // A CasClient that does not hold to the length it was given.
+            return Err(Self::reply_error(
+                origin_path,
+                got,
+                &format!("at most {ask}"),
+            ));
+        }
         let size = match self.size {
             Some(size) => size,
-            None if length.is_some_and(|length| got >= length) => return Ok(bytes),
+            None if length.is_some_and(|length| got == length) => return Ok(bytes),
             None => {
                 let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
                 self.size = Some(size);
@@ -232,15 +267,19 @@ impl JjFile {
             }
         };
         let expected = length.map_or(size, |length| length.min(size));
-        if got < expected {
-            tracing::error!(
-                "ReadFile of {origin_path} returned {got} bytes, not the expected {expected}"
-            );
-            return Err(VfsError::eio(format!(
-                "jj-daemon returned {got} bytes of {origin_path}, not the expected {expected}"
-            )));
+        if got != expected {
+            return Err(Self::reply_error(origin_path, got, &expected.to_string()));
         }
         Ok(bytes)
+    }
+
+    fn reply_error(origin_path: &str, got: u64, expected: &str) -> VfsError {
+        tracing::error!(
+            "ReadFile of {origin_path} returned {got} bytes, not the expected {expected}"
+        );
+        VfsError::eio(format!(
+            "jj-daemon returned {got} bytes of {origin_path}, not the expected {expected}"
+        ))
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless
@@ -315,6 +354,19 @@ impl JjFile {
     ) -> VfsResult<BackendAttr> {
         let executable = perm.map(|perm| perm & 0o111 != 0);
         let executable_changes = executable.is_some_and(|executable| executable != self.executable);
+        // A clean file truncated to its known size keeps every byte: nothing
+        // to fetch or stage. Like any truncate it still sets mtime and ctime.
+        let same_size = size.is_some() && !self.is_dirty() && self.size == size;
+        let size = if same_size && !executable_changes {
+            // Fail without an overlay like every other truncate.
+            overlay(context)?;
+            let now = context.clock.now();
+            self.local.mtime = Some(now);
+            self.local.ctime = Some(now);
+            None
+        } else {
+            size
+        };
         if size.is_some() || executable_changes {
             let overlay = overlay(context)?;
             // A truncate keeps at most `size` bytes of the old content, and

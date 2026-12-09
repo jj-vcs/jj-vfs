@@ -156,6 +156,10 @@ pub struct Fake {
     pub read_delay: Mutex<Duration>,
     /// `ReadFile` sends this many chunks and then stalls.
     pub read_stall_after: Mutex<Option<usize>>,
+    /// `ReadFile` chunk size instead of `FAKE_READ_CHUNK`.
+    pub read_chunk: Mutex<Option<usize>>,
+    /// `ReadFile` sends everything from the offset on, whatever the length.
+    pub read_ignores_length: Mutex<bool>,
     /// `WriteFile` answers right after the header, without reading the rest.
     pub write_answers_early: Mutex<bool>,
     /// Delay between the end of a `WriteFile` stream and its answer, as when
@@ -317,11 +321,14 @@ impl VfsObjects for Objects {
             .ok_or_else(|| Status::not_found("no such file"))?;
         let start = (request.offset as usize).min(data.len());
         let end = match request.length {
-            Some(length) => (start + length as usize).min(data.len()),
-            None => data.len(),
+            Some(length) if !*self.0.read_ignores_length.lock().unwrap() => {
+                (start + length as usize).min(data.len())
+            }
+            _ => data.len(),
         };
+        let chunk_size = self.0.read_chunk.lock().unwrap().unwrap_or(FAKE_READ_CHUNK);
         let chunks: Vec<_> = data[start..end]
-            .chunks(FAKE_READ_CHUNK)
+            .chunks(chunk_size)
             .map(|chunk| {
                 Ok(ReadFileResponse {
                     data: chunk.to_vec(),

@@ -17,12 +17,13 @@
 //! * Records its file id, executable bit, size (from the tree entry, or
 //!   `CasClient::stat_file` on the first `getattr`, so `stat` reads no content)
 //!   and its origin path, which every read passes to jj-daemon.
-//! * Clean: fetches the whole content once, on the first `read`, into memory or
-//!   a staging file, and serves every later read from there, not one `ReadFile`
-//!   per `read`. Contract note: provisional, part of the I/O-under-the-lock
-//!   decision.
-//! * Package A6: on the first write, truncate or chmod, the content moves to a
-//!   staging file, which then serves every read and write.
+//! * Clean: fetches the whole content once, on the first `read`, into memory,
+//!   and serves every later read from there, not one `ReadFile` per `read`. The
+//!   last `release` drops it again. Contract note: provisional, part of the
+//!   I/O-under-the-lock decision.
+//! * On the first write, truncate or change of the executable bit, the content
+//!   moves to a staging file, which then serves every read and write (see
+//!   `write`).
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ use core_vfs::types::FileType;
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::WorkspaceRef;
+
+mod write;
 
 /// Where a file's content is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +68,8 @@ pub struct JjFile {
     /// Synthetic timestamp for every time field: the clock at the first
     /// `getattr`, then fixed.
     time: Option<SystemTime>,
+    /// Local changes to attributes, and the upload pin (package A6).
+    local: write::LocalAttrs,
 }
 
 impl JjFile {
@@ -84,6 +89,7 @@ impl JjFile {
             size,
             content: None,
             time: None,
+            local: write::LocalAttrs::default(),
         }
     }
 
@@ -99,6 +105,7 @@ impl JjFile {
             size: None,
             content: None,
             time: None,
+            local: write::LocalAttrs::default(),
         }
     }
 
@@ -176,7 +183,7 @@ impl FileBackend for JjFile {
         let offset = usize::try_from(offset)
             .map_err(|_| VfsError::invalid_argument("negative read offset"))?;
         let JjFileState::Clean { .. } = &self.state else {
-            todo!("A6: reading a dirty file");
+            return self.read_dirty(offset, buffer);
         };
         let content = self.clean_content(context)?;
         let Some(rest) = content.get(offset..) else {
@@ -194,8 +201,8 @@ impl FileBackend for JjFile {
         offset: i64,
         data: &[u8],
     ) -> VfsResult<u32> {
-        let _ = (context, fh, offset, data);
-        todo!("A6: JjFile::write")
+        let _ = fh;
+        self.write_local(context, offset, data)
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
@@ -204,7 +211,7 @@ impl FileBackend for JjFile {
             origin_path,
         } = &self.state
         else {
-            todo!("A6: getattr of a dirty file");
+            return self.dirty_attr(context);
         };
         let size = match (self.size, &self.content) {
             (Some(size), _) => size,
@@ -238,8 +245,22 @@ impl FileBackend for JjFile {
         ctime: Option<SystemTime>,
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        let _ = (context, fh, size, atime, mtime, ctime, perm);
-        todo!("A6: JjFile::setattr")
+        let _ = fh;
+        self.setattr_local(context, size, atime, mtime, ctime, perm)
+    }
+
+    /// vfs_core calls this when the last handle closes. A clean file drops
+    /// the content its first read cached, so a tree-wide `grep` does not keep
+    /// every file in memory; the next open fetches it again.
+    fn release(
+        &mut self,
+        _context: &FsContext<'_>,
+        _file_descriptor: FileDescriptor,
+    ) -> VfsResult<()> {
+        if !self.is_dirty() {
+            self.content = None;
+        }
+        Ok(())
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

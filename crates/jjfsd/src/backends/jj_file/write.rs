@@ -351,9 +351,18 @@ impl JjFile {
         // is the one its upload returned) keeps its local mtime; any other new
         // content gets a new one (the clock at the next getattr), so make and
         // editors notice.
+        let mut size = size;
+        let as_uploaded = self.is_dirty() && self.local.uploaded.as_ref() == Some(&file_id);
         match &self.state {
-            JjFileState::Dirty { .. } if self.local.uploaded.as_ref() == Some(&file_id) => {
+            JjFileState::Dirty { staging, .. }
+                if self.local.uploaded.as_ref() == Some(&file_id) =>
+            {
                 self.time = self.local.mtime.or(self.time);
+                // The staging file holds the committed bytes: its length
+                // spares a `StatFile` when the tree carries no size.
+                if size.is_none() {
+                    size = fs::metadata(staging).ok().map(|metadata| metadata.len());
+                }
             }
             JjFileState::Dirty { .. } => {
                 self.time = None;
@@ -384,6 +393,15 @@ impl JjFile {
                 atime: self.local.atime,
                 mtime: self.local.mtime,
                 ctime: self.local.ctime,
+                ..LocalAttrs::default()
+            }
+        } else if as_uploaded {
+            // The same times as while it was dirty, so none goes backwards;
+            // the ctime at least as late as the mtime, as a dirty file's.
+            LocalAttrs {
+                atime: self.local.atime,
+                mtime: self.local.mtime,
+                ctime: self.local.ctime.max(self.local.mtime),
                 ..LocalAttrs::default()
             }
         } else {

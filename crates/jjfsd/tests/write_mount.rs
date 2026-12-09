@@ -512,3 +512,86 @@ fn retiring_a_snapshot_leaves_no_stale_kernel_cache() {
     assert_eq!(m.link("moved"), std::path::Path::new("src"));
     assert!(m.handler.snapshot().unwrap().entries.is_empty());
 }
+
+/// A file committed as written keeps its pages in the kernel, even with
+/// `FUSE_AUTO_INVAL_DATA`: reading it after its checkout calls no
+/// `ReadFile`. Its attributes are still refreshed: the mode set locally
+/// (jj records only the executable bit) goes back to the tree's.
+#[test]
+fn a_file_committed_as_written_keeps_its_pages_and_refreshes_its_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(m) = Mounted::fixture() else {
+        return;
+    };
+    fs::write(m.path("a.txt"), b"written").unwrap();
+    fs::set_permissions(m.path("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(cat(&m.path("a.txt")), b"written");
+    assert_eq!(m.mode("a.txt") & 0o777, 0o600);
+
+    let outcome = m.handler.snapshot().unwrap();
+    let cas = &m.cas;
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let committed = cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"written")),
+        symlink("link", cas.insert_symlink("a.txt")),
+        tree(
+            "src",
+            cas.insert_tree(vec![
+                file("lib.rs", cas.insert_file(b"lib")),
+                file("main.rs", cas.insert_file(b"main")),
+                tree("deep", deep),
+            ]),
+        ),
+    ]);
+    m.handler
+        .checkout(&committed, Some(outcome.snapshot_gen))
+        .unwrap();
+
+    assert_eq!(m.mode("a.txt") & 0o777, 0o644);
+    let reads = cas.calls().read_file;
+    assert_eq!(cat(&m.path("a.txt")), b"written");
+    assert_eq!(
+        cas.calls().read_file,
+        reads,
+        "served from the kernel's pages"
+    );
+}
+
+/// Like the test above, with nothing between the write and the snapshot:
+/// the first read after the checkout is the first `getattr` since the
+/// write, and still calls no `ReadFile`. The content fills whole pages: the
+/// kernel keeps only pages a write filled completely.
+#[test]
+fn the_first_read_after_committing_a_write_uses_the_kernels_pages() {
+    let Some(m) = Mounted::fixture() else {
+        return;
+    };
+    let content = vec![b'w'; 16 * 4096];
+    fs::write(m.path("a.txt"), &content).unwrap();
+    let outcome = m.handler.snapshot().unwrap();
+    let cas = &m.cas;
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let committed = cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(&content)),
+        symlink("link", cas.insert_symlink("a.txt")),
+        tree(
+            "src",
+            cas.insert_tree(vec![
+                file("lib.rs", cas.insert_file(b"lib")),
+                file("main.rs", cas.insert_file(b"main")),
+                tree("deep", deep),
+            ]),
+        ),
+    ]);
+    m.handler
+        .checkout(&committed, Some(outcome.snapshot_gen))
+        .unwrap();
+    let reads = cas.calls().read_file;
+    assert_eq!(cat(&m.path("a.txt")), content);
+    assert_eq!(
+        cas.calls().read_file,
+        reads,
+        "served from the kernel's pages"
+    );
+}

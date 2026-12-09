@@ -40,7 +40,11 @@
 //!   hydrated directory whose base already is its new tree at the same path,
 //!   with nothing changed at or below it, is skipped without a `ReadTree`.
 //! * A retired file whose content or executable bit changed is invalidated, and
-//!   a new content gets a new mtime, so tools that compare times see it.
+//!   a new content gets a new mtime, so tools that compare times see it. A
+//!   dirty file committed as jjfsd uploaded it (the new id is the one its
+//!   upload returned, with no write since) has only its attributes invalidated:
+//!   the kernel's pages already hold the committed bytes, so a read after the
+//!   snapshot needs no `ReadFile`.
 //! * Strict and keeping checkouts share one rule: a change with a generation
 //!   above the threshold is kept as it is; everything else takes the new tree's
 //!   state. A strict checkout uses the current generation, after checking that
@@ -245,7 +249,10 @@ fn notify(what: &dyn Fn() -> String, mut send: impl FnMut() -> VfsResult<()>) {
 #[derive(Default)]
 struct Invalidations {
     entries: Vec<(INodeNo, OsString)>,
+    /// Attributes and cached pages.
     inodes: BTreeSet<INodeNo>,
+    /// Attributes only.
+    attributes: BTreeSet<INodeNo>,
 }
 
 impl Invalidations {
@@ -259,9 +266,16 @@ impl Invalidations {
                 || notifier.inval_entry(parent, &name),
             );
         }
-        for ino in self.inodes {
+        for ino in &self.inodes {
             notify(&|| format!("inval_inode {ino}"), || {
-                notifier.inval_inode(ino, 0, -1)
+                notifier.inval_inode(*ino, 0, -1)
+            });
+        }
+        // A negative offset makes the kernel drop the attributes and keep
+        // the pages (`fuse_reverse_inval_inode`).
+        for ino in self.attributes.difference(&self.inodes) {
+            notify(&|| format!("inval_inode {ino} (attributes)"), || {
+                notifier.inval_inode(*ino, -1, 0)
             });
         }
     }
@@ -559,13 +573,17 @@ impl Merge<'_, '_, '_> {
                 if !unchanged && apply {
                     // The executable bit shows in the mode the kernel caches.
                     let attr_changed = !same_content || file.executable() != *executable;
+                    let mut as_uploaded = false;
                     if let Some((generation, uploaded)) = upload
                         && file.generation() == Some(generation)
                     {
+                        as_uploaded = uploaded == *file_id;
                         file.note_upload(uploaded);
                     }
                     file.retire(file_id.clone(), path.to_owned(), *executable, *size);
-                    if attr_changed {
+                    if as_uploaded {
+                        self.invalidations.attributes.insert(ino);
+                    } else if attr_changed {
                         self.invalidations.inodes.insert(ino);
                     }
                 }

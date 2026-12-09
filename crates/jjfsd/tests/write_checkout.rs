@@ -228,6 +228,9 @@ fn an_open_file_reads_its_committed_content_after_retiring() {
 struct Recorder {
     entries: Mutex<Vec<(INodeNo, OsString)>>,
     inodes: Mutex<Vec<INodeNo>>,
+    /// Every `inval_inode` with a non-negative offset: the ones that drop
+    /// cached pages, not only attributes.
+    pages: Mutex<Vec<INodeNo>>,
 }
 
 impl InvalidationNotifier for Recorder {
@@ -236,8 +239,11 @@ impl InvalidationNotifier for Recorder {
         Ok(())
     }
 
-    fn inval_inode(&self, ino: INodeNo, _offset: i64, _len: i64) -> VfsResult<()> {
+    fn inval_inode(&self, ino: INodeNo, offset: i64, _len: i64) -> VfsResult<()> {
         self.inodes.lock().unwrap().push(ino);
+        if offset >= 0 {
+            self.pages.lock().unwrap().push(ino);
+        }
         Ok(())
     }
 }
@@ -787,4 +793,65 @@ fn a_kept_mode_follows_the_executable_bit_of_a_checkout() {
         let expected = if to { 0o111 } else { 0 };
         assert_eq!(perm & 0o111, expected, "{from} -> {to}: {perm:o}");
     }
+}
+
+/// A file committed exactly as jjfsd uploaded it keeps its pages in the
+/// kernel: they already hold the committed content. Its attributes are
+/// still refreshed (the permission bits and ctime may change on retiring).
+#[test]
+fn a_file_committed_as_uploaded_keeps_its_page_cache() {
+    let m = Mount::fixture();
+    let recorder = Arc::new(Recorder::default());
+    m.fs.set_notifier(recorder.clone());
+    m.write("a.txt", b"written");
+    m.write("src/main.rs", b"local main");
+    let a = m.ino("a.txt");
+    let main = m.ino("src/main.rs");
+    let outcome = m.handler().snapshot().unwrap();
+
+    // a.txt is committed as written; main.rs gets other content.
+    let new_root = root_with(&m, b"written", b"the tree's main");
+    m.handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+
+    let pages = recorder.pages.lock().unwrap().clone();
+    assert!(!pages.contains(&a), "{pages:?}");
+    assert!(pages.contains(&main), "{pages:?}");
+    assert!(recorder.inodes.lock().unwrap().contains(&a));
+    assert_eq!(m.read("a.txt"), b"written");
+    assert_eq!(m.read("src/main.rs"), b"the tree's main");
+    let attr = m.fs.getattr(owner(), a, None).unwrap();
+    assert_eq!(attr.size, 7);
+    assert!(m.handler().snapshot().unwrap().entries.is_empty());
+}
+
+/// Committing a written file as it is never moves its times backwards: the
+/// kernel may hold them for an hour, and tools compare them.
+#[test]
+fn committing_a_file_as_written_keeps_its_times_moving_forward() {
+    use core_vfs::filesystem::SetAttrRequest;
+
+    let m = Mount::fixture();
+    m.write("a.txt", b"written");
+    let a = m.ino("a.txt");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // A later chmod moves the ctime past the mtime.
+    let set = SetAttrRequest {
+        perm: Some(0o600),
+        ..Default::default()
+    };
+    m.fs.setattr(owner(), a, None, set).unwrap();
+    let before = m.fs.getattr(owner(), a, None).unwrap();
+    assert!(before.ctime > before.mtime);
+
+    let outcome = m.handler().snapshot().unwrap();
+    let new_root = root_with(&m, b"written", b"main");
+    m.handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+    let after = m.fs.getattr(owner(), a, None).unwrap();
+    assert_eq!(after.mtime, before.mtime, "the content did not change");
+    assert!(after.ctime >= before.ctime, "{before:?} -> {after:?}");
+    assert!(after.atime >= before.atime, "{before:?} -> {after:?}");
 }

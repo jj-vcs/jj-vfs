@@ -40,11 +40,21 @@
 //!   releasing the store lock.
 //! * `WorkspaceDirty` is sent whenever the overlay raises its [`DirtySignal`];
 //!   the overlay decides when (the `dirty_announced` flag rule in the proto).
+//!   [`DirtySignal::is_attached`] tells whether a stream is attached to carry
+//!   it, and [`DirtySignal::unanswered_requests`] how many requests it received
+//!   whose answer the transport has not yet taken, and
+//!   [`DirtySignal::checkout_due`] whether a snapshot that reported changes
+//!   still waits for its checkout, so the binary's shutdown can wait for a
+//!   snapshot without dropping the answer jj-daemon publishes on.
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use core_vfs::error::VfsError;
@@ -59,6 +69,7 @@ use jjfsd_proto::v1alpha::vfs_control_client::VfsControlClient;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use tonic::Request;
@@ -147,19 +158,63 @@ pub trait ControlHandler: Send + Sync + 'static {
 #[derive(Clone, Debug)]
 pub struct DirtySignal {
     sender: mpsc::UnboundedSender<()>,
+    stream: Arc<StreamState>,
 }
 
 /// The `Control` stream's end of a [`DirtySignal`].
 #[derive(Debug)]
 pub struct DirtyReceiver {
     receiver: mpsc::UnboundedReceiver<()>,
+    stream: Arc<StreamState>,
 }
 
 impl DirtySignal {
     /// A signal and the receiver that [`run_control`] consumes.
     pub fn new() -> (DirtySignal, DirtyReceiver) {
         let (sender, receiver) = mpsc::unbounded_channel();
-        (DirtySignal { sender }, DirtyReceiver { receiver })
+        let stream = Arc::new(StreamState::default());
+        (
+            DirtySignal {
+                sender,
+                stream: stream.clone(),
+            },
+            DirtyReceiver { receiver, stream },
+        )
+    }
+
+    /// Whether a `Control` stream is attached now, so that a raised signal
+    /// reaches jj-daemon without waiting for a reconnect.
+    pub fn is_attached(&self) -> bool {
+        self.stream.session().is_some()
+    }
+
+    /// The requests the attached stream received whose answer the transport
+    /// has not taken yet: a running snapshot or checkout, or an answer still
+    /// queued. 0 when no stream is attached, since what an old stream had in
+    /// flight is void.
+    pub fn unanswered_requests(&self) -> usize {
+        self.stream
+            .session()
+            .map_or(0, |session| session.unanswered.load(Ordering::SeqCst))
+    }
+
+    /// Whether the transport took the answer to the last `CheckoutRequest`
+    /// received; `true` before any. `false` from the request on, and still
+    /// `false` on later streams if its stream broke first, until the next
+    /// `CheckoutRequest`: jj-daemon publishes a checkout's operation only on
+    /// that answer, and drops it on the next attach. It turns `true` before
+    /// [`Self::unanswered_requests`] counts the answer as taken.
+    pub fn checkout_answer_sent(&self) -> bool {
+        self.stream.owed_checkout().is_none()
+    }
+
+    /// Whether the attached stream answered a snapshot that reported changes
+    /// and has received no `CheckoutRequest` since: jj-daemon is committing
+    /// that snapshot, and the checkout that retires its entries is due.
+    pub fn checkout_due(&self) -> bool {
+        self.stream
+            .session()
+            .is_some_and(|session| session.checkout_due.load(Ordering::SeqCst))
     }
 
     /// Queues one `WorkspaceDirty` message. Does nothing once the stream is
@@ -181,6 +236,84 @@ impl DirtyReceiver {
     pub fn try_recv(&mut self) -> Option<()> {
         self.receiver.try_recv().ok()
     }
+}
+
+/// What a [`DirtySignal`] tells about the `Control` stream.
+#[derive(Debug)]
+struct StreamState {
+    /// The attached stream's exchange; `None` while no stream is attached.
+    session: Mutex<Option<Arc<SessionState>>>,
+    /// The request id of the `CheckoutRequest` whose answer the transport
+    /// has not taken; see [`DirtySignal::checkout_answer_sent`]. Outlives
+    /// the streams: an answer lost with its stream stays owed.
+    owed_checkout: Mutex<Option<u64>>,
+}
+
+impl Default for StreamState {
+    fn default() -> Self {
+        Self {
+            session: Mutex::new(None),
+            owed_checkout: Mutex::new(None),
+        }
+    }
+}
+
+impl StreamState {
+    fn owed_checkout(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        self.owed_checkout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Where the attached stream stands with jj-daemon's requests.
+#[derive(Debug, Default)]
+struct SessionState {
+    /// Requests received whose answer the transport has not taken yet.
+    unanswered: AtomicUsize,
+    /// See [`DirtySignal::checkout_due`].
+    checkout_due: AtomicBool,
+}
+
+impl StreamState {
+    fn session(&self) -> Option<Arc<SessionState>> {
+        self.session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, session: Option<Arc<SessionState>>) {
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+    }
+}
+
+/// Marks a stream attached for as long as it lives, however the session ends
+/// (an abort included).
+struct AttachedGuard(Arc<StreamState>);
+
+impl AttachedGuard {
+    fn new(state: &Arc<StreamState>, session: &Arc<SessionState>) -> Self {
+        state.set(Some(session.clone()));
+        Self(state.clone())
+    }
+}
+
+impl Drop for AttachedGuard {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
+
+/// Whether `message` answers a request.
+fn is_answer(message: &v1alpha::ControlFromJjfsd) -> bool {
+    matches!(
+        message.msg,
+        Some(FromJjfsd::SnapshotResult(_) | FromJjfsd::CheckoutDone(_) | FromJjfsd::Error(_))
+    )
 }
 
 /// Timing of [`run_control`]'s reconnects and deadlines. The defaults are what
@@ -266,10 +399,14 @@ impl Default for ControlOptions {
 ///   mount. With dirty entries it logs an error and asks again every 30 s,
 ///   until jj-daemon accepts or the workspace is clean. Every other failure,
 ///   including a panicking handler, is retried. It never returns `Ok`.
-/// * **Shutdown.** There is no shutdown parameter, to keep this signature. The
-///   binary aborts the task and calls `Runtime::shutdown_timeout`, which bounds
-///   a handler still running on a blocking thread. Aborting loses nothing:
-///   requests in flight are void on the daemon's side anyway.
+/// * **Shutdown.** There is no shutdown parameter, to keep this signature. On a
+///   signal the binary first lets the stream run while it waits, bounded, for a
+///   snapshot of unsnapshotted writes; then it aborts the task and calls
+///   `Runtime::shutdown_timeout`, which bounds a handler still running on a
+///   blocking thread. Aborting drops a request in flight, and an answer not yet
+///   taken by the transport: jj-daemon then drops that operation. So the binary
+///   first stops checkouts from retiring anything and waits, bounded, for one
+///   that did to answer ([`DirtySignal::checkout_answer_sent`]).
 pub async fn run_control(
     channel: tonic::transport::Channel,
     workspace: WorkspaceRef,
@@ -637,7 +774,38 @@ async fn run_session(
 
     let mut client =
         VfsControlClient::new(channel.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
-    let opening = client.control(Request::new(ReceiverStream::new(receiver)));
+    // An answer counts as sent once the transport takes it from the stream:
+    // from then on, aborting this task no longer drops it.
+    let session = Arc::new(SessionState::default());
+    let outbound = ReceiverStream::new(receiver).map({
+        let session = session.clone();
+        let stream = dirty.stream.clone();
+        move |message| {
+            // Before the count below, so that a reader that sees the answer
+            // counted also sees it sent.
+            let answered = match &message.msg {
+                Some(FromJjfsd::CheckoutDone(done)) => Some(done.request_id),
+                Some(FromJjfsd::Error(error)) => Some(error.request_id),
+                _ => None,
+            };
+            if let Some(answered) = answered {
+                let mut owed = stream.owed_checkout();
+                if *owed == Some(answered) {
+                    *owed = None;
+                }
+            }
+            if let Some(FromJjfsd::SnapshotResult(result)) = &message.msg
+                && !result.entries.is_empty()
+            {
+                session.checkout_due.store(true, Ordering::SeqCst);
+            }
+            if is_answer(&message) {
+                session.unanswered.fetch_sub(1, Ordering::SeqCst);
+            }
+            message
+        }
+    });
+    let opening = client.control(Request::new(outbound));
     let mut inbound = match tokio::time::timeout(options.attach_timeout, opening).await {
         Ok(Ok(response)) => response.into_inner(),
         Ok(Err(status)) => return end_for_status(&status, None),
@@ -650,6 +818,7 @@ async fn run_session(
     };
 
     let attached_at = tokio::time::Instant::now();
+    let attached = AttachedGuard::new(&dirty.stream, &session);
     if let Some(outage) = carried.outage.as_mut()
         && !outage.attached
     {
@@ -700,6 +869,7 @@ async fn run_session(
             message = inbound.message() => match message {
                 Ok(Some(message)) => match message.msg {
                     Some(FromDaemon::SnapshotRequest(request)) => {
+                        session.unanswered.fetch_add(1, Ordering::SeqCst);
                         queue.push_back(match check_workspace(workspace, &request.workspace) {
                             Ok(()) => PendingRequest::Snapshot {
                                 request_id: request.request_id,
@@ -711,6 +881,9 @@ async fn run_session(
                         });
                     }
                     Some(FromDaemon::CheckoutRequest(request)) => {
+                        session.unanswered.fetch_add(1, Ordering::SeqCst);
+                        session.checkout_due.store(false, Ordering::SeqCst);
+                        *dirty.stream.owed_checkout() = Some(request.request_id);
                         queue.push_back(match check_workspace(workspace, &request.workspace) {
                             Ok(()) => PendingRequest::Checkout {
                                 request_id: request.request_id,
@@ -739,6 +912,9 @@ async fn run_session(
             }
         }
     };
+    // Detached from here on, so that a shutdown waiting on this stream sees
+    // at once that it broke.
+    drop(attached);
     // A request in flight is void, but the handler cannot be interrupted: wait
     // for it, within limits, so that the next attach sees a settled
     // workspace. One that takes longer is left for the next stream to wait

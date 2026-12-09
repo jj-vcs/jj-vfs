@@ -31,6 +31,7 @@ use core_vfs::types::INodeNo;
 use jjfsd::cas::TreeId;
 use jjfsd::control::ControlFailure;
 use jjfsd::control::ControlHandler as _;
+use jjfsd::overlay::CheckoutPhase;
 use write_support::owner;
 use write_support_control::entry;
 use write_support_dirs::Mount;
@@ -77,6 +78,56 @@ fn checkout_retires_older_entries_and_keeps_newer_ones() {
     );
     // The retired file is clean again and its staging file is gone.
     assert_eq!(staging_files(&m).len(), 1, "only src/new.rs stays staged");
+}
+
+/// Once a shutdown closed checkouts, a checkout retires nothing: the write
+/// keeps its staging file and stays dirty, since no answer would reach
+/// jj-daemon to publish what the checkout records.
+#[test]
+fn a_checkout_after_the_shutdown_closed_checkouts_retires_nothing() {
+    let m = Mount::fixture();
+    let old_root = m.handler().current_root();
+    m.write("a.txt", b"v1");
+    let outcome = m.handler().snapshot().unwrap();
+    assert_eq!(m.env.overlay.close_checkouts(), CheckoutPhase::Idle);
+
+    let new_root = root_with(&m, b"v1", b"main");
+    let failure = m
+        .handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap_err();
+    assert!(
+        matches!(failure, ControlFailure::Internal(_)),
+        "{failure:?}"
+    );
+    assert!(!m.env.overlay.is_checkout_applying());
+    assert_eq!(m.handler().current_root(), old_root);
+    assert_eq!(m.read("a.txt"), b"v1");
+    assert_eq!(staging_files(&m).len(), 1, "a.txt keeps its staging file");
+    assert!(m.handler().has_dirty_entries());
+}
+
+/// A shutdown tells a checkout that retired its entries, whose answer may
+/// still be on its way, from one still reading trees, which retires nothing
+/// once checkouts are closed; the next snapshot means that answer has gone.
+#[test]
+fn the_checkout_phase_tracks_what_a_shutdown_must_wait_for() {
+    let m = Mount::fixture();
+    assert_eq!(m.env.overlay.checkout_phase(), CheckoutPhase::Idle);
+    m.write("a.txt", b"v1");
+    let outcome = m.handler().snapshot().unwrap();
+    let new_root = root_with(&m, b"v1", b"main");
+    m.handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+    assert_eq!(m.env.overlay.checkout_phase(), CheckoutPhase::Retired);
+    m.handler().snapshot().unwrap();
+    assert_eq!(m.env.overlay.checkout_phase(), CheckoutPhase::Idle);
+
+    // A failed checkout ends its phase too.
+    let missing = TreeId::new(b"missing".to_vec());
+    m.handler().checkout(&missing, None).unwrap_err();
+    assert_eq!(m.env.overlay.checkout_phase(), CheckoutPhase::Idle);
 }
 
 #[test]

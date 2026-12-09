@@ -152,6 +152,8 @@ pub struct Fake {
     pub hello_hang: Mutex<bool>,
     /// Makes `Control` calls never answer.
     pub control_hang: Mutex<bool>,
+    /// Delay before every `ReadTree` answer.
+    pub read_tree_delay: Mutex<Duration>,
     /// Delay before each `ReadFile` chunk.
     pub read_delay: Mutex<Duration>,
     /// `ReadFile` sends this many chunks and then stalls.
@@ -256,6 +258,8 @@ impl VfsObjects for Objects {
         let request = request.into_inner();
         self.0
             .note("read_tree", &request.workspace, &request.repo_path);
+        let delay = *self.0.read_tree_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let trees = self.0.trees.lock().unwrap();
         let entries = trees
             .get(&request.tree_id)

@@ -89,6 +89,7 @@ use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
 use crate::overlay::Overlay;
+use crate::snapshot::count_changes;
 use crate::snapshot::has_changes;
 use crate::snapshot::jj_directory;
 use crate::snapshot::join_path;
@@ -117,6 +118,26 @@ impl JjControlHandler {
             cas,
             workspace,
         }
+    }
+}
+
+impl JjControlHandler {
+    /// How many changed entries no snapshot has retired yet: what a snapshot
+    /// now would report. None marks the overlay known clean, like
+    /// [`ControlHandler::has_dirty_entries`].
+    pub fn changed_entry_count(&self) -> VfsResult<usize> {
+        if self.overlay.is_known_clean() {
+            return Ok(0);
+        }
+        let owner = self.fs.store().owner();
+        let context = self.fs.create_context(owner);
+        let mut locked = lock_all(self.fs.store())?;
+        let generation = self.overlay.current_generation();
+        let count = count_changes(&mut locked, &context, owner)?;
+        if count == 0 {
+            self.overlay.mark_clean(generation);
+        }
+        Ok(count)
     }
 }
 
@@ -182,6 +203,9 @@ pub fn checkout(
 ) -> Result<(), ControlFailure> {
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
+    overlay.start_checkout(root_tree_id);
+    // Every way out but success, a panic included, ends the phase.
+    let unfinished = Unfinished(overlay);
     let invalidations = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
         let keep = match keep_entries_after_gen {
@@ -210,11 +234,17 @@ pub fn checkout(
         };
         // First read every tree the merge needs, then change things.
         merge.merge_root(root_tree_id).map_err(internal)?;
+        // A shutdown that no longer waits for this answer: retiring now
+        // would delete staging files that no published operation holds.
+        if !overlay.begin_checkout() {
+            return Err(ControlFailure::Internal(
+                "jjfsd is shutting down and no longer applies checkouts".to_owned(),
+            ));
+        }
         // Taken only once the reads succeeded, so a failed checkout keeps
         // them for the next one.
         merge.uploads = overlay.take_uploads();
         merge.apply = true;
-        overlay.begin_checkout();
         let applied = merge.merge_root(root_tree_id);
         let invalidations = std::mem::take(&mut merge.invalidations);
         if let Err(error) = applied {
@@ -225,11 +255,21 @@ pub fn checkout(
         }
         overlay.set_root_tree_id(root_tree_id.clone());
         overlay.end_checkout(keep);
+        std::mem::forget(unfinished);
         overlay.clean_orphans(&mut locked);
         invalidations
     };
     invalidations.send(fs);
     Ok(())
+}
+
+/// Ends a checkout's phase in the overlay unless it reached `end_checkout`.
+struct Unfinished<'a>(&'a Overlay);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        self.0.fail_checkout();
+    }
 }
 
 /// Sends one invalidation, again a few times while the kernel answers

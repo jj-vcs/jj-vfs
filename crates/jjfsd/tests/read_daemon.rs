@@ -192,6 +192,11 @@ fn a_non_empty_mount_directory_is_refused() {
 
 /// Runs jjfsd with stderr captured.
 fn spawn_jjfsd_for_outage(socket: &Path, mount: &Path, state: &Path) -> Child {
+    spawn_jjfsd_with(socket, mount, state, &[])
+}
+
+/// [`spawn_jjfsd_for_outage`] with more arguments, such as `--shutdown-wait`.
+fn spawn_jjfsd_with(socket: &Path, mount: &Path, state: &Path, extra: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_jjfsd"))
         .arg("--daemon-socket")
         .arg(socket)
@@ -199,10 +204,30 @@ fn spawn_jjfsd_for_outage(socket: &Path, mount: &Path, state: &Path) -> Child {
         .arg(mount)
         .arg("--state-dir")
         .arg(state)
+        .args(extra)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap()
+}
+
+/// jjfsd's exit status when it stops with changes no snapshot has seen.
+const EXIT_CHANGES_LEFT: i32 = 3;
+
+/// A stop that left changes behind exits with [`EXIT_CHANGES_LEFT`]. On a
+/// mismatch, fails with jjfsd's stderr, unless the test reads it itself.
+fn assert_left_changes(status: std::process::ExitStatus, child: &mut Child) {
+    if status.code() != Some(EXIT_CHANGES_LEFT) {
+        let stderr = match child.stderr.take() {
+            Some(mut pipe) => {
+                let mut stderr = String::new();
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+                stderr
+            }
+            None => "(read by the test)".to_owned(),
+        };
+        panic!("{status}, expected exit status {EXIT_CHANGES_LEFT}; stderr:\n{stderr}");
+    }
 }
 
 /// Fails with jjfsd's stderr if it is no longer running.
@@ -379,7 +404,13 @@ fn unsnapshotted_writes_survive_a_long_jj_daemon_outage() {
     let dir = tempfile::tempdir().unwrap();
     let mount = dir.path().join("mnt");
     fs::create_dir(&mount).unwrap();
-    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &dir.path().join("state"));
+    // This fake jj-daemon never checks out: no wait at the stop.
+    let mut child = spawn_jjfsd_with(
+        &daemon.socket,
+        &mount,
+        &dir.path().join("state"),
+        &["--shutdown-wait", "0"],
+    );
     wait_until_served(&mut child, &mount);
     let _session = runtime.block_on(daemon.next_session());
     fs::write(mount.join("before.txt"), "written before the outage\n").unwrap();
@@ -443,7 +474,8 @@ fn unsnapshotted_writes_survive_a_long_jj_daemon_outage() {
     }
     // SAFETY: kill has no memory-safety preconditions.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert!(wait_for_exit(&mut child, Duration::from_secs(15)).success());
+    let status = wait_for_exit(&mut child, Duration::from_secs(15));
+    assert_left_changes(status, &mut child);
 }
 
 #[test]
@@ -459,7 +491,13 @@ fn a_refusal_with_unsnapshotted_writes_keeps_the_mount() {
     let dir = tempfile::tempdir().unwrap();
     let mount = dir.path().join("mnt");
     fs::create_dir(&mount).unwrap();
-    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &dir.path().join("state"));
+    // This fake jj-daemon never checks out: no wait at the stop.
+    let mut child = spawn_jjfsd_with(
+        &daemon.socket,
+        &mount,
+        &dir.path().join("state"),
+        &["--shutdown-wait", "0"],
+    );
     wait_until_served(&mut child, &mount);
     let session = runtime.block_on(daemon.next_session());
     fs::write(mount.join("keep.txt"), "not snapshotted\n").unwrap();
@@ -476,8 +514,843 @@ fn a_refusal_with_unsnapshotted_writes_keeps_the_mount() {
 
     // SAFETY: kill has no memory-safety preconditions.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert!(wait_for_exit(&mut child, Duration::from_secs(15)).success());
+    let status = wait_for_exit(&mut child, Duration::from_secs(15));
+    assert_left_changes(status, &mut child);
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
     assert!(stderr.contains("cannot be synced"), "{stderr}");
+}
+
+/// Sends `signal` to `child`.
+fn send_signal(child: &Child, signal: i32) {
+    // SAFETY: kill has no memory-safety preconditions.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+}
+
+/// jjfsd's whole stderr, once it has exited.
+fn stderr_of(child: &mut Child) -> String {
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    stderr
+}
+
+/// The names in `dir`, or none if it does not exist.
+fn names_in(dir: &Path) -> Vec<String> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn ws_ref() -> Option<WorkspaceRef> {
+    Some(WorkspaceRef {
+        repository_id: "repo".to_owned(),
+        workspace_name: "ws".to_owned(),
+    })
+}
+
+/// The next message on `session` that is not a `WorkspaceDirty`.
+fn next_answer(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut grpc_common::Session,
+) -> jjfsd_proto::v1alpha::control_from_jjfsd::Msg {
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    loop {
+        match runtime.block_on(session.next()).msg {
+            Some(Msg::WorkspaceDirty(_)) => {}
+            Some(other) => return other,
+            None => panic!("an empty Control message"),
+        }
+    }
+}
+
+/// A write made just before SIGTERM, inside jj-daemon's snapshot throttle:
+/// jjfsd announces it, waits for jj-daemon's snapshot and checkout, and only
+/// then unmounts, so nothing is left for the next start to move to `lost-*`.
+#[test]
+fn a_signal_waits_for_jj_daemon_to_snapshot_a_fresh_write() {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::changed_entry;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+
+    fs::write(mount.join("fresh.txt"), "written just before the signal\n").unwrap();
+    let signalled = Instant::now();
+    send_signal(&child, libc::SIGTERM);
+
+    // jj-daemon's throttle: the snapshot starts up to 2 s after the report.
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id: 1,
+            workspace: ws_ref(),
+        })),
+    });
+    let result = match next_answer(&runtime, &mut session) {
+        Msg::SnapshotResult(result) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    let [entry] = result.entries.as_slice() else {
+        panic!("{:?}", result.entries);
+    };
+    assert_eq!(entry.repo_path, "fresh.txt");
+    let Some(changed_entry::Kind::File(file)) = &entry.kind else {
+        panic!("{:?}", entry.kind);
+    };
+    assert_eq!(
+        daemon
+            .fake
+            .files
+            .lock()
+            .unwrap()
+            .get(&file.file_id)
+            .cloned(),
+        Some(b"written just before the signal\n".to_vec())
+    );
+    // jj-daemon commits it and checks out the commit's tree.
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        entries.push(TreeEntry {
+            name: "fresh.txt".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id: file.file_id.clone(),
+                executable: false,
+                size: Some(31),
+            })),
+        });
+        trees.insert(b"committed".to_vec(), entries);
+    }
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 2,
+            workspace: ws_ref(),
+            root_tree_id: b"committed".to_vec(),
+            keep_entries_after_gen: Some(result.snapshot_gen),
+        })),
+    });
+    // jj-daemon publishes the snapshot only once this answer arrives: jjfsd
+    // must not unmount, and drop it, as soon as the checkout made it clean.
+    match next_answer(&runtime, &mut session) {
+        Msg::CheckoutDone(done) => assert_eq!(done.request_id, 2),
+        other => panic!("expected checkout_done, got {other:?}"),
+    }
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    assert!(status.success(), "{status}");
+    assert!(
+        signalled.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        signalled.elapsed()
+    );
+    assert!(!is_mounted(&mount));
+    let stderr = stderr_of(&mut child);
+    assert!(!stderr.contains("lost-"), "{stderr}");
+    // What the next start would move to lost-*.
+    assert_eq!(names_in(&state.join("staging")), Vec::<String>::new());
+    assert_eq!(names_in(&state.join("pins")), Vec::<String>::new());
+}
+
+/// Without jj-daemon, nothing can snapshot a write: jjfsd unmounts at once
+/// and says how many changes the next start moves to `lost-*`, and where.
+#[test]
+fn a_signal_without_jj_daemon_exits_at_once_and_warns() {
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_logging(&daemon.socket, &mount, &state);
+    let mut stderr = StderrLines::of(&mut child);
+    wait_until_served(&mut child, &mount);
+    let _session = runtime.block_on(daemon.next_session());
+    daemon.stop();
+    fs::write(mount.join("orphan.txt"), "no jj-daemon to snapshot me\n").unwrap();
+    assert!(
+        stderr.wait_for("Control stream is down", Duration::from_secs(10)),
+        "jjfsd did not notice the stream is gone"
+    );
+
+    let signalled = Instant::now();
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    assert_left_changes(status, &mut child);
+    assert!(
+        signalled.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        signalled.elapsed()
+    );
+    assert!(!is_mounted(&mount));
+    let stderr = stderr.rest();
+    assert!(stderr.contains("1 change"), "{stderr}");
+    assert!(stderr.contains("lost-"), "{stderr}");
+    assert!(
+        stderr.contains(&state.join("staging").display().to_string()),
+        "{stderr}"
+    );
+    // The bytes are still there for the next start to move aside.
+    assert_eq!(names_in(&state.join("staging")).len(), 1);
+}
+
+/// A second signal while jjfsd waits for a snapshot unmounts at once.
+#[test]
+fn a_second_signal_cuts_the_wait_short() {
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+    fs::write(mount.join("pending.txt"), "never snapshotted\n").unwrap();
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+
+    // This fake jj-daemon never snapshots: jjfsd waits for it.
+    send_signal(&child, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_still_running(&mut child, "before the wait was over");
+    assert!(is_mounted(&mount));
+
+    let second = Instant::now();
+    send_signal(&child, libc::SIGINT);
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    assert_left_changes(status, &mut child);
+    assert!(
+        second.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        second.elapsed()
+    );
+    assert!(!is_mounted(&mount));
+    let stderr = stderr_of(&mut child);
+    assert!(stderr.contains("lost-"), "{stderr}");
+    // The wait is announced without RUST_LOG: a user who pressed Ctrl-C sees
+    // why jjfsd has not exited yet, and how to stop it at once.
+    assert!(
+        stderr.contains("signal again to unmount at once"),
+        "{stderr}"
+    );
+}
+
+/// Runs jjfsd with stderr captured and its own info logs on.
+fn spawn_jjfsd_logging(socket: &Path, mount: &Path, state: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+        .arg("--daemon-socket")
+        .arg(socket)
+        .args(["--workspace", "repo/ws", "--mount"])
+        .arg(mount)
+        .arg("--state-dir")
+        .arg(state)
+        .env("RUST_LOG", "jjfsd=info")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// jjfsd's stderr, line by line, as it is written.
+struct StderrLines {
+    lines: std::sync::mpsc::Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl StderrLines {
+    fn of(child: &mut Child) -> Self {
+        use std::io::BufRead as _;
+        let stderr = child.stderr.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
+    /// Whether a line containing `needle` arrives within `within`.
+    fn wait_for(&mut self, needle: &str, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let found = line.contains(needle);
+                    self.seen.push(line);
+                    if found {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Everything written, once jjfsd has exited.
+    fn rest(mut self) -> String {
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(5)) {
+            self.seen.push(line);
+        }
+        self.seen.join("\n")
+    }
+}
+
+/// Counting the changes left takes the store lock, which a checkout holds
+/// across its `ReadTree` calls: a second signal must still unmount at once.
+#[test]
+fn a_second_signal_is_not_held_up_by_a_running_checkout() {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+    fs::write(mount.join("stuck.txt"), "behind a slow checkout\n").unwrap();
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+
+    // A checkout that keeps the write and hangs in ReadTree, holding the
+    // store lock.
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let entries = trees[&b"root".to_vec()].clone();
+        trees.insert(b"slow".to_vec(), entries);
+    }
+    let tree_reads = || {
+        daemon
+            .fake
+            .seen()
+            .iter()
+            .filter(|call| call.starts_with("read_tree"))
+            .count()
+    };
+    let reads_before = tree_reads();
+    *daemon.fake.read_tree_delay.lock().unwrap() = Duration::from_secs(30);
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 1,
+            workspace: ws_ref(),
+            root_tree_id: b"slow".to_vec(),
+            keep_entries_after_gen: Some(0),
+        })),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tree_reads() == reads_before {
+        assert!(Instant::now() < deadline, "the checkout did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    send_signal(&child, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_still_running(&mut child, "before the second signal");
+    let second = Instant::now();
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
+    assert_left_changes(status, &mut child);
+    // Bounded, not fast: unmounting, then up to 2 s for the stuck handler's
+    // thread, on a machine that may be loaded.
+    assert!(
+        second.elapsed() < Duration::from_secs(15),
+        "took {:?}",
+        second.elapsed()
+    );
+    assert!(!is_mounted(&mount));
+    let stderr = stderr_of(&mut child);
+    assert!(stderr.contains("lost-"), "{stderr}");
+}
+
+/// A shell whose working directory is in the mount keeps the lazily detached
+/// mount serving after the signal; a write it makes then must not vanish
+/// without the error that names `lost-*`.
+#[test]
+fn a_write_after_the_wait_is_not_lost_silently() {
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+
+    let mut shell = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 1 && echo late > late.txt")
+        .current_dir(&mount)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    send_signal(&child, libc::SIGTERM);
+    assert!(shell.wait().unwrap().success(), "the write failed");
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let stderr = stderr_of(&mut child);
+    let staged = names_in(&state.join("staging"));
+    assert!(
+        staged.is_empty() || stderr.contains("lost-"),
+        "{} staged change(s) left without a warning; stderr: {stderr:?}",
+        staged.len()
+    );
+    let expected = if staged.is_empty() {
+        0
+    } else {
+        EXIT_CHANGES_LEFT
+    };
+    assert_eq!(status.code(), Some(expected), "{status}; stderr: {stderr}");
+}
+
+/// A checkout still running when `--shutdown-wait` runs out is the one that
+/// retires the write: cutting it off sends the write to `lost-*`.
+#[test]
+fn a_running_checkout_outlasts_the_wait() {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_with(&daemon.socket, &mount, &state, &["--shutdown-wait", "3"]);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+
+    fs::write(mount.join("fresh.txt"), "fresh\n").unwrap();
+    send_signal(&child, libc::SIGTERM);
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id: 1,
+            workspace: ws_ref(),
+        })),
+    });
+    let result = match next_answer(&runtime, &mut session) {
+        Msg::SnapshotResult(result) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    let file_id = match &result.entries[0].kind {
+        Some(jjfsd_proto::v1alpha::changed_entry::Kind::File(file)) => file.file_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        entries.push(TreeEntry {
+            name: "fresh.txt".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id,
+                executable: false,
+                size: Some(6),
+            })),
+        });
+        trees.insert(b"committed".to_vec(), entries);
+    }
+    // A checkout that starts about 1 s into the 3 s wait and needs 4 s: it
+    // is still running at the deadline, and done well before 9 s, three
+    // times the wait.
+    std::thread::sleep(Duration::from_secs(1));
+    *daemon.fake.read_tree_delay.lock().unwrap() = Duration::from_secs(4);
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 2,
+            workspace: ws_ref(),
+            root_tree_id: b"committed".to_vec(),
+            keep_entries_after_gen: Some(result.snapshot_gen),
+        })),
+    });
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
+    assert!(status.success(), "{status}");
+    let stderr = stderr_of(&mut child);
+    assert!(!stderr.contains("lost-"), "{stderr}");
+    assert_eq!(names_in(&state.join("staging")), Vec::<String>::new());
+}
+
+/// An unmount from outside (`fusermount -u`) is a stop like a signal: a
+/// write no snapshot has seen must not vanish without a word.
+#[test]
+fn an_unmount_from_outside_does_not_drop_writes_silently() {
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let _session = runtime.block_on(daemon.next_session());
+
+    fs::write(mount.join("fresh.txt"), "fresh\n").unwrap();
+    let unmounted = Command::new("fusermount3")
+        .arg("-u")
+        .arg(&mount)
+        .status()
+        .unwrap();
+    assert!(unmounted.success());
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let stderr = stderr_of(&mut child);
+    let staged = names_in(&state.join("staging"));
+    assert!(
+        staged.is_empty() || stderr.contains("lost-"),
+        "{} staged change(s) left without a warning; stderr: {stderr:?}",
+        staged.len()
+    );
+    let expected = if staged.is_empty() {
+        0
+    } else {
+        EXIT_CHANGES_LEFT
+    };
+    assert_eq!(status.code(), Some(expected), "{status}; stderr: {stderr}");
+}
+
+/// A second signal while jj-daemon's checkout still reads its trees: jjfsd
+/// stops at once, and says the written bytes stay in staging. The checkout
+/// must then not retire them when its reads finish before jjfsd exits, or
+/// they would be in neither staging, `lost-*`, nor a published operation.
+#[test]
+fn a_checkout_cut_short_leaves_the_writes_in_staging() {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+
+    fs::write(mount.join("fresh.txt"), "fresh\n").unwrap();
+    send_signal(&child, libc::SIGTERM);
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id: 1,
+            workspace: ws_ref(),
+        })),
+    });
+    let result = match next_answer(&runtime, &mut session) {
+        Msg::SnapshotResult(result) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    let file_id = match &result.entries[0].kind {
+        Some(jjfsd_proto::v1alpha::changed_entry::Kind::File(file)) => file.file_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        entries.push(TreeEntry {
+            name: "fresh.txt".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id,
+                executable: false,
+                size: Some(6),
+            })),
+        });
+        trees.insert(b"committed".to_vec(), entries);
+    }
+    // The checkout's reads take 1 s: they end after the second signal, while
+    // the unmount waits for the shell whose working directory is in the mount.
+    let tree_reads = || {
+        daemon
+            .fake
+            .seen()
+            .iter()
+            .filter(|call| call.starts_with("read_tree"))
+            .count()
+    };
+    // Spawned before the checkout: entering the mount needs jjfsd, which the
+    // checkout's store lock may hold up. It keeps the lazily detached mount,
+    // and so the unmount, busy while the checkout's reads end.
+    let mut shell = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 4")
+        .current_dir(&mount)
+        .spawn()
+        .unwrap();
+    let reads_before = tree_reads();
+    *daemon.fake.read_tree_delay.lock().unwrap() = Duration::from_secs(1);
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 2,
+            workspace: ws_ref(),
+            root_tree_id: b"committed".to_vec(),
+            keep_entries_after_gen: Some(result.snapshot_gen),
+        })),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tree_reads() == reads_before {
+        assert!(Instant::now() < deadline, "the checkout did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    send_signal(&child, libc::SIGTERM);
+    shell.wait().unwrap();
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
+    assert_left_changes(status, &mut child);
+    let stderr = stderr_of(&mut child);
+    assert!(stderr.contains("lost-"), "{stderr}");
+    assert!(
+        stderr.contains(&state.join("staging").display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(
+        names_in(&state.join("staging")).len(),
+        1,
+        "the log says the bytes stay in staging; stderr: {stderr}"
+    );
+}
+
+/// A snapshot whose upload outlasts `--shutdown-wait`: its answer leaves
+/// after the deadline, and jj-daemon then commits and sends the checkout. The
+/// wait must not end in that gap, when no request is unanswered, or the
+/// snapshot jj-daemon took is never checked out and the write goes to
+/// `lost-*`.
+#[test]
+fn a_snapshot_answered_after_the_deadline_waits_for_its_checkout() {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_with(&daemon.socket, &mount, &state, &["--shutdown-wait", "2"]);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+
+    fs::write(mount.join("fresh.txt"), "fresh\n").unwrap();
+    send_signal(&child, libc::SIGTERM);
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+    // The upload's answer comes 3 s later: past the 2 s deadline, well
+    // before 6 s, three times the wait.
+    *daemon.fake.write_answer_delay.lock().unwrap() = Duration::from_secs(3);
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id: 1,
+            workspace: ws_ref(),
+        })),
+    });
+    let result = match next_answer(&runtime, &mut session) {
+        Msg::SnapshotResult(result) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    let file_id = match &result.entries[0].kind {
+        Some(jjfsd_proto::v1alpha::changed_entry::Kind::File(file)) => file.file_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        entries.push(TreeEntry {
+            name: "fresh.txt".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id,
+                executable: false,
+                size: Some(6),
+            })),
+        });
+        trees.insert(b"committed".to_vec(), entries);
+    }
+    // jj-daemon commits before it checks out.
+    std::thread::sleep(Duration::from_millis(500));
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 2,
+            workspace: ws_ref(),
+            root_tree_id: b"committed".to_vec(),
+            keep_entries_after_gen: Some(result.snapshot_gen),
+        })),
+    });
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
+    let stderr = stderr_of(&mut child);
+    assert!(status.success(), "{status}; stderr: {stderr}");
+    assert!(!stderr.contains("lost-"), "{stderr}");
+    assert_eq!(names_in(&state.join("staging")), Vec::<String>::new());
+}
+
+/// A checkout whose answer was lost with its stream, after jjfsd attached
+/// again: nothing will ever send that answer, so a stop gives up at once
+/// instead of waiting for it, and says the retired writes may be lost.
+#[test]
+fn a_checkout_answer_lost_with_its_stream_does_not_hold_up_a_stop() {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    fs::create_dir(&mount).unwrap();
+    let state = dir.path().join("state");
+    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    expect_attach(&runtime, &mut session, b"root");
+
+    fs::write(mount.join("fresh.txt"), "fresh\n").unwrap();
+    match runtime.block_on(session.next()).msg {
+        Some(Msg::WorkspaceDirty(_)) => {}
+        other => panic!("expected workspace_dirty, got {other:?}"),
+    }
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id: 1,
+            workspace: ws_ref(),
+        })),
+    });
+    let result = match next_answer(&runtime, &mut session) {
+        Msg::SnapshotResult(result) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    let file_id = match &result.entries[0].kind {
+        Some(jjfsd_proto::v1alpha::changed_entry::Kind::File(file)) => file.file_id.clone(),
+        other => panic!("{other:?}"),
+    };
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        entries.push(TreeEntry {
+            name: "fresh.txt".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id,
+                executable: false,
+                size: Some(6),
+            })),
+        });
+        trees.insert(b"committed".to_vec(), entries);
+    }
+    // The stream breaks while the checkout reads its trees: the checkout
+    // still retires the write, and its answer is void.
+    *daemon.fake.read_tree_delay.lock().unwrap() = Duration::from_secs(1);
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 2,
+            workspace: ws_ref(),
+            root_tree_id: b"committed".to_vec(),
+            keep_entries_after_gen: Some(result.snapshot_gen),
+        })),
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    session.break_stream();
+    // jjfsd attaches again once the checkout is done, on its new root.
+    let mut second = runtime.block_on(daemon.next_session());
+    *daemon.fake.read_tree_delay.lock().unwrap() = Duration::ZERO;
+    expect_attach(&runtime, &mut second, b"committed");
+
+    let signalled = Instant::now();
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
+    let took = signalled.elapsed();
+    assert_left_changes(status, &mut child);
+    let stderr = stderr_of(&mut child);
+    assert!(
+        took < Duration::from_secs(3),
+        "the stop waited {took:?} for an answer nothing will send; stderr: {stderr}"
+    );
+    assert_eq!(stderr.matches("may be lost").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains(&jjfsd::cas::TreeId::new(b"committed".to_vec()).to_string()),
+        "{stderr}"
+    );
 }

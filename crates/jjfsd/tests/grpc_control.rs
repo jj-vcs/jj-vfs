@@ -928,3 +928,98 @@ async fn a_refusal_ends_it_once_the_workspace_is_clean() {
         core_vfs::error::VfsErrorKind::FailedPrecondition
     );
 }
+
+/// The binary's shutdown waits on these: a stream is attached, and every
+/// request it received has an answer the transport took, so aborting the
+/// task cannot drop one (a `CheckoutDone` jj-daemon publishes only on
+/// receipt).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_signal_tells_attachment_and_unanswered_requests() {
+    let handler = Handler::default();
+    *handler.slow_next_checkout.lock().unwrap() = Some(Duration::from_millis(500));
+    let mut rig = start_with(handler).await;
+    assert!(!rig.signal.is_attached());
+    let mut session = rig.daemon.next_session().await;
+    expect_attach(session.next().await, b"root0");
+    // The attach leaves before jjfsd sees jj-daemon's answer to the call.
+    eventually(|| rig.signal.is_attached(), "attached").await;
+    assert_eq!(rig.signal.unanswered_requests(), 0);
+
+    session.send(checkout_request(5, b"root1", Some(3)));
+    eventually(|| !rig.handler.log().is_empty(), "checkout started").await;
+    // The handler is done with the state it changes only when its answer
+    // leaves.
+    assert_eq!(rig.signal.unanswered_requests(), 1);
+    match session.next().await.msg {
+        Some(FromClient::CheckoutDone(done)) => assert_eq!(done.request_id, 5),
+        other => panic!("expected checkout_done, got {other:?}"),
+    }
+    assert_eq!(rig.signal.unanswered_requests(), 0);
+
+    session.break_stream();
+    eventually(|| !rig.signal.is_attached(), "detached").await;
+}
+
+/// A checkout's answer counts as sent only once the transport takes it. One
+/// lost with its stream stays unsent on later streams, since jj-daemon drops
+/// that operation: a shutdown must not take its retired writes as recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkout_answer_lost_with_its_stream_stays_unsent() {
+    let handler = Handler::default();
+    *handler.slow_next_checkout.lock().unwrap() = Some(Duration::from_millis(500));
+    let options = ControlOptions {
+        handler_wait: Duration::from_millis(100),
+        ..fast()
+    };
+    let mut rig = start_with_options(handler, options).await;
+    assert!(rig.signal.checkout_answer_sent(), "none owed yet");
+    let mut first = rig.daemon.next_session().await;
+    expect_attach(first.next().await, b"root0");
+
+    first.send(checkout_request(5, b"root1", Some(3)));
+    eventually(|| !rig.handler.log().is_empty(), "checkout started").await;
+    assert!(!rig.signal.checkout_answer_sent());
+    first.break_stream();
+    eventually(|| !rig.signal.is_attached(), "detached").await;
+    // The checkout finishes; its answer is void.
+    let mut second = rig.daemon.next_session().await;
+    expect_attach(second.next().await, b"root1");
+    assert!(
+        !rig.signal.checkout_answer_sent(),
+        "an answer lost with its stream counts as sent"
+    );
+    // An error answering another request is not that answer.
+    second.send(ControlFromDaemon {
+        msg: Some(ToClient::SnapshotRequest(SnapshotRequest {
+            request_id: 7,
+            workspace: Some(jjfsd_proto::v1alpha::WorkspaceRef {
+                repository_id: "repo".to_owned(),
+                workspace_name: "other".to_owned(),
+            }),
+        })),
+    });
+    match second.next().await.msg {
+        Some(FromClient::Error(error)) => assert_eq!(error.request_id, 7),
+        other => panic!("expected error, got {other:?}"),
+    }
+    assert!(
+        !rig.signal.checkout_answer_sent(),
+        "an error for another request counts as the checkout's answer"
+    );
+
+    second.send(checkout_request(6, b"root2", Some(4)));
+    match second.next().await.msg {
+        Some(FromClient::CheckoutDone(done)) => assert_eq!(done.request_id, 6),
+        other => panic!("expected checkout_done, got {other:?}"),
+    }
+    assert!(rig.signal.checkout_answer_sent());
+}
+
+/// Waits up to 5 s for `condition`.
+async fn eventually(condition: impl Fn() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(tokio::time::Instant::now() < deadline, "not {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

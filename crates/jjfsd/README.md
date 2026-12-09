@@ -12,7 +12,7 @@ Status: proposal for demo 3. Everything here may still change.
 
 ```text
 jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
-      --mount <dir> [--state-dir <dir>]
+      --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>]
 ```
 
 * `--daemon-socket`: jj-daemon's Unix socket. jjfsd connects, calls `Hello`,
@@ -22,12 +22,19 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 * `--mount`: an existing, empty directory to mount on.
 * `--state-dir`: where jjfsd keeps staging files for written content. The
   default is a directory under `$XDG_STATE_HOME`.
+* `--shutdown-wait`: on a stop with writes no snapshot has seen, how long to
+  wait for jj-daemon to snapshot them, in seconds (default 5). A snapshot or
+  checkout still running, or a snapshot answered whose checkout has not come
+  yet, extends it up to three times as long. jjfsd says on stderr that it is
+  waiting; a second signal unmounts at once.
 
 jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
 from outside, or jj-daemon refusing the workspace on the `Control` stream
 (`FAILED_PRECONDITION`, exit status 1) while no write is unsnapshotted, and
-unmounts when it exits. It refuses a `--mount` directory that is not empty, and
-creates the state directory with mode 0700.
+unmounts when it exits. A stop that leaves changes no snapshot has seen exits
+with status 3, after an error that says where their bytes are. It refuses a
+`--mount` directory that is not empty, and creates the state directory with mode
+0700.
 
 While jj-daemon is down or restarting, however long, the mount stays and jjfsd
 keeps reconnecting, at least every 2 s. Writes, and reads of what jjfsd already
@@ -37,7 +44,11 @@ is back and jjfsd has attached again. If jj-daemon refuses the workspace while
 writes are unsnapshotted (for example, a root it cannot reconcile), jjfsd logs
 an error, keeps the mount so those files can be copied out, and asks again
 every 30 s. Writes not yet snapshotted live only in jjfsd's memory and state
-directory, so stopping jjfsd loses them.
+directory. On a signal or an unmount from outside, jjfsd asks jj-daemon to
+snapshot them and waits for that (`--shutdown-wait`); what is still not
+snapshotted when it exits, or after a crash, leaves the workspace: the next
+start moves its bytes to `lost-<unix seconds>` in the state directory, from
+where they can be copied back by hand.
 
 ## Registration With jj-daemon
 

@@ -148,6 +148,9 @@ pub struct Fake {
     pub read_stall_after: Mutex<Option<usize>>,
     /// `WriteFile` answers right after the header, without reading the rest.
     pub write_answers_early: Mutex<bool>,
+    /// Delay between the end of a `WriteFile` stream and its answer, as when
+    /// jj-daemon hashes and stores a large file.
+    pub write_answer_delay: Mutex<Duration>,
     sessions: Mutex<Option<mpsc::UnboundedSender<Session>>>,
 }
 
@@ -338,6 +341,8 @@ impl VfsObjects for Objects {
         // Whatever ends the stream is stored, including a client that cancels:
         // hyper turns a CANCEL reset into a clean end of the body, so the
         // server cannot tell a partial upload from a complete one.
+        let delay = *self.0.write_answer_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let id = id_of(&data);
         self.0.files.lock().unwrap().insert(id.clone(), data);
         self.0.write_chunks.lock().unwrap().push(sizes);

@@ -760,3 +760,44 @@ async fn a_call_that_never_answers_hits_the_deadline() {
         Some(())
     );
 }
+
+/// jj-daemon answers `WriteFile` only after it stored the whole content,
+/// which takes longer for a larger file: the wait for the answer grows with
+/// the bytes sent, so a large upload is not cut off by the fixed deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_upload_may_take_longer_than_the_deadline_to_answer() {
+    let daemon = Daemon::start();
+    *daemon.fake.write_answer_delay.lock().unwrap() = Duration::from_secs(2);
+    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_secs(1))
+        .await
+        .unwrap();
+    // 1 s plus 16 MiB at 8 MiB/s: 3 s to answer, 1 s more than needed.
+    let data = pattern(16 << 20);
+    let id = client
+        .write_file(&ws(), "big", &mut data.as_slice())
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon.fake.files.lock().unwrap().get(id.as_bytes()),
+        Some(&data)
+    );
+}
+
+/// The wait stays bounded: a small upload that is not answered in time
+/// still fails with a deadline error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_upload_answered_too_late_hits_the_deadline() {
+    let daemon = Daemon::start();
+    *daemon.fake.write_answer_delay.lock().unwrap() = Duration::from_secs(2);
+    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_secs(1))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let error = client
+        .write_file(&ws(), "small", &mut &b"x"[..])
+        .await
+        .unwrap_err();
+    // Cut off at 1 s, well before the answer at 2 s.
+    assert!(started.elapsed() < Duration::from_millis(1900));
+    assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
+}

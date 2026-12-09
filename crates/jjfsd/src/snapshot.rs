@@ -18,12 +18,16 @@
 //!   from the walk (the current mount paths), not from the backends, whose
 //!   recorded path is only their origin path for reads (see `cas`).
 //! * Reaches jjfsd's own backends behind core_vfs's `dyn` traits with
-//!   `as_any_mut`, and skips a `HydratingDirectoryBackend` that is not hydrated
-//!   (`is_hydrated`): an unhydrated subtree has no changes.
-//! * Locally created directories are bare `VirtualDirectory` nodes, not
-//!   `JjDirectory`, so the walk must downcast to both.
-//! * Directory changes come from the overlay's side table (generation, removed
-//!   names, origin tree id), since hydrated directories keep none.
+//!   `as_any_mut`, and skips a `JjDirectory` that is not hydrated: an
+//!   unhydrated subtree has no changes. Locally created directories are
+//!   `JjDirectory`s too, without a base tree.
+//! * Directory changes come from each `JjDirectory`'s changed names (the
+//!   generation of the last change and what the base had there): core's
+//!   backends never learn their inode number, so a side table keyed by inode
+//!   could not be kept up to date. A name without a change still names its base
+//!   entry, whose node the walk visits for dirty files below it.
+//! * A child the hydrated directory has not handed to vfs_core yet is clean;
+//!   the walk registers it in the store only when it must report it.
 //! * Holds `lock_all` only for the walk. It collects what it needs (the
 //!   entries, the dirty staging files) and uploads every dirty file with
 //!   `WriteFile` after releasing the lock. Contract note: provisional, part of
@@ -32,7 +36,438 @@
 //!   counter at the start of the walk) and `base_root_tree_id` (the root the
 //!   walk started from). Follows the proto's rules: no ignore filtering, no
 //!   empty directories, and a renamed directory is `Deleted` at the old path
-//!   plus its entries at the new path. A single `Tree` entry is possible only
-//!   while the renamed directory is still unhydrated (its tree id is in
-//!   `JjNotHydrated`); a hydrated one is emitted entry by entry.
-//! * Clears nothing; `checkout` retires entries.
+//!   plus its entries at the new path. A directory with a base tree (read from
+//!   a tree, hydrated or not) is reported as `Tree` with that base, followed by
+//!   its changes, which the proto allows ("a Tree entry at `a` followed by a
+//!   File entry at `a/x`"); a local directory is reported entry by entry, after
+//!   a `Deleted` when its base had something at its path.
+//! * On any failure (walk or upload) it deletes the pins it made and announces
+//!   the workspace dirty again, since the walk had cleared the flag.
+//! * Clears nothing; `checkout` retires entries. Deletes the staging files of
+//!   closed orphans while it holds the lock.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use core_vfs::error::VfsError;
+use core_vfs::error::VfsResult;
+use core_vfs::filesystem::Filesystem as _;
+use core_vfs::fs_context::FsContext;
+use core_vfs::inode::Inode;
+use core_vfs::inode::InodeKind;
+use core_vfs::locking::LockedInodes;
+use core_vfs::locking::lock_all;
+use core_vfs::types::FileType;
+use core_vfs::types::INodeNo;
+use core_vfs::user_context::UserContext;
+use core_vfs::vfs_core::VfsCore;
+
+use crate::backends::jj_directory::JjDirectory;
+use crate::backends::jj_file::JjFile;
+use crate::backends::jj_symlink::JjSymlink;
+use crate::cas::CasClient;
+use crate::cas::FileId;
+use crate::cas::WorkspaceRef;
+use crate::control::ChangedEntry;
+use crate::control::ChangedEntryKind;
+use crate::control::ControlFailure;
+use crate::control::SnapshotOutcome;
+use crate::marker::MARKER_NAME;
+use crate::overlay::Overlay;
+
+/// `repo_path` of the entry `name` of the directory at `directory`.
+pub(crate) fn join_path(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+/// The `JjDirectory` at `ino`; `None` if the node is some other directory
+/// (the `.jj` marker).
+pub(crate) fn jj_directory<'i>(
+    locked: &'i mut LockedInodes<'_>,
+    ino: INodeNo,
+) -> VfsResult<Option<&'i mut JjDirectory>> {
+    match &mut locked.get_mut(ino)?.kind {
+        InodeKind::Directory { backend } => Ok(backend
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<JjDirectory>())),
+        _ => Err(VfsError::internal(format!(
+            "inode {ino} is not a directory"
+        ))),
+    }
+}
+
+/// Makes sure the child `name -> ino` of `parent` is in the store, taking it
+/// over from the directory if it never was handed to vfs_core.
+pub(crate) fn register_child(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: &UserContext,
+    parent: INodeNo,
+    name: &OsString,
+    ino: INodeNo,
+) -> VfsResult<()> {
+    if locked.get(ino).is_ok() {
+        return Ok(());
+    }
+    let InodeKind::Directory { backend } = &mut locked.get_mut(parent)?.kind else {
+        return Err(VfsError::internal(format!(
+            "inode {parent} is not a directory"
+        )));
+    };
+    let looked_up = backend.lookup(context, name)?;
+    if looked_up.ino != ino {
+        return Err(VfsError::internal(format!(
+            "entry {} of {parent} moved under the store lock",
+            name.to_string_lossy()
+        )));
+    }
+    if let Some(child) = looked_up.new_child {
+        locked.insert(Inode::new(ino, Some(parent), owner, child.into()))?;
+    }
+    Ok(())
+}
+
+/// The entries of the hydrated directory at `ino` with its changed names,
+/// or `None` if there is nothing to walk.
+#[allow(clippy::type_complexity)]
+fn directory_state(
+    locked: &mut LockedInodes<'_>,
+    ino: INodeNo,
+) -> VfsResult<
+    Option<(
+        BTreeMap<OsString, (INodeNo, FileType)>,
+        BTreeMap<OsString, crate::backends::jj_directory::EntryChange>,
+    )>,
+> {
+    let Some(directory) = jj_directory(locked, ino)? else {
+        return Ok(None);
+    };
+    let Some(hydrated) = directory.hydrated() else {
+        return Ok(None);
+    };
+    let entries = hydrated
+        .entries()
+        .into_iter()
+        .map(|(name, ino, kind)| (name, (ino, kind)))
+        .collect();
+    Ok(Some((entries, directory.changes().clone())))
+}
+
+/// A dirty file to upload after the walk.
+struct Upload {
+    index: usize,
+    pin: PathBuf,
+    repo_path: String,
+    ino: INodeNo,
+    /// The file's generation when it was pinned.
+    generation: u64,
+}
+
+/// The snapshot walk over the locked store.
+struct Walk<'l, 'a, 'c> {
+    locked: &'l mut LockedInodes<'a>,
+    context: &'c FsContext<'c>,
+    owner: UserContext,
+    /// Pins dirty files when set; a dry run (`has_dirty_entries`) does not.
+    overlay: Option<&'c Overlay>,
+    entries: Vec<ChangedEntry>,
+    uploads: Vec<Upload>,
+}
+
+impl Walk<'_, '_, '_> {
+    /// Reports the changes below the directory `ino`, whose own entry is
+    /// unchanged (or already reported as `Tree` of its base).
+    fn changes_in(&mut self, ino: INodeNo, path: &str) -> VfsResult<()> {
+        let Some((entries, changes)) = directory_state(self.locked, ino)? else {
+            return Ok(());
+        };
+        let names: BTreeSet<&OsString> = entries.keys().chain(changes.keys()).collect();
+        for name in names {
+            if path.is_empty() && name == MARKER_NAME {
+                continue;
+            }
+            let child_path = join_path(path, &name.to_string_lossy());
+            let current = entries.get(name).copied();
+            match (changes.get(name), current) {
+                (Some(change), None) => {
+                    if change.base_kind.is_some() {
+                        self.push(child_path, ChangedEntryKind::Deleted);
+                    }
+                }
+                (Some(change), Some((child, kind))) => {
+                    self.register(ino, name, child)?;
+                    self.whole(child, kind, child_path, change.base_kind.is_some())?;
+                }
+                (None, Some((child, kind))) => {
+                    if self.locked.get(child).is_err() {
+                        // Never handed to vfs_core, so never changed.
+                        continue;
+                    }
+                    self.unchanged(child, kind, child_path)?;
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A node under a name the base also has: report only what changed
+    /// inside it.
+    fn unchanged(&mut self, ino: INodeNo, kind: FileType, path: String) -> VfsResult<()> {
+        match kind {
+            FileType::Directory => self.changes_in(ino, &path),
+            FileType::RegularFile => {
+                if self.file(ino)?.is_some_and(|file| file.is_dirty()) {
+                    self.report_file(ino, path)?;
+                }
+                Ok(())
+            }
+            FileType::Symlink => {
+                if self.symlink(ino)?.is_some_and(|symlink| symlink.is_dirty()) {
+                    self.report_symlink(ino, path)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A node under a changed name: report all of it, replacing whatever the
+    /// base had at `path`.
+    fn whole(
+        &mut self,
+        ino: INodeNo,
+        kind: FileType,
+        path: String,
+        base_had: bool,
+    ) -> VfsResult<()> {
+        match kind {
+            FileType::RegularFile => self.report_file(ino, path),
+            FileType::Symlink => self.report_symlink(ino, path),
+            FileType::Directory => {
+                let Some(directory) = jj_directory(self.locked, ino)? else {
+                    return Ok(());
+                };
+                if let Some(state) = directory.not_hydrated() {
+                    let tree_id = state.tree_id.clone();
+                    self.push(path, ChangedEntryKind::Tree { tree_id });
+                    return Ok(());
+                }
+                if let Some(base) = directory.base() {
+                    let tree_id = base.tree_id.clone();
+                    self.push(path.clone(), ChangedEntryKind::Tree { tree_id });
+                    return self.changes_in(ino, &path);
+                }
+                if base_had {
+                    self.push(path.clone(), ChangedEntryKind::Deleted);
+                }
+                let Some((entries, _)) = directory_state(self.locked, ino)? else {
+                    return Ok(());
+                };
+                for (name, (child, kind)) in entries {
+                    self.register(ino, &name, child)?;
+                    let child_path = join_path(&path, &name.to_string_lossy());
+                    self.whole(child, kind, child_path, false)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn register(&mut self, parent: INodeNo, name: &OsString, ino: INodeNo) -> VfsResult<()> {
+        register_child(self.locked, self.context, &self.owner, parent, name, ino)
+    }
+
+    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjFile>> {
+        Ok(match &mut self.locked.get_mut(ino)?.kind {
+            InodeKind::File { backend, .. } => backend
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<JjFile>()),
+            _ => None,
+        })
+    }
+
+    fn symlink(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjSymlink>> {
+        Ok(match &mut self.locked.get_mut(ino)?.kind {
+            InodeKind::Symlink { backend } => backend
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<JjSymlink>()),
+            _ => None,
+        })
+    }
+
+    fn report_file(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
+        let overlay = self.overlay;
+        let Some(file) = self.file(ino)? else {
+            return Ok(());
+        };
+        let executable = file.executable();
+        if let crate::backends::jj_file::JjFileState::Clean { file_id, .. } = file.state() {
+            let file_id = file_id.clone();
+            self.push(
+                path,
+                ChangedEntryKind::File {
+                    file_id,
+                    executable,
+                },
+            );
+            return Ok(());
+        }
+        let generation = file.generation().unwrap_or_default();
+        let pin = match overlay {
+            Some(overlay) => file.pin_for_upload(overlay)?,
+            None => None,
+        };
+        let index = self.entries.len();
+        if let Some(pin) = pin {
+            self.uploads.push(Upload {
+                index,
+                pin,
+                repo_path: path.clone(),
+                ino,
+                generation,
+            });
+        }
+        // The id is filled in after the upload.
+        self.push(
+            path,
+            ChangedEntryKind::File {
+                file_id: FileId::new(Vec::new()),
+                executable,
+            },
+        );
+        Ok(())
+    }
+
+    fn report_symlink(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
+        let context = self.context;
+        let Some(symlink) = self.symlink(ino)? else {
+            return Ok(());
+        };
+        if symlink.target().is_none() {
+            // Loads a target the tree did not inline (one `ReadSymlink`).
+            core_vfs::backends::SymlinkBackend::getattr(symlink, context)?;
+        }
+        let target = symlink
+            .target()
+            .ok_or_else(|| VfsError::internal("symlink target not loaded"))?
+            .to_owned();
+        self.push(path, ChangedEntryKind::Symlink { target });
+        Ok(())
+    }
+
+    fn push(&mut self, repo_path: String, kind: ChangedEntryKind) {
+        self.entries.push(ChangedEntry { repo_path, kind });
+    }
+}
+
+/// Walks the whole workspace under the locked store. With `overlay`, pins
+/// every dirty file for an upload; without, it is a dry run whose dirty
+/// files carry an empty id.
+fn walk(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: UserContext,
+    overlay: Option<&Overlay>,
+) -> VfsResult<(Vec<ChangedEntry>, Vec<Upload>)> {
+    let mut walk = Walk {
+        locked,
+        context,
+        owner,
+        overlay,
+        entries: Vec::new(),
+        uploads: Vec::new(),
+    };
+    if let Err(error) = walk.changes_in(INodeNo::ROOT, "") {
+        delete_pins(&walk.uploads);
+        return Err(error);
+    }
+    Ok((walk.entries, walk.uploads))
+}
+
+fn delete_pins(uploads: &[Upload]) {
+    for upload in uploads {
+        if let Err(error) = std::fs::remove_file(&upload.pin)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("cannot delete pin {}: {error}", upload.pin.display());
+        }
+    }
+}
+
+/// Whether a snapshot would report anything. Empty local directories do not
+/// count.
+pub(crate) fn has_changes(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: UserContext,
+) -> VfsResult<bool> {
+    Ok(!walk(locked, context, owner, None)?.0.is_empty())
+}
+
+fn internal(error: VfsError) -> ControlFailure {
+    ControlFailure::Internal(error.to_string())
+}
+
+/// Takes a snapshot of the workspace served by `fs` (see the module
+/// documentation).
+pub fn snapshot(
+    fs: &VfsCore,
+    overlay: &Overlay,
+    cas: &dyn CasClient,
+    workspace: &WorkspaceRef,
+) -> Result<SnapshotOutcome, ControlFailure> {
+    let owner = fs.store().owner();
+    let context = fs.create_context(owner);
+    let (start, mut entries, uploads) = {
+        let mut locked = lock_all(fs.store()).map_err(internal)?;
+        let start = overlay.begin_snapshot();
+        overlay.clean_orphans(&mut locked);
+        match walk(&mut locked, &context, owner, Some(overlay)) {
+            Ok((entries, uploads)) => (start, entries, uploads),
+            Err(error) => {
+                // The walk cleared `dirty_announced`; the changes are still
+                // there, so jj-daemon must hear about them again.
+                overlay.reannounce();
+                return Err(internal(error));
+            }
+        }
+    };
+    let mut result = Ok(());
+    for upload in &uploads {
+        if result.is_err() {
+            break;
+        }
+        result = context
+            .block_on(async {
+                let mut content = tokio::fs::File::open(&upload.pin).await?;
+                cas.write_file(workspace, &upload.repo_path, &mut content)
+                    .await
+            })
+            .map(|file_id| {
+                overlay.note_upload(upload.ino, upload.generation, file_id.clone());
+                if let ChangedEntryKind::File { file_id: id, .. } = &mut entries[upload.index].kind
+                {
+                    *id = file_id;
+                }
+            });
+    }
+    // Deleting a pin also tells its file that the next write needs no copy.
+    delete_pins(&uploads);
+    if let Err(error) = result {
+        overlay.reannounce();
+        return Err(internal(error));
+    }
+    Ok(SnapshotOutcome {
+        snapshot_gen: start.snapshot_gen,
+        base_root_tree_id: start.base_root_tree_id,
+        entries,
+    })
+}

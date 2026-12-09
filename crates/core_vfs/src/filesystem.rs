@@ -254,6 +254,21 @@ pub trait Filesystem: Send + Sync {
         data: &[u8],
     ) -> VfsResult<u32>;
 
+    /// Writes `data` at the end of the file, as the backend knows it, for a
+    /// descriptor opened with `O_APPEND`; returns the number of bytes
+    /// written. The kernel's own offset may come from a size it cached
+    /// before a checkout changed the file. The default writes at `offset`.
+    fn append(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> VfsResult<u32> {
+        self.write(user, ino, fh, offset, data)
+    }
+
     /// Called on every `close` of a descriptor. No-op for now.
     fn flush(&self, _user: UserContext, _ino: INodeNo, _fh: FileHandle) -> VfsResult<()> {
         Ok(())

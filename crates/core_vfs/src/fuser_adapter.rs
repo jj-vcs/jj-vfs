@@ -501,11 +501,18 @@ impl fuser::Filesystem for FuserAdapter {
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: fuser::OpenFlags,
+        flags: fuser::OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.fs.write(user(req), ino(ino_), fh(fh_), offset, data) {
+        // `flags` are the descriptor's current flags, so an `O_APPEND` set
+        // later with `fcntl` counts too.
+        let result = if flags.0 & libc::O_APPEND != 0 {
+            self.fs.append(user(req), ino(ino_), fh(fh_), offset, data)
+        } else {
+            self.fs.write(user(req), ino(ino_), fh(fh_), offset, data)
+        };
+        match result {
             Ok(written) => reply.written(written),
             Err(error) => reply.error(errno("write", &error)),
         }

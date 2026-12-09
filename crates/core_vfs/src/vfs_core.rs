@@ -958,6 +958,44 @@ impl Filesystem for VfsCore {
         }
     }
 
+    fn append(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> VfsResult<u32> {
+        let fd = self.file_descriptor(fh)?;
+        let context = self.create_context(user);
+        let mut locked = lock_inode(&self.store, ino)?;
+        let (written, end) = match &mut locked.get_mut(ino)?.kind {
+            InodeKind::File { backend, .. } => {
+                // The size and the write under one lock: nothing can change
+                // the end of file in between.
+                let end = backend.getattr(&context)?.size;
+                let written = backend.write(&context, Some(fd), to_i64_offset(end)?, data)?;
+                (written, end)
+            }
+            kind => return Err(not_a_file(kind)),
+        };
+        drop(locked);
+        if end != offset
+            && let Some(notifier) = self.notifier()
+        {
+            // The kernel put the bytes at `offset` in its page cache and
+            // size. Drop both, after this write's reply: the kernel holds
+            // the written pages locked until then, so an invalidation from
+            // inside the callback could wait for itself.
+            self.rt.spawn_blocking(move || {
+                if let Err(error) = notifier.inval_inode(ino, 0, -1) {
+                    tracing::debug!("inval_inode {ino} after a moved append: {error}");
+                }
+            });
+        }
+        Ok(written)
+    }
+
     fn release(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()> {
         let fd = self.file_handles.remove(fh).ok_or_else(|| bad_handle(fh))?;
         let context = self.create_context(user);

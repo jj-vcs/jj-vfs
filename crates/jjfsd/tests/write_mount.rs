@@ -322,6 +322,7 @@ fn writes_snapshot_and_checkout_through_a_mount() {
 /// cache timeouts, and the handler that snapshots and checks it out.
 struct Mounted {
     cas: Arc<jjfsd::fake_cas::FakeCas>,
+    core: Arc<VfsCore>,
     handler: JjControlHandler,
     session: Option<core_vfs::fuser_adapter::MountSession>,
     mount_dir: tempfile::TempDir,
@@ -363,11 +364,12 @@ impl Mounted {
         let handler =
             JjControlHandler::new(core.clone(), overlay, client, write_support::workspace());
         let mount_dir = tempfile::tempdir().unwrap();
-        let session = FuserAdapter::new(core, config)
+        let session = FuserAdapter::new(core.clone(), config)
             .mount(mount_dir.path())
             .unwrap();
         Some(Self {
             cas,
+            core,
             handler,
             session: Some(session),
             mount_dir,
@@ -594,4 +596,75 @@ fn the_first_read_after_committing_a_write_uses_the_kernels_pages() {
         reads,
         "served from the kernel's pages"
     );
+}
+
+/// The tree `write_support_dirs::fixture` serves, plus `new.txt` at the root
+/// and `src/new.rs`.
+fn fixture_plus_new_names(cas: &jjfsd::fake_cas::FakeCas) -> jjfsd::cas::TreeId {
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"alpha")),
+        file("new.txt", cas.insert_file(b"new")),
+        tree(
+            "src",
+            cas.insert_tree(vec![
+                file("lib.rs", cas.insert_file(b"lib")),
+                file("main.rs", cas.insert_file(b"main")),
+                file("new.rs", cas.insert_file(b"new rs")),
+                tree("deep", deep),
+            ]),
+        ),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+/// Asserts that `path` does not exist: `ENOENT`, not another error.
+fn assert_missing(path: &std::path::Path) {
+    let error = fs::symlink_metadata(path).unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::ENOENT),
+        "{}: {error}",
+        path.display()
+    );
+}
+
+/// A name the kernel holds a negative entry for is found right after a
+/// checkout adds it, at the root and in a subdirectory, for a strict
+/// checkout and for one that keeps entries after a snapshot generation (how
+/// an idle mount follows another machine). Negative entries are kept as long
+/// as positive ones, so only the checkout's `inval_entry` can make the kernel
+/// look the name up again.
+#[test]
+fn a_name_a_checkout_adds_is_found_at_once() {
+    for keeping in [false, true] {
+        let config = AdapterConfig {
+            negative_ttl: AdapterConfig::default().entry_ttl,
+            ..AdapterConfig::default()
+        };
+        let Some(m) = Mounted::fixture_with(config) else {
+            return;
+        };
+        assert_missing(&m.path("new.txt"));
+        assert_missing(&m.path("src/new.rs"));
+        // The kernel cached both misses: looking again does not reach jjfsd,
+        // so only the checkout's invalidation can make the names appear.
+        let lookups = m.core.lookup_count();
+        assert_missing(&m.path("new.txt"));
+        assert_missing(&m.path("src/new.rs"));
+        assert_eq!(
+            m.core.lookup_count(),
+            lookups,
+            "a miss was not cached, keeping: {keeping}"
+        );
+        let added = fixture_plus_new_names(&m.cas);
+        let keep = keeping.then(|| m.handler.snapshot().unwrap().snapshot_gen);
+        m.handler.checkout(&added, keep).unwrap();
+        assert!(m.path("new.txt").exists(), "new.txt, keeping: {keeping}");
+        assert!(
+            m.path("src/new.rs").exists(),
+            "src/new.rs, keeping: {keeping}"
+        );
+        assert_eq!(cat(&m.path("new.txt")), b"new");
+    }
 }

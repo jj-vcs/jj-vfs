@@ -28,10 +28,15 @@
 //!   entry, whose node the walk visits for dirty files below it.
 //! * A child the hydrated directory has not handed to vfs_core yet is clean;
 //!   the walk registers it in the store only when it must report it.
+//! * Skips the walk, and the store lock, when no mutation happened since a
+//!   checkout retired everything (`Overlay::begin_clean_snapshot`): a clean `jj
+//!   status` then costs nothing however many inodes are loaded. Orphans wait
+//!   for the next walk or checkout then.
 //! * Holds `lock_all` only for the walk. It collects what it needs (the
-//!   entries, the dirty staging files) and uploads every dirty file with
-//!   `WriteFile` after releasing the lock. Contract note: provisional, part of
-//!   the I/O-under-the-lock decision.
+//!   entries, the dirty staging files) and uploads the dirty files with
+//!   `WriteFile` after releasing the lock, up to [`PARALLEL_UPLOADS`] at once:
+//!   each upload reads its own pin, so neither the lock nor the order matters.
+//!   Contract note: provisional, part of the I/O-under-the-lock decision.
 //! * Returns the changed entries in walk order, `snapshot_gen` (the `gen`
 //!   counter at the start of the walk) and `base_root_tree_id` (the root the
 //!   walk started from). Follows the proto's rules: no ignore filtering, no
@@ -63,6 +68,7 @@ use core_vfs::types::FileType;
 use core_vfs::types::INodeNo;
 use core_vfs::user_context::UserContext;
 use core_vfs::vfs_core::VfsCore;
+use futures::StreamExt as _;
 
 use crate::backends::jj_directory::JjDirectory;
 use crate::backends::jj_file::JjFile;
@@ -76,6 +82,13 @@ use crate::control::ControlFailure;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
 use crate::overlay::Overlay;
+
+/// How many `WriteFile` calls a snapshot runs at once.
+pub const PARALLEL_UPLOADS: usize = 8;
+
+/// How many bytes the uploads running at once may hold together. A larger
+/// file goes up alone.
+pub const PARALLEL_UPLOAD_BYTES: u64 = 64 << 20;
 
 /// `repo_path` of the entry `name` of the directory at `directory`.
 pub(crate) fn join_path(directory: &str, name: &str) -> String {
@@ -167,6 +180,8 @@ struct Upload {
     ino: INodeNo,
     /// The file's generation when it was pinned.
     generation: u64,
+    /// The pin's length, for the upload budget.
+    size: u64,
 }
 
 /// The snapshot walk over the locked store.
@@ -327,12 +342,14 @@ impl Walk<'_, '_, '_> {
         };
         let index = self.entries.len();
         if let Some(pin) = pin {
+            let size = std::fs::metadata(&pin).map_or(0, |metadata| metadata.len());
             self.uploads.push(Upload {
                 index,
                 pin,
                 repo_path: path.clone(),
                 ino,
                 generation,
+                size,
             });
         }
         // The id is filled in after the upload.
@@ -416,6 +433,50 @@ fn internal(error: VfsError) -> ControlFailure {
     ControlFailure::Internal(error.to_string())
 }
 
+/// Uploads every pin, at most [`PARALLEL_UPLOADS`] at once and holding at
+/// most [`PARALLEL_UPLOAD_BYTES`] together; a larger file goes up alone.
+/// Each upload's answer deadline assumes jj-daemon stores its bytes at a
+/// minimum rate (`cas_grpc::ANSWER_BYTES_PER_SECOND`), and uploads running
+/// together share that rate, so only small ones may share it. The first
+/// failure drops the uploads still running: their objects may stay in
+/// jj-daemon's store, unreferenced.
+async fn upload_all<'u>(
+    uploads: &'u [Upload],
+    cas: &dyn CasClient,
+    workspace: &WorkspaceRef,
+) -> VfsResult<Vec<(&'u Upload, FileId)>> {
+    let upload_one = |upload: &'u Upload| async move {
+        let result = async {
+            let mut content = tokio::fs::File::open(&upload.pin).await?;
+            cas.write_file(workspace, &upload.repo_path, &mut content)
+                .await
+        }
+        .await;
+        (upload, result)
+    };
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut bytes = 0;
+    let mut done = Vec::with_capacity(uploads.len());
+    for upload in uploads {
+        while !running.is_empty()
+            && (running.len() >= PARALLEL_UPLOADS || bytes + upload.size > PARALLEL_UPLOAD_BYTES)
+        {
+            let Some((finished, result)) = running.next().await else {
+                break;
+            };
+            let finished: &Upload = finished;
+            bytes -= finished.size;
+            done.push((finished, result?));
+        }
+        bytes += upload.size;
+        running.push(upload_one(upload));
+    }
+    while let Some((finished, result)) = running.next().await {
+        done.push((finished, result?));
+    }
+    Ok(done)
+}
+
 /// Takes a snapshot of the workspace served by `fs` (see the module
 /// documentation).
 pub fn snapshot(
@@ -424,6 +485,13 @@ pub fn snapshot(
     cas: &dyn CasClient,
     workspace: &WorkspaceRef,
 ) -> Result<SnapshotOutcome, ControlFailure> {
+    if let Some(start) = overlay.begin_clean_snapshot() {
+        return Ok(SnapshotOutcome {
+            snapshot_gen: start.snapshot_gen,
+            base_root_tree_id: start.base_root_tree_id,
+            entries: Vec::new(),
+        });
+    }
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
     let (start, mut entries, uploads) = {
@@ -431,7 +499,12 @@ pub fn snapshot(
         let start = overlay.begin_snapshot();
         overlay.clean_orphans(&mut locked);
         match walk(&mut locked, &context, owner, Some(overlay)) {
-            Ok((entries, uploads)) => (start, entries, uploads),
+            Ok((entries, uploads)) => {
+                if entries.is_empty() {
+                    overlay.mark_clean(start.snapshot_gen);
+                }
+                (start, entries, uploads)
+            }
             Err(error) => {
                 // The walk cleared `dirty_announced`; the changes are still
                 // there, so jj-daemon must hear about them again.
@@ -440,25 +513,15 @@ pub fn snapshot(
             }
         }
     };
-    let mut result = Ok(());
-    for upload in &uploads {
-        if result.is_err() {
-            break;
+    let result = context.block_on(upload_all(&uploads, cas, workspace));
+    let result = result.map(|uploaded| {
+        for (upload, file_id) in uploaded {
+            overlay.note_upload(upload.ino, upload.generation, file_id.clone());
+            if let ChangedEntryKind::File { file_id: id, .. } = &mut entries[upload.index].kind {
+                *id = file_id;
+            }
         }
-        result = context
-            .block_on(async {
-                let mut content = tokio::fs::File::open(&upload.pin).await?;
-                cas.write_file(workspace, &upload.repo_path, &mut content)
-                    .await
-            })
-            .map(|file_id| {
-                overlay.note_upload(upload.ino, upload.generation, file_id.clone());
-                if let ChangedEntryKind::File { file_id: id, .. } = &mut entries[upload.index].kind
-                {
-                    *id = file_id;
-                }
-            });
-    }
+    });
     // Deleting a pin also tells its file that the next write needs no copy.
     delete_pins(&uploads);
     if let Err(error) = result {

@@ -80,15 +80,16 @@ fn bytes_written_appear_with_their_file_ids() {
     assert_eq!(outcome.snapshot_gen, m.env.overlay.current_generation());
     assert!(m.handler().has_dirty_entries());
     // Uploads name the path at the time of the snapshot.
-    let paths: Vec<_> = m
+    let paths = m
         .env
         .cas
         .call_log()
         .into_iter()
         .filter(|call| call.rpc == Rpc::WriteFile)
         .filter_map(|call| call.repo_path)
-        .collect();
-    assert_eq!(paths, ["a.txt", "src/new.rs"]);
+        .collect::<std::collections::BTreeSet<_>>();
+    // Uploads run side by side, so in no particular order.
+    assert_eq!(paths, ["a.txt".to_owned(), "src/new.rs".to_owned()].into());
 }
 
 #[test]
@@ -494,4 +495,421 @@ fn an_entry_moved_out_of_a_renamed_directory() {
             entry::deleted("src"),
         ]
     );
+}
+
+/// Runs a snapshot on another thread while this one holds the store lock,
+/// and returns its outcome if it finished without the lock: a snapshot
+/// that walks the inodes has to wait for it.
+fn snapshot_without_the_store_lock(m: &Mount) -> Option<jjfsd::control::SnapshotOutcome> {
+    snapshot_holding_the_store_lock_for(m, std::time::Duration::from_secs(2))
+}
+
+/// Whether a snapshot waits for the store lock (it does not finish within a
+/// short while without it), as a snapshot that walks must.
+fn snapshot_waits_for_the_store_lock(m: &Mount) -> bool {
+    snapshot_holding_the_store_lock_for(m, std::time::Duration::from_millis(300)).is_none()
+}
+
+fn snapshot_holding_the_store_lock_for(
+    m: &Mount,
+    wait: std::time::Duration,
+) -> Option<jjfsd::control::SnapshotOutcome> {
+    let handler = m.handler();
+    let locked = core_vfs::locking::lock_all(m.fs.store()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || sender.send(handler.snapshot()).unwrap());
+    let outcome = receiver.recv_timeout(wait).ok();
+    drop(locked);
+    thread.join().unwrap();
+    outcome.map(|outcome| outcome.unwrap())
+}
+
+#[test]
+fn a_clean_workspace_is_snapshotted_without_a_walk() {
+    let m = Mount::fixture();
+    // Load some inodes, as tools in the mount would.
+    assert_eq!(m.read("src/deep/x"), b"x");
+    let outcome = snapshot_without_the_store_lock(&m).expect("a fresh mount needs no walk");
+    assert!(outcome.entries.is_empty());
+    assert_eq!(outcome.snapshot_gen, 0);
+    assert_eq!(outcome.base_root_tree_id, m.env.overlay.root_tree_id());
+
+    // Written: the walk runs again.
+    m.write("a.txt", b"v2");
+    assert!(snapshot_waits_for_the_store_lock(&m));
+    let outcome = m.handler().snapshot().unwrap();
+    let new_root = m.env.cas.insert_tree(vec![
+        write_support_dirs::file("a.txt", m.env.cas.insert_file(b"v2")),
+        write_support_dirs::tree("src", src_tree(&m)),
+        write_support_dirs::symlink("link", m.env.cas.insert_symlink("a.txt")),
+    ]);
+    m.handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+
+    // Everything retired, nothing written since: clean again.
+    let clean = snapshot_without_the_store_lock(&m).expect("a retired workspace needs no walk");
+    assert!(clean.entries.is_empty());
+    assert_eq!(clean.snapshot_gen, outcome.snapshot_gen);
+    assert_eq!(clean.base_root_tree_id, new_root);
+    assert!(!m.handler().has_dirty_entries());
+}
+
+#[test]
+fn a_change_kept_by_a_checkout_is_still_snapshotted() {
+    let m = Mount::fixture();
+    m.write("a.txt", b"v2");
+    let outcome = m.handler().snapshot().unwrap();
+    m.write("src/new.rs", b"later");
+    let new_root = m.env.cas.insert_tree(vec![
+        write_support_dirs::file("a.txt", m.env.cas.insert_file(b"v2")),
+        write_support_dirs::tree("src", src_tree(&m)),
+        write_support_dirs::symlink("link", m.env.cas.insert_symlink("a.txt")),
+    ]);
+    m.handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+    assert!(m.handler().has_dirty_entries());
+    assert_eq!(
+        m.handler().snapshot().unwrap().entries,
+        vec![entry::file("src/new.rs", m.env.cas.insert_file(b"later"))]
+    );
+}
+
+/// A `CasClient` whose uploads take a while, and which records how many
+/// run at once.
+struct SlowUploads {
+    inner: Arc<FakeCas>,
+    in_flight: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl CasClient for SlowUploads {
+    async fn hello(&self) -> VfsResult<HelloInfo> {
+        self.inner.hello().await
+    }
+
+    async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>> {
+        self.inner.list_workspaces().await
+    }
+
+    async fn read_tree(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        tree_id: &TreeId,
+        page_token: &str,
+        page_size: u32,
+    ) -> VfsResult<TreePage> {
+        self.inner
+            .read_tree(workspace, repo_path, tree_id, page_token, page_size)
+            .await
+    }
+
+    async fn stat_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+    ) -> VfsResult<u64> {
+        self.inner.stat_file(workspace, repo_path, file_id).await
+    }
+
+    async fn read_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        self.inner
+            .read_file(workspace, repo_path, file_id, offset, length)
+            .await
+    }
+
+    async fn write_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        content: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> VfsResult<FileId> {
+        use std::sync::atomic::Ordering;
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let result = self.inner.write_file(workspace, repo_path, content).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn read_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        symlink_id: &SymlinkId,
+    ) -> VfsResult<String> {
+        self.inner
+            .read_symlink(workspace, repo_path, symlink_id)
+            .await
+    }
+
+    async fn write_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        target: &str,
+    ) -> VfsResult<SymlinkId> {
+        self.inner.write_symlink(workspace, repo_path, target).await
+    }
+}
+
+#[test]
+fn up_to_eight_files_are_uploaded_at_once() {
+    let m = Mount::fixture();
+    m.mkdir("out");
+    let names: Vec<String> = (0..20).map(|i| format!("out/f{i:02}")).collect();
+    for name in &names {
+        m.write(name, name.as_bytes());
+    }
+    let client = Arc::new(SlowUploads {
+        inner: m.env.cas.clone(),
+        in_flight: Default::default(),
+        most: Default::default(),
+    });
+    let outcome = m.handler_with(client.clone()).snapshot().unwrap();
+    let most = client.most.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(most, 8, "uploads at once");
+    // Each entry carries its own file's id, in walk order.
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| entry::file(name, m.env.cas.insert_file(name.as_bytes())))
+        .collect();
+    assert_eq!(outcome.entries, expected);
+    let pins = std::fs::read_dir(m.env.state_dir.path().join("pins")).unwrap();
+    assert_eq!(pins.count(), 0, "pins are deleted after the uploads");
+}
+
+/// A walk that finds nothing marks the workspace clean too, not only a
+/// checkout: an editor's swap file, created and deleted again, costs one
+/// walk, not one per command.
+#[test]
+fn a_walk_that_finds_nothing_marks_the_workspace_clean() {
+    let m = Mount::fixture();
+    m.write(".a.txt.swp", b"swap");
+    m.unlink(".a.txt.swp");
+    assert!(snapshot_waits_for_the_store_lock(&m), "changed");
+    assert!(m.handler().snapshot().unwrap().entries.is_empty());
+    let clean = snapshot_without_the_store_lock(&m).expect("marked clean by the walk");
+    assert!(clean.entries.is_empty());
+    assert_eq!(clean.snapshot_gen, m.env.overlay.current_generation());
+}
+
+/// Every kind of change takes a generation, so none of them is hidden by
+/// the clean mark.
+#[test]
+fn every_change_needs_a_walk_again() {
+    use core_vfs::filesystem::SetAttrRequest;
+
+    type Change = fn(&Mount);
+    let changes: [(&str, Change); 7] = [
+        ("chmod +x", |m| {
+            let set = SetAttrRequest {
+                perm: Some(0o755),
+                ..Default::default()
+            };
+            m.fs.setattr(owner(), m.ino("a.txt"), None, set).unwrap();
+        }),
+        ("truncate", |m| {
+            let set = SetAttrRequest {
+                size: Some(1),
+                ..Default::default()
+            };
+            m.fs.setattr(owner(), m.ino("a.txt"), None, set).unwrap();
+        }),
+        ("rename", |m| m.rename("a.txt", "b.txt")),
+        ("unlink", |m| m.unlink("a.txt")),
+        ("rmdir", |m| m.rmdir("empty").unwrap()),
+        ("mkdir", |m| m.mkdir("new")),
+        ("symlink", |m| m.symlink("new_link", "a.txt")),
+    ];
+    for (name, change) in changes {
+        let m = Mount::fixture();
+        // A local empty directory for rmdir; the walk finds nothing in it.
+        m.mkdir("empty");
+        assert!(m.handler().snapshot().unwrap().entries.is_empty());
+        assert!(
+            snapshot_without_the_store_lock(&m).is_some(),
+            "{name}: clean before"
+        );
+        change(&m);
+        assert!(
+            snapshot_waits_for_the_store_lock(&m),
+            "{name}: needs a walk"
+        );
+    }
+}
+
+/// A checkout that fails before it changes anything keeps the clean mark;
+/// one that starts applying clears it until it succeeds.
+#[test]
+fn a_failed_checkout_never_claims_clean() {
+    let m = Mount::fixture();
+    // A hydrated root, so the checkout reads the new tree.
+    m.list("");
+    let missing = TreeId::new(b"no such tree".to_vec());
+    assert!(m.handler().checkout(&missing, None).is_err());
+    assert!(snapshot_without_the_store_lock(&m).is_some());
+
+    // The apply phase cannot be made to fail from outside; the overlay's
+    // contract is what a failure there relies on.
+    m.env.overlay.begin_checkout();
+    assert!(!m.env.overlay.is_known_clean());
+    assert!(m.env.overlay.begin_clean_snapshot().is_none());
+    assert!(m.handler().snapshot().unwrap().entries.is_empty());
+}
+
+/// A `CasClient` that records how many bytes its uploads hold at once. It
+/// keeps nothing: each id is the content's length.
+struct ByteCounter {
+    inner: Arc<FakeCas>,
+    in_flight: Mutex<(u64, u64)>,
+    most_bytes: Mutex<u64>,
+    alone: Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl CasClient for ByteCounter {
+    async fn hello(&self) -> VfsResult<HelloInfo> {
+        self.inner.hello().await
+    }
+
+    async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>> {
+        self.inner.list_workspaces().await
+    }
+
+    async fn read_tree(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        tree_id: &TreeId,
+        page_token: &str,
+        page_size: u32,
+    ) -> VfsResult<TreePage> {
+        self.inner
+            .read_tree(workspace, repo_path, tree_id, page_token, page_size)
+            .await
+    }
+
+    async fn stat_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+    ) -> VfsResult<u64> {
+        self.inner.stat_file(workspace, repo_path, file_id).await
+    }
+
+    async fn read_file(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        self.inner
+            .read_file(workspace, repo_path, file_id, offset, length)
+            .await
+    }
+
+    async fn write_file(
+        &self,
+        _workspace: &WorkspaceRef,
+        _repo_path: &str,
+        content: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> VfsResult<FileId> {
+        use tokio::io::AsyncReadExt as _;
+        let mut bytes = Vec::new();
+        content.read_to_end(&mut bytes).await?;
+        let len = bytes.len() as u64;
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            in_flight.0 += 1;
+            in_flight.1 += len;
+            let mut most = self.most_bytes.lock().unwrap();
+            *most = (*most).max(in_flight.1);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            if len > jjfsd::snapshot::PARALLEL_UPLOAD_BYTES {
+                self.alone.lock().unwrap().push(in_flight.0 == 1);
+            }
+            in_flight.0 -= 1;
+            in_flight.1 -= len;
+        }
+        Ok(FileId::new(len.to_string().into_bytes()))
+    }
+
+    async fn read_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        symlink_id: &SymlinkId,
+    ) -> VfsResult<String> {
+        self.inner
+            .read_symlink(workspace, repo_path, symlink_id)
+            .await
+    }
+
+    async fn write_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        target: &str,
+    ) -> VfsResult<SymlinkId> {
+        self.inner.write_symlink(workspace, repo_path, target).await
+    }
+}
+
+/// Parallel uploads share jj-daemon's store rate, while each one's answer
+/// deadline assumes the rate for itself: large files go up with little or
+/// nothing beside them.
+#[test]
+fn large_files_are_not_uploaded_side_by_side() {
+    let budget = jjfsd::snapshot::PARALLEL_UPLOAD_BYTES as usize;
+    let m = Mount::fixture();
+    m.mkdir("out");
+    let sizes = [budget * 5 / 8, budget * 5 / 8, budget + 1, 1000, 1000, 1000];
+    for (i, size) in sizes.iter().enumerate() {
+        m.write(&format!("out/f{i}"), &vec![b'x'; *size]);
+    }
+    let client = Arc::new(ByteCounter {
+        inner: m.env.cas.clone(),
+        in_flight: Mutex::new((0, 0)),
+        most_bytes: Mutex::new(0),
+        alone: Mutex::new(Vec::new()),
+    });
+    let outcome = m.handler_with(client.clone()).snapshot().unwrap();
+    let most = *client.most_bytes.lock().unwrap();
+    assert!(most <= budget as u64 + 1, "{most} bytes at once");
+    assert_eq!(
+        *client.alone.lock().unwrap(),
+        [true],
+        "the large file alone"
+    );
+    let ids: Vec<_> = outcome
+        .entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            jjfsd::control::ChangedEntryKind::File { file_id, .. } => {
+                String::from_utf8(file_id.as_bytes().to_vec()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let expected: Vec<_> = sizes.iter().map(|size| size.to_string()).collect();
+    assert_eq!(ids, expected);
 }

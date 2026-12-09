@@ -145,10 +145,19 @@ impl ControlHandler for JjControlHandler {
     }
 
     fn has_dirty_entries(&self) -> bool {
+        if self.overlay.is_known_clean() {
+            return false;
+        }
         let owner = self.fs.store().owner();
         let context = self.fs.create_context(owner);
-        let dirty = lock_all(self.fs.store())
-            .and_then(|mut locked| has_changes(&mut locked, &context, owner));
+        let dirty = lock_all(self.fs.store()).and_then(|mut locked| {
+            let generation = self.overlay.current_generation();
+            let dirty = has_changes(&mut locked, &context, owner)?;
+            if !dirty {
+                self.overlay.mark_clean(generation);
+            }
+            Ok(dirty)
+        });
         dirty.unwrap_or_else(|error| {
             tracing::error!("cannot tell whether the workspace is dirty: {error}");
             // Re-announcing too often is harmless; missing a change is not.
@@ -205,6 +214,7 @@ pub fn checkout(
         // them for the next one.
         merge.uploads = overlay.take_uploads();
         merge.apply = true;
+        overlay.begin_checkout();
         let applied = merge.merge_root(root_tree_id);
         let invalidations = std::mem::take(&mut merge.invalidations);
         if let Err(error) = applied {
@@ -214,6 +224,7 @@ pub fn checkout(
             return Err(internal(error));
         }
         overlay.set_root_tree_id(root_tree_id.clone());
+        overlay.end_checkout(keep);
         overlay.clean_orphans(&mut locked);
         invalidations
     };

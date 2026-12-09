@@ -24,6 +24,7 @@ sha2 = "0.10.9"
 tempfile = "3"
 thiserror = "2.0.19"
 tokio-stream = { version = "0.1.19", features = ["net"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"

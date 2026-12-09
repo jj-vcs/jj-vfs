@@ -222,15 +222,15 @@ async fn read_file_of_an_unknown_id_is_not_found() {
 async fn write_file_returns_stable_content_ids() {
     let cas = FakeCas::new();
     let a1 = cas
-        .write_file(&ws(), "a", &mut &b"same bytes"[..])
+        .write_file(&ws(), "a", Some(10), &mut &b"same bytes"[..])
         .await
         .unwrap();
     let a2 = cas
-        .write_file(&ws(), "other/path", &mut &b"same bytes"[..])
+        .write_file(&ws(), "other/path", Some(10), &mut &b"same bytes"[..])
         .await
         .unwrap();
     let b = cas
-        .write_file(&ws(), "a", &mut &b"other bytes"[..])
+        .write_file(&ws(), "a", Some(11), &mut &b"other bytes"[..])
         .await
         .unwrap();
     assert_eq!(a1, a2);
@@ -243,11 +243,23 @@ async fn write_file_returns_stable_content_ids() {
 }
 
 #[tokio::test]
+async fn write_file_refuses_content_that_differs_from_its_length() {
+    let cas = FakeCas::new();
+    for announced in [3, 5] {
+        let error = cas
+            .write_file(&ws(), "a", Some(announced), &mut &b"four"[..])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), VfsErrorKind::InvalidArgument);
+    }
+}
+
+#[tokio::test]
 async fn write_file_accepts_more_than_one_chunk() {
     let cas = FakeCas::new();
     let big: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
     let id = cas
-        .write_file(&ws(), "big", &mut big.as_slice())
+        .write_file(&ws(), "big", Some(big.len() as u64), &mut big.as_slice())
         .await
         .unwrap();
     assert_eq!(
@@ -391,7 +403,7 @@ async fn injected_errors_cover_writes_and_hello() {
     cas.inject_error(Rpc::WriteFile, VfsError::internal("disk full"));
     cas.inject_error(Rpc::Hello, VfsError::failed_precondition("major version 2"));
     assert_eq!(
-        cas.write_file(&ws(), "a", &mut &b"x"[..])
+        cas.write_file(&ws(), "a", Some(1), &mut &b"x"[..])
             .await
             .unwrap_err()
             .kind(),

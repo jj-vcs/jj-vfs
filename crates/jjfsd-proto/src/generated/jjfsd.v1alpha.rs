@@ -234,6 +234,16 @@ pub struct WriteFileHeader {
     /// that happens through a SnapshotResult.
     #[prost(string, tag = "2")]
     pub repo_path: ::prost::alloc::string::String,
+    /// The total number of data bytes that follow the header. When it is set,
+    /// the server refuses (INVALID_ARGUMENT) a stream that carries a different
+    /// number of bytes, and it may refuse a length over its size limit at once,
+    /// before any data arrives. A cancelled stream can reach the server as a
+    /// clean end, so a client that finds its content does not match the length
+    /// must give up before the stream reaches it: the short stream is refused.
+    /// Absent means unknown, as from older clients: the server then takes
+    /// whatever the stream carries.
+    #[prost(uint64, optional, tag = "3")]
+    pub length: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

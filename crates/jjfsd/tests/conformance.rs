@@ -744,7 +744,12 @@ async fn write_file_round_trip() {
         .map(|i| (i % 253) as u8)
         .collect();
     let id = client
-        .write_file(&ws(), "conformance/big.bin", &mut data.as_slice())
+        .write_file(
+            &ws(),
+            "conformance/big.bin",
+            Some(data.len() as u64),
+            &mut data.as_slice(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -763,7 +768,12 @@ async fn write_file_round_trip() {
     );
     // The same bytes, the same id.
     let again = client
-        .write_file(&ws(), "elsewhere", &mut data.as_slice())
+        .write_file(
+            &ws(),
+            "elsewhere",
+            Some(data.len() as u64),
+            &mut data.as_slice(),
+        )
         .await
         .unwrap();
     assert_eq!(again, id);
@@ -773,13 +783,18 @@ async fn write_file_round_trip() {
         panic!("README.md is not a file");
     };
     let same = client
-        .write_file(&ws(), "README.md", &mut &b"hello from the fixture\n"[..])
+        .write_file(
+            &ws(),
+            "README.md",
+            Some(23),
+            &mut &b"hello from the fixture\n"[..],
+        )
         .await
         .unwrap();
     assert_eq!(same, file_id);
     // Empty content.
     let empty = client
-        .write_file(&ws(), "empty", &mut &b""[..])
+        .write_file(&ws(), "empty", Some(0), &mut &b""[..])
         .await
         .unwrap();
     assert_eq!(client.stat_file(&ws(), "empty", &empty).await.unwrap(), 0);
@@ -977,7 +992,7 @@ async fn control_snapshot_and_checkout() {
     // 1. WorkspaceDirty: jj-daemon asks for a snapshot, writes it, and checks
     //    out the new tree keeping later entries.
     let new_file = client
-        .write_file(&ws(), "notes/new.txt", &mut &b"new\n"[..])
+        .write_file(&ws(), "notes/new.txt", Some(4), &mut &b"new\n"[..])
         .await
         .unwrap();
     handler.queue_snapshot(vec![

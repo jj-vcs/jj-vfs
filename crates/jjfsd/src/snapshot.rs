@@ -448,7 +448,10 @@ async fn upload_all<'u>(
     let upload_one = |upload: &'u Upload| async move {
         let result = async {
             let mut content = tokio::fs::File::open(&upload.pin).await?;
-            cas.write_file(workspace, &upload.repo_path, &mut content)
+            // The length of the file just opened, not the walk's: the upload
+            // announces it, and fails if the content no longer matches it.
+            let length = content.metadata().await?.len();
+            cas.write_file(workspace, &upload.repo_path, Some(length), &mut content)
                 .await
         }
         .await;

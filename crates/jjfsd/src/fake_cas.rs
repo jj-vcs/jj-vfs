@@ -367,12 +367,23 @@ impl CasClient for FakeCas {
         &self,
         workspace: &WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
         // Release the lock before reading: `content` may be slow.
         drop(self.begin(Rpc::WriteFile, Some(workspace), Some(repo_path))?);
         let mut bytes = Vec::new();
         content.read_to_end(&mut bytes).await?;
+        // Like jj-daemon, refuse content whose length differs from the
+        // announced one.
+        if let Some(length) = length
+            && length != bytes.len() as u64
+        {
+            return Err(VfsError::invalid_argument(format!(
+                "write_file announced {length} bytes but carried {}",
+                bytes.len()
+            )));
+        }
         Ok(FileId::new(self.state().files.insert(bytes)))
     }
 

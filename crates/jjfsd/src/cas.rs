@@ -245,11 +245,15 @@ pub trait CasClient: Send + Sync {
 
     /// Stores everything `content` yields and returns its id. The same bytes
     /// always get the same id. Implementations stream in chunks of at most
-    /// `jjfsd_proto::MAX_CHUNK_BYTES`.
+    /// `jjfsd_proto::MAX_CHUNK_BYTES`. `length`, when known, is the number of
+    /// bytes `content` yields; content that yields more or fewer fails the
+    /// call without an id, and a store that checks the length keeps nothing
+    /// of it. `None` uploads whatever `content` yields.
     async fn write_file(
         &self,
         workspace: &WorkspaceRef,
         repo_path: &str,
+        length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId>;
 

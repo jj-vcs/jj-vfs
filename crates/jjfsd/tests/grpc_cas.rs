@@ -16,8 +16,10 @@
 
 mod grpc_common;
 
+use std::future::Future as _;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -452,7 +454,12 @@ async fn write_file_streams_several_chunks_and_reads_back() {
     let client = connect(&daemon).await;
     let data = pattern(2 * CHUNK + CHUNK / 2);
     let id = client
-        .write_file(&ws(), "dir/new.txt", &mut data.as_slice())
+        .write_file(
+            &ws(),
+            "dir/new.txt",
+            Some(data.len() as u64),
+            &mut data.as_slice(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -474,7 +481,12 @@ async fn write_file_streams_several_chunks_and_reads_back() {
 
     // The same bytes give the same id.
     let again = client
-        .write_file(&ws(), "other", &mut data.as_slice())
+        .write_file(
+            &ws(),
+            "other",
+            Some(data.len() as u64),
+            &mut data.as_slice(),
+        )
         .await
         .unwrap();
     assert_eq!(again, id);
@@ -485,7 +497,7 @@ async fn write_file_of_empty_content_sends_only_the_header() {
     let daemon = Daemon::start();
     let client = connect(&daemon).await;
     let id = client
-        .write_file(&ws(), "empty", &mut &b""[..])
+        .write_file(&ws(), "empty", Some(0), &mut &b""[..])
         .await
         .unwrap();
     assert_eq!(
@@ -493,6 +505,163 @@ async fn write_file_of_empty_content_sends_only_the_header() {
         vec![Vec::<usize>::new()]
     );
     assert_eq!(client.stat_file(&ws(), "empty", &id).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_file_announces_the_length_in_the_header() {
+    let daemon = Daemon::start();
+    let client = connect(&daemon).await;
+    let data = pattern(CHUNK + 17);
+    client
+        .write_file(&ws(), "f", Some(data.len() as u64), &mut data.as_slice())
+        .await
+        .unwrap();
+    client
+        .write_file(&ws(), "empty", Some(0), &mut &b""[..])
+        .await
+        .unwrap();
+    client
+        .write_file(&ws(), "unknown", None, &mut &b"abc"[..])
+        .await
+        .unwrap();
+    assert_eq!(
+        *daemon.fake.write_lengths.lock().unwrap(),
+        [Some(data.len() as u64), Some(0), None]
+    );
+}
+
+/// The content grew or shrank after its length was taken, as when a file
+/// changes during its upload: the call fails without an id, and the server,
+/// which checks the announced length, stores nothing. Content that grew must
+/// be caught before its last announced byte is sent: the cancelled stream
+/// reaches the server as a clean end, which would otherwise match the length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_file_whose_content_differs_from_its_length_fails() {
+    let daemon = Daemon::start();
+    let client = connect(&daemon).await;
+    let cases = [
+        (CHUNK as u64, CHUNK + 1),
+        (CHUNK as u64 + 10, CHUNK + 5),
+        (CHUNK as u64 + 10, CHUNK + 11),
+        (2 * CHUNK as u64, CHUNK),
+        (0, 1),
+        (1, 0),
+    ];
+    for (done, (announced, actual)) in cases.into_iter().enumerate() {
+        let data = pattern(actual);
+        let error = client
+            .write_file(&ws(), "f", Some(announced), &mut data.as_slice())
+            .await
+            .unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "{announced} vs {actual}");
+        // A complete upload after the failed one, on the same connection.
+        let sentinel = format!("sentinel {done}").into_bytes();
+        client
+            .write_file(
+                &ws(),
+                "sentinel",
+                Some(sentinel.len() as u64),
+                &mut sentinel.as_slice(),
+            )
+            .await
+            .unwrap();
+        daemon.fake.wait_for_writes_to_settle().await;
+        assert_eq!(
+            daemon.fake.files.lock().unwrap().len(),
+            done + 1,
+            "{announced} vs {actual}: the server stored the failed upload"
+        );
+    }
+}
+
+/// Yields `data`, then, on the next read, reports that the read is pending
+/// on `probing` and waits for `gate` before it yields `more`: content that
+/// grows exactly while the client checks for its end.
+struct GatedReader {
+    data: Vec<u8>,
+    more: &'static [u8],
+    probing: Option<tokio::sync::oneshot::Sender<()>>,
+    gate: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl AsyncRead for GatedReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.data.is_empty() {
+            let len = self.data.len().min(buf.remaining());
+            buf.put_slice(&self.data[..len]);
+            self.data.drain(..len);
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(probing) = self.probing.take() {
+            let _ = probing.send(());
+        }
+        if Pin::new(&mut self.gate).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let len = self.more.len().min(buf.remaining());
+        let more = self.more;
+        buf.put_slice(&more[..len]);
+        self.more = &more[len..];
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Content that grows only after all its announced bytes were read, as when
+/// a file is appended to during its upload. The client must check for the
+/// end before it sends the last announced byte: the server would otherwise
+/// see a stream whose size matches the header end cleanly when the client
+/// cancels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_file_of_content_that_grows_late_stores_nothing() {
+    let daemon = Daemon::start();
+    let client = Arc::new(connect(&daemon).await);
+    let (probing, probed) = tokio::sync::oneshot::channel();
+    let (open_gate, gate) = tokio::sync::oneshot::channel();
+    let mut reader = GatedReader {
+        data: pattern(CHUNK),
+        more: b"more",
+        probing: Some(probing),
+        gate,
+    };
+    let upload = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .write_file(&ws(), "f", Some(CHUNK as u64), &mut reader)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), probed)
+        .await
+        .expect("the client never checked for the end of the content")
+        .unwrap();
+    // The chunk that completes the length waits for the end-of-content
+    // check: none of the data is on the request stream yet.
+    assert_eq!(
+        client.queued_upload_bytes(),
+        0,
+        "the last announced chunk left before the end-of-content check"
+    );
+    assert!(!upload.is_finished());
+    open_gate.send(()).unwrap();
+    let error = upload.await.unwrap().unwrap_err();
+    assert_eq!(error.errno(), libc::EIO);
+    client
+        .write_file(&ws(), "sentinel", Some(1), &mut &b"s"[..])
+        .await
+        .unwrap();
+    daemon.fake.wait_for_writes_to_settle().await;
+    // A stream that ended at all ended short of the announced length.
+    let ends = daemon.fake.write_stream_ends.lock().unwrap().clone();
+    assert!(
+        ends.iter().all(|&end| end < CHUNK),
+        "a stream carried every announced byte: {ends:?}"
+    );
+    assert_eq!(daemon.fake.files.lock().unwrap().len(), 1);
 }
 
 /// Yields `remaining` bytes, then fails.
@@ -524,6 +693,7 @@ async fn write_file_with_a_failing_reader_fails_without_an_id() {
         .write_file(
             &ws(),
             "f",
+            None,
             &mut FailingReader {
                 remaining: CHUNK + 100,
             },
@@ -534,9 +704,9 @@ async fn write_file_with_a_failing_reader_fails_without_an_id() {
     // All a client can check is that it gets an error and no id. The server
     // may still store the bytes that arrived under their own content id,
     // because hyper turns the cancelled stream into a clean end of the body, so
-    // nothing is asserted about the fake's storage. Detecting a partial upload
-    // on the server needs a protocol change (a length in the header, or a final
-    // commit message).
+    // nothing is asserted about the fake's storage. With no length in the
+    // header, the server cannot detect the partial upload; with one, it can
+    // (see `write_file_whose_content_differs_from_its_length_fails`).
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -554,7 +724,7 @@ async fn write_file_answered_before_the_end_of_the_content_is_an_error() {
         // Dropping the writer ends the content.
     });
     let error = client
-        .write_file(&ws(), "f", &mut reader)
+        .write_file(&ws(), "f", None, &mut reader)
         .await
         .unwrap_err();
     assert_eq!(error.errno(), libc::EIO);
@@ -774,7 +944,7 @@ async fn a_large_upload_may_take_longer_than_the_deadline_to_answer() {
     // 1 s plus 16 MiB at 8 MiB/s: 3 s to answer, 1 s more than needed.
     let data = pattern(16 << 20);
     let id = client
-        .write_file(&ws(), "big", &mut data.as_slice())
+        .write_file(&ws(), "big", Some(data.len() as u64), &mut data.as_slice())
         .await
         .unwrap();
     assert_eq!(
@@ -794,7 +964,7 @@ async fn a_small_upload_answered_too_late_hits_the_deadline() {
         .unwrap();
     let started = Instant::now();
     let error = client
-        .write_file(&ws(), "small", &mut &b"x"[..])
+        .write_file(&ws(), "small", Some(1), &mut &b"x"[..])
         .await
         .unwrap_err();
     // Cut off at 1 s, well before the answer at 2 s.

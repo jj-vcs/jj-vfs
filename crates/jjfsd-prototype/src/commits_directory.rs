@@ -16,9 +16,12 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
-use futures::StreamExt as _;
+use futures::Stream;
+use futures::TryStreamExt as _;
+use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo::ReadonlyRepo;
+use jj_lib::revset::RevsetEvaluationError;
 
 use crate::jj_error::JjError;
 use crate::virtual_file::DirectoryEntry;
@@ -39,6 +42,22 @@ impl CommitsDirectory {
     }
 }
 
+/// Turns the revset's commit ids into directory entries. Any error from the
+/// revset fails the whole listing, so callers never see a silently truncated
+/// list of commits.
+async fn collect_entries(
+    ids: impl Stream<Item = Result<CommitId, RevsetEvaluationError>>,
+) -> Result<Vec<DirectoryEntry>, JjError> {
+    Ok(ids
+        .map_err(|e| e.into_backend_error())
+        .map_ok(|commit_id| DirectoryEntry {
+            name: commit_id.hex(),
+            file_type: FileType::Directory,
+        })
+        .try_collect()
+        .await?)
+}
+
 #[async_trait]
 impl VirtualFile for CommitsDirectory {
     #[tracing::instrument(skip(self))]
@@ -51,17 +70,7 @@ impl VirtualFile for CommitsDirectory {
         // threads. We use blocking for now since this will be rewritten
         // in the future anyways (to a version that doesn't list all
         // commits)
-        let commits: Vec<DirectoryEntry> = futures::executor::block_on(async {
-            revset
-                .stream()
-                .filter_map(|commit_id_res| futures::future::ready(commit_id_res.ok()))
-                .map(|commit_id| DirectoryEntry {
-                    name: commit_id.hex(),
-                    file_type: FileType::Directory,
-                })
-                .collect()
-                .await
-        }); // TODO: currently there is no proper pagination implemented here
+        let commits = futures::executor::block_on(collect_entries(revset.stream()))?; // TODO: currently there is no proper pagination implemented here
         Ok(Box::pin(futures::stream::iter(commits)))
     }
 
@@ -82,6 +91,8 @@ impl VirtualFile for CommitsDirectory {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt as _;
+
     use super::*;
     use crate::test_helpers::setup_test_repo;
 
@@ -99,5 +110,27 @@ mod tests {
         for file in &files {
             assert!(matches!(file.file_type, FileType::Directory));
         }
+    }
+
+    #[test]
+    fn test_collect_entries_reports_revset_errors() {
+        let ids = futures::stream::iter(vec![
+            Ok(CommitId::from_hex("aa")),
+            Err(RevsetEvaluationError::Other("index is corrupt".into())),
+            Ok(CommitId::from_hex("bb")),
+        ]);
+        let result = futures::executor::block_on(collect_entries(ids));
+        assert!(matches!(result, Err(JjError::JjLibBackendError(_))));
+    }
+
+    #[test]
+    fn test_collect_entries_lists_all_ids() {
+        let ids = futures::stream::iter(vec![
+            Ok(CommitId::from_hex("aa")),
+            Ok(CommitId::from_hex("bb")),
+        ]);
+        let entries = futures::executor::block_on(collect_entries(ids)).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["aa", "bb"]);
     }
 }

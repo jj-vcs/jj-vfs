@@ -1524,6 +1524,7 @@ dependencies = [
  "jj-lib",
  "libc",
  "log",
+ "parking_lot",
  "pollster",
  "tempfile",
  "thiserror",

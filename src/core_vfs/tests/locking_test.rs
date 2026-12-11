@@ -456,7 +456,7 @@ fn lock_for_rename_all_320_aliasing_partitions_never_panic_or_leak_locks() {
                         // held.
                         for &id in &all_ids {
                             let arc = h.store.get_inode(id).unwrap();
-                            let is_locked = arc.try_lock().is_err();
+                            let is_locked = arc.try_lock().is_none();
                             assert_eq!(
                                 is_locked,
                                 held_ids.contains(&id),
@@ -469,7 +469,7 @@ fn lock_for_rename_all_320_aliasing_partitions_never_panic_or_leak_locks() {
 
                     // After drop (or Err), all inodes must be unlocked.
                     for &id in &all_ids {
-                        assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+                        assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
                     }
                 }
             }
@@ -508,13 +508,13 @@ fn lock_for_link_all_pairs_never_panic_or_leak_locks() {
                 let topo = res.unwrap();
                 assert_eq!((topo.parent.id, topo.child.id), (newparent, ino));
                 for &id in &present {
-                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_err();
+                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_none();
                     assert_eq!(is_locked, id == ino || id == newparent);
                 }
                 drop(topo);
             }
             for &id in &present {
-                assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+                assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
             }
         }
     }
@@ -556,13 +556,13 @@ fn lock_for_remove_entry_all_pairs_never_panic_or_leak_locks() {
                 let topo = res.unwrap();
                 assert_eq!((topo.parent.id, topo.child.id), (parent, target));
                 for &id in &present {
-                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_err();
+                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_none();
                     assert_eq!(is_locked, id == parent || id == target);
                 }
                 drop(topo);
             }
             for &id in &present {
-                assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+                assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
             }
         }
     }
@@ -775,6 +775,6 @@ fn concurrent_locking_stress_no_deadlock_or_uaf() {
     });
 
     for id in [d1, d2, d3, f1, f2, f3] {
-        assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+        assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
     }
 }

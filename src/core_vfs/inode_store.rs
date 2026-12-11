@@ -15,11 +15,11 @@
 //! Sharded in-memory inode store.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::RwLock;
 
 use foldhash::HashMap;
 use foldhash::HashMapExt;
+use parking_lot::Mutex;
 
 use crate::core_vfs::inode::Inode;
 use crate::core_vfs::inode_id_allocator::InodeIdAllocator;

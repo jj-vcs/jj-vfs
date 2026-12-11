@@ -17,12 +17,9 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::mem::MaybeUninit;
-use std::ops::Deref;
-use std::ops::DerefMut;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
+
+use parking_lot::ArcMutexGuard;
+use parking_lot::RawMutex;
 
 use crate::core_vfs::error::VfsError;
 use crate::core_vfs::error::VfsResult;
@@ -30,82 +27,9 @@ use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::inode::Inode;
 use crate::core_vfs::types::InodeId;
 
-/// Owns a `MutexGuard` together with the `Arc` keeping its `Mutex<Inode>`
-/// alive.
-#[must_use = "if unused the Mutex will immediately unlock"]
-pub struct InodeLockGuard {
-    // Why `MaybeUninit` instead of a bare `MutexGuard<'static, Inode>`:
-    // `MutexGuard` holds a `&Mutex<Inode>` reference. Under Rust's aliasing
-    // rules, passing a struct containing a reference by value into a function
-    // (such as `std::mem::drop(guard)`) requires the pointed-to `Mutex`
-    // (specifically its struct padding bytes outside `UnsafeCell`) to stay
-    // allocated until that function returns. When `_arc` is the last strong
-    // reference (for example, after `InodeStore::remove_inode`), `_arc` frees
-    // the `Mutex` *inside* `drop` before `drop` returns, which is UB under
-    // Miri/Stacked Borrows.
-    //
-    // Storing `guard` inside a `MaybeUninit` union opts out of that
-    // function-entry validity requirement (the standard RFC 3336 polyfill),
-    // while `Drop::drop` below unlocks `guard` before `_arc` drops.
-    guard: MaybeUninit<MutexGuard<'static, Inode>>,
-    _arc: Arc<Mutex<Inode>>,
-}
-
-impl InodeLockGuard {
-    fn lock(arc: Arc<Mutex<Inode>>) -> Self {
-        let ptr = Arc::as_ptr(&arc);
-        // SAFETY:
-        // - `arc` owns a strong reference to a heap-allocated `Mutex<Inode>` at
-        //   a stable address, and `Arc::as_ptr` derives a raw pointer without
-        //   creating a reference tied to the local `arc` binding.
-        // - Moving `arc` into `Self._arc` copies its `NonNull` pointer without
-        //   moving or invalidating the heap allocation.
-        // - If `lock().expect(...)` panics on a poisoned mutex, `expect` drops
-        //   the `PoisonError` (and its guard) and exits its frame before
-        //   unwinding out to drop `arc`.
-        // - `Drop::drop` drops `guard` before field drop glue drops `_arc`, and
-        //   both fields are private so callers cannot separate them.
-        #[allow(unsafe_code)]
-        let guard = MaybeUninit::new(unsafe { &*ptr }.lock().expect("inode mutex poisoned"));
-        Self { guard, _arc: arc }
-    }
-}
-
-impl Deref for InodeLockGuard {
-    type Target = Inode;
-
-    fn deref(&self) -> &Inode {
-        // SAFETY: `guard` is initialized in `InodeLockGuard::lock` and remains
-        // initialized until `Drop::drop`.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.guard.assume_init_ref()
-        }
-    }
-}
-
-impl DerefMut for InodeLockGuard {
-    fn deref_mut(&mut self) -> &mut Inode {
-        // SAFETY: `guard` is initialized in `InodeLockGuard::lock` and remains
-        // initialized until `Drop::drop`.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.guard.assume_init_mut()
-        }
-    }
-}
-
-impl Drop for InodeLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: `guard` is initialized in `InodeLockGuard::lock` and dropped
-        // exactly once here, before `_arc` is dropped by the compiler's field
-        // drop glue.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.guard.assume_init_drop();
-        }
-    }
-}
+/// Owned lock on one inode: holds the lock and keeps the `Mutex<Inode>` it
+/// locks alive. Derefs to [`Inode`] and unlocks on drop.
+pub type InodeLockGuard = ArcMutexGuard<RawMutex, Inode>;
 
 /// Locked parent directory and child/target inode, shared by `link`, `unlink`,
 /// `rmdir`, and same-directory `rename` without overwrite.
@@ -244,7 +168,7 @@ fn acquire_locks_once(
             .inode_store
             .get_inode(id)
             .ok_or_else(VfsError::not_found)?;
-        guards.insert(id, InodeLockGuard::lock(arc));
+        guards.insert(id, arc.lock_arc());
     }
 
     Ok(guards)
@@ -360,7 +284,7 @@ pub fn lock_for_link(
             .inode_store
             .get_inode(ino)
             .ok_or_else(VfsError::not_found)?;
-        let inode = inode_arc.lock().expect("inode mutex poisoned");
+        let inode = inode_arc.lock();
         if !inode.is_dir() {
             return Err(VfsError::from_errno(libc::ENOTDIR));
         }
@@ -417,7 +341,7 @@ fn optimistic_lookup(
         .inode_store
         .get_inode(parent)
         .ok_or_else(VfsError::not_found)?;
-    let mut parent_inode = parent_inode_arc.lock().expect("inode mutex poisoned");
+    let mut parent_inode = parent_inode_arc.lock();
     let backend = parent_inode.try_as_dir_mut()?;
     backend.lookup(context, name)
 }

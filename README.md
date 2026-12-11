@@ -3,13 +3,13 @@
 jj-vfs mounts a [jj](https://github.com/jj-vcs/jj) repository as a virtual
 filesystem (VFS) without cloning or writing the full working tree to disk
 upfront. Compilers, editors, build systems, and coding agents can access files
-through standard OS paths served by [jjfsd](src/main.rs). Directories and file
+through standard OS paths served by [jjfsd](crates/jjfsd/src/main.rs). Directories and file
 contents hydrate on demand from a local repository or from [jj-server](https://github.com/jj-vcs/jj-server).
 
 Unmodified tools can use jj-vfs to read and edit a mounted workspace like any
 local directory, and jj commands operate on the same checkout without scanning
 untouched subtrees. jj-vfs separates its filesystem core in
-[src/core_vfs/mod.rs](src/core_vfs/mod.rs) from VCS metadata and storage
+[crates/core_vfs](crates/core_vfs/src/lib.rs) from VCS metadata and storage
 backends. One daemon can host concurrent workspaces over local repositories or a
 shared Commit Cloud service. 
 
@@ -71,8 +71,8 @@ flags, mount layouts, and performance characteristics still change without
 stability guarantees. Use jj-vfs to evaluate and experiment, and keep important
 work in another repository as well.
 
-* **Proof of Concept on `main`:** [jjfsd](src/main.rs) runs as a read-only Linux FUSE prototype via
-`jjfsd <MOUNTPOINT> <WORKSPACE_ROOT>`, backed by `jj_lib`, exposing
+* **Proof of Concept on `main`:** [jjfsd-prototype](crates/jjfsd-prototype/src/main.rs) runs as a read-only Linux FUSE prototype via
+`jjfsd-prototype <MOUNTPOINT> <WORKSPACE_ROOT>`, backed by `jj_lib`, exposing
 `commits/<commit_id>/` and `workspaces/<workspace_name>/` trees.
 * **In progress:** Writable workspaces with a local crash-safe
 overlay, deadlock-free multi-inode locking, and `FUSE_PASSTHROUGH` I/O;
@@ -185,7 +185,7 @@ Detailed architectural principles are guided by high-level goals:
 ## Documentation
 
 * **[Design](docs/design.md):** Target architecture, terminology, key design decisions.
-* **[Core VFS Overview](src/core_vfs/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
+* **[Core VFS Overview](crates/core_vfs/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
 
 Project and contributor guides:
 

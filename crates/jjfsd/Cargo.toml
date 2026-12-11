@@ -1,0 +1,30 @@
+[package]
+name = "jjfsd"
+description = "FUSE daemon that serves jj workspaces from jj-daemon over the jjfsd.v1alpha protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jjfsd"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+clap = { workspace = true }
+core_vfs = { workspace = true }
+fuser = { workspace = true }
+futures = { workspace = true }
+hyper-util = { workspace = true }
+jjfsd-proto = { workspace = true }
+libc = { workspace = true }
+prost = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

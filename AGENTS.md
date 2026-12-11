@@ -2,10 +2,16 @@
 
 Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](https://github.com/jj-vcs/jj-vfs). When drafting or editing design documents, RFCs, or architecture guides under `docs/` or [README.md](README.md), also follow [docs/AGENTS.md](docs/AGENTS.md).
 
+## Target Branch
+
+* **Open Pull Requests Against `main`:** Base every pull request on `main`. Start new work from `main@origin`, pass `--base main` to `gh pr create`, and check the base branch before submitting. Retarget an open pull request that still points at `develop` with `gh pr edit <number> --base main`, and rebase it onto `main` first if it carries commits that are already on `main` under other IDs.
+
 ## Workspace Crates and Binary Surfaces
 
-* **VFS Library ([src/lib.rs](src/lib.rs), `jj-vfs`):** Implements virtual filesystem inode mapping, path routing, tree/blob hydration, and `fuser::Filesystem` handlers backed by `jj_lib` repositories.
-* **FUSE Daemon Binary ([src/main.rs](src/main.rs), `jjfsd`):** Mounts and serves on-demand virtual checkouts over Linux FUSE.
+* **Core VFS ([crates/core_vfs](crates/core_vfs/src/lib.rs), `core_vfs`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs/README.md) is binding.
+* **Protocol ([crates/jjfsd-proto](crates/jjfsd-proto/src/lib.rs), `jjfsd-proto`):** The `jjfsd.v1alpha` gRPC protocol between jjfsd and jj-daemon.
+* **FUSE Daemon ([crates/jjfsd](crates/jjfsd/src/lib.rs), `jjfsd`):** Serves one jj workspace from jj-daemon over Linux FUSE. Links no `jj_lib`.
+* **Prototype ([crates/jjfsd-prototype](crates/jjfsd-prototype/src/lib.rs), `jjfsd-prototype`):** The earlier read-only FUSE prototype backed by `jj_lib` repositories, kept until `jjfsd` replaces it.
 
 ## Codebase and Comment Conventions
 
@@ -21,5 +27,5 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 ## Version Control Hygiene With jj
 
 * **No Co-Author or Attribution Trailers:** Commit messages carry no `Co-authored-by:` trailer and no other trailer that credits a tool, a coding agent, or a person. Every author of a commit must have signed the Google CLA, and the CLA check blocks the merge of a pull request whose commits name an author who has not, including a coding agent. Remove any such trailer that a tool adds by default; fix an existing commit with `jj describe` before pushing.
-* **Auto-Format Modified Files With `jj fix`:** Run `jj fix -s @` - or `jj fix -s <base>` across a commit stack - after editing Rust source files so formatting stays scoped to modified files without introducing rebase conflicts, and reserve `cargo +nightly fmt --all` for standalone workspace-wide formatting commits. Configure `fix.tools.rustfmt` once per checkout to match [rustfmt.toml](rustfmt.toml) and CI with `jj config set --repo fix.tools.rustfmt '{ command = ["rustfmt", "+nightly", "--emit", "stdout"], patterns = ["glob:**/*.rs"] }'`.
+* **Auto-Format Modified Files With `jj fix`:** Run `jj fix -s @` - or `jj fix -s <base>` across a commit stack - after editing Rust source files so formatting stays scoped to modified files without introducing rebase conflicts, and reserve `cargo +nightly fmt --all` for standalone workspace-wide formatting commits. Configure `fix.tools.rustfmt` once per checkout to match [rustfmt.toml](rustfmt.toml) and CI with `jj config set --repo fix.tools.rustfmt '{ command = ["rustfmt", "+nightly", "--emit", "stdout"], patterns = ["glob:**/*.rs & ~glob:**/generated/**"] }'`. Generated code under `generated/` directories is never formatted by hand or by `jj fix`; regenerate it instead.
 * **Split and Describe Task Changes:** After changing tracked files, inspect `jj status` and run `jj split -m "<concise description>" -- <explicit paths>`. Pass each task path by name, including both paths for renames or moves, so unrelated changes stay in `@`.

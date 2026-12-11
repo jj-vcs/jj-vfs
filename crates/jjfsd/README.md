@@ -1,0 +1,147 @@
+# jjfsd
+
+jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
+content through jj-daemon over the `jjfsd.v1alpha` protocol
+([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
+links no `jj_lib`. jj-daemon owns the repository, the operation log and the
+commits; jjfsd owns the mount, the inodes and the writes not yet snapshotted.
+
+Status: proposal for demo 3. Everything here may still change.
+
+## Command Line
+
+```text
+jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
+      --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>]
+```
+
+* `--daemon-socket`: jj-daemon's Unix socket. jjfsd connects, calls `Hello`,
+  and exits if the protocol's major version differs.
+* `--workspace`: the workspace to serve, as jj-daemon registered it. Exactly
+  one `/` separates the repository id from the workspace name.
+* `--mount`: an existing, empty directory to mount on.
+* `--state-dir`: where jjfsd keeps staging files for written content. The
+  default is a directory under `$XDG_STATE_HOME`.
+* `--shutdown-wait`: on a stop with writes no snapshot has seen, how long to
+  wait for jj-daemon to snapshot them, in seconds (default 5). A snapshot or
+  checkout still running, or a snapshot answered whose checkout has not come
+  yet, extends it up to three times as long. jjfsd says on stderr that it is
+  waiting; a second signal unmounts at once.
+
+jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
+from outside, or jj-daemon refusing the workspace on the `Control` stream
+(`FAILED_PRECONDITION`, exit status 1) while no write is unsnapshotted, and
+unmounts when it exits. A stop that leaves changes no snapshot has seen exits
+with status 3, after an error that says where their bytes are. It refuses a
+`--mount` directory that is not empty, and creates the state directory with mode
+0700.
+
+While jj-daemon is down or restarting, however long, the mount stays and jjfsd
+keeps reconnecting, at least every 2 s. Writes, and reads of what jjfsd already
+holds, keep working; anything that needs jj-daemon, such as a directory or file
+not read yet, fails with EIO; and jj commands in the mount fail until jj-daemon
+is back and jjfsd has attached again. If jj-daemon refuses the workspace while
+writes are unsnapshotted (for example, a root it cannot reconcile), jjfsd logs
+an error, keeps the mount so those files can be copied out, and asks again
+every 30 s. Writes not yet snapshotted live only in jjfsd's memory and state
+directory. On a signal or an unmount from outside, jjfsd asks jj-daemon to
+snapshot them and waits for that (`--shutdown-wait`); what is still not
+snapshotted when it exits, or after a crash, leaves the workspace: the next
+start moves its bytes to `lost-<unix seconds>` in the state directory, from
+where they can be copied back by hand.
+
+## Registration With jj-daemon
+
+jj-daemon today has `serve [--socket] [--registry]` and
+`workspace add DEST --backing DIR ...`. The VFS needs one new command:
+
+```text
+jj-daemon workspace add-vfs --repository-id <id> --workspace-name <name> \
+    --mount <dir> [--backing <dir>]
+```
+
+* It writes a registry entry whose `client_root` is the mount path, and writes
+  nothing into the mount.
+* `--backing` names a local backing repository. It is used until jj-daemon can
+  load workspaces from jj-server; after that, the workspace lives in
+  jj-server.
+
+Then `jjfsd --mount <dir> ...` serves that workspace, and jj commands run
+inside the mount reach jj-daemon through the `.jj` marker.
+
+## The `.jj` Marker
+
+jjfsd serves a `.jj` directory at the mount root whose contents cannot be
+changed:
+
+| Path | Content |
+|---|---|
+| `.jj/working_copy/type` | `jj_daemon` |
+| `.jj/working_copy/workspace` | TOML with `repository_id` and `workspace_name` |
+| `.jj/daemon.sock` | a symlink to jj-daemon's absolute socket path |
+| `.jj/repo/store/type` | `jj_daemon` |
+
+Every write under `.jj` fails with `EACCES` or `EPERM`: the files are mode 0444
+and the directories 0555, so the kernel (`default_permissions`) usually answers
+`EACCES` before jjfsd is asked, and jjfsd answers `EPERM` for whatever reaches
+it. `.jj` is never part of a snapshot,
+and the name `.jj` at the root is reserved in every protocol message.
+
+## Permissions
+
+* The mount uses `default_permissions`, so the kernel checks modes, and does
+  not use `allow_other`: only the user who mounts it can enter it.
+* The mount is owned by the user who runs jjfsd.
+* jj-daemon's socket directory has mode 0700, and jj-daemon checks the
+  caller's uid.
+
+## Writes and Snapshots
+
+Writes go to local staging files and an in-memory dirty set. jj-daemon asks
+for a snapshot over the `Control` stream, writes the commit, and then sends a
+checkout that retires what the snapshot saw (see "Snapshot semantics" in the
+proto). There is no write-ahead log yet, so a jjfsd crash before a snapshot
+loses unsnapshotted writes.
+
+* A snapshot carries every changed path: v1alpha has no ignore filtering, so
+  build outputs are committed too and never dropped by a checkout.
+* jj trees hold no empty directories. An empty directory is not in a
+  snapshot, and a checkout keeps every directory that held no file or symlink
+  at any depth before the checkout (created locally, or emptied locally) as a
+  local directory until it is removed. Such a directory is not a dirty entry,
+  so it never makes a checkout from a jj command fail with "files changed".
+* Reads name the origin path of an object (where it is in the committed
+  tree), even after a local rename.
+
+## Test Data
+
+Until jj-daemon loads workspaces from jj-server, tests use a local backing
+repository registered with `workspace add-vfs --backing`.
+
+## Testing Against jj-daemon
+
+Two checks run the real jj-daemon from the jj fork (`cargo build -p jj-cli -p
+jj-daemon` there) on a local backing repository:
+
+* The conformance test, `crates/jjfsd/tests/conformance.rs`: every `VfsObjects`
+  RPC, the `Control` stream with a scripted handler, and a FUSE mount through
+  the `jjfsd` binary.
+
+  ```sh
+  JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon JJ_VFS_REQUIRE_DAEMON=1 \
+      JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test conformance
+  ```
+
+  `JJ_BIN` names the fork's `jj`; by default, the `jj` next to `JJ_DAEMON_BIN`.
+  Without `JJ_DAEMON_BIN`, the test passes without checking anything.
+* The end-to-end smoke script, `scripts/e2e-smoke.sh`: a fixture with a 10 MiB
+  file and a directory of 1,500 entries, edits and their snapshots, editor
+  saves, throttling, `jj status`, `jj describe`, `jj new` and `jj log` in the
+  mount, and jj-daemon going away and coming back.
+
+  ```sh
+  JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon scripts/e2e-smoke.sh
+  ```
+
+  It needs `jq` and `fusermount3`. It keeps its work directory (logs, backing
+  repository) when it exits non-zero, or with `KEEP=1`.

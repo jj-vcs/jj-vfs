@@ -1,0 +1,29 @@
+[package]
+name = "jjfsd-prototype"
+description = "Read-only FUSE prototype of jjfsd that links jj-lib; kept until the new jjfsd replaces it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jjfsd-prototype"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+fuser = { workspace = true }
+futures = { workspace = true }
+itertools = { workspace = true }
+jj-lib = { workspace = true }
+libc = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ustr = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }
+tempfile = { workspace = true }

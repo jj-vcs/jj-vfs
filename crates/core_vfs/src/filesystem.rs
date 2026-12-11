@@ -1,0 +1,353 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The transport-independent filesystem trait (README, "Filesystem").
+//!
+//! [`Filesystem`] is what `FuserAdapter` calls and what `vfs_core`
+//! implements. It uses no `fuser` request or reply types, so the whole
+//! dispatch can be unit tested without a mount. Status: contract; change it
+//! only through Bogdan. Package A3 implements it in `vfs_core`.
+//!
+//! # Threading rules
+//!
+//! * FUSE callbacks run on fuser's threads, never on a tokio runtime thread, so
+//!   every method here may call [`FsContext::block_on`].
+//! * Handlers of the jjfsd `Control` stream run on tokio. They must move to
+//!   `tokio::task::spawn_blocking` before they call into this trait or touch
+//!   inodes.
+//! * No lock is held across a call that may wait on jj-daemon's command flow
+//!   (the `Control` stream, or anything that waits for a `SnapshotResult`).
+//!   jj-daemon's `VfsObjects` never takes its workspace lock, so jjfsd may call
+//!   it while jj-daemon waits on jjfsd. See `locking` for what that means for
+//!   the store lock.
+//!
+//! # Differences from the README list
+//!
+//! * Added: `forget` (no-op for now), `create` (mknod followed by open),
+//!   `flush` and `fsync` (no-ops for now), and `set_notifier`.
+//! * `link` always fails with `EPERM`: jj trees have no hard links.
+//! * `open` takes no `ReplyOpen`: passthrough is off, so there is no backing
+//!   file to register. Contract note: it comes back with passthrough.
+//! * `readdirplus` comes later.
+
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use crate::backends::ReaddirCallback;
+use crate::error::VfsError;
+use crate::error::VfsResult;
+use crate::fs_context::FsContext;
+use crate::types::FileHandle;
+use crate::types::FileType;
+use crate::types::INodeNo;
+use crate::types::OpenFlags;
+use crate::types::RenameFlags;
+use crate::user_context::UserContext;
+
+/// Attributes as the kernel sees them: the backend's [`BackendAttr`] plus
+/// the inode layer's `ino`, `nlink`, `uid` and `gid`.
+///
+/// [`BackendAttr`]: crate::types::BackendAttr
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileAttr {
+    pub ino: INodeNo,
+    pub size: u64,
+    /// Number of 512-byte blocks.
+    pub blocks: u64,
+    pub atime: SystemTime,
+    pub mtime: SystemTime,
+    pub ctime: SystemTime,
+    pub kind: FileType,
+    pub perm: u16,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u32,
+    pub blksize: u32,
+}
+
+/// Result of `statfs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct StatFs {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub bsize: u32,
+    pub namelen: u32,
+    pub frsize: u32,
+}
+
+/// The changes of one `setattr` call. `None` leaves a field unchanged.
+/// Times arrive resolved: the adapter turns "now" into the clock's time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SetAttrRequest {
+    /// Permission bits (`mode & 0o7777`).
+    pub perm: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Truncate or extend to this size.
+    pub size: Option<u64>,
+    pub atime: Option<SystemTime>,
+    pub mtime: Option<SystemTime>,
+    pub ctime: Option<SystemTime>,
+}
+
+/// Result of `open`, `opendir` and `create`: the handle the kernel will
+/// pass back, and whether it may keep cached data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub fh: FileHandle,
+    pub can_cache: bool,
+}
+
+/// Kernel cache invalidation (README: `notifier`, `notify_inval_entry`,
+/// `notify_inval_inode`). The FUSE adapter implements it over
+/// `fuser::Notifier`; tests can record calls.
+///
+/// Never call it from inside a FUSE callback that the kernel waits on, and
+/// never with the inode store locked: the kernel may call back into the
+/// filesystem while it invalidates.
+pub trait InvalidationNotifier: Send + Sync {
+    /// Drops the kernel's dentry for `name` in `parent`.
+    fn inval_entry(&self, parent: INodeNo, name: &OsStr) -> VfsResult<()>;
+    /// Drops cached attributes and the page-cache range of `ino`. A negative
+    /// `len` means to the end of the file.
+    fn inval_inode(&self, ino: INodeNo, offset: i64, len: i64) -> VfsResult<()>;
+}
+
+/// The error `link` returns: hard links are not supported, with `EPERM`
+/// (C-C). `PermissionDenied` alone would map to `EACCES`.
+pub fn link_not_permitted() -> VfsError {
+    VfsError::permission_denied("hard links are not supported").with_errno(libc::EPERM)
+}
+
+/// The POSIX surface vfs_core implements (README, "Filesystem"). Every
+/// method takes the caller's [`UserContext`] where the kernel supplies one,
+/// and returns a [`VfsResult`] whose error the adapter turns into an errno.
+pub trait Filesystem: Send + Sync {
+    /// Called once when the mount is ready.
+    fn init(&self) -> VfsResult<()>;
+
+    /// Resolves `name` in `parent` and counts one kernel lookup.
+    fn lookup(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<FileAttr>;
+
+    /// The kernel dropped `nlookup` references. No-op for now: inodes are
+    /// never evicted (README, "Known Gaps").
+    fn forget(&self, _ino: INodeNo, _nlookup: u64) {}
+
+    fn getattr(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+    ) -> VfsResult<FileAttr>;
+
+    fn statfs(&self, user: UserContext, ino: INodeNo) -> VfsResult<StatFs>;
+
+    fn setattr(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        changes: SetAttrRequest,
+    ) -> VfsResult<FileAttr>;
+
+    /// `mode` carries the file type bits and permissions; `umask` is the
+    /// caller's.
+    fn mknod(
+        &self,
+        user: UserContext,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+    ) -> VfsResult<FileAttr>;
+
+    fn mkdir(
+        &self,
+        user: UserContext,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+    ) -> VfsResult<FileAttr>;
+
+    fn symlink(
+        &self,
+        user: UserContext,
+        parent: INodeNo,
+        name: &OsStr,
+        target: &OsStr,
+    ) -> VfsResult<FileAttr>;
+
+    fn unlink(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<()>;
+
+    fn rmdir(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<()>;
+
+    fn rename(
+        &self,
+        user: UserContext,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        flags: RenameFlags,
+    ) -> VfsResult<()>;
+
+    /// Hard links are not supported: fails with `EPERM`.
+    fn link(
+        &self,
+        _user: UserContext,
+        _ino: INodeNo,
+        _new_parent: INodeNo,
+        _new_name: &OsStr,
+    ) -> VfsResult<FileAttr> {
+        Err(link_not_permitted())
+    }
+
+    fn open(&self, user: UserContext, ino: INodeNo, flags: OpenFlags) -> VfsResult<Opened>;
+
+    /// Creates and opens a regular file: `mknod` followed by `open`.
+    fn create(
+        &self,
+        user: UserContext,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: OpenFlags,
+    ) -> VfsResult<(FileAttr, Opened)>;
+
+    /// Reads up to `size` bytes; fewer only at end of file.
+    fn read(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> VfsResult<Vec<u8>>;
+
+    /// Writes `data` and returns the number of bytes written.
+    fn write(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> VfsResult<u32>;
+
+    /// Writes `data` at the end of the file, as the backend knows it, for a
+    /// descriptor opened with `O_APPEND`; returns the number of bytes
+    /// written. The kernel's own offset may come from a size it cached
+    /// before a checkout changed the file. The default writes at `offset`.
+    fn append(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> VfsResult<u32> {
+        self.write(user, ino, fh, offset, data)
+    }
+
+    /// Called on every `close` of a descriptor. No-op for now.
+    fn flush(&self, _user: UserContext, _ino: INodeNo, _fh: FileHandle) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// The last descriptor of an open handle closed. Errors are never seen
+    /// by the application (FUSE delivers `release` asynchronously).
+    fn release(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()>;
+
+    /// No-op for now: there is no write-ahead log yet, so there is nothing
+    /// to make durable.
+    fn fsync(
+        &self,
+        _user: UserContext,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// For the demo, `can_cache` is always `false`: listings change on
+    /// checkout and the kernel's directory cache is not invalidated yet.
+    fn opendir(&self, user: UserContext, ino: INodeNo, flags: OpenFlags) -> VfsResult<Opened>;
+
+    /// Lists `.` (offset 1) and `..` (offset 2) itself, then the backend's
+    /// entries, whose offsets start at 3 (see `DirectoryBackend::readdir`).
+    fn readdir(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        callback: &mut ReaddirCallback<'_>,
+    ) -> VfsResult<()>;
+
+    fn releasedir(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()>;
+
+    fn readlink(&self, user: UserContext, ino: INodeNo) -> VfsResult<OsString>;
+
+    fn fallocate(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+    ) -> VfsResult<()>;
+
+    /// No-op for now, like `fsync`.
+    fn fsyncdir(
+        &self,
+        _user: UserContext,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Installs the kernel notifier once the session exists. README silent;
+    /// chosen by us, because fuser hands out its notifier only after the
+    /// filesystem has moved into the session.
+    fn set_notifier(&self, notifier: Arc<dyn InvalidationNotifier>);
+
+    /// The notifier, once installed.
+    fn notifier(&self) -> Option<Arc<dyn InvalidationNotifier>>;
+
+    /// Invalidates the dentry `name` in `parent`, if a notifier is installed.
+    fn notify_inval_entry(&self, parent: INodeNo, name: &OsStr) -> VfsResult<()>;
+
+    /// Invalidates the attributes and cached data of `ino`, if a notifier is
+    /// installed.
+    fn notify_inval_inode(&self, ino: INodeNo) -> VfsResult<()>;
+
+    /// The tokio runtime that [`FsContext::block_on`] uses.
+    fn rt(&self) -> &tokio::runtime::Handle;
+
+    /// Builds the context passed to backends for one request.
+    fn create_context(&self, user: UserContext) -> FsContext<'_>;
+}

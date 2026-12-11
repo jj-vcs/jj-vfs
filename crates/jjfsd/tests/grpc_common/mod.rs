@@ -1,0 +1,584 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! An in-process fake jj-daemon for the `grpc_*` tests: `VfsObjects` and
+//! `VfsControl` over a Unix socket in a temporary directory. Shared only
+//! between package A4's own test files.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use futures::Stream;
+use futures::StreamExt as _;
+use jjfsd_proto::MAX_CHUNK_BYTES;
+use jjfsd_proto::v1alpha::ControlFromDaemon;
+use jjfsd_proto::v1alpha::ControlFromJjfsd;
+use jjfsd_proto::v1alpha::HelloRequest;
+use jjfsd_proto::v1alpha::HelloResponse;
+use jjfsd_proto::v1alpha::ListWorkspacesRequest;
+use jjfsd_proto::v1alpha::ListWorkspacesResponse;
+use jjfsd_proto::v1alpha::ProtocolVersion;
+use jjfsd_proto::v1alpha::ReadFileRequest;
+use jjfsd_proto::v1alpha::ReadFileResponse;
+use jjfsd_proto::v1alpha::ReadSymlinkRequest;
+use jjfsd_proto::v1alpha::ReadSymlinkResponse;
+use jjfsd_proto::v1alpha::ReadTreeRequest;
+use jjfsd_proto::v1alpha::ReadTreeResponse;
+use jjfsd_proto::v1alpha::StatFileRequest;
+use jjfsd_proto::v1alpha::StatFileResponse;
+use jjfsd_proto::v1alpha::TreeEntry;
+use jjfsd_proto::v1alpha::WorkspaceInfo;
+use jjfsd_proto::v1alpha::WriteFileRequest;
+use jjfsd_proto::v1alpha::WriteFileResponse;
+use jjfsd_proto::v1alpha::WriteSymlinkRequest;
+use jjfsd_proto::v1alpha::WriteSymlinkResponse;
+use jjfsd_proto::v1alpha::vfs_control_server::VfsControl;
+use jjfsd_proto::v1alpha::vfs_control_server::VfsControlServer;
+use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjects;
+use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjectsServer;
+use jjfsd_proto::v1alpha::write_file_request::Msg;
+use tokio::net::UnixListener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::UnixListenerStream;
+use tonic::Code;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use tonic::Streaming;
+
+type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+/// Size of the `ReadFile` chunks the fake sends, small enough that tests see
+/// several.
+pub const FAKE_READ_CHUNK: usize = 1000;
+
+/// One `Control` stream as the fake daemon sees it.
+pub struct Session {
+    /// Messages the client sent.
+    pub from_client: mpsc::UnboundedReceiver<ControlFromJjfsd>,
+    /// Messages to the client; dropping it ends the stream cleanly, sending an
+    /// `Err` breaks it.
+    pub to_client: mpsc::UnboundedSender<Result<ControlFromDaemon, Status>>,
+}
+
+impl Session {
+    /// The next message from the client, failing the test after 5 s.
+    pub async fn next(&mut self) -> ControlFromJjfsd {
+        tokio::time::timeout(Duration::from_secs(5), self.from_client.recv())
+            .await
+            .expect("timed out waiting for a client message")
+            .expect("client stream ended")
+    }
+
+    /// Whether the client sends nothing for a while.
+    pub async fn silent_for(&mut self, duration: Duration) -> bool {
+        tokio::time::timeout(duration, self.from_client.recv())
+            .await
+            .is_err()
+    }
+
+    pub fn send(&self, message: ControlFromDaemon) {
+        self.to_client.send(Ok(message)).unwrap();
+    }
+
+    pub fn break_stream(&self) {
+        self.to_client
+            .send(Err(Status::unavailable("connection reset")))
+            .unwrap();
+    }
+}
+
+/// Everything the fake serves and records.
+#[derive(Default)]
+pub struct Fake {
+    /// The major version `Hello` answers with; 0 means the real one.
+    pub hello_major: Mutex<u32>,
+    /// Makes `Hello` fail with this status.
+    pub hello_status: Mutex<Option<Code>>,
+    pub workspaces: Mutex<Vec<WorkspaceInfo>>,
+    pub trees: Mutex<HashMap<Vec<u8>, Vec<TreeEntry>>>,
+    pub files: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    pub symlinks: Mutex<HashMap<Vec<u8>, String>>,
+    /// Makes `StatFile` fail with this status.
+    pub stat_status: Mutex<Option<Code>>,
+    /// Makes `ReadSymlink` never answer.
+    pub hang_read_symlink: Mutex<bool>,
+    /// The sizes of the data messages of every completed `WriteFile`.
+    pub write_chunks: Mutex<Vec<Vec<usize>>>,
+    /// The header's `length` of every `WriteFile`, in arrival order.
+    pub write_lengths: Mutex<Vec<Option<u64>>>,
+    /// The data bytes each `WriteFile` stream carried when it ended, however
+    /// the call then answered, in the order the streams ended.
+    pub write_stream_ends: Mutex<Vec<usize>>,
+    /// The number of `WriteFile` calls the server has started and finished
+    /// handling, and a notification each time one finishes.
+    pub writes_started: AtomicUsize,
+    pub writes_finished: AtomicUsize,
+    pub write_finished: tokio::sync::Notify,
+    /// `repo_path` and workspace of each request: "<rpc> <repo>/<ws> <path>".
+    pub seen: Mutex<Vec<String>>,
+    /// Makes the next `Control` call fail with this status.
+    pub control_status: Mutex<Option<Code>>,
+    /// Makes every `Control` call fail with this status.
+    pub control_fail: Mutex<Option<Code>>,
+    /// Every `Control` call, refused or hung ones too.
+    pub control_calls: AtomicUsize,
+    /// Delay before every `Control` answer, as when jj-daemon reconciles a
+    /// re-attach.
+    pub control_delay: Mutex<Duration>,
+    /// Delay before every `Hello` answer.
+    pub hello_delay: Mutex<Duration>,
+    /// Makes `Hello` never answer.
+    pub hello_hang: Mutex<bool>,
+    /// Makes `Control` calls never answer.
+    pub control_hang: Mutex<bool>,
+    /// Delay before every `ReadTree` answer.
+    pub read_tree_delay: Mutex<Duration>,
+    /// Delay before each `ReadFile` chunk.
+    pub read_delay: Mutex<Duration>,
+    /// `ReadFile` sends this many chunks and then stalls.
+    pub read_stall_after: Mutex<Option<usize>>,
+    /// `ReadFile` chunk size instead of `FAKE_READ_CHUNK`.
+    pub read_chunk: Mutex<Option<usize>>,
+    /// `ReadFile` sends everything from the offset on, whatever the length.
+    pub read_ignores_length: Mutex<bool>,
+    /// `WriteFile` answers right after the header, without reading the rest.
+    pub write_answers_early: Mutex<bool>,
+    /// Delay between the end of a `WriteFile` stream and its answer, as when
+    /// jj-daemon hashes and stores a large file.
+    pub write_answer_delay: Mutex<Duration>,
+    sessions: Mutex<Option<mpsc::UnboundedSender<Session>>>,
+}
+
+fn id_of(bytes: &[u8]) -> Vec<u8> {
+    use std::hash::Hash;
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}-{}", hasher.finish(), bytes.len()).into_bytes()
+}
+
+impl Fake {
+    fn note(&self, rpc: &str, ws: &Option<jjfsd_proto::v1alpha::WorkspaceRef>, path: &str) {
+        let ws = ws.clone().unwrap_or_default();
+        self.seen.lock().unwrap().push(format!(
+            "{rpc} {}/{} {path}",
+            ws.repository_id, ws.workspace_name
+        ));
+    }
+
+    /// Waits until the server has finished handling every `WriteFile` call
+    /// it started, cancelled ones too. A call the client cancels before its
+    /// request leaves never starts; one that did leave arrives on the same
+    /// connection before any later call, so a completed later call makes
+    /// this wait cover it.
+    pub async fn wait_for_writes_to_settle(&self) {
+        let wait = async {
+            loop {
+                let finished = self.write_finished.notified();
+                if self.writes_finished.load(Ordering::SeqCst)
+                    == self.writes_started.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                finished.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the server did not finish the WriteFile calls");
+    }
+
+    pub fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+struct Objects(Arc<Fake>);
+
+#[tonic::async_trait]
+impl VfsObjects for Objects {
+    async fn hello(
+        &self,
+        request: Request<HelloRequest>,
+    ) -> Result<Response<HelloResponse>, Status> {
+        let _ = request;
+        if *self.0.hello_hang.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
+        let delay = *self.0.hello_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        if let Some(code) = *self.0.hello_status.lock().unwrap() {
+            return Err(Status::new(code, "refused"));
+        }
+        let mut version = jjfsd_proto::PROTOCOL_VERSION;
+        let major = *self.0.hello_major.lock().unwrap();
+        if major != 0 {
+            version = ProtocolVersion { major, minor: 3 };
+        }
+        Ok(Response::new(HelloResponse {
+            version: Some(version),
+            features: vec!["fake".to_owned()],
+        }))
+    }
+
+    async fn list_workspaces(
+        &self,
+        _: Request<ListWorkspacesRequest>,
+    ) -> Result<Response<ListWorkspacesResponse>, Status> {
+        Ok(Response::new(ListWorkspacesResponse {
+            workspaces: self.0.workspaces.lock().unwrap().clone(),
+        }))
+    }
+
+    async fn read_tree(
+        &self,
+        request: Request<ReadTreeRequest>,
+    ) -> Result<Response<ReadTreeResponse>, Status> {
+        let request = request.into_inner();
+        self.0
+            .note("read_tree", &request.workspace, &request.repo_path);
+        let delay = *self.0.read_tree_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        let trees = self.0.trees.lock().unwrap();
+        let entries = trees
+            .get(&request.tree_id)
+            .ok_or_else(|| Status::not_found("no such tree"))?;
+        let start: usize = if request.page_token.is_empty() {
+            0
+        } else {
+            request
+                .page_token
+                .parse()
+                .map_err(|_| Status::invalid_argument("bad page token"))?
+        };
+        if start > entries.len() {
+            return Err(Status::invalid_argument("bad page token"));
+        }
+        let size = if request.page_size == 0 {
+            entries.len()
+        } else {
+            request.page_size as usize
+        };
+        let end = (start + size).min(entries.len());
+        Ok(Response::new(ReadTreeResponse {
+            entries: entries[start..end].to_vec(),
+            next_page_token: if end < entries.len() {
+                end.to_string()
+            } else {
+                String::new()
+            },
+        }))
+    }
+
+    async fn stat_file(
+        &self,
+        request: Request<StatFileRequest>,
+    ) -> Result<Response<StatFileResponse>, Status> {
+        let request = request.into_inner();
+        self.0
+            .note("stat_file", &request.workspace, &request.repo_path);
+        if let Some(code) = *self.0.stat_status.lock().unwrap() {
+            return Err(Status::new(code, "injected"));
+        }
+        let files = self.0.files.lock().unwrap();
+        let data = files
+            .get(&request.file_id)
+            .ok_or_else(|| Status::not_found("no such file"))?;
+        Ok(Response::new(StatFileResponse {
+            size: data.len() as u64,
+        }))
+    }
+
+    type ReadFileStream = BoxStream<ReadFileResponse>;
+
+    async fn read_file(
+        &self,
+        request: Request<ReadFileRequest>,
+    ) -> Result<Response<Self::ReadFileStream>, Status> {
+        let request = request.into_inner();
+        self.0
+            .note("read_file", &request.workspace, &request.repo_path);
+        let files = self.0.files.lock().unwrap();
+        let data = files
+            .get(&request.file_id)
+            .ok_or_else(|| Status::not_found("no such file"))?;
+        let start = (request.offset as usize).min(data.len());
+        let end = match request.length {
+            Some(length) if !*self.0.read_ignores_length.lock().unwrap() => {
+                (start + length as usize).min(data.len())
+            }
+            _ => data.len(),
+        };
+        let chunk_size = self.0.read_chunk.lock().unwrap().unwrap_or(FAKE_READ_CHUNK);
+        let chunks: Vec<_> = data[start..end]
+            .chunks(chunk_size)
+            .map(|chunk| {
+                Ok(ReadFileResponse {
+                    data: chunk.to_vec(),
+                })
+            })
+            .collect();
+        let delay = *self.0.read_delay.lock().unwrap();
+        let stall_after = *self.0.read_stall_after.lock().unwrap();
+        let stream = futures::stream::iter(chunks.into_iter().enumerate()).then(
+            move |(index, chunk)| async move {
+                if stall_after.is_some_and(|after| index >= after) {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(delay).await;
+                chunk
+            },
+        );
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn write_file(
+        &self,
+        request: Request<Streaming<WriteFileRequest>>,
+    ) -> Result<Response<WriteFileResponse>, Status> {
+        /// Counts the call as finished however it returns.
+        struct Finished<'a>(&'a Fake);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.writes_finished.fetch_add(1, Ordering::SeqCst);
+                self.0.write_finished.notify_waiters();
+            }
+        }
+        self.0.writes_started.fetch_add(1, Ordering::SeqCst);
+        let _finished = Finished(&self.0);
+        let mut stream = request.into_inner();
+        let first = stream
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("empty"))?;
+        let Some(Msg::Header(header)) = first.msg else {
+            return Err(Status::invalid_argument("first message must be the header"));
+        };
+        self.0
+            .note("write_file", &header.workspace, &header.repo_path);
+        self.0.write_lengths.lock().unwrap().push(header.length);
+        if *self.0.write_answers_early.lock().unwrap() {
+            return Ok(Response::new(WriteFileResponse {
+                file_id: b"early".to_vec(),
+            }));
+        }
+        let mut data = Vec::new();
+        let mut sizes = Vec::new();
+        while let Some(message) = stream.message().await? {
+            let Some(Msg::Data(bytes)) = message.msg else {
+                return Err(Status::invalid_argument("expected data"));
+            };
+            sizes.push(bytes.len());
+            data.extend(bytes);
+        }
+        self.0.write_stream_ends.lock().unwrap().push(data.len());
+        // Hyper turns a client's CANCEL reset into a clean end of the body, so
+        // only the header's length tells a partial upload from a complete one;
+        // without it, whatever ends the stream is stored.
+        if let Some(length) = header.length
+            && length != data.len() as u64
+        {
+            return Err(Status::invalid_argument(format!(
+                "the header announced {length} bytes, the stream carried {}",
+                data.len()
+            )));
+        }
+        // Stored before any await, as soon as the stream ended: a cancelled
+        // call drops this future at its next await.
+        let id = id_of(&data);
+        self.0.files.lock().unwrap().insert(id.clone(), data);
+        self.0.write_chunks.lock().unwrap().push(sizes);
+        let delay = *self.0.write_answer_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        Ok(Response::new(WriteFileResponse { file_id: id }))
+    }
+
+    async fn read_symlink(
+        &self,
+        request: Request<ReadSymlinkRequest>,
+    ) -> Result<Response<ReadSymlinkResponse>, Status> {
+        let request = request.into_inner();
+        self.0
+            .note("read_symlink", &request.workspace, &request.repo_path);
+        if *self.0.hang_read_symlink.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
+        let target = self
+            .0
+            .symlinks
+            .lock()
+            .unwrap()
+            .get(&request.symlink_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found("no such symlink"))?;
+        Ok(Response::new(ReadSymlinkResponse { target }))
+    }
+
+    async fn write_symlink(
+        &self,
+        request: Request<WriteSymlinkRequest>,
+    ) -> Result<Response<WriteSymlinkResponse>, Status> {
+        let request = request.into_inner();
+        self.0
+            .note("write_symlink", &request.workspace, &request.repo_path);
+        let id = id_of(request.target.as_bytes());
+        self.0
+            .symlinks
+            .lock()
+            .unwrap()
+            .insert(id.clone(), request.target);
+        Ok(Response::new(WriteSymlinkResponse { symlink_id: id }))
+    }
+}
+
+struct Control(Arc<Fake>);
+
+#[tonic::async_trait]
+impl VfsControl for Control {
+    type ControlStream = BoxStream<ControlFromDaemon>;
+
+    async fn control(
+        &self,
+        request: Request<Streaming<ControlFromJjfsd>>,
+    ) -> Result<Response<Self::ControlStream>, Status> {
+        self.0.control_calls.fetch_add(1, Ordering::SeqCst);
+        if *self.0.control_hang.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
+        let delay = *self.0.control_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        if let Some(code) = *self.0.control_fail.lock().unwrap() {
+            return Err(Status::new(code, "control refused"));
+        }
+        if let Some(code) = self.0.control_status.lock().unwrap().take() {
+            return Err(Status::new(code, "workspace not served"));
+        }
+        let mut inbound = request.into_inner();
+        let (from_tx, from_rx) = mpsc::unbounded_channel();
+        let (to_tx, to_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = inbound.message().await {
+                if from_tx.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let sessions = self.0.sessions.lock().unwrap();
+        sessions
+            .as_ref()
+            .unwrap()
+            .send(Session {
+                from_client: from_rx,
+                to_client: to_tx,
+            })
+            .unwrap();
+        Ok(Response::new(Box::pin(UnboundedReceiverStream::new(to_rx))))
+    }
+}
+
+/// A running fake daemon. It serves on a runtime of its own, so that
+/// stopping it drops every connection, as a dying process would. Dropping it
+/// stops the server.
+pub struct Daemon {
+    pub fake: Arc<Fake>,
+    pub socket: PathBuf,
+    pub sessions: mpsc::UnboundedReceiver<Session>,
+    _dir: tempfile::TempDir,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Daemon {
+    pub fn start() -> Daemon {
+        let fake = Arc::new(Fake::default());
+        let (session_tx, sessions) = mpsc::unbounded_channel();
+        *fake.sessions.lock().unwrap() = Some(session_tx);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let mut daemon = Daemon {
+            fake,
+            socket,
+            sessions,
+            _dir: dir,
+            runtime: None,
+        };
+        daemon.serve();
+        daemon
+    }
+
+    fn serve(&mut self) {
+        let listener = std::os::unix::net::UnixListener::bind(&self.socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = self.fake.clone();
+        runtime.spawn(async move {
+            let listener = UnixListener::from_std(listener).unwrap();
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    VfsObjectsServer::new(Objects(fake.clone()))
+                        .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES),
+                )
+                .add_service(
+                    VfsControlServer::new(Control(fake))
+                        .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES),
+                )
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await;
+        });
+        self.runtime = Some(runtime);
+    }
+
+    /// Kills the server and every connection to it.
+    pub fn stop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+
+    /// Starts the server again on the same socket.
+    pub fn restart(&mut self) {
+        assert!(self.runtime.is_none(), "stop it first");
+        self.serve();
+    }
+
+    /// The next `Control` stream a client opens, failing the test after 5 s.
+    pub async fn next_session(&mut self) -> Session {
+        tokio::time::timeout(Duration::from_secs(5), self.sessions.recv())
+            .await
+            .expect("timed out waiting for a Control stream")
+            .expect("fake daemon stopped")
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub const CHUNK: usize = MAX_CHUNK_BYTES;

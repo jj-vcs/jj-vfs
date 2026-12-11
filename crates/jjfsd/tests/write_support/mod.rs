@@ -1,0 +1,102 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared set-up for the `write_*` tests: a `FakeCas`, an overlay in a
+//! temporary state directory, and a context carrying both.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+
+use core_vfs::clock::RealClock;
+use core_vfs::extensions::Extensions;
+use core_vfs::extensions::ExtensionsBuilder;
+use core_vfs::fs_context::FsContext;
+use core_vfs::user_context::UserContext;
+use jjfsd::cas::CasClient;
+use jjfsd::cas::TreeId;
+use jjfsd::cas::WorkspaceRef;
+use jjfsd::control::DirtyReceiver;
+use jjfsd::control::DirtySignal;
+use jjfsd::fake_cas::FakeCas;
+use jjfsd::overlay::Overlay;
+
+pub fn workspace() -> WorkspaceRef {
+    WorkspaceRef::new("repo", "default")
+}
+
+pub fn owner() -> UserContext {
+    UserContext::new(1000, 1000)
+}
+
+/// The extensions jjfsd registers: the client, the workspace and the
+/// overlay.
+pub fn extensions(cas: &Arc<FakeCas>, overlay: &Arc<Overlay>) -> ExtensionsBuilder {
+    let client: Arc<dyn CasClient> = cas.clone();
+    ExtensionsBuilder::new()
+        .with(client)
+        .with(workspace())
+        .with(overlay.clone())
+}
+
+pub struct Env {
+    pub cas: Arc<FakeCas>,
+    pub overlay: Arc<Overlay>,
+    pub receiver: DirtyReceiver,
+    pub rt: tokio::runtime::Runtime,
+    pub extensions: Extensions,
+    pub clock: RealClock,
+    pub state_dir: tempfile::TempDir,
+}
+
+impl Env {
+    /// An environment whose overlay sits on `root_tree_id`.
+    pub fn new(cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
+        let state_dir = tempfile::tempdir().unwrap();
+        let (signal, receiver) = DirtySignal::new();
+        let overlay = Arc::new(Overlay::new(state_dir.path(), root_tree_id, signal).unwrap());
+        let extensions = extensions(&cas, &overlay).build();
+        Self {
+            cas,
+            overlay,
+            receiver,
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+            extensions,
+            clock: RealClock,
+            state_dir,
+        }
+    }
+
+    pub fn context(&self) -> FsContext<'_> {
+        FsContext {
+            user_context: owner(),
+            clock: &self.clock,
+            extensions: &self.extensions,
+            rt: self.rt.handle(),
+        }
+    }
+
+    /// Number of `WorkspaceDirty` signals raised and not yet consumed.
+    pub fn drain_signals(&mut self) -> usize {
+        let mut count = 0;
+        while self.receiver.try_recv().is_some() {
+            count += 1;
+        }
+        count
+    }
+}

@@ -57,7 +57,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
       - name: Run check
-        run: cargo check --all-targets --all-features
+        run: cargo check --workspace --all-targets --all-features
 
   test:
     name: Test
@@ -72,5 +72,98 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
+      - name: Install protoc and FUSE 3
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
+
       - name: Run Tests
-        run: cargo test --all-targets --all-features
+        env:
+          # Fail, rather than skip, the check that the generated protobuf
+          # code in jjfsd-proto matches its .proto file.
+          JJFSD_PROTO_REQUIRE_PROTOC: "1"
+          # Fail, rather than skip, the FUSE mount tests of core_vfs.
+          JJ_VFS_REQUIRE_E2E: "1"
+        run: cargo test --workspace --all-targets --all-features
+
+  conformance:
+    # The conformance test (crates/jjfsd/tests/conformance.rs) against a real
+    # jj-daemon. The Test job runs it without JJ_DAEMON_BIN, where it passes
+    # without checking anything. This job builds jj-daemon and jj from the jj
+    # fork at the commit in ci/jj-fork-rev, with the fork's jjfsd-proto patched
+    # to this checkout, and runs the test with the daemon required. The
+    # acceptance harness in pashadia/jj#49 pins jjfsd and jj-daemon the same
+    # way: one commit, bumped deliberately.
+    name: Conformance (real jj-daemon)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Read the jj fork pin
+        id: pin
+        run: |
+          rev=$(grep -v '^#' ci/jj-fork-rev | tr -d '[:space:]')
+          if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error file=ci/jj-fork-rev::expected one 40-character commit id, got '$rev'"
+            exit 1
+          fi
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          # The fork's branch that keeps the pinned commit reachable (see
+          # ci/jj-fork-rev). A warning, not a failure: the commit may still
+          # be reachable some other way.
+          # `|| true`: a network blip must not fail the job, even with pipefail.
+          kept=$(git ls-remote https://github.com/pashadia/jj refs/heads/pashadia/jj-vfs-ci-pin | cut -f1 || true)
+          if [[ "$kept" != "$rev" ]]; then
+            echo "::warning file=ci/jj-fork-rev::the pin is $rev, but the fork's pashadia/jj-vfs-ci-pin is at '${kept:-missing}'; the pinned commit may become unreachable (see ci/jj-fork-rev)"
+          fi
+
+      - name: Checkout the jj fork
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: pashadia/jj
+          ref: ${{ steps.pin.outputs.rev }}
+          # Outside crates/, so not a member of the jj-vfs workspace.
+          path: jj-fork
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+        with:
+          # Swatinem/rust-cache below caches both workspaces.
+          cache: false
+          # The action defaults to -D warnings, so a new stable lint in the
+          # fork's code would fail this job. Warnings are not its concern.
+          rustflags: ""
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: jj-fork-${{ steps.pin.outputs.rev }}
+          workspaces: |
+            . -> target
+            jj-fork -> target
+
+      - name: Install protoc and FUSE 3
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
+
+      - name: Build jj-daemon and jj from the fork
+        working-directory: jj-fork
+        # The fork depends on jjfsd-proto as a git dependency on
+        # github.com/jj-vcs/jj-vfs at a fixed revision. Patch that source to
+        # this checkout, so the test runs this tree's protocol on both sides.
+        # The patch rewrites the fork's Cargo.lock, so no --locked.
+        run: >-
+          cargo build -p jj-cli -p jj-daemon
+          --config "patch.'https://github.com/jj-vcs/jj-vfs'.jjfsd-proto.path='$GITHUB_WORKSPACE/crates/jjfsd-proto'"
+
+      - name: Run the conformance test
+        env:
+          JJ_DAEMON_BIN: ${{ github.workspace }}/jj-fork/target/debug/jj-daemon
+          JJ_BIN: ${{ github.workspace }}/jj-fork/target/debug/jj
+          # Fail, rather than pass without checking, when jj-daemon is missing.
+          JJ_VFS_REQUIRE_DAEMON: "1"
+          # Fail, rather than skip, the FUSE mount test.
+          JJ_VFS_REQUIRE_E2E: "1"
+        run: cargo test -p jjfsd --test conformance

@@ -21,6 +21,7 @@ use crate::virtual_file::VirtualFile;
 
 /// This trait represents the VFS mountpoint structure by mapping a given
 /// absolute path to a `VirtualFile`.
+#[allow(clippy::double_must_use)] // async_trait re-marks each method #[must_use]
 #[async_trait]
 pub trait PathMapper: Send + Sync {
     async fn get_entry(&self, path: &Path) -> Result<Box<dyn VirtualFile>, JjError>;

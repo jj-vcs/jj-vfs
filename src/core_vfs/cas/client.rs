@@ -28,6 +28,7 @@ use crate::core_vfs::error::VfsResult;
 /// Object identities (such as [`BlobId`] and [`SymlinkId`]) are opaque byte
 /// tokens owned by the backend implementation; callers never inspect their
 /// internal layout.
+#[allow(clippy::double_must_use)] // async_trait re-marks each method #[must_use]
 #[async_trait]
 pub trait CasClient: Send + Sync {
     /// Reads up to `buffer.len()` bytes of the blob identified by `id` starting

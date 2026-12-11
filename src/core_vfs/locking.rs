@@ -250,6 +250,10 @@ fn acquire_locks_once(
     Ok(guards)
 }
 
+/// Maximum number of optimistic-lookup attempts before `lock_for_rename` and
+/// `lock_for_remove_entry` give up with `EAGAIN`.
+pub(crate) const MAX_LOCK_RETRIES: usize = 16;
+
 /// Acquires all inodes involved in renaming `src_parent/src_name` to
 /// `tgt_parent/tgt_name` in canonical [`InodeId`] order, retrying if the
 /// directory entries change concurrently between lookup and lock acquisition.
@@ -260,7 +264,7 @@ pub fn lock_for_rename(
     tgt_parent: InodeId,
     tgt_name: &OsStr,
 ) -> VfsResult<LockedRenameTopology> {
-    loop {
+    for _attempt in 0..MAX_LOCK_RETRIES {
         // A. Optimistic Lookup
         let src_child_id = optimistic_lookup(context, src_parent, src_name)?.ok_or_else(|| {
             VfsError::not_found_with_message(format!(
@@ -346,6 +350,7 @@ pub fn lock_for_rename(
             },
         });
     }
+    Err(VfsError::from_errno(libc::EAGAIN))
 }
 
 /// Acquires `ino` and `newparent` in canonical [`InodeId`] order for a `link`
@@ -382,7 +387,7 @@ pub fn lock_for_remove_entry(
     parent: InodeId,
     name: &OsStr,
 ) -> VfsResult<LockedParentChild> {
-    loop {
+    for _attempt in 0..MAX_LOCK_RETRIES {
         let target_id = optimistic_lookup(context, parent, name)?.ok_or_else(|| {
             VfsError::not_found_with_message(format!(
                 "{} not found in parent directory",
@@ -406,6 +411,7 @@ pub fn lock_for_remove_entry(
             child: guards.remove(&target_id).unwrap(),
         });
     }
+    Err(VfsError::from_errno(libc::EAGAIN))
 }
 
 fn optimistic_lookup(

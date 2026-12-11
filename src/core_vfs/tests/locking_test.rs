@@ -34,6 +34,7 @@ use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
 use crate::core_vfs::locking::LockedParentChild;
 use crate::core_vfs::locking::LockedRenameTopology;
+use crate::core_vfs::locking::MAX_LOCK_RETRIES;
 use crate::core_vfs::locking::lock_for_link;
 use crate::core_vfs::locking::lock_for_remove_entry;
 use crate::core_vfs::locking::lock_for_rename;
@@ -289,6 +290,47 @@ fn lock_for_rename_retries_on_concurrent_change() {
         LockedRenameTopology::SameDirectory(LockedParentChild { parent, child })
             if parent.id == d1 && child.id == f2
     ));
+}
+
+#[test]
+fn lock_for_rename_gives_up_with_eagain_after_retry_cap() {
+    let h = LockingHarness::new();
+    let d1 = InodeId::new(1);
+    let f1 = InodeId::new(2);
+    let f2 = InodeId::new(3);
+
+    // Each attempt makes two lookups of "src": the optimistic one returns f1
+    // and the verify one returns f2, so every attempt is rejected. A cap of
+    // MAX_LOCK_RETRIES attempts must end with EAGAIN, not an infinite loop.
+    let script = (0..MAX_LOCK_RETRIES).flat_map(|_| [Ok(Some(f1)), Ok(Some(f2))]);
+    h.add_dir(d1, ScriptedDir::new([]).with_script("src", script));
+    h.add_file(f1);
+    h.add_file(f2);
+    let ctx = h.ctx();
+
+    let err = lock_for_rename(&ctx, d1, OsStr::new("src"), d1, OsStr::new("dst"))
+        .err()
+        .unwrap();
+    assert_eq!(err.errno(), libc::EAGAIN);
+}
+
+#[test]
+fn lock_for_remove_entry_gives_up_with_eagain_after_retry_cap() {
+    let h = LockingHarness::new();
+    let dir = InodeId::new(1);
+    let f1 = InodeId::new(2);
+    let f2 = InodeId::new(3);
+
+    let script = (0..MAX_LOCK_RETRIES).flat_map(|_| [Ok(Some(f1)), Ok(Some(f2))]);
+    h.add_dir(dir, ScriptedDir::new([]).with_script("name", script));
+    h.add_file(f1);
+    h.add_file(f2);
+    let ctx = h.ctx();
+
+    let err = lock_for_remove_entry(&ctx, dir, OsStr::new("name"))
+        .err()
+        .unwrap();
+    assert_eq!(err.errno(), libc::EAGAIN);
 }
 
 #[test]

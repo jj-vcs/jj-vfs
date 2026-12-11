@@ -184,9 +184,8 @@ Detailed architectural principles are guided by high-level goals:
 
 ## Documentation
 
-Internals:
-
-* **[Core VFS Overview](crates/core_vfs/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS, including node backends, inode locking, logical file handles, and known gaps.
+* **[Design](docs/design.md):** Target architecture, terminology, key design decisions.
+* **[Core VFS Overview](crates/core_vfs/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
 
 Project and contributor guides:
 

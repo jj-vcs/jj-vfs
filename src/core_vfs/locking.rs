@@ -434,3 +434,61 @@ fn verify_child(
     let actual_child_id = backend.lookup(context, name)?;
     Ok(actual_child_id == expected_child_id)
 }
+
+/// Upper bound on the parent links [`is_ancestor_or_self`] follows before it
+/// reports corruption. Keeps a corrupt parent cycle from looping forever.
+const MAX_ANCESTOR_DEPTH: usize = 4096;
+
+/// Filesystem-wide gate for renames that can change directory ancestry.
+///
+/// Serialises those renames, in the same role as the per-filesystem rename
+/// lock in the Linux VFS (`s_vfs_rename_mutex`). A rename must hold the gate
+/// while it runs [`is_ancestor_or_self`] and while it changes parent links,
+/// so the tree cannot change shape during the ancestor walk.
+#[derive(Default)]
+pub struct RenameGate(Mutex<()>);
+
+impl RenameGate {
+    /// Blocks until the gate is free and returns a guard that releases it on
+    /// drop.
+    pub fn lock(&self) -> MutexGuard<'_, ()> {
+        self.0.lock().expect("rename gate poisoned")
+    }
+}
+
+/// Returns `true` if `ancestor` is `descendant` itself or one of its
+/// ancestors, by following the first parent of each directory upward.
+///
+/// Used before renaming directory `ancestor` to a location under
+/// `descendant`'s parent chain: that rename would detach the subtree and
+/// create a cycle, so the caller must reject it with `EINVAL`.
+///
+/// The caller must hold the [`RenameGate`]. Each inode is locked only while
+/// its parent is read, so this function holds no inode locks between steps.
+/// Returns `EIO` if the walk exceeds [`MAX_ANCESTOR_DEPTH`] links, which
+/// indicates a corrupt parent cycle.
+pub fn is_ancestor_or_self(
+    context: &FsContext<'_>,
+    ancestor: InodeId,
+    descendant: InodeId,
+) -> VfsResult<bool> {
+    let mut current = descendant;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        if current == ancestor {
+            return Ok(true);
+        }
+        if current == InodeId::ROOT {
+            return Ok(false);
+        }
+        let inode_arc = context
+            .inode_store
+            .get_inode(current)
+            .ok_or_else(VfsError::not_found)?;
+        let inode = inode_arc.lock().expect("inode mutex poisoned");
+        match inode.parents.first() {
+            Some(&parent) => current = parent,
+            None => return Ok(false),
+        }
+    }
+    Err(VfsError::from_errno(libc::EIO))
+}

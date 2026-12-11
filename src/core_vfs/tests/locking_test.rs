@@ -34,6 +34,8 @@ use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
 use crate::core_vfs::locking::LockedParentChild;
 use crate::core_vfs::locking::LockedRenameTopology;
+use crate::core_vfs::locking::RenameGate;
+use crate::core_vfs::locking::is_ancestor_or_self;
 use crate::core_vfs::locking::lock_for_link;
 use crate::core_vfs::locking::lock_for_remove_entry;
 use crate::core_vfs::locking::lock_for_rename;
@@ -227,6 +229,63 @@ impl LockingHarness {
             FileType::RegularFile,
         ));
     }
+}
+
+/// Adds a directory whose single parent is `parent` (the root has none).
+fn add_dir_under(h: &LockingHarness, id: InodeId, parents: Vec<InodeId>) {
+    h.store.store_inode(Inode::new(
+        &UserContext::new(0, 0),
+        id,
+        parents,
+        InodeKind::Directory {
+            backend: Box::new(ScriptedDir::new([])),
+        },
+        FileType::Directory,
+    ));
+}
+
+#[test]
+fn is_ancestor_or_self_follows_parent_chain() {
+    // root <- a <- b <- c, and root <- x.
+    let h = LockingHarness::new();
+    let a = InodeId::new(10);
+    let b = InodeId::new(11);
+    let c = InodeId::new(12);
+    let x = InodeId::new(13);
+    add_dir_under(&h, InodeId::ROOT, vec![]);
+    add_dir_under(&h, a, vec![InodeId::ROOT]);
+    add_dir_under(&h, b, vec![a]);
+    add_dir_under(&h, c, vec![b]);
+    add_dir_under(&h, x, vec![InodeId::ROOT]);
+    let ctx = h.ctx();
+
+    assert!(is_ancestor_or_self(&ctx, a, c).unwrap());
+    assert!(is_ancestor_or_self(&ctx, InodeId::ROOT, c).unwrap());
+    assert!(is_ancestor_or_self(&ctx, c, c).unwrap());
+    assert!(!is_ancestor_or_self(&ctx, c, a).unwrap());
+    assert!(!is_ancestor_or_self(&ctx, x, c).unwrap());
+}
+
+#[test]
+fn is_ancestor_or_self_reports_eio_on_parent_cycle() {
+    // A directory whose parent is itself: the walk never reaches the root.
+    let h = LockingHarness::new();
+    let a = InodeId::new(10);
+    let x = InodeId::new(13);
+    add_dir_under(&h, InodeId::ROOT, vec![]);
+    add_dir_under(&h, a, vec![a]);
+    add_dir_under(&h, x, vec![InodeId::ROOT]);
+    let ctx = h.ctx();
+
+    let err = is_ancestor_or_self(&ctx, x, a).err().unwrap();
+    assert_eq!(err.errno(), libc::EIO);
+}
+
+#[test]
+fn rename_gate_can_be_locked_again_after_release() {
+    let gate = RenameGate::default();
+    drop(gate.lock());
+    drop(gate.lock());
 }
 
 #[test]

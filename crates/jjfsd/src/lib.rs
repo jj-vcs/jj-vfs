@@ -14,7 +14,7 @@
 
 //! jjfsd: the FUSE daemon that serves one jj workspace from jj-daemon.
 //!
-//! jjfsd links no jj-lib. It builds on `core_vfs` for the FUSE layer and
+//! jjfsd links no jj-lib. It builds on `core_vfs_reimpl` for the FUSE layer and
 //! talks to jj-daemon over `jjfsd.v1alpha` (crate `jjfsd-proto`), as the
 //! gRPC client of jj-daemon's Unix socket. See `README.md` in this crate for
 //! the command line, the `.jj` marker and permissions.

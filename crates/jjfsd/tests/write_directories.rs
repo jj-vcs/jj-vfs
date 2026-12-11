@@ -19,11 +19,11 @@
 mod write_support;
 mod write_support_dirs;
 
-use core_vfs::error::VfsErrorKind;
-use core_vfs::filesystem::Filesystem as _;
-use core_vfs::locking::lock_all;
-use core_vfs::types::FileType;
-use core_vfs::types::OpenFlags;
+use core_vfs_reimpl::error::VfsErrorKind;
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::locking::lock_all;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::OpenFlags;
 use write_support::owner;
 use write_support_dirs::Mount;
 
@@ -153,7 +153,7 @@ fn names_that_are_not_utf8_are_rejected() {
     let error =
         m.fs.mkdir(
             owner(),
-            core_vfs::types::INodeNo::ROOT,
+            core_vfs_reimpl::types::INodeNo::ROOT,
             name,
             0o40755,
             0o022,
@@ -204,7 +204,7 @@ fn the_marker_name_is_reserved_at_the_root() {
     let error =
         m.fs.mkdir(
             owner(),
-            core_vfs::types::INodeNo::ROOT,
+            core_vfs_reimpl::types::INodeNo::ROOT,
             ".jj".as_ref(),
             0o40755,
             0o022,
@@ -235,11 +235,13 @@ struct RepeatingToken(std::sync::Arc<jjfsd::fake_cas::FakeCas>);
 
 #[async_trait::async_trait]
 impl jjfsd::cas::CasClient for RepeatingToken {
-    async fn hello(&self) -> core_vfs::error::VfsResult<jjfsd::cas::HelloInfo> {
+    async fn hello(&self) -> core_vfs_reimpl::error::VfsResult<jjfsd::cas::HelloInfo> {
         self.0.hello().await
     }
 
-    async fn list_workspaces(&self) -> core_vfs::error::VfsResult<Vec<jjfsd::cas::WorkspaceInfo>> {
+    async fn list_workspaces(
+        &self,
+    ) -> core_vfs_reimpl::error::VfsResult<Vec<jjfsd::cas::WorkspaceInfo>> {
         self.0.list_workspaces().await
     }
 
@@ -250,7 +252,7 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         tree_id: &jjfsd::cas::TreeId,
         page_token: &str,
         _page_size: u32,
-    ) -> core_vfs::error::VfsResult<jjfsd::cas::TreePage> {
+    ) -> core_vfs_reimpl::error::VfsResult<jjfsd::cas::TreePage> {
         let mut page = self
             .0
             .read_tree(workspace, repo_path, tree_id, "", 1)
@@ -267,7 +269,7 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         workspace: &jjfsd::cas::WorkspaceRef,
         repo_path: &str,
         file_id: &jjfsd::cas::FileId,
-    ) -> core_vfs::error::VfsResult<u64> {
+    ) -> core_vfs_reimpl::error::VfsResult<u64> {
         self.0.stat_file(workspace, repo_path, file_id).await
     }
 
@@ -278,7 +280,7 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         file_id: &jjfsd::cas::FileId,
         offset: u64,
         length: Option<u64>,
-    ) -> core_vfs::error::VfsResult<Vec<u8>> {
+    ) -> core_vfs_reimpl::error::VfsResult<Vec<u8>> {
         self.0
             .read_file(workspace, repo_path, file_id, offset, length)
             .await
@@ -290,7 +292,7 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         repo_path: &str,
         length: Option<u64>,
         content: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
-    ) -> core_vfs::error::VfsResult<jjfsd::cas::FileId> {
+    ) -> core_vfs_reimpl::error::VfsResult<jjfsd::cas::FileId> {
         self.0
             .write_file(workspace, repo_path, length, content)
             .await
@@ -301,7 +303,7 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         workspace: &jjfsd::cas::WorkspaceRef,
         repo_path: &str,
         symlink_id: &jjfsd::cas::SymlinkId,
-    ) -> core_vfs::error::VfsResult<String> {
+    ) -> core_vfs_reimpl::error::VfsResult<String> {
         self.0.read_symlink(workspace, repo_path, symlink_id).await
     }
 
@@ -310,7 +312,7 @@ impl jjfsd::cas::CasClient for RepeatingToken {
         workspace: &jjfsd::cas::WorkspaceRef,
         repo_path: &str,
         target: &str,
-    ) -> core_vfs::error::VfsResult<jjfsd::cas::SymlinkId> {
+    ) -> core_vfs_reimpl::error::VfsResult<jjfsd::cas::SymlinkId> {
         self.0.write_symlink(workspace, repo_path, target).await
     }
 }
@@ -323,18 +325,18 @@ fn a_repeated_page_token_fails_hydration_instead_of_looping() {
 
     let (cas, root) = write_support_dirs::fixture();
     let client: Arc<dyn jjfsd::cas::CasClient> = Arc::new(RepeatingToken(cas.clone()));
-    let extensions = core_vfs::extensions::ExtensionsBuilder::new()
+    let extensions = core_vfs_reimpl::extensions::ExtensionsBuilder::new()
         .with(client)
         .with(write_support::workspace())
-        .with(core_vfs::inode_store::InodeAllocator::new())
+        .with(core_vfs_reimpl::inode_store::InodeAllocator::new())
         .build();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
-    let clock = core_vfs::clock::RealClock;
-    let context = core_vfs::fs_context::FsContext {
+    let clock = core_vfs_reimpl::clock::RealClock;
+    let context = core_vfs_reimpl::fs_context::FsContext {
         user_context: owner(),
         clock: &clock,
         extensions: &extensions,
@@ -345,7 +347,7 @@ fn a_repeated_page_token_fails_hydration_instead_of_looping() {
     assert_eq!(error.errno(), libc::EIO, "{error}");
     // A broken server, not an unreachable one: the failure is cached, and
     // later calls make no ReadTree.
-    assert_eq!(error.kind(), core_vfs::error::VfsErrorKind::Internal);
+    assert_eq!(error.kind(), core_vfs_reimpl::error::VfsErrorKind::Internal);
     let calls = cas.calls().read_tree;
     std::thread::sleep(std::time::Duration::from_millis(1100));
     directory.ensure_hydrated(&context).err().unwrap();
@@ -360,7 +362,7 @@ fn a_create_over_an_existing_name_leaves_no_staging_file() {
     let error =
         m.fs.mknod(
             owner(),
-            core_vfs::types::INodeNo::ROOT,
+            core_vfs_reimpl::types::INodeNo::ROOT,
             "a.txt".as_ref(),
             0o100644,
             0o022,

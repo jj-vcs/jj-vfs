@@ -9,7 +9,7 @@ contents hydrate on demand from a local repository or from [jj-server](https://g
 Unmodified tools can use jj-vfs to read and edit a mounted workspace like any
 local directory, and jj commands operate on the same checkout without scanning
 untouched subtrees. jj-vfs separates its filesystem core in
-[crates/core_vfs](crates/core_vfs/src/lib.rs) from VCS metadata and storage
+[crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs) from VCS metadata and storage
 backends. One daemon can host concurrent workspaces over local repositories or a
 shared Commit Cloud service. 
 
@@ -185,7 +185,7 @@ Detailed architectural principles are guided by high-level goals:
 ## Documentation
 
 * **[Design](docs/design.md):** Target architecture, terminology, key design decisions.
-* **[Core VFS Overview](crates/core_vfs/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
+* **[Core VFS Overview](crates/core_vfs_reimpl/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
 
 Project and contributor guides:
 

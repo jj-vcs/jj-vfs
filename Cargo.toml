@@ -34,5 +34,5 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ustr = "1.1.0"
 
-core_vfs = { path = "crates/core_vfs" }
+core_vfs_reimpl = { path = "crates/core_vfs_reimpl" }
 jjfsd-proto = { path = "crates/jjfsd-proto" }

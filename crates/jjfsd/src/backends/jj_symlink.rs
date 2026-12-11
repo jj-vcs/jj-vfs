@@ -22,12 +22,12 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use core_vfs::backends::SymlinkBackend;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsResult;
-use core_vfs::fs_context::FsContext;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileType;
+use core_vfs_reimpl::backends::SymlinkBackend;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileType;
 
 use crate::cas::CasClient;
 use crate::cas::SymlinkId;

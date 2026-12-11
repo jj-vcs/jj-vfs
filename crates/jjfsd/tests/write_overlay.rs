@@ -181,7 +181,7 @@ fn a_failed_snapshot_announces_the_workspace_again() {
 fn orphans_are_taken_once() {
     let dir = tempfile::tempdir().unwrap();
     let (overlay, _receiver) = overlay(dir.path());
-    let ino = core_vfs::types::INodeNo::from(7);
+    let ino = core_vfs_reimpl::types::INodeNo::from(7);
     overlay.add_orphan(ino);
     overlay.add_orphan(ino);
     assert_eq!(overlay.take_orphans(), vec![ino]);

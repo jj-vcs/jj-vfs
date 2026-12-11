@@ -24,10 +24,10 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use core_vfs::error::VfsResult;
-use core_vfs::filesystem::Filesystem as _;
-use core_vfs::filesystem::InvalidationNotifier;
-use core_vfs::types::INodeNo;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::filesystem::InvalidationNotifier;
+use core_vfs_reimpl::types::INodeNo;
 use jjfsd::cas::TreeId;
 use jjfsd::control::ControlFailure;
 use jjfsd::control::ControlHandler as _;
@@ -380,7 +380,7 @@ fn the_marker_is_never_snapshotted_moved_or_lost() {
             ".jj".as_ref(),
             root,
             "moved".as_ref(),
-            core_vfs::types::RenameFlags::new(0),
+            core_vfs_reimpl::types::RenameFlags::new(0),
         )
         .unwrap_err();
     assert_eq!(error.errno(), libc::EPERM, "{error}");
@@ -391,7 +391,7 @@ fn the_marker_is_never_snapshotted_moved_or_lost() {
             "a.txt".as_ref(),
             root,
             ".jj".as_ref(),
-            core_vfs::types::RenameFlags::new(0),
+            core_vfs_reimpl::types::RenameFlags::new(0),
         )
         .unwrap_err();
     assert!(
@@ -609,8 +609,8 @@ fn a_snapshot_then_a_checkout_of_another_commit_gives_a_new_mtime() {
 /// again once jj-daemon is back.
 #[test]
 fn a_directory_brought_back_by_checkout_recovers_after_jj_daemon_was_down() {
-    use core_vfs::error::VfsError;
-    use core_vfs::types::OpenFlags;
+    use core_vfs_reimpl::error::VfsError;
+    use core_vfs_reimpl::types::OpenFlags;
     use jjfsd::fake_cas::Rpc;
 
     let m = Mount::fixture();
@@ -661,8 +661,8 @@ fn a_directory_brought_back_by_checkout_recovers_after_jj_daemon_was_down() {
 /// an unread directory: it becomes the new tree, and the checkout completes.
 #[test]
 fn checkout_over_a_directory_whose_read_failed_completes() {
-    use core_vfs::error::VfsError;
-    use core_vfs::types::OpenFlags;
+    use core_vfs_reimpl::error::VfsError;
+    use core_vfs_reimpl::types::OpenFlags;
     use jjfsd::fake_cas::Rpc;
 
     for error in [
@@ -688,8 +688,8 @@ fn checkout_over_a_directory_whose_read_failed_completes() {
 /// The same with the root: its first read failed, then a checkout.
 #[test]
 fn checkout_over_a_root_whose_read_failed_completes() {
-    use core_vfs::error::VfsError;
-    use core_vfs::types::OpenFlags;
+    use core_vfs_reimpl::error::VfsError;
+    use core_vfs_reimpl::types::OpenFlags;
     use jjfsd::fake_cas::Rpc;
 
     let m = Mount::fixture();
@@ -729,7 +729,7 @@ fn hydrating_a_directory_keeps_its_times() {
 /// later `stat` calls show too, not with times jjfsd then forgets.
 #[test]
 fn times_and_modes_set_on_clean_nodes_stay() {
-    use core_vfs::filesystem::SetAttrRequest;
+    use core_vfs_reimpl::filesystem::SetAttrRequest;
 
     let m = Mount::fixture();
     let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
@@ -774,7 +774,7 @@ impl InvalidationNotifier for Busy {
         let mut failures = self.failures.lock().unwrap();
         if *failures > 0 {
             *failures -= 1;
-            return Err(core_vfs::error::VfsError::eio("busy").with_errno(libc::EBUSY));
+            return Err(core_vfs_reimpl::error::VfsError::eio("busy").with_errno(libc::EBUSY));
         }
         Ok(())
     }
@@ -821,7 +821,7 @@ fn root_with_alpha(m: &Mount, executable: bool) -> TreeId {
 /// but never hides the executable bit the new tree gives it.
 #[test]
 fn a_kept_mode_follows_the_executable_bit_of_a_checkout() {
-    use core_vfs::filesystem::SetAttrRequest;
+    use core_vfs_reimpl::filesystem::SetAttrRequest;
 
     for (from, to) in [(false, true), (true, false)] {
         let m = Mount::fixture();
@@ -881,7 +881,7 @@ fn a_file_committed_as_uploaded_keeps_its_page_cache() {
 /// kernel may hold them for an hour, and tools compare them.
 #[test]
 fn committing_a_file_as_written_keeps_its_times_moving_forward() {
-    use core_vfs::filesystem::SetAttrRequest;
+    use core_vfs_reimpl::filesystem::SetAttrRequest;
 
     let m = Mount::fixture();
     m.write("a.txt", b"written");

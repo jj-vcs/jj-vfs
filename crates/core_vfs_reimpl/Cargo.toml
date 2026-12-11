@@ -1,5 +1,5 @@
 [package]
-name = "core_vfs"
+name = "core_vfs_reimpl"
 description = "Transport-agnostic core of a FUSE virtual filesystem: node backend traits and shared types"
 version.workspace = true
 edition.workspace = true

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use core_vfs::clock::RealClock;
+use core_vfs_reimpl::clock::RealClock;
 use jjfsd::cas::TreeId;
 use jjfsd::fake_cas::FakeCas;
 
@@ -32,7 +32,7 @@ use crate::write_support::owner;
 /// adapter would drive it.
 pub struct Mount {
     pub env: Env,
-    pub fs: Arc<core_vfs::vfs_core::VfsCore>,
+    pub fs: Arc<core_vfs_reimpl::vfs_core::VfsCore>,
 }
 
 pub fn file(name: &str, id: jjfsd::cas::FileId) -> jjfsd::cas::TreeEntry {
@@ -63,11 +63,11 @@ pub fn symlink(name: &str, id: jjfsd::cas::SymlinkId) -> jjfsd::cas::TreeEntry {
     }
 }
 
-pub fn dir_attr() -> core_vfs::types::BackendAttr {
-    core_vfs::types::BackendAttr {
+pub fn dir_attr() -> core_vfs_reimpl::types::BackendAttr {
+    core_vfs_reimpl::types::BackendAttr {
         perm: 0o755,
-        kind: core_vfs::types::FileType::Directory,
-        ..core_vfs::types::BackendAttr::default_for_file()
+        kind: core_vfs_reimpl::types::FileType::Directory,
+        ..core_vfs_reimpl::types::BackendAttr::default_for_file()
     }
 }
 
@@ -111,7 +111,7 @@ impl Mount {
             dir_attr(),
             JjHydrator,
         );
-        let fs = Arc::new(core_vfs::vfs_core::VfsCore::new(
+        let fs = Arc::new(core_vfs_reimpl::vfs_core::VfsCore::new(
             Box::new(root),
             owner(),
             extensions(&cas, &env.overlay),
@@ -134,31 +134,34 @@ impl Mount {
     }
 
     /// The inode at `path` ("" is the root).
-    pub fn ino(&self, path: &str) -> core_vfs::types::INodeNo {
-        use core_vfs::filesystem::Filesystem as _;
-        let mut ino = core_vfs::types::INodeNo::ROOT;
+    pub fn ino(&self, path: &str) -> core_vfs_reimpl::types::INodeNo {
+        use core_vfs_reimpl::filesystem::Filesystem as _;
+        let mut ino = core_vfs_reimpl::types::INodeNo::ROOT;
         for name in path.split('/').filter(|name| !name.is_empty()) {
             ino = self.fs.lookup(owner(), ino, name.as_ref()).unwrap().ino;
         }
         ino
     }
 
-    pub fn try_ino(&self, path: &str) -> core_vfs::error::VfsResult<core_vfs::types::INodeNo> {
-        use core_vfs::filesystem::Filesystem as _;
+    pub fn try_ino(
+        &self,
+        path: &str,
+    ) -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::types::INodeNo> {
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (parent, name) = Self::split(path);
         let parent = self.ino(parent);
         Ok(self.fs.lookup(owner(), parent, name.as_ref())?.ino)
     }
 
     pub fn read(&self, path: &str) -> Vec<u8> {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let ino = self.ino(path);
         let opened = self
             .fs
             .open(
                 owner(),
                 ino,
-                core_vfs::types::OpenFlags::new(libc::O_RDONLY),
+                core_vfs_reimpl::types::OpenFlags::new(libc::O_RDONLY),
             )
             .unwrap();
         let data = self.fs.read(owner(), ino, opened.fh, 0, 1 << 20).unwrap();
@@ -171,9 +174,12 @@ impl Mount {
     pub fn open_write(
         &self,
         path: &str,
-    ) -> (core_vfs::types::INodeNo, core_vfs::types::FileHandle) {
-        use core_vfs::filesystem::Filesystem as _;
-        let flags = core_vfs::types::OpenFlags::new(libc::O_RDWR);
+    ) -> (
+        core_vfs_reimpl::types::INodeNo,
+        core_vfs_reimpl::types::FileHandle,
+    ) {
+        use core_vfs_reimpl::filesystem::Filesystem as _;
+        let flags = core_vfs_reimpl::types::OpenFlags::new(libc::O_RDWR);
         match self.try_ino(path) {
             Ok(ino) => (ino, self.fs.open(owner(), ino, flags).unwrap().fh),
             Err(_) => {
@@ -190,9 +196,9 @@ impl Mount {
 
     /// Replaces the content of `path` (creating it), like `echo > path`.
     pub fn write(&self, path: &str, content: &[u8]) {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (ino, fh) = self.open_write(path);
-        let changes = core_vfs::filesystem::SetAttrRequest {
+        let changes = core_vfs_reimpl::filesystem::SetAttrRequest {
             size: Some(0),
             ..Default::default()
         };
@@ -202,7 +208,7 @@ impl Mount {
     }
 
     pub fn mkdir(&self, path: &str) {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (parent, name) = Self::split(path);
         let parent = self.ino(parent);
         self.fs
@@ -211,7 +217,7 @@ impl Mount {
     }
 
     pub fn symlink(&self, path: &str, target: &str) {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (parent, name) = Self::split(path);
         let parent = self.ino(parent);
         self.fs
@@ -220,21 +226,21 @@ impl Mount {
     }
 
     pub fn unlink(&self, path: &str) {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (parent, name) = Self::split(path);
         let parent = self.ino(parent);
         self.fs.unlink(owner(), parent, name.as_ref()).unwrap();
     }
 
-    pub fn rmdir(&self, path: &str) -> core_vfs::error::VfsResult<()> {
-        use core_vfs::filesystem::Filesystem as _;
+    pub fn rmdir(&self, path: &str) -> core_vfs_reimpl::error::VfsResult<()> {
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (parent, name) = Self::split(path);
         let parent = self.ino(parent);
         self.fs.rmdir(owner(), parent, name.as_ref())
     }
 
     pub fn rename(&self, from: &str, to: &str) {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let (from_parent, from_name) = Self::split(from);
         let (to_parent, to_name) = Self::split(to);
         let from_parent = self.ino(from_parent);
@@ -246,21 +252,21 @@ impl Mount {
                 from_name.as_ref(),
                 to_parent,
                 to_name.as_ref(),
-                core_vfs::types::RenameFlags::new(0),
+                core_vfs_reimpl::types::RenameFlags::new(0),
             )
             .unwrap();
     }
 
     /// Sorted names of the directory at `path`.
     pub fn list(&self, path: &str) -> Vec<String> {
-        use core_vfs::filesystem::Filesystem as _;
+        use core_vfs_reimpl::filesystem::Filesystem as _;
         let ino = self.ino(path);
         let opened = self
             .fs
             .opendir(
                 owner(),
                 ino,
-                core_vfs::types::OpenFlags::new(libc::O_RDONLY),
+                core_vfs_reimpl::types::OpenFlags::new(libc::O_RDONLY),
             )
             .unwrap();
         let mut names = Vec::new();
@@ -280,12 +286,12 @@ impl Mount {
 
     /// The changed names the directory at `path` records, with what its
     /// base tree had there.
-    pub fn changes(&self, path: &str) -> Vec<(String, Option<core_vfs::types::FileType>)> {
+    pub fn changes(&self, path: &str) -> Vec<(String, Option<core_vfs_reimpl::types::FileType>)> {
         use jjfsd::backends::jj_directory::JjDirectory;
         let ino = self.ino(path);
-        let mut locked = core_vfs::locking::lock_all(self.fs.store()).unwrap();
+        let mut locked = core_vfs_reimpl::locking::lock_all(self.fs.store()).unwrap();
         let inode = locked.get_mut(ino).unwrap();
-        let core_vfs::inode::InodeKind::Directory { backend } = &mut inode.kind else {
+        let core_vfs_reimpl::inode::InodeKind::Directory { backend } = &mut inode.kind else {
             panic!("{path} is not a directory");
         };
         let directory = backend

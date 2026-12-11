@@ -27,11 +27,11 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 
-use core_vfs::clock::RealClock;
-use core_vfs::fuser_adapter::AdapterConfig;
-use core_vfs::fuser_adapter::FuserAdapter;
-use core_vfs::user_context::UserContext;
-use core_vfs::vfs_core::VfsCore;
+use core_vfs_reimpl::clock::RealClock;
+use core_vfs_reimpl::fuser_adapter::AdapterConfig;
+use core_vfs_reimpl::fuser_adapter::FuserAdapter;
+use core_vfs_reimpl::user_context::UserContext;
+use core_vfs_reimpl::vfs_core::VfsCore;
 use jjfsd::backends::jj_directory::root_directory;
 use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::cas::CasClient;
@@ -324,7 +324,7 @@ struct Mounted {
     cas: Arc<jjfsd::fake_cas::FakeCas>,
     core: Arc<VfsCore>,
     handler: JjControlHandler,
-    session: Option<core_vfs::fuser_adapter::MountSession>,
+    session: Option<core_vfs_reimpl::fuser_adapter::MountSession>,
     mount_dir: tempfile::TempDir,
     _state_dir: tempfile::TempDir,
     _receiver: jjfsd::control::DirtyReceiver,
@@ -684,7 +684,7 @@ fn overwriting_a_committed_file_needs_no_daemon() {
     ] {
         m.cas.inject_error(
             rpc,
-            core_vfs::error::VfsError::unavailable("jj-daemon is down"),
+            core_vfs_reimpl::error::VfsError::unavailable("jj-daemon is down"),
         );
     }
     fs::write(m.path("a.txt"), b"offline").unwrap();

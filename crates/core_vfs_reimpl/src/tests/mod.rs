@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unit tests of the value types of `core_vfs`.
+//! Unit tests of the value types of `core_vfs_reimpl`.
 //!
-//! Each package adds its tests as its own file under `crates/core_vfs/tests/`
-//! (`inode_store.rs` for A1, `directories.rs` for A2, `vfs_core.rs` and
-//! `mount.rs` for A3), not here, so that no two packages edit this file.
+//! Each package adds its tests as its own file under
+//! `crates/core_vfs_reimpl/tests/` (`inode_store.rs` for A1, `directories.rs`
+//! for A2, `vfs_core.rs` and `mount.rs` for A3), not here, so that no two
+//! packages edit this file.
 
 mod support {
     pub mod debug_fmt;

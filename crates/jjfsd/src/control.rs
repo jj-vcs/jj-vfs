@@ -57,8 +57,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsResult;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
 use jjfsd_proto::MAX_MESSAGE_BYTES;
 use jjfsd_proto::PROTOCOL_VERSION;
 use jjfsd_proto::check_compatible;

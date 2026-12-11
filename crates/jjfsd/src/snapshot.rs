@@ -17,7 +17,7 @@
 //! * Walks the overlay from the root. The paths of the changed entries come
 //!   from the walk (the current mount paths), not from the backends, whose
 //!   recorded path is only their origin path for reads (see `cas`).
-//! * Reaches jjfsd's own backends behind core_vfs's `dyn` traits with
+//! * Reaches jjfsd's own backends behind core_vfs_reimpl's `dyn` traits with
 //!   `as_any_mut`, and skips a `JjDirectory` that is not hydrated: an
 //!   unhydrated subtree has no changes. Locally created directories are
 //!   `JjDirectory`s too, without a base tree.
@@ -56,18 +56,18 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsResult;
-use core_vfs::filesystem::Filesystem as _;
-use core_vfs::fs_context::FsContext;
-use core_vfs::inode::Inode;
-use core_vfs::inode::InodeKind;
-use core_vfs::locking::LockedInodes;
-use core_vfs::locking::lock_all;
-use core_vfs::types::FileType;
-use core_vfs::types::INodeNo;
-use core_vfs::user_context::UserContext;
-use core_vfs::vfs_core::VfsCore;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::inode::Inode;
+use core_vfs_reimpl::inode::InodeKind;
+use core_vfs_reimpl::locking::LockedInodes;
+use core_vfs_reimpl::locking::lock_all;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::user_context::UserContext;
+use core_vfs_reimpl::vfs_core::VfsCore;
 use futures::StreamExt as _;
 
 use crate::backends::jj_directory::JjDirectory;
@@ -370,7 +370,7 @@ impl Walk<'_, '_, '_> {
         };
         if symlink.target().is_none() {
             // Loads a target the tree did not inline (one `ReadSymlink`).
-            core_vfs::backends::SymlinkBackend::getattr(symlink, context)?;
+            core_vfs_reimpl::backends::SymlinkBackend::getattr(symlink, context)?;
         }
         let target = symlink
             .target()

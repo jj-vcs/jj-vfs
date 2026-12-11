@@ -32,27 +32,28 @@
 //!   directory and file backends record their origin path when they are
 //!   hydrated and pass it on every read. Writes take the path at the time of
 //!   the snapshot.
-//! * **Errors** are core_vfs [`VfsError`]s, mapped from gRPC status codes as
-//!   the proto documents (`NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
-//!   `InvalidArgument`, everything else to an `EIO` error).
+//! * **Errors** are core_vfs_reimpl [`VfsError`]s, mapped from gRPC status
+//!   codes as the proto documents (`NOT_FOUND` to `NotFound`,
+//!   `INVALID_ARGUMENT` to `InvalidArgument`, everything else to an `EIO`
+//!   error).
 //! * **Async.** Methods are `async`. Backends call them through
 //!   `FsContext::block_on` from FUSE threads, never from tokio threads.
-//! * **Extensions.** jjfsd registers in core_vfs's `Extensions` the client as
-//!   `Arc<dyn CasClient>` and the served workspace as a [`WorkspaceRef`];
-//!   backends and hydrators take both with `context.extensions.require()`.
-//!   vfs_core adds its `InodeAllocator`.
+//! * **Extensions.** jjfsd registers in core_vfs_reimpl's `Extensions` the
+//!   client as `Arc<dyn CasClient>` and the served workspace as a
+//!   [`WorkspaceRef`]; backends and hydrators take both with
+//!   `context.extensions.require()`. vfs_core adds its `InodeAllocator`.
 //! * **Locks.** Calls go to `VfsObjects`, which never takes jj-daemon's
 //!   workspace lock, so they are safe while jj-daemon waits for a snapshot.
 //!
 //! [`FakeCas`]: crate::fake_cas::FakeCas
-//! [`VfsError`]: core_vfs::error::VfsError
+//! [`VfsError`]: core_vfs_reimpl::error::VfsError
 
 use std::fmt;
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsResult;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
 use tokio::io::AsyncRead;
 
 macro_rules! define_id {

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use core_vfs::clock::RealClock;
+use core_vfs_reimpl::clock::RealClock;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::TreeId;
 use jjfsd::fake_cas::FakeCas;
@@ -38,7 +38,7 @@ impl Mount {
         marker: jjfsd::marker::MarkerConfig,
     ) -> Self {
         let env = Env::new(cas.clone(), root_tree_id.clone());
-        let fs = Arc::new(core_vfs::vfs_core::VfsCore::new(
+        let fs = Arc::new(core_vfs_reimpl::vfs_core::VfsCore::new(
             Box::new(jjfsd::backends::jj_directory::root_directory(root_tree_id)),
             owner(),
             extensions(&cas, &env.overlay).with(marker),

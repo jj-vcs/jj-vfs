@@ -19,11 +19,11 @@
 
 use std::sync::Arc;
 
-use core_vfs::clock::RealClock;
-use core_vfs::extensions::Extensions;
-use core_vfs::extensions::ExtensionsBuilder;
-use core_vfs::fs_context::FsContext;
-use core_vfs::user_context::UserContext;
+use core_vfs_reimpl::clock::RealClock;
+use core_vfs_reimpl::extensions::Extensions;
+use core_vfs_reimpl::extensions::ExtensionsBuilder;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::user_context::UserContext;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;

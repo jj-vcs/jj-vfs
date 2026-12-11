@@ -25,7 +25,7 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use core_vfs::error::VfsErrorKind;
+use core_vfs_reimpl::error::VfsErrorKind;
 use grpc_common::CHUNK;
 use grpc_common::Daemon;
 use grpc_common::FAKE_READ_CHUNK;

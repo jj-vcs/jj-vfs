@@ -40,11 +40,11 @@
 //!   starts over from the unread tree, so the mount recovers when jj-daemon is
 //!   back; calls in between get the cached failure without waiting on jj-daemon
 //!   again. Nothing can have changed in between: every change hydrates first.
-//!   Chosen by us; core_vfs's README caches the failures of a broken hydrator,
-//!   and an unreachable daemon is not one. Checkout treats a directory whose
-//!   read failed like an unread one ([`JjDirectory::read_failed`]), and
-//!   `getattr` answers for it as for an unread directory, since a stat needs no
-//!   tree.
+//!   Chosen by us; core_vfs_reimpl's README caches the failures of a broken
+//!   hydrator, and an unreachable daemon is not one. Checkout treats a
+//!   directory whose read failed like an unread one
+//!   ([`JjDirectory::read_failed`]), and `getattr` answers for it as for an
+//!   unread directory, since a stat needs no tree.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -54,23 +54,23 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
-use core_vfs::backends::DirectoryBackend;
-use core_vfs::backends::FileBackend;
-use core_vfs::backends::LookupResult;
-use core_vfs::backends::OpendirResult;
-use core_vfs::backends::ReaddirCallback;
-use core_vfs::backends::SymlinkBackend;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsErrorKind;
-use core_vfs::error::VfsResult;
-use core_vfs::fs_context::FsContext;
-use core_vfs::hydrating_directory_backend::HydratingDirectoryBackend;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileHandle;
-use core_vfs::types::FileType;
-use core_vfs::types::INodeNo;
-use core_vfs::types::OpenFlags;
-use core_vfs::virtual_dir::VirtualDirectory;
+use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::FileBackend;
+use core_vfs_reimpl::backends::LookupResult;
+use core_vfs_reimpl::backends::OpendirResult;
+use core_vfs_reimpl::backends::ReaddirCallback;
+use core_vfs_reimpl::backends::SymlinkBackend;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsErrorKind;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::hydrating_directory_backend::HydratingDirectoryBackend;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileHandle;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::types::OpenFlags;
+use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 
 use super::JjChildFactory;
 use super::JjHydrator;

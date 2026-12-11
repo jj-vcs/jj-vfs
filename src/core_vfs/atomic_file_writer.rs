@@ -95,7 +95,7 @@ impl AtomicFileWriter {
         file.flush().await?;
         drop(file);
         tokio::fs::create_dir_all(parent_dir(target_path)).await?;
-        tmp.persist(target_path)
+        tmp.persist_async(target_path).await
     }
 }
 
@@ -237,6 +237,14 @@ impl TmpPath {
     /// Renames the file to `target`, replacing it, and keeps it.
     fn persist(mut self, target: &Path) -> VfsResult<()> {
         fs::rename(&self.path, target)?;
+        self.persisted = true;
+        Ok(())
+    }
+
+    /// Async variant of [`TmpPath::persist`] for use on the tokio runtime, so
+    /// the rename does not block a worker thread.
+    async fn persist_async(mut self, target: &Path) -> VfsResult<()> {
+        tokio::fs::rename(&self.path, target).await?;
         self.persisted = true;
         Ok(())
     }

@@ -358,14 +358,7 @@ impl DirectoryBackend for VirtualDirectory {
 
 /// Lowercase hex SHA-256 of `data`.
 fn sha256_hex(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    Sha256::digest(data)
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-            hex
-        })
+    format!("{:x}", Sha256::digest(data))
 }
 
 #[cfg(test)]

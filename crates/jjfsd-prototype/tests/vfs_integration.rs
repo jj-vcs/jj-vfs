@@ -179,3 +179,44 @@ async fn test_vfs_mount() {
     // Explicitly unmount/drop session
     drop(session);
 }
+
+/// When two operations start from the same base operation, the repo has two
+/// operation heads. Loading it through the workspace merges them into a new
+/// "reconcile" operation, which should record the workspace it was made in,
+/// like every other operation the workspace makes.
+#[tokio::test]
+async fn test_reconcile_operation_records_workspace_name() {
+    use jj_lib::default_backend_factories::default_backend_factories;
+    use jj_lib::default_backend_factories::default_working_copy_factories;
+    use jj_lib::ref_name::WorkspaceName;
+    use jj_lib::workspace::DefaultWorkspaceLoaderFactory;
+    use jj_lib::workspace::WorkspaceLoaderFactory as _;
+
+    let (temp_dir, repo, _commit_id) = test_helpers::setup_test_repo().await;
+
+    // Commit two transactions that both start from `repo`'s operation.
+    repo.start_transaction().commit("first").await.unwrap();
+    repo.start_transaction().commit("second").await.unwrap();
+
+    let workspace = DefaultWorkspaceLoaderFactory
+        .create(temp_dir.path())
+        .unwrap()
+        .load(
+            &test_helpers::user_settings(),
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .unwrap();
+    let merged_repo = workspace.load_at_head().await.unwrap();
+    let operation = merged_repo.operation();
+
+    assert_eq!(
+        operation.parent_ids().len(),
+        2,
+        "expected the head operation to reconcile the two divergent operations"
+    );
+    assert_eq!(
+        operation.metadata().workspace_name.as_deref(),
+        Some(WorkspaceName::DEFAULT)
+    );
+}

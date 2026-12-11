@@ -20,12 +20,14 @@ use async_trait::async_trait;
 use futures::AsyncRead;
 use itertools::Itertools;
 use jj_lib::backend::CommitId;
+use jj_lib::backend::MergedTreeValueExt as _;
 use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
 use jj_lib::merge::Merge;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo;
 use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::tree::Tree;
 
 use crate::jj_error::JjError;
 use crate::virtual_file::DirectoryEntry;
@@ -77,8 +79,22 @@ impl VirtualFile for CommitTreeFile {
             RepoPathBuf::from_relative_path(&self.path).map_err(|_| JjError::InvalidPath)?;
         let root_tree = self.commit.tree();
 
-        let trees = root_tree.trees().await?;
-        let Some(sub_trees) = trees.sub_tree_recursive(&repo_path).await? else {
+        // jj-lib no longer exposes the tree merge helpers, so read the merged
+        // value of the directory and load each of its trees from the store.
+        let dir_value = root_tree.path_value(&repo_path).await?;
+        let tree_ids = dir_value.to_tree_id_merge().filter(|_| dir_value.is_tree());
+        let sub_trees = match tree_ids {
+            Some(tree_ids) => Some(
+                tree_ids
+                    .try_map_async(async |id| match id {
+                        Some(id) => self.commit.store().get_tree(repo_path.clone(), id).await,
+                        None => Ok(Tree::empty(self.commit.store().clone(), repo_path.clone())),
+                    })
+                    .await?,
+            ),
+            None => None,
+        };
+        let Some(sub_trees) = sub_trees else {
             let merged_val = root_tree.path_value(&repo_path).await?;
             let resolved_val = merged_val.as_resolved().ok_or(JjError::NotADirectory)?;
             return Err(match resolved_val {

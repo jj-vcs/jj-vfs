@@ -52,6 +52,7 @@ pub type DirectoryStream = BoxStream<'static, DirectoryEntry>;
 /// by a `PathMapper`. The underlying implementation of `VirtualFile` should
 /// contain all the necessary logic for interacting with the underlying
 /// filesystem (jj-lib in this case) to get the data for a file.
+#[allow(clippy::double_must_use)] // async_trait re-marks each method #[must_use]
 #[async_trait]
 pub trait VirtualFile: Send + Sync {
     async fn read(&self) -> Result<Pin<Box<dyn AsyncRead + Send>>, JjError> {

@@ -88,7 +88,7 @@ impl VfsCore {
             return Err(VfsError::not_found());
         };
 
-        let mut inode = inode_arc.lock().unwrap();
+        let mut inode = inode_arc.lock();
         let parent_ino = inode.parents.first().copied().unwrap_or(InodeId::INVALID);
         let backend = inode.try_as_dir_mut()?;
         let context = self.create_context(op.user);

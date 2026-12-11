@@ -17,12 +17,11 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::mem::MaybeUninit;
-use std::ops::Deref;
-use std::ops::DerefMut;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
+
+use parking_lot::ArcMutexGuard;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
+use parking_lot::RawMutex;
 
 use crate::core_vfs::error::VfsError;
 use crate::core_vfs::error::VfsResult;
@@ -30,82 +29,9 @@ use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::inode::Inode;
 use crate::core_vfs::types::InodeId;
 
-/// Owns a `MutexGuard` together with the `Arc` keeping its `Mutex<Inode>`
-/// alive.
-#[must_use = "if unused the Mutex will immediately unlock"]
-pub struct InodeLockGuard {
-    // Why `MaybeUninit` instead of a bare `MutexGuard<'static, Inode>`:
-    // `MutexGuard` holds a `&Mutex<Inode>` reference. Under Rust's aliasing
-    // rules, passing a struct containing a reference by value into a function
-    // (such as `std::mem::drop(guard)`) requires the pointed-to `Mutex`
-    // (specifically its struct padding bytes outside `UnsafeCell`) to stay
-    // allocated until that function returns. When `_arc` is the last strong
-    // reference (for example, after `InodeStore::remove_inode`), `_arc` frees
-    // the `Mutex` *inside* `drop` before `drop` returns, which is UB under
-    // Miri/Stacked Borrows.
-    //
-    // Storing `guard` inside a `MaybeUninit` union opts out of that
-    // function-entry validity requirement (the standard RFC 3336 polyfill),
-    // while `Drop::drop` below unlocks `guard` before `_arc` drops.
-    guard: MaybeUninit<MutexGuard<'static, Inode>>,
-    _arc: Arc<Mutex<Inode>>,
-}
-
-impl InodeLockGuard {
-    fn lock(arc: Arc<Mutex<Inode>>) -> Self {
-        let ptr = Arc::as_ptr(&arc);
-        // SAFETY:
-        // - `arc` owns a strong reference to a heap-allocated `Mutex<Inode>` at
-        //   a stable address, and `Arc::as_ptr` derives a raw pointer without
-        //   creating a reference tied to the local `arc` binding.
-        // - Moving `arc` into `Self._arc` copies its `NonNull` pointer without
-        //   moving or invalidating the heap allocation.
-        // - If `lock().expect(...)` panics on a poisoned mutex, `expect` drops
-        //   the `PoisonError` (and its guard) and exits its frame before
-        //   unwinding out to drop `arc`.
-        // - `Drop::drop` drops `guard` before field drop glue drops `_arc`, and
-        //   both fields are private so callers cannot separate them.
-        #[allow(unsafe_code)]
-        let guard = MaybeUninit::new(unsafe { &*ptr }.lock().expect("inode mutex poisoned"));
-        Self { guard, _arc: arc }
-    }
-}
-
-impl Deref for InodeLockGuard {
-    type Target = Inode;
-
-    fn deref(&self) -> &Inode {
-        // SAFETY: `guard` is initialized in `InodeLockGuard::lock` and remains
-        // initialized until `Drop::drop`.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.guard.assume_init_ref()
-        }
-    }
-}
-
-impl DerefMut for InodeLockGuard {
-    fn deref_mut(&mut self) -> &mut Inode {
-        // SAFETY: `guard` is initialized in `InodeLockGuard::lock` and remains
-        // initialized until `Drop::drop`.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.guard.assume_init_mut()
-        }
-    }
-}
-
-impl Drop for InodeLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: `guard` is initialized in `InodeLockGuard::lock` and dropped
-        // exactly once here, before `_arc` is dropped by the compiler's field
-        // drop glue.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.guard.assume_init_drop();
-        }
-    }
-}
+/// Owned lock on one inode: holds the lock and keeps the `Mutex<Inode>` it
+/// locks alive. Derefs to [`Inode`] and unlocks on drop.
+pub type InodeLockGuard = ArcMutexGuard<RawMutex, Inode>;
 
 /// Locked parent directory and child/target inode, shared by `link`, `unlink`,
 /// `rmdir`, and same-directory `rename` without overwrite.
@@ -244,11 +170,15 @@ fn acquire_locks_once(
             .inode_store
             .get_inode(id)
             .ok_or_else(VfsError::not_found)?;
-        guards.insert(id, InodeLockGuard::lock(arc));
+        guards.insert(id, arc.lock_arc());
     }
 
     Ok(guards)
 }
+
+/// Maximum number of optimistic-lookup attempts before `lock_for_rename` and
+/// `lock_for_remove_entry` give up with `EAGAIN`.
+pub(crate) const MAX_LOCK_RETRIES: usize = 16;
 
 /// Acquires all inodes involved in renaming `src_parent/src_name` to
 /// `tgt_parent/tgt_name` in canonical [`InodeId`] order, retrying if the
@@ -260,7 +190,7 @@ pub fn lock_for_rename(
     tgt_parent: InodeId,
     tgt_name: &OsStr,
 ) -> VfsResult<LockedRenameTopology> {
-    loop {
+    for _attempt in 0..MAX_LOCK_RETRIES {
         // A. Optimistic Lookup
         let src_child_id = optimistic_lookup(context, src_parent, src_name)?.ok_or_else(|| {
             VfsError::not_found_with_message(format!(
@@ -346,6 +276,7 @@ pub fn lock_for_rename(
             },
         });
     }
+    Err(VfsError::from_errno(libc::EAGAIN))
 }
 
 /// Acquires `ino` and `newparent` in canonical [`InodeId`] order for a `link`
@@ -360,7 +291,7 @@ pub fn lock_for_link(
             .inode_store
             .get_inode(ino)
             .ok_or_else(VfsError::not_found)?;
-        let inode = inode_arc.lock().expect("inode mutex poisoned");
+        let inode = inode_arc.lock();
         if !inode.is_dir() {
             return Err(VfsError::from_errno(libc::ENOTDIR));
         }
@@ -382,7 +313,7 @@ pub fn lock_for_remove_entry(
     parent: InodeId,
     name: &OsStr,
 ) -> VfsResult<LockedParentChild> {
-    loop {
+    for _attempt in 0..MAX_LOCK_RETRIES {
         let target_id = optimistic_lookup(context, parent, name)?.ok_or_else(|| {
             VfsError::not_found_with_message(format!(
                 "{} not found in parent directory",
@@ -406,6 +337,7 @@ pub fn lock_for_remove_entry(
             child: guards.remove(&target_id).unwrap(),
         });
     }
+    Err(VfsError::from_errno(libc::EAGAIN))
 }
 
 fn optimistic_lookup(
@@ -417,7 +349,7 @@ fn optimistic_lookup(
         .inode_store
         .get_inode(parent)
         .ok_or_else(VfsError::not_found)?;
-    let mut parent_inode = parent_inode_arc.lock().expect("inode mutex poisoned");
+    let mut parent_inode = parent_inode_arc.lock();
     let backend = parent_inode.try_as_dir_mut()?;
     backend.lookup(context, name)
 }
@@ -433,4 +365,62 @@ fn verify_child(
     let backend = parent_inode.try_as_dir_mut()?;
     let actual_child_id = backend.lookup(context, name)?;
     Ok(actual_child_id == expected_child_id)
+}
+
+/// Upper bound on the parent links [`is_ancestor_or_self`] follows before it
+/// reports corruption. Keeps a corrupt parent cycle from looping forever.
+const MAX_ANCESTOR_DEPTH: usize = 4096;
+
+/// Filesystem-wide gate for renames that can change directory ancestry.
+///
+/// Serialises those renames, in the same role as the per-filesystem rename
+/// lock in the Linux VFS (`s_vfs_rename_mutex`). A rename must hold the gate
+/// while it runs [`is_ancestor_or_self`] and while it changes parent links,
+/// so the tree cannot change shape during the ancestor walk.
+#[derive(Default)]
+pub struct RenameGate(Mutex<()>);
+
+impl RenameGate {
+    /// Blocks until the gate is free and returns a guard that releases it on
+    /// drop.
+    pub fn lock(&self) -> MutexGuard<'_, ()> {
+        self.0.lock()
+    }
+}
+
+/// Returns `true` if `ancestor` is `descendant` itself or one of its
+/// ancestors, by following the first parent of each directory upward.
+///
+/// Used before renaming directory `ancestor` to a location under
+/// `descendant`'s parent chain: that rename would detach the subtree and
+/// create a cycle, so the caller must reject it with `EINVAL`.
+///
+/// The caller must hold the [`RenameGate`]. Each inode is locked only while
+/// its parent is read, so this function holds no inode locks between steps.
+/// Returns `EIO` if the walk exceeds [`MAX_ANCESTOR_DEPTH`] links, which
+/// indicates a corrupt parent cycle.
+pub fn is_ancestor_or_self(
+    context: &FsContext<'_>,
+    ancestor: InodeId,
+    descendant: InodeId,
+) -> VfsResult<bool> {
+    let mut current = descendant;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        if current == ancestor {
+            return Ok(true);
+        }
+        if current == InodeId::ROOT {
+            return Ok(false);
+        }
+        let inode_arc = context
+            .inode_store
+            .get_inode(current)
+            .ok_or_else(VfsError::not_found)?;
+        let inode = inode_arc.lock();
+        match inode.parents.first() {
+            Some(&parent) => current = parent,
+            None => return Ok(false),
+        }
+    }
+    Err(VfsError::from_errno(libc::EIO))
 }

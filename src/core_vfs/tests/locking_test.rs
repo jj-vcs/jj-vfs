@@ -34,6 +34,9 @@ use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
 use crate::core_vfs::locking::LockedParentChild;
 use crate::core_vfs::locking::LockedRenameTopology;
+use crate::core_vfs::locking::MAX_LOCK_RETRIES;
+use crate::core_vfs::locking::RenameGate;
+use crate::core_vfs::locking::is_ancestor_or_self;
 use crate::core_vfs::locking::lock_for_link;
 use crate::core_vfs::locking::lock_for_remove_entry;
 use crate::core_vfs::locking::lock_for_rename;
@@ -229,6 +232,63 @@ impl LockingHarness {
     }
 }
 
+/// Adds a directory whose single parent is `parent` (the root has none).
+fn add_dir_under(h: &LockingHarness, id: InodeId, parents: Vec<InodeId>) {
+    h.store.store_inode(Inode::new(
+        &UserContext::new(0, 0),
+        id,
+        parents,
+        InodeKind::Directory {
+            backend: Box::new(ScriptedDir::new([])),
+        },
+        FileType::Directory,
+    ));
+}
+
+#[test]
+fn is_ancestor_or_self_follows_parent_chain() {
+    // root <- a <- b <- c, and root <- x.
+    let h = LockingHarness::new();
+    let a = InodeId::new(10);
+    let b = InodeId::new(11);
+    let c = InodeId::new(12);
+    let x = InodeId::new(13);
+    add_dir_under(&h, InodeId::ROOT, vec![]);
+    add_dir_under(&h, a, vec![InodeId::ROOT]);
+    add_dir_under(&h, b, vec![a]);
+    add_dir_under(&h, c, vec![b]);
+    add_dir_under(&h, x, vec![InodeId::ROOT]);
+    let ctx = h.ctx();
+
+    assert!(is_ancestor_or_self(&ctx, a, c).unwrap());
+    assert!(is_ancestor_or_self(&ctx, InodeId::ROOT, c).unwrap());
+    assert!(is_ancestor_or_self(&ctx, c, c).unwrap());
+    assert!(!is_ancestor_or_self(&ctx, c, a).unwrap());
+    assert!(!is_ancestor_or_self(&ctx, x, c).unwrap());
+}
+
+#[test]
+fn is_ancestor_or_self_reports_eio_on_parent_cycle() {
+    // A directory whose parent is itself: the walk never reaches the root.
+    let h = LockingHarness::new();
+    let a = InodeId::new(10);
+    let x = InodeId::new(13);
+    add_dir_under(&h, InodeId::ROOT, vec![]);
+    add_dir_under(&h, a, vec![a]);
+    add_dir_under(&h, x, vec![InodeId::ROOT]);
+    let ctx = h.ctx();
+
+    let err = is_ancestor_or_self(&ctx, x, a).err().unwrap();
+    assert_eq!(err.errno(), libc::EIO);
+}
+
+#[test]
+fn rename_gate_can_be_locked_again_after_release() {
+    let gate = RenameGate::default();
+    drop(gate.lock());
+    drop(gate.lock());
+}
+
 #[test]
 fn lock_for_rename_propagates_verify_child_lookup_errors() {
     let h = LockingHarness::new();
@@ -289,6 +349,47 @@ fn lock_for_rename_retries_on_concurrent_change() {
         LockedRenameTopology::SameDirectory(LockedParentChild { parent, child })
             if parent.id == d1 && child.id == f2
     ));
+}
+
+#[test]
+fn lock_for_rename_gives_up_with_eagain_after_retry_cap() {
+    let h = LockingHarness::new();
+    let d1 = InodeId::new(1);
+    let f1 = InodeId::new(2);
+    let f2 = InodeId::new(3);
+
+    // Each attempt makes two lookups of "src": the optimistic one returns f1
+    // and the verify one returns f2, so every attempt is rejected. A cap of
+    // MAX_LOCK_RETRIES attempts must end with EAGAIN, not an infinite loop.
+    let script = (0..MAX_LOCK_RETRIES).flat_map(|_| [Ok(Some(f1)), Ok(Some(f2))]);
+    h.add_dir(d1, ScriptedDir::new([]).with_script("src", script));
+    h.add_file(f1);
+    h.add_file(f2);
+    let ctx = h.ctx();
+
+    let err = lock_for_rename(&ctx, d1, OsStr::new("src"), d1, OsStr::new("dst"))
+        .err()
+        .unwrap();
+    assert_eq!(err.errno(), libc::EAGAIN);
+}
+
+#[test]
+fn lock_for_remove_entry_gives_up_with_eagain_after_retry_cap() {
+    let h = LockingHarness::new();
+    let dir = InodeId::new(1);
+    let f1 = InodeId::new(2);
+    let f2 = InodeId::new(3);
+
+    let script = (0..MAX_LOCK_RETRIES).flat_map(|_| [Ok(Some(f1)), Ok(Some(f2))]);
+    h.add_dir(dir, ScriptedDir::new([]).with_script("name", script));
+    h.add_file(f1);
+    h.add_file(f2);
+    let ctx = h.ctx();
+
+    let err = lock_for_remove_entry(&ctx, dir, OsStr::new("name"))
+        .err()
+        .unwrap();
+    assert_eq!(err.errno(), libc::EAGAIN);
 }
 
 #[test]
@@ -456,7 +557,7 @@ fn lock_for_rename_all_320_aliasing_partitions_never_panic_or_leak_locks() {
                         // held.
                         for &id in &all_ids {
                             let arc = h.store.get_inode(id).unwrap();
-                            let is_locked = arc.try_lock().is_err();
+                            let is_locked = arc.try_lock().is_none();
                             assert_eq!(
                                 is_locked,
                                 held_ids.contains(&id),
@@ -469,7 +570,7 @@ fn lock_for_rename_all_320_aliasing_partitions_never_panic_or_leak_locks() {
 
                     // After drop (or Err), all inodes must be unlocked.
                     for &id in &all_ids {
-                        assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+                        assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
                     }
                 }
             }
@@ -508,13 +609,13 @@ fn lock_for_link_all_pairs_never_panic_or_leak_locks() {
                 let topo = res.unwrap();
                 assert_eq!((topo.parent.id, topo.child.id), (newparent, ino));
                 for &id in &present {
-                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_err();
+                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_none();
                     assert_eq!(is_locked, id == ino || id == newparent);
                 }
                 drop(topo);
             }
             for &id in &present {
-                assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+                assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
             }
         }
     }
@@ -556,13 +657,13 @@ fn lock_for_remove_entry_all_pairs_never_panic_or_leak_locks() {
                 let topo = res.unwrap();
                 assert_eq!((topo.parent.id, topo.child.id), (parent, target));
                 for &id in &present {
-                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_err();
+                    let is_locked = h.store.get_inode(id).unwrap().try_lock().is_none();
                     assert_eq!(is_locked, id == parent || id == target);
                 }
                 drop(topo);
             }
             for &id in &present {
-                assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+                assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
             }
         }
     }
@@ -775,6 +876,6 @@ fn concurrent_locking_stress_no_deadlock_or_uaf() {
     });
 
     for id in [d1, d2, d3, f1, f2, f3] {
-        assert!(h.store.get_inode(id).unwrap().try_lock().is_ok());
+        assert!(h.store.get_inode(id).unwrap().try_lock().is_some());
     }
 }

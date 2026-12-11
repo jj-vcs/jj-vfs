@@ -4,7 +4,7 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 
 ## Target Branch
 
-* **Open Pull Requests Against `main`:** Base every pull request on `main`. Start new work from `main@origin`, pass `--base main` to `gh pr create`, and check the base branch before submitting. Retarget an open pull request that still points at `develop` with `gh pr edit <number> --base main`, and rebase it onto `main` first if it carries commits that are already on `main` under other IDs.
+* **Open Pull Requests Against `main`:** Base every pull request on `main`. Start new work from `main@origin`, pass `--base main` to `gh pr create`, and check the base branch before submitting.
 
 ## Workspace Crates and Binary Surfaces
 

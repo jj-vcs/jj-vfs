@@ -23,27 +23,27 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use core_vfs::backends::DirectoryBackend;
-use core_vfs::backends::FileBackend;
-use core_vfs::backends::NewChild;
-use core_vfs::backends::SymlinkBackend;
-use core_vfs::clock::RealClock;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsErrorKind;
-use core_vfs::extensions::Extensions;
-use core_vfs::fs_context::FsContext;
-use core_vfs::hydrating_directory_backend::HydrateFuture;
-use core_vfs::hydrating_directory_backend::HydratingDirectoryBackend;
-use core_vfs::memory_nodes::MemoryChildFactory;
-use core_vfs::memory_nodes::MemoryFile;
-use core_vfs::memory_nodes::MemorySymlink;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileHandle;
-use core_vfs::types::FileType;
-use core_vfs::types::INodeNo;
-use core_vfs::types::OpenFlags;
-use core_vfs::user_context::UserContext;
-use core_vfs::virtual_dir::VirtualDirectory;
+use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::FileBackend;
+use core_vfs_reimpl::backends::NewChild;
+use core_vfs_reimpl::backends::SymlinkBackend;
+use core_vfs_reimpl::clock::RealClock;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsErrorKind;
+use core_vfs_reimpl::extensions::Extensions;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::hydrating_directory_backend::HydrateFuture;
+use core_vfs_reimpl::hydrating_directory_backend::HydratingDirectoryBackend;
+use core_vfs_reimpl::memory_nodes::MemoryChildFactory;
+use core_vfs_reimpl::memory_nodes::MemoryFile;
+use core_vfs_reimpl::memory_nodes::MemorySymlink;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileHandle;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::types::OpenFlags;
+use core_vfs_reimpl::user_context::UserContext;
+use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 
 /// Owns a multi-thread runtime (never `#[tokio::test]`: `block_on` panics
 /// there) and builds contexts over it.
@@ -413,7 +413,7 @@ fn memory_file_edge_cases() {
     assert_eq!(e.errno(), libc::EFBIG);
     assert_eq!(f.getattr(&ctx).unwrap().size, 2);
     // The factory only makes regular files.
-    use core_vfs::virtual_dir::ChildFactory;
+    use core_vfs_reimpl::virtual_dir::ChildFactory;
     let factory = MemoryChildFactory::new();
     let e = factory
         .new_file(&ctx, ino(5), OsStr::new("p"), FileType::NamedPipe, 0o644, 0)
@@ -715,10 +715,10 @@ fn register_file_and_get_digest_forward_to_the_hydrated_directory() {
         &ctx,
         OsStr::new("r"),
         ino(30),
-        core_vfs::backends::RegisteredFile {
+        core_vfs_reimpl::backends::RegisteredFile {
             digest: "d".to_owned(),
             size: 1,
-            pull_urgency: core_vfs::backends::PullUrgency::Lazy,
+            pull_urgency: core_vfs_reimpl::backends::PullUrgency::Lazy,
         },
     );
     assert_eq!(

@@ -53,7 +53,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
-use core_vfs::error::VfsErrorKind;
+use core_vfs_reimpl::error::VfsErrorKind;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
 use jjfsd::cas::SymlinkId;

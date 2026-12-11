@@ -17,11 +17,11 @@
 
 use std::path::PathBuf;
 
-use core_vfs::backends::DirectoryBackend;
-use core_vfs::backends::FileBackend;
-use core_vfs::backends::SymlinkBackend;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileType;
+use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::FileBackend;
+use core_vfs_reimpl::backends::SymlinkBackend;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileType;
 use jjfsd::backends::jj_directory::JjDirectory;
 use jjfsd::backends::jj_directory::JjHydrator;
 use jjfsd::backends::jj_directory::JjNotHydrated;

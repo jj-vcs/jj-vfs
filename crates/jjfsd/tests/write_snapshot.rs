@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use core_vfs::error::VfsResult;
-use core_vfs::filesystem::Filesystem as _;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::Filesystem as _;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
 use jjfsd::cas::HelloInfo;
@@ -106,7 +106,7 @@ fn snapshotting_clears_nothing() {
 fn the_executable_bit_is_reported() {
     let m = Mount::fixture();
     let ino = m.ino("a.txt");
-    let changes = core_vfs::filesystem::SetAttrRequest {
+    let changes = core_vfs_reimpl::filesystem::SetAttrRequest {
         perm: Some(0o755),
         ..Default::default()
     };
@@ -252,7 +252,7 @@ fn a_failed_upload_fails_the_snapshot_and_keeps_the_writes() {
     m.write("a.txt", b"v2");
     m.env.cas.inject_error(
         Rpc::WriteFile,
-        core_vfs::error::VfsError::unavailable("daemon gone"),
+        core_vfs_reimpl::error::VfsError::unavailable("daemon gone"),
     );
     let failure = m.handler().snapshot().unwrap_err();
     assert!(
@@ -367,7 +367,7 @@ fn a_write_during_a_snapshot_lands_in_the_next_generation() {
     let client = Arc::new(UploadHook {
         inner: m.env.cas.clone(),
         hook: Mutex::new(Some(Box::new(move || {
-            let flags = core_vfs::types::OpenFlags::new(libc::O_RDWR);
+            let flags = core_vfs_reimpl::types::OpenFlags::new(libc::O_RDWR);
             let opened = fs.open(owner(), ino, flags).unwrap();
             fs.write(owner(), ino, opened.fh, 0, b"AFTER!").unwrap();
             fs.release(owner(), ino, opened.fh).unwrap();
@@ -411,8 +411,8 @@ fn a_failed_walk_deletes_its_pins_and_announces_again() {
     // Make the second pin fail: its staging file is gone.
     let ino = m.ino("src/new.rs");
     {
-        let mut locked = core_vfs::locking::lock_all(m.fs.store()).unwrap();
-        let core_vfs::inode::InodeKind::File { backend, .. } =
+        let mut locked = core_vfs_reimpl::locking::lock_all(m.fs.store()).unwrap();
+        let core_vfs_reimpl::inode::InodeKind::File { backend, .. } =
             &mut locked.get_mut(ino).unwrap().kind
         else {
             panic!("not a file");
@@ -446,7 +446,7 @@ fn a_failed_upload_announces_again() {
     m.env.drain_signals();
     m.env.cas.inject_error(
         Rpc::WriteFile,
-        core_vfs::error::VfsError::unavailable("daemon gone"),
+        core_vfs_reimpl::error::VfsError::unavailable("daemon gone"),
     );
     assert!(m.handler().snapshot().is_err());
     assert_eq!(m.env.drain_signals(), 1);
@@ -518,7 +518,7 @@ fn snapshot_holding_the_store_lock_for(
     wait: std::time::Duration,
 ) -> Option<jjfsd::control::SnapshotOutcome> {
     let handler = m.handler();
-    let locked = core_vfs::locking::lock_all(m.fs.store()).unwrap();
+    let locked = core_vfs_reimpl::locking::lock_all(m.fs.store()).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || sender.send(handler.snapshot()).unwrap());
     let outcome = receiver.recv_timeout(wait).ok();
@@ -717,7 +717,7 @@ fn a_walk_that_finds_nothing_marks_the_workspace_clean() {
 /// the clean mark.
 #[test]
 fn every_change_needs_a_walk_again() {
-    use core_vfs::filesystem::SetAttrRequest;
+    use core_vfs_reimpl::filesystem::SetAttrRequest;
 
     type Change = fn(&Mount);
     let changes: [(&str, Change); 7] = [

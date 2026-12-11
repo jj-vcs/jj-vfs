@@ -35,9 +35,9 @@
 //!   shell's working directory inside the mount survives a checkout. Every
 //!   directory's base becomes its tree in the new root, and its changes are
 //!   only the kept ones. New trees are read with `ReadTree` under the lock
-//!   (allowed like a hydration, see `core_vfs::locking`), all of them before
-//!   anything changes, so a failed read leaves the workspace as it was. A
-//!   hydrated directory whose base already is its new tree at the same path,
+//!   (allowed like a hydration, see `core_vfs_reimpl::locking`), all of them
+//!   before anything changes, so a failed read leaves the workspace as it was.
+//!   A hydrated directory whose base already is its new tree at the same path,
 //!   with nothing changed at or below it, is skipped without a `ReadTree`.
 //! * A retired file whose content or executable bit changed is invalidated, and
 //!   a new content gets a new mtime, so tools that compare times see it. A
@@ -56,20 +56,20 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use core_vfs::backends::NewChild;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsResult;
-use core_vfs::filesystem::Filesystem as _;
-use core_vfs::fs_context::FsContext;
-use core_vfs::inode::InodeKind;
-use core_vfs::inode_store::InodeAllocator;
-use core_vfs::locking::LockedInodes;
-use core_vfs::locking::lock_all;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileType;
-use core_vfs::types::INodeNo;
-use core_vfs::user_context::UserContext;
-use core_vfs::vfs_core::VfsCore;
+use core_vfs_reimpl::backends::NewChild;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::inode::InodeKind;
+use core_vfs_reimpl::inode_store::InodeAllocator;
+use core_vfs_reimpl::locking::LockedInodes;
+use core_vfs_reimpl::locking::lock_all;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::user_context::UserContext;
+use core_vfs_reimpl::vfs_core::VfsCore;
 
 use crate::backends::jj_directory::EntryChange;
 use crate::backends::jj_directory::JjDirectory;
@@ -757,7 +757,7 @@ impl Merge<'_, '_, '_> {
                 .directory(parent)?
                 .hydrated_mut()
                 .ok_or_else(|| VfsError::internal("merging an unread directory"))?;
-            core_vfs::backends::DirectoryBackend::remove_child(directory, context, name)?;
+            core_vfs_reimpl::backends::DirectoryBackend::remove_child(directory, context, name)?;
             self.locked
                 .get_mut(old)?
                 .add_remove_parent(None, Some(parent))?;

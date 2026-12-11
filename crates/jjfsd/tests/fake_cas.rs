@@ -16,8 +16,8 @@
 //! backends use instead of jj-daemon. It must behave like `VfsObjects` as
 //! the proto describes it.
 
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsErrorKind;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsErrorKind;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
 use jjfsd::cas::TreeEntry;

@@ -32,16 +32,16 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use core_vfs::clock::RealClock;
-use core_vfs::extensions::ExtensionsBuilder;
-use core_vfs::fuser_adapter::AdapterConfig;
-use core_vfs::fuser_adapter::FuserAdapter;
-use core_vfs::memory_nodes::MemoryChildFactory;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileType;
-use core_vfs::user_context::UserContext;
-use core_vfs::vfs_core::VfsCore;
-use core_vfs::virtual_dir::VirtualDirectory;
+use core_vfs_reimpl::clock::RealClock;
+use core_vfs_reimpl::extensions::ExtensionsBuilder;
+use core_vfs_reimpl::fuser_adapter::AdapterConfig;
+use core_vfs_reimpl::fuser_adapter::FuserAdapter;
+use core_vfs_reimpl::memory_nodes::MemoryChildFactory;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::user_context::UserContext;
+use core_vfs_reimpl::vfs_core::VfsCore;
+use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 
 /// Why the mount test cannot run here, if it cannot.
 fn missing_prerequisite() -> Option<String> {

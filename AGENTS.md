@@ -8,7 +8,7 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 
 ## Workspace Crates and Binary Surfaces
 
-* **Core VFS ([crates/core_vfs](crates/core_vfs/src/lib.rs), `core_vfs`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs/README.md) is binding.
+* **Core VFS ([crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs), `core_vfs_reimpl`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs_reimpl/README.md) is binding.
 * **Protocol ([crates/jjfsd-proto](crates/jjfsd-proto/src/lib.rs), `jjfsd-proto`):** The `jjfsd.v1alpha` gRPC protocol between jjfsd and jj-daemon.
 * **FUSE Daemon ([crates/jjfsd](crates/jjfsd/src/lib.rs), `jjfsd`):** Serves one jj workspace from jj-daemon over Linux FUSE. Links no `jj_lib`.
 * **Prototype ([crates/jjfsd-prototype](crates/jjfsd-prototype/src/lib.rs), `jjfsd-prototype`):** The earlier read-only FUSE prototype backed by `jj_lib` repositories, kept until `jjfsd` replaces it.

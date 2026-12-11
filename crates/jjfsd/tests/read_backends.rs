@@ -19,10 +19,10 @@ mod read_support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use core_vfs::backends::DirectoryBackend;
-use core_vfs::backends::NewChild;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsErrorKind;
+use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::NewChild;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsErrorKind;
 use jjfsd::fake_cas::CallRecord;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
@@ -79,7 +79,7 @@ fn getattr_on_an_unhydrated_directory_makes_no_read_tree_call() {
     let (root_id, _) = fixture(&env.cas);
     let mut root = env.root(root_id);
     let attr = root.getattr(&env.context()).unwrap();
-    assert_eq!(attr.kind, core_vfs::types::FileType::Directory);
+    assert_eq!(attr.kind, core_vfs_reimpl::types::FileType::Directory);
     assert_eq!(env.cas.calls().read_tree, 0);
 
     // A subdirectory is not hydrated until it is entered, either.
@@ -250,8 +250,8 @@ fn a_read_tree_error_that_is_not_transient_is_cached() {
 
 #[test]
 fn a_file_and_a_symlink_work_without_a_directory() {
-    use core_vfs::backends::FileBackend as _;
-    use core_vfs::backends::SymlinkBackend as _;
+    use core_vfs_reimpl::backends::FileBackend as _;
+    use core_vfs_reimpl::backends::SymlinkBackend as _;
     use jjfsd::backends::jj_file::JjFile;
     use jjfsd::backends::jj_symlink::JjSymlink;
 

@@ -22,10 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use core_vfs::backends::FileBackend;
-use core_vfs::backends::SymlinkBackend;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsErrorKind;
+use core_vfs_reimpl::backends::FileBackend;
+use core_vfs_reimpl::backends::SymlinkBackend;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsErrorKind;
 use jjfsd::backends::jj_file::JjFile;
 use jjfsd::backends::jj_file::JjFileState;
 use jjfsd::backends::jj_symlink::JjSymlink;
@@ -491,7 +491,7 @@ fn the_last_release_drops_the_cached_content_of_a_clean_file() {
     assert_eq!(env.cas.calls().read_file, 1, "cached while open");
     file.release(
         &env.context(),
-        core_vfs::backends::FileDescriptor::Stateless,
+        core_vfs_reimpl::backends::FileDescriptor::Stateless,
     )
     .unwrap();
     assert_eq!(read_all(&env, &mut file), b"cached");
@@ -505,7 +505,7 @@ fn release_keeps_a_dirty_file() {
     file.write(&env.context(), None, 0, b"two").unwrap();
     file.release(
         &env.context(),
-        core_vfs::backends::FileDescriptor::Stateless,
+        core_vfs_reimpl::backends::FileDescriptor::Stateless,
     )
     .unwrap();
     assert!(file.is_dirty());

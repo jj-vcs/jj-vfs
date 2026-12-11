@@ -29,11 +29,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use core_vfs::clock::RealClock;
-use core_vfs::fuser_adapter::AdapterConfig;
-use core_vfs::fuser_adapter::FuserAdapter;
-use core_vfs::user_context::UserContext;
-use core_vfs::vfs_core::VfsCore;
+use core_vfs_reimpl::clock::RealClock;
+use core_vfs_reimpl::fuser_adapter::AdapterConfig;
+use core_vfs_reimpl::fuser_adapter::FuserAdapter;
+use core_vfs_reimpl::user_context::UserContext;
+use core_vfs_reimpl::vfs_core::VfsCore;
 use jjfsd::backends::jj_directory::root_directory;
 use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::cas::CasClient;

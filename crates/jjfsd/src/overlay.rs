@@ -64,9 +64,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use core_vfs::inode::InodeKind;
-use core_vfs::locking::LockedInodes;
-use core_vfs::types::INodeNo;
+use core_vfs_reimpl::inode::InodeKind;
+use core_vfs_reimpl::locking::LockedInodes;
+use core_vfs_reimpl::types::INodeNo;
 
 use crate::backends::jj_file::JjFile;
 use crate::cas::FileId;
@@ -118,8 +118,8 @@ pub enum CheckoutPhase {
     Retired,
 }
 
-/// The dirty state of one served workspace. jjfsd registers it in core_vfs's
-/// `Extensions` as `Arc<Overlay>`, next to the `CasClient`.
+/// The dirty state of one served workspace. jjfsd registers it in
+/// core_vfs_reimpl's `Extensions` as `Arc<Overlay>`, next to the `CasClient`.
 pub struct Overlay {
     state: Mutex<OverlayState>,
     signal: DirtySignal,

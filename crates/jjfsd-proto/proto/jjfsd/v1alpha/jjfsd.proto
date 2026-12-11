@@ -42,7 +42,7 @@
 //   different major version is refused; minor versions only add fields and
 //   features.
 // - Errors: every RPC fails with a standard gRPC status. jjfsd maps it to a
-//   core_vfs VfsErrorKind and from there to an errno:
+//   core_vfs_reimpl VfsErrorKind and from there to an errno:
 //     NOT_FOUND                           -> ENOENT
 //     INVALID_ARGUMENT                    -> EINVAL
 //     UNAVAILABLE, DEADLINE_EXCEEDED      -> EIO (jjfsd's deadline is 10 s)

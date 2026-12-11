@@ -99,7 +99,7 @@ flowchart LR
 
 `Inode` is the VFS-level POSIX node stored in `InodeStore` and locked individually during operations.
 
-`Inode` is the heart of `core_vfs`, but currently couples to `WorkspaceId` bit-packing, `persistence_proto`, and `PassthroughData` (whose backing `FileBackend` implementation `RegularFile` lives in Mode 2). Also refcounting—inodes are never deleted or evicted on FUSE `forget`.
+`Inode` is the heart of `core_vfs_reimpl`, but currently couples to `WorkspaceId` bit-packing, `persistence_proto`, and `PassthroughData` (whose backing `FileBackend` implementation `RegularFile` lives in Mode 2). Also refcounting—inodes are never deleted or evicted on FUSE `forget`.
 
 - **Identity & addressing**: `id: INodeNo` packs a 20-bit `WorkspaceId` (upper bits; `0` means `None`) and a 44-bit local inode number (`LOCAL_INO_MASK`) via `encode_inode` and `decode_inode`.
 - **Parent tracking & `nlink`**: `parents: Vec<INodeNo>` tracks every directory entry pointing to this inode (including duplicate entries if hard-linked multiple times in the same directory). `backend_attr_to_attr` derives `FileAttr.nlink` directly from `parents.len()`. `add_remove_parent` updates `parents` atomically during `link`, `unlink`, and `rename`.

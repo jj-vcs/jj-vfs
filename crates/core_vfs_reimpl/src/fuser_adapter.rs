@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! The bridge from `fuser` to [`Filesystem`] (README, "FuserAdapter").
-//! Owner: package A3. The only module of core_vfs that depends on `fuser`.
+//! Owner: package A3. The only module of core_vfs_reimpl that depends on
+//! `fuser`.
 //!
 //! * Builds a [`UserContext`] from each `fuser::Request`, calls the filesystem,
 //!   and turns a `VfsError` into its errno, logging unexpected ones.

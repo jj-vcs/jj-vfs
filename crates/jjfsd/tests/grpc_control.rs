@@ -188,7 +188,7 @@ struct Rig {
     daemon: Daemon,
     handler: Arc<Handler>,
     signal: DirtySignal,
-    task: JoinHandle<core_vfs::error::VfsResult<()>>,
+    task: JoinHandle<core_vfs_reimpl::error::VfsResult<()>>,
 }
 
 /// Short waits, so that reconnecting tests stay fast.
@@ -477,7 +477,7 @@ async fn a_different_major_version_on_reconnect_is_final() {
         .unwrap();
     assert_eq!(
         result.unwrap_err().kind(),
-        core_vfs::error::VfsErrorKind::FailedPrecondition
+        core_vfs_reimpl::error::VfsErrorKind::FailedPrecondition
     );
 }
 
@@ -531,7 +531,7 @@ async fn an_unknown_workspace_stops_it() {
     let error = result.unwrap_err();
     assert_eq!(
         error.kind(),
-        core_vfs::error::VfsErrorKind::FailedPrecondition
+        core_vfs_reimpl::error::VfsErrorKind::FailedPrecondition
     );
     // No second attempt.
     let mut daemon = daemon;
@@ -831,7 +831,7 @@ async fn a_refusal_after_a_long_outage_ends_it() {
         .unwrap();
     assert_eq!(
         result.unwrap_err().kind(),
-        core_vfs::error::VfsErrorKind::FailedPrecondition
+        core_vfs_reimpl::error::VfsErrorKind::FailedPrecondition
     );
     // No further attempt.
     assert!(
@@ -925,7 +925,7 @@ async fn a_refusal_ends_it_once_the_workspace_is_clean() {
         .unwrap();
     assert_eq!(
         result.unwrap_err().kind(),
-        core_vfs::error::VfsErrorKind::FailedPrecondition
+        core_vfs_reimpl::error::VfsErrorKind::FailedPrecondition
     );
 }
 

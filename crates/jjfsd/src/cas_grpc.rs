@@ -49,9 +49,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsErrorKind;
-use core_vfs::error::VfsResult;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsErrorKind;
+use core_vfs_reimpl::error::VfsResult;
 use futures::FutureExt as _;
 use futures::StreamExt as _;
 use hyper_util::rt::TokioIo;

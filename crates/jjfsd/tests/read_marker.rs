@@ -21,10 +21,10 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use core_vfs::backends::DirectoryBackend;
-use core_vfs::backends::NewChild;
-use core_vfs::types::FileType;
-use core_vfs::types::OpenFlags;
+use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::NewChild;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::OpenFlags;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::marker::MarkerConfig;
@@ -105,8 +105,8 @@ fn every_write_under_the_marker_is_eperm() {
     else {
         panic!(".jj is a directory");
     };
-    let ino = core_vfs::types::INodeNo::new(999);
-    let eperm = |result: Result<(), core_vfs::error::VfsError>| {
+    let ino = core_vfs_reimpl::types::INodeNo::new(999);
+    let eperm = |result: Result<(), core_vfs_reimpl::error::VfsError>| {
         assert_eq!(result.unwrap_err().errno(), libc::EPERM);
     };
     eperm(

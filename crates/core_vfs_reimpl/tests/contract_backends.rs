@@ -20,17 +20,17 @@ use std::any::Any;
 use std::ffi::OsString;
 use std::time::SystemTime;
 
-use core_vfs::backends::DirectoryBackend;
-use core_vfs::backends::SymlinkBackend;
-use core_vfs::error::VfsError;
-use core_vfs::error::VfsResult;
-use core_vfs::fs_context::FsContext;
-use core_vfs::hydrating_directory_backend::HydrateFuture;
-use core_vfs::hydrating_directory_backend::HydratingDirectoryBackend;
-use core_vfs::memory_nodes::MemorySymlink;
-use core_vfs::types::BackendAttr;
-use core_vfs::types::FileType;
-use core_vfs::virtual_dir::VirtualDirectory;
+use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::SymlinkBackend;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::hydrating_directory_backend::HydrateFuture;
+use core_vfs_reimpl::hydrating_directory_backend::HydratingDirectoryBackend;
+use core_vfs_reimpl::memory_nodes::MemorySymlink;
+use core_vfs_reimpl::types::BackendAttr;
+use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 
 /// A symlink backend that does not override `as_any`.
 struct Plain;

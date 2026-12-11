@@ -27,6 +27,8 @@ use crate::virtual_file::FileAttributes;
 /// Middle-layer filesystem abstraction representing inode-based VFS operations.
 /// This trait acts as the intermediate layer between the FUSE filesystem layer
 /// and the path mapper.
+// `async_trait` puts `#[must_use]` on methods that return `Result`, which clippy flags as redundant.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait VirtualFilesystem {
     async fn get_attributes(&self, path: &Path) -> Result<FileAttributes, JjError>;

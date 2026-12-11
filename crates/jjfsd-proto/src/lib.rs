@@ -36,6 +36,8 @@
 use tonic::Status;
 
 /// Generated messages and stubs of package `jjfsd.v1alpha`.
+// tonic generates `#[must_use]` on `async fn`s that return `Result`, which newer clippy flags.
+#[allow(clippy::double_must_use)]
 pub mod v1alpha {
     include!("generated/jjfsd.v1alpha.rs");
 }

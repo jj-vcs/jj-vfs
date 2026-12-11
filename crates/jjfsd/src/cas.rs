@@ -204,6 +204,8 @@ pub struct TreePage {
 
 /// jj-daemon's object store as jjfsd sees it. One method per `VfsObjects`
 /// RPC; see the proto for the full semantics.
+// `async_trait` puts `#[must_use]` on methods that return `Result`, which clippy flags as redundant.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait CasClient: Send + Sync {
     /// Negotiates the protocol. Fails with `FailedPrecondition` if the major

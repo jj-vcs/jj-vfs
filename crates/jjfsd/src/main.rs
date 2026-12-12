@@ -16,7 +16,9 @@
 //! as a FUSE mount, in the foreground, until SIGINT, SIGTERM, SIGHUP or
 //! SIGQUIT, an unmount from outside, or the end of the `Control` stream
 //! (exit status 1), which only jj-daemon refusing the workspace ends, and only
-//! while no write is unsnapshotted. While jj-daemon is away, however long, or
+//! while no write is unsnapshotted, or the death of its task. After either,
+//! jjfsd checks the store once more and warns about any write left behind,
+//! as after a signal. While jj-daemon is away, however long, or
 //! refuses a workspace with such writes, the mount stays and the `Control`
 //! stream keeps reconnecting: unmounting would lose those writes.
 //!
@@ -283,7 +285,13 @@ fn run(args: Args) -> VfsResult<Stopped> {
         }
         Exit::ControlEnded(error) => {
             tracing::error!(%error, "the Control stream ended; shutting down");
-            session.unmount().and(Err(error))
+            let result = session.unmount();
+            // Nothing can snapshot from here on, but the store may hold writes:
+            // one that landed after a refusal found the workspace clean, or any
+            // the task held when it died. Settling without a stream counts them
+            // and says where they go, as after a signal.
+            settled = settle(&mut signals);
+            result.and(Err(error))
         }
     };
     // Nothing waits for jj-daemon from here on: a checkout that retired

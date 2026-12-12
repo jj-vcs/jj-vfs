@@ -514,6 +514,13 @@ impl Daemon {
         let (session_tx, sessions) = mpsc::unbounded_channel();
         *fake.sessions.lock().unwrap() = Some(session_tx);
         let dir = tempfile::tempdir().unwrap();
+        // Private, as jj-daemon makes its socket's directory: jjfsd trusts no
+        // other (tempfile's directories follow the umask).
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let socket = dir.path().join("daemon.sock");
         let mut daemon = Daemon {
             fake,

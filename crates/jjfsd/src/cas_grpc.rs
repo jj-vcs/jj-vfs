@@ -16,6 +16,13 @@
 //!
 //! * Connects with tonic over a Unix socket (`--daemon-socket`) and calls
 //!   `Hello` first; a different major version stops jjfsd.
+//! * Trusts only this user's jj-daemon, on every connection, reconnects
+//!   included: the socket's directory (symlinks resolved) must belong to this
+//!   user with no access for group or others, and the peer's UID
+//!   (`SO_PEERCRED`) must be ours. Otherwise another local user who listens
+//!   there first, say under `/tmp` without `XDG_RUNTIME_DIR`, would serve the
+//!   mount's trees and receive its writes. The connection fails with
+//!   `PermissionDenied`, which callers treat like any failed connection.
 //! * Every call has a 10 s deadline; for `read_file` it is an idle deadline (10
 //!   s for the response and 10 s for each chunk). `write_file` has 10 s for
 //!   each chunk it sends, and then for the answer 10 s plus one second per
@@ -97,6 +104,76 @@ fn answer_deadline(timeout: Duration, sent: u64) -> Duration {
     timeout + Duration::from_secs_f64(sent as f64 / ANSWER_BYTES_PER_SECOND as f64)
 }
 
+/// Connects to jj-daemon's `socket`, if only this user controls it: its
+/// directory, symlinks resolved, belongs to this user and is closed to group
+/// and others, and the process at the other end runs as this user. jj-daemon
+/// makes the same checks on its side.
+async fn connect_trusted(socket: &Path) -> std::io::Result<UnixStream> {
+    verify_socket_dir(socket)?;
+    let stream = UnixStream::connect(socket).await?;
+    let peer_uid = stream.peer_cred()?.uid();
+    if peer_uid != euid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the process listening on {} runs as another user (UID {peer_uid}), not as this \
+                 user's jj-daemon; stop it, and start jj-daemon with a --socket in a directory \
+                 only you can access",
+                socket.display()
+            ),
+        ));
+    }
+    Ok(stream)
+}
+
+/// Checks that the directory of `socket`, with symlinks resolved, belongs
+/// to this user and gives group and others no access, so that no other user
+/// can have put a socket there.
+fn verify_socket_dir(socket: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let real = std::fs::canonicalize(socket)?;
+    let dir = real.parent().unwrap_or(Path::new("/"));
+    let metadata = std::fs::metadata(dir)?;
+    let problem = if metadata.uid() != euid() {
+        "is owned by another user"
+    } else if metadata.mode() & 0o077 != 0 {
+        "is accessible to group or others (expected mode 0700)"
+    } else {
+        return Ok(());
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "refusing jj-daemon's socket {}: its directory {} {problem}, so another user could be \
+             listening there; start jj-daemon with a --socket in a directory only you can access, \
+             such as under $XDG_RUNTIME_DIR",
+            socket.display(),
+            dir.display()
+        ),
+    ))
+}
+
+/// `err` and its causes, as "a: b: c": tonic's transport error says only
+/// "transport error", and the cause (say, a socket refused as untrusted)
+/// tells the user what to do.
+fn with_causes(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// This process's effective UID.
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// A [`crate::cas::CasClient`] that talks to jj-daemon.
 pub struct GrpcCasClient {
     channel: Channel,
@@ -120,7 +197,7 @@ impl GrpcCasClient {
             .map_err(|err| VfsError::eio(format!("bad endpoint: {err}")))?;
         let connecting = endpoint.connect_with_connector(tower::service_fn(move |_: Uri| {
             let socket = socket.clone();
-            async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(socket).await?)) }
+            async move { Ok::<_, std::io::Error>(TokioIo::new(connect_trusted(&socket).await?)) }
         }));
         let channel = tokio::time::timeout(timeout, connecting)
             .await
@@ -131,7 +208,12 @@ impl GrpcCasClient {
                 )
                 .with_errno(libc::EIO)
             })?
-            .map_err(|err| VfsError::eio(format!("cannot connect to jj-daemon: {err}")))?;
+            .map_err(|err| {
+                VfsError::eio(format!(
+                    "cannot connect to jj-daemon: {}",
+                    with_causes(&err)
+                ))
+            })?;
         let client = Self {
             channel,
             timeout,

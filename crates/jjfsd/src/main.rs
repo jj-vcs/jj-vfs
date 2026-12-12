@@ -22,11 +22,13 @@
 //!
 //! On the first signal with such writes, or an unmount from outside, while
 //! the `Control` stream is attached, jjfsd announces them again
-//! (`WorkspaceDirty`), says on stderr that it waits, and keeps serving until
-//! jj-daemon's snapshot and checkout retire them and the checkout's answer
-//! has left, for at most `--shutdown-wait` (default 5 s: jj-daemon starts at
-//! most one snapshot every 2 s). The wait is extended, up to three times as
-//! long, while a request is unanswered or a snapshot that reported changes
+//! (`WorkspaceDirty` with `stopping`, so that jj-daemon snapshots without
+//! waiting for its interval or a failed snapshot's backoff), says on stderr
+//! that it waits, and keeps serving until jj-daemon's snapshot and checkout
+//! retire them and the checkout's answer has left, for at most
+//! `--shutdown-wait` (default 5 s: a jj-daemon that ignores `stopping` starts
+//! at most one snapshot every 2 s). The wait is extended, up to three times
+//! as long, while a request is unanswered or a snapshot that reported changes
 //! still waits for its checkout. A second signal, the end of that wait, or
 //! no attached stream stops the wait with an error that counts the changes
 //! left behind, and jjfsd exits with status 3: their staging files stay
@@ -467,6 +469,10 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
     // before its `CheckoutDone` leaves, and jj-daemon publishes only on
     // receipt: settled means both.
     let settled = || is_settled(overlay, attach_state);
+    // From here on, every announcement asks jj-daemon to snapshot at once:
+    // its interval, or a failed snapshot's backoff of up to 30 s, would
+    // outlast the wait.
+    attach_state.mark_stopping();
     if settled() {
         return true;
     }
@@ -519,9 +525,9 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
             wait.as_secs_f64(),
         );
     } else {
-        // jj-daemon may already have this announcement queued behind its
-        // throttle; a repeat costs nothing, as reports while one waits make
-        // a single snapshot, and covers one lost with a broken stream.
+        // jj-daemon may already have an announcement queued behind its
+        // throttle; this one carries `stopping`, so it skips the throttle,
+        // and it covers one lost with a broken stream.
         overlay.reannounce();
         eprintln!(
             "jjfsd: waiting up to {}s for jj-daemon to snapshot the {} that no snapshot has seen; \

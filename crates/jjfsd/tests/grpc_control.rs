@@ -250,8 +250,16 @@ fn expect_attach(message: jjfsd_proto::v1alpha::ControlFromJjfsd, root: &[u8]) {
 }
 
 fn expect_dirty(message: jjfsd_proto::v1alpha::ControlFromJjfsd) {
+    assert!(!dirty_stopping(message), "an ordinary workspace_dirty");
+}
+
+/// The `stopping` flag of a `WorkspaceDirty`.
+fn dirty_stopping(message: jjfsd_proto::v1alpha::ControlFromJjfsd) -> bool {
     match message.msg {
-        Some(FromClient::WorkspaceDirty(dirty)) => assert_eq!(dirty.workspace, proto_ws()),
+        Some(FromClient::WorkspaceDirty(dirty)) => {
+            assert_eq!(dirty.workspace, proto_ws());
+            dirty.stopping
+        }
         other => panic!("expected workspace_dirty, got {other:?}"),
     }
 }
@@ -439,6 +447,26 @@ async fn reconnecting_resends_dirty_when_entries_exist() {
     let mut second = rig.daemon.next_session().await;
     expect_attach(second.next().await, b"root0");
     expect_dirty(second.next().await);
+}
+
+/// Once the stop begins, every `WorkspaceDirty` says so, also the one sent
+/// on a new stream after attaching.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announcements_after_the_stop_begins_are_marked_stopping() {
+    let mut rig = start().await;
+    let mut first = rig.daemon.next_session().await;
+    expect_attach(first.next().await, b"root0");
+    rig.signal.raise();
+    expect_dirty(first.next().await);
+    rig.signal.mark_stopping();
+    rig.signal.raise();
+    assert!(dirty_stopping(first.next().await));
+
+    rig.handler.dirty.store(true, Ordering::SeqCst);
+    first.break_stream();
+    let mut second = rig.daemon.next_session().await;
+    expect_attach(second.next().await, b"root0");
+    assert!(dirty_stopping(second.next().await));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

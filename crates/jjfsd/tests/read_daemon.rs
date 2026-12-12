@@ -595,11 +595,17 @@ fn a_signal_waits_for_jj_daemon_to_snapshot_a_fresh_write() {
     let signalled = Instant::now();
     send_signal(&child, libc::SIGTERM);
 
-    // jj-daemon's throttle: the snapshot starts up to 2 s after the report.
-    match runtime.block_on(session.next()).msg {
-        Some(Msg::WorkspaceDirty(_)) => {}
-        other => panic!("expected workspace_dirty, got {other:?}"),
+    // The write announced itself; the stop announces it again, marked
+    // `stopping` so that jj-daemon skips its throttle.
+    loop {
+        match runtime.block_on(session.next()).msg {
+            Some(Msg::WorkspaceDirty(dirty)) if dirty.stopping => break,
+            Some(Msg::WorkspaceDirty(_)) => {}
+            other => panic!("expected workspace_dirty, got {other:?}"),
+        }
     }
+    // An older jj-daemon's throttle: the snapshot starts up to 2 s after the
+    // report.
     std::thread::sleep(Duration::from_secs(1));
     session.send(ControlFromDaemon {
         msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {

@@ -344,6 +344,14 @@ pub struct ControlAttach {
 pub struct WorkspaceDirty {
     #[prost(message, optional, tag = "1")]
     pub workspace: ::core::option::Option<WorkspaceRef>,
+    /// jjfsd is stopping: it unmounts after a short, bounded wait, and what no
+    /// snapshot has recorded by then leaves the workspace. jj-daemon snapshots
+    /// at once, without waiting for the interval between its snapshots or for
+    /// a failed snapshot's retry. jjfsd sets it on every WorkspaceDirty it sends
+    /// from the start of the stop, on a new stream too. A jj-daemon that does
+    /// not know the field treats the message as an ordinary WorkspaceDirty.
+    #[prost(bool, tag = "2")]
+    pub stopping: bool,
 }
 /// Asks jjfsd to snapshot the workspace. jjfsd answers with SnapshotResult or
 /// ControlError.

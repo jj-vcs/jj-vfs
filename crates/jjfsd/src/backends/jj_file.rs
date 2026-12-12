@@ -240,6 +240,15 @@ impl FileBackend for JjFile {
         self.setattr_local(context, size, atime, mtime, ctime, perm)
     }
 
+    fn fsync(
+        &mut self,
+        context: &FsContext<'_>,
+        _fh: FileDescriptor,
+        datasync: bool,
+    ) -> VfsResult<()> {
+        self.sync_local(context, datasync)
+    }
+
     /// vfs_core calls this when the last handle closes. A clean file drops
     /// the content its first read cached, so a tree-wide `grep` does not keep
     /// every file in memory; the next open fetches it again.

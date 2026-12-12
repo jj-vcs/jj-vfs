@@ -278,8 +278,8 @@ pub trait Filesystem: Send + Sync {
     /// by the application (FUSE delivers `release` asynchronously).
     fn release(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()>;
 
-    /// No-op for now: there is no write-ahead log yet, so there is nothing
-    /// to make durable.
+    /// Makes an open file's content durable (`FileBackend::fsync`). The
+    /// default does nothing.
     fn fsync(
         &self,
         _user: UserContext,
@@ -319,7 +319,9 @@ pub trait Filesystem: Send + Sync {
         mode: i32,
     ) -> VfsResult<()>;
 
-    /// No-op for now, like `fsync`.
+    /// No-op for now: a directory's entries (names, renames, deletions) are
+    /// only in memory until a snapshot records them, and there is no
+    /// write-ahead log to make them durable yet.
     fn fsyncdir(
         &self,
         _user: UserContext,

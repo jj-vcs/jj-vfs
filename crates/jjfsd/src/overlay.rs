@@ -403,6 +403,12 @@ impl Overlay {
         self.staging_dir.join(self.next_file_name())
     }
 
+    /// Syncs the staging directory, so that the staging files created or
+    /// renamed in it so far are there after a crash of the machine.
+    pub fn sync_staging_dir(&self) -> io::Result<()> {
+        fs::File::open(&self.staging_dir)?.sync_all()
+    }
+
     /// A fresh path for a pinned copy of a staging file, made by the
     /// snapshot walk for an upload outside the store lock.
     pub fn new_pin_path(&self) -> PathBuf {

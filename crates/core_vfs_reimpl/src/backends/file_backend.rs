@@ -109,6 +109,20 @@ pub trait FileBackend: Send {
         Ok(())
     }
 
+    /// Makes the file's content durable: once this returns `Ok`, the bytes
+    /// written so far survive a crash of the process or of the machine.
+    /// `datasync` asks only for the content and the size (`fdatasync`), not
+    /// the other attributes. The default does nothing, for a backend whose
+    /// content is never only in memory or in an unsynced local file.
+    fn fsync(
+        &mut self,
+        _context: &FsContext<'_>,
+        _fh: FileDescriptor,
+        _datasync: bool,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Manipulates allocated disk space for the range `[offset, offset +
     /// length)`.
     fn fallocate(

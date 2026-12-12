@@ -40,6 +40,8 @@
 //!   releasing the store lock.
 //! * `WorkspaceDirty` is sent whenever the overlay raises its [`DirtySignal`];
 //!   the overlay decides when (the `dirty_announced` flag rule in the proto).
+//!   Once the binary's stop begins ([`DirtySignal::mark_stopping`]), each one
+//!   carries `stopping`, so jj-daemon snapshots without its throttle.
 //!   [`DirtySignal::is_attached`] tells whether a stream is attached to carry
 //!   it, and [`DirtySignal::unanswered_requests`] how many requests it received
 //!   whose answer the transport has not yet taken, and
@@ -217,6 +219,14 @@ impl DirtySignal {
             .is_some_and(|session| session.checkout_due.load(Ordering::SeqCst))
     }
 
+    /// Marks jjfsd as stopping: every `WorkspaceDirty` sent from now on, on
+    /// this stream or a later one, carries `stopping`, so that jj-daemon
+    /// snapshots at once instead of after its interval or a retry's backoff,
+    /// which could outlast the stop's wait.
+    pub fn mark_stopping(&self) {
+        self.stream.stopping.store(true, Ordering::SeqCst);
+    }
+
     /// Queues one `WorkspaceDirty` message. Does nothing once the stream is
     /// gone.
     pub fn raise(&self) {
@@ -247,6 +257,8 @@ struct StreamState {
     /// has not taken; see [`DirtySignal::checkout_answer_sent`]. Outlives
     /// the streams: an answer lost with its stream stays owed.
     owed_checkout: Mutex<Option<u64>>,
+    /// See [`DirtySignal::mark_stopping`].
+    stopping: AtomicBool,
 }
 
 impl Default for StreamState {
@@ -254,6 +266,7 @@ impl Default for StreamState {
         Self {
             session: Mutex::new(None),
             owed_checkout: Mutex::new(None),
+            stopping: AtomicBool::new(false),
         }
     }
 }
@@ -833,7 +846,11 @@ async fn run_session(
     if has_dirty {
         // One announcement covers every signal queued so far.
         while dirty.try_recv().is_some() {}
-        if sender.send(dirty_message(workspace)).await.is_err() {
+        if sender
+            .send(dirty_message(workspace, &dirty.stream))
+            .await
+            .is_err()
+        {
             return broken(
                 VfsError::unavailable("Control stream closed"),
                 Some(attached_at),
@@ -906,7 +923,7 @@ async fn run_session(
             signal = dirty.recv(), if *dirty_open => {
                 if !signal {
                     *dirty_open = false;
-                } else if sender.send(dirty_message(workspace)).await.is_err() {
+                } else if sender.send(dirty_message(workspace, &dirty.stream)).await.is_err() {
                     break broken(VfsError::unavailable("Control stream closed"), Some(attached_at));
                 }
             }
@@ -929,10 +946,11 @@ async fn run_session(
     end
 }
 
-fn dirty_message(workspace: &WorkspaceRef) -> v1alpha::ControlFromJjfsd {
+fn dirty_message(workspace: &WorkspaceRef, stream: &StreamState) -> v1alpha::ControlFromJjfsd {
     v1alpha::ControlFromJjfsd {
         msg: Some(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: proto_workspace(workspace),
+            stopping: stream.stopping.load(Ordering::SeqCst),
         })),
     }
 }

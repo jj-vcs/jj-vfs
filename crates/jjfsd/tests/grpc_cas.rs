@@ -119,6 +119,52 @@ async fn connect_fails_without_a_socket() {
     assert_eq!(error.errno(), libc::EIO);
 }
 
+/// Sets the mode of `dir`.
+fn chmod(dir: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A socket in a directory that group or others can enter could have been
+/// put there by another user: connect refuses it, and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_refuses_a_socket_in_an_open_directory() {
+    let daemon = Daemon::start();
+    let dir = daemon.socket.parent().unwrap();
+    chmod(dir, 0o755);
+    let Err(error) = GrpcCasClient::connect(&daemon.socket).await else {
+        panic!("connect must refuse a socket in a directory others can access");
+    };
+    chmod(dir, 0o700);
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("is accessible to group or others"),
+        "{message}"
+    );
+    // The same socket in a private directory is trusted.
+    GrpcCasClient::connect(&daemon.socket).await.unwrap();
+}
+
+/// The directory checked is the socket's own, with symlinks resolved: a
+/// link in an open directory (such as a workspace's `.jj/daemon.sock`) to a
+/// socket in a private one is trusted, and a link in a private directory to
+/// a socket in an open one is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_checks_the_directory_the_socket_link_resolves_to() {
+    let daemon = Daemon::start();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("daemon.sock");
+    std::os::unix::fs::symlink(&daemon.socket, &link).unwrap();
+    chmod(links.path(), 0o755);
+    GrpcCasClient::connect(&link).await.unwrap();
+
+    chmod(links.path(), 0o700);
+    chmod(daemon.socket.parent().unwrap(), 0o755);
+    let result = GrpcCasClient::connect(&link).await;
+    chmod(daemon.socket.parent().unwrap(), 0o700);
+    assert!(result.is_err(), "connect must refuse the link");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_workspaces_round_trip() {
     let daemon = Daemon::start();

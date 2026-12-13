@@ -480,15 +480,43 @@ impl Overlay {
         }
     }
 
-    /// Replaces the manifest with `text` (see `manifest`). A failure is only
-    /// logged, like [`Self::note_staging_origin`].
+    /// Replaces the manifest with `text` (see `manifest`), and makes it and
+    /// `origins` durable: synced, with the state directory. Call it without
+    /// the store lock, as it waits for the disk. A failure is only logged,
+    /// like [`Self::note_staging_origin`].
     pub fn write_manifest(&self, text: &str) {
         let temporary = self.manifest_path.with_extension("new");
-        let result =
-            fs::write(&temporary, text).and_then(|()| fs::rename(&temporary, &self.manifest_path));
+        let result = (|| {
+            let mut file = fs::File::create(&temporary)?;
+            io::Write::write_all(&mut file, text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &self.manifest_path)?;
+            self.sync_paths()
+        })();
         if let Err(error) = result {
             tracing::warn!("cannot write {}: {error}", self.manifest_path.display());
         }
+    }
+
+    /// Syncs `origins` and the state directory, so that the lines written so
+    /// far, and a manifest renamed into place, survive a crash of the
+    /// machine. Lines are not synced one by one: that would add a disk wait
+    /// to the first write of every file.
+    pub fn sync_paths(&self) -> io::Result<()> {
+        let origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = origins.as_ref() {
+            file.sync_data()?;
+        }
+        drop(origins);
+        let state_dir = self
+            .manifest_path
+            .parent()
+            .ok_or_else(|| io::Error::other("the manifest has no directory"))?;
+        fs::File::open(state_dir)?.sync_all()
     }
 
     /// Deletes the manifest and `origins` once nothing is dirty: they

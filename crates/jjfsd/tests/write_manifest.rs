@@ -96,6 +96,26 @@ fn a_snapshot_writes_every_change_with_its_staging_file() {
     assert_eq!(staged(&m, &staging), b"new alpha");
 }
 
+/// The manifest replaces the old one whole, through a temporary file that
+/// does not stay, and `origins` and the state directory can be synced
+/// (which a snapshot does after the walk, outside the store lock).
+#[test]
+fn a_snapshot_replaces_the_manifest_and_syncs_the_paths() {
+    let m = Mount::fixture();
+    m.env.overlay.sync_paths().unwrap();
+    m.write("a.txt", b"one");
+    m.handler().snapshot().unwrap();
+    m.write("b.txt", b"two");
+    m.handler().snapshot().unwrap();
+    let manifest = lines(&m, "manifest");
+    assert!(
+        manifest.iter().any(|line| line.ends_with("\tb.txt")),
+        "{manifest:?}"
+    );
+    assert!(!m.env.state_dir.path().join("manifest.new").exists());
+    m.env.overlay.sync_paths().unwrap();
+}
+
 #[test]
 fn a_checkout_that_retires_everything_forgets_the_paths() {
     let m = Mount::fixture();

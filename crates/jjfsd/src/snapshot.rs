@@ -551,22 +551,19 @@ pub fn snapshot(
     }
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
-    let (start, mut entries, uploads) = {
+    let (start, mut entries, uploads, manifest) = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
         let start = overlay.begin_snapshot();
         overlay.clean_orphans(&mut locked);
         match walk(&mut locked, &context, owner, Some(overlay)) {
             Ok(found) => {
-                if found.entries.is_empty() {
+                let manifest = if found.entries.is_empty() {
                     overlay.mark_clean(start.snapshot_gen);
+                    None
                 } else {
-                    // Before the uploads: a crash while they run still
-                    // leaves the paths. One write of a file, no fsync.
-                    overlay.write_manifest(
-                        &found.manifest(&start.base_root_tree_id, start.snapshot_gen),
-                    );
-                }
-                (start, found.entries, found.uploads)
+                    Some(found.manifest(&start.base_root_tree_id, start.snapshot_gen))
+                };
+                (start, found.entries, found.uploads, manifest)
             }
             Err(error) => {
                 // The walk cleared `dirty_announced`; the changes are still
@@ -576,6 +573,11 @@ pub fn snapshot(
             }
         }
     };
+    // Before the uploads, so a crash while they run still leaves the paths;
+    // after the store lock, as it waits for the disk.
+    if let Some(manifest) = manifest {
+        overlay.write_manifest(&manifest);
+    }
     let result = context.block_on(upload_all(&uploads, cas, workspace));
     let result = result.map(|uploaded| {
         for (upload, file_id) in uploaded {

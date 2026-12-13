@@ -20,16 +20,19 @@
 //!   [`render`] writes, with the staging file of each dirty file. Each walk
 //!   that reports changes replaces it (a new file renamed over the old one, so
 //!   a crash leaves the old or the new whole), as does the count of changes
-//!   left behind at a stop. A staging file keeps its name across writes, so the
-//!   bytes it holds may be newer than the walk.
+//!   left behind at a stop. Each replacement is synced, with `origins` and the
+//!   state directory, so both survive a crash of the machine as of the last
+//!   walk. A staging file keeps its name across writes, so the bytes it holds
+//!   may be newer than the walk.
 //! * `origins`: one line per staging file, appended when it is made, with what
 //!   it was made for: `committed <path>` for a committed file's first change
 //!   (its path in the committed tree; it may have moved since), `new <name>`
 //!   for a created file, whose directory a backend doesn't know. It names the
 //!   files the last walk didn't see. One `write` before the reply to the FUSE
-//!   call that made the staging file, in no `fsync`, like the staging files
-//!   themselves: it outlives a killed or crashed jjfsd, not a crash of the
-//!   kernel.
+//!   call that made the staging file: it outlives a killed or crashed jjfsd at
+//!   once, and a crash of the kernel once the next walk syncs it
+//!   (`Overlay::sync_paths`). Lines are not synced one by one, which would add
+//!   a disk wait to the first write of every file.
 //! * Both describe the staging directory's content, so a checkout or a walk
 //!   after which nothing is dirty deletes them (`Overlay::forget_paths`), and
 //!   the next start moves them to `lost-*` with the staging files.

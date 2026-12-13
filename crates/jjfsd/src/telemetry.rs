@@ -1,0 +1,341 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! OpenTelemetry spans for the `Control` requests jjfsd answers.
+//!
+//! jj-daemon sends each `SnapshotRequest` and `CheckoutRequest` with the trace
+//! context of the jj command it serves (`ControlFromDaemon.trace_context`).
+//! jjfsd answers the request in a span of that trace ([`request_span`]) and
+//! sends its `VfsObjects` calls with that span's `traceparent`
+//! ([`with_trace_context`]), so jj-daemon's spans for them join the trace
+//! too.
+//!
+//! Spans leave the process only when `OTEL_EXPORTER_OTLP_ENDPOINT` (or
+//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) names an OTLP/HTTP collector
+//! ([`otlp_layer`]), and then only the spans of this module: a span elsewhere
+//! may record a path or other data that must not leave the machine. The
+//! exporter has no TLS, so an `https://` endpoint is refused with a warning
+//! rather than failing quietly: the collector is meant to run on the same
+//! machine. `OTEL_RESOURCE_ATTRIBUTES` is added to the exported resource.
+//!
+//! A call takes the context of the *current* span. A span of another module,
+//! which the exporter never sees, has none, so a call made in one carries
+//! no trace context: a span around jjfsd's calls to jj-daemon would cut
+//! them out of the trace, unless it is made here too.
+
+use std::collections::HashMap;
+
+use opentelemetry::propagation::Extractor;
+use opentelemetry::propagation::Injector;
+use opentelemetry::propagation::TextMapPropagator as _;
+use opentelemetry::trace::TraceContextExt as _;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use tonic::metadata::MetadataKey;
+use tonic::metadata::MetadataMap;
+use tonic::metadata::MetadataValue;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use tracing_subscriber::Layer;
+use tracing_subscriber::registry::LookupSpan;
+
+/// Sends the spans that are left when dropped: drop it once the runtime is
+/// gone, as the exporter blocks.
+pub struct TracerGuard(opentelemetry_sdk::trace::SdkTracerProvider);
+
+impl Drop for TracerGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.shutdown() {
+            tracing::warn!(%error, "could not send the last spans");
+        }
+    }
+}
+
+/// The layer that exports this module's spans over OTLP/HTTP, and its guard,
+/// if `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+/// is set.
+pub fn otlp_layer<S>() -> Option<(impl Layer<S>, TracerGuard)>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    let configured = [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !configured {
+        return None;
+    }
+    if let Some(endpoint) = https_endpoint(|name| std::env::var(name).ok()) {
+        // Before the subscriber is set up, so not through `tracing`.
+        eprintln!(
+            "jjfsd: not exporting spans: {endpoint} is an https:// endpoint, and only http:// is \
+             supported; run a collector on this machine and point OTEL_EXPORTER_OTLP_ENDPOINT at \
+             it"
+        );
+        return None;
+    }
+    let exporter = match opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(error) => {
+            // Before the subscriber is set up, so not through `tracing`.
+            eprintln!("jjfsd: not exporting spans: {error}");
+            return None;
+        }
+    };
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(
+            opentelemetry_sdk::Resource::builder()
+                .with_service_name("jjfsd")
+                .build(),
+        )
+        .build();
+    let layer = tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("jjfsd"))
+        .with_filter(tracing_subscriber::filter::filter_fn(exported));
+    Some((layer, TracerGuard(provider)))
+}
+
+/// The OTLP endpoint, if it is configured with `https://`, which the exporter
+/// cannot reach (it is built without TLS). `var` reads the environment.
+fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    [
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    ]
+    .iter()
+    .filter_map(|name| var(name))
+    .find(|value| !value.is_empty())
+    .filter(|value| {
+        value
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("https://")
+    })
+}
+
+/// Whether spans and events of this kind may leave the process: only this
+/// module's spans.
+fn exported(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_span() && metadata.target() == module_path!()
+}
+
+/// The span in which jjfsd answers the `Control` request `request_id`, a
+/// `snapshot` or a `checkout`: a child of the span `trace_context` names, if
+/// it names a valid one.
+pub(crate) fn request_span(
+    kind: &'static str,
+    request_id: u64,
+    trace_context: &HashMap<String, String>,
+) -> tracing::Span {
+    let span = tracing::info_span!(
+        "control request",
+        control.request = kind,
+        control.request_id = request_id,
+        otel.status_code = tracing::field::Empty,
+    );
+    let parent = TraceContextPropagator::new().extract(&CarrierExtractor(trace_context));
+    if parent.span().span_context().is_valid() {
+        let _ = span.set_parent(parent);
+    }
+    span
+}
+
+/// Marks `span` as failed.
+pub(crate) fn record_failure(span: &tracing::Span) {
+    span.record("otel.status_code", "ERROR");
+}
+
+/// A `tonic` interceptor that adds the current span's trace context to the
+/// request, if it has one.
+pub(crate) fn with_trace_context(
+    mut request: tonic::Request<()>,
+) -> Result<tonic::Request<()>, tonic::Status> {
+    inject_current_context(request.metadata_mut());
+    Ok(request)
+}
+
+/// The type of [`with_trace_context`], for the clients that use it.
+pub(crate) type TraceContextInterceptor =
+    fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
+
+fn inject_current_context(metadata: &mut MetadataMap) {
+    let context = tracing::Span::current().context();
+    if !context.span().span_context().is_valid() {
+        return;
+    }
+    TraceContextPropagator::new().inject_context(&context, &mut MetadataInjector(metadata));
+}
+
+struct CarrierExtractor<'a>(&'a HashMap<String, String>);
+
+impl Extractor for CarrierExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(String::as_str).collect()
+    }
+}
+
+struct MetadataInjector<'a>(&'a mut MetadataMap);
+
+impl Injector for MetadataInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if let (Ok(key), Ok(value)) = (
+            MetadataKey::from_bytes(key.as_bytes()),
+            MetadataValue::try_from(value.as_str()),
+        ) {
+            self.0.insert(key, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::trace::SpanId;
+    use opentelemetry::trace::TraceId;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::*;
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    fn carrier(traceparent: &str) -> HashMap<String, String> {
+        HashMap::from([("traceparent".to_owned(), traceparent.to_owned())])
+    }
+
+    /// The request's span continues jj-daemon's trace, its calls carry the
+    /// request span's context, and nothing but that span is exported.
+    #[test]
+    fn requests_continue_jj_daemons_trace() {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("test"))
+                .with_filter(tracing_subscriber::filter::filter_fn(exported)),
+        );
+        let sent = tracing::subscriber::with_default(subscriber, || {
+            request_span("snapshot", 7, &carrier(TRACEPARENT)).in_scope(|| {
+                tracing::info_span!(target: "jjfsd::snapshot", "walk", path = "secret/file")
+                    .in_scope(|| {});
+                tracing::info!("not sent");
+                with_trace_context(tonic::Request::new(())).unwrap()
+            })
+        });
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let names: Vec<_> = spans.iter().map(|span| span.name.as_ref()).collect();
+        assert_eq!(names, ["control request"]);
+        let span = &spans[0];
+        assert!(span.events.is_empty(), "{:?}", span.events);
+        assert_eq!(
+            span.span_context.trace_id(),
+            TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap()
+        );
+        assert_eq!(
+            span.parent_span_id,
+            SpanId::from_hex("00f067aa0ba902b7").unwrap()
+        );
+        let traceparent = sent
+            .metadata()
+            .get("traceparent")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            traceparent,
+            format!(
+                "00-{}-{}-01",
+                span.span_context.trace_id(),
+                span.span_context.span_id()
+            )
+        );
+    }
+
+    /// Without a valid trace context, the request's span starts a trace of its
+    /// own, and outside any trace a call carries nothing.
+    #[test]
+    fn a_missing_or_malformed_context_starts_no_trace_of_jj_daemons() {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        tracing::subscriber::with_default(subscriber, || {
+            for trace_context in [HashMap::new(), carrier("00-not-a-trace-01")] {
+                request_span("checkout", 1, &trace_context).in_scope(|| {});
+            }
+        });
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 2);
+        for span in &spans {
+            assert!(span.span_context.is_valid());
+            assert_eq!(span.parent_span_id, SpanId::INVALID);
+        }
+        assert_ne!(
+            spans[0].span_context.trace_id(),
+            spans[1].span_context.trace_id()
+        );
+        let request = with_trace_context(tonic::Request::new(())).unwrap();
+        assert!(request.metadata().is_empty(), "{:?}", request.metadata());
+    }
+
+    /// An `https://` endpoint is refused (the exporter has no TLS); the
+    /// traces-specific variable wins over the general one, as in the SDK.
+    #[test]
+    fn https_endpoints_are_refused() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        assert_eq!(https_endpoint(env(&[])), None);
+        assert_eq!(
+            https_endpoint(env(&[(
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://localhost:4318"
+            )])),
+            None
+        );
+        assert_eq!(
+            https_endpoint(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector")])),
+            Some("https://collector".to_owned())
+        );
+        assert_eq!(
+            https_endpoint(env(&[
+                (
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                    "http://localhost:4318/v1/traces"
+                ),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector"),
+            ])),
+            None
+        );
+    }
+}

@@ -84,10 +84,22 @@ use tokio::signal::unix::SignalKind;
 const PROTOCOL_MAJOR: u32 = 1;
 
 fn main() -> ExitCode {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
     let args = Args::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
+    // Spans go to an OTLP collector only if `OTEL_EXPORTER_OTLP_ENDPOINT` is
+    // set (see `jjfsd::telemetry`). The guard sends the last ones when it is
+    // dropped at the end of `main`, after `run` has shut the runtime down.
+    let (otlp, _spans) = jjfsd::telemetry::otlp_layer().unzip();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(tracing_subscriber::EnvFilter::from_default_env()),
+        )
+        .with(otlp)
         .init();
     match run(args) {
         Ok(Stopped::Clean) => ExitCode::SUCCESS,

@@ -309,8 +309,21 @@ pub mod control_from_jjfsd {
     }
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlFromDaemon {
+    /// The trace context of the jj-daemon work that sent this request, as a
+    /// W3C Trace Context carrier: the keys `traceparent` and, if any,
+    /// `tracestate`, with their header values. Empty when jj-daemon isn't
+    /// tracing. jjfsd makes the work it does to answer the request, the
+    /// VfsObjects calls included, part of that trace: it sends those calls the
+    /// same headers, naming its own span. A stream carries no other metadata
+    /// per message, so this is the only way for the request's trace to reach
+    /// jjfsd. A jjfsd that doesn't trace ignores it.
+    #[prost(map = "string, string", tag = "3")]
+    pub trace_context: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
     #[prost(oneof = "control_from_daemon::Msg", tags = "1, 2")]
     pub msg: ::core::option::Option<control_from_daemon::Msg>,
 }

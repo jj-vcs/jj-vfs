@@ -48,7 +48,11 @@ directory. On a signal or an unmount from outside, jjfsd asks jj-daemon to
 snapshot them and waits for that (`--shutdown-wait`); what is still not
 snapshotted when it exits, or after a crash, leaves the workspace: the next
 start moves its bytes to `lost-<unix seconds>` in the state directory, from
-where they can be copied back by hand.
+where they can be copied back by hand. Staging files have numbers, not names:
+next to them, `manifest` lists every change the last snapshot walk (or the
+count at a stop) saw, with the staging file of each written file, and
+`origins` names the path each staging file was made for, including those made
+after that walk. Both are plain text, one tab-separated line per entry.
 
 ## Registration With jj-daemon
 

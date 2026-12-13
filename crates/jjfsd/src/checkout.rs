@@ -89,7 +89,7 @@ use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
 use crate::overlay::Overlay;
-use crate::snapshot::count_changes;
+use crate::snapshot::count_and_record_changes;
 use crate::snapshot::has_changes;
 use crate::snapshot::jj_directory;
 use crate::snapshot::join_path;
@@ -124,7 +124,8 @@ impl JjControlHandler {
 impl JjControlHandler {
     /// How many changed entries no snapshot has retired yet: what a snapshot
     /// now would report. None marks the overlay known clean, like
-    /// [`ControlHandler::has_dirty_entries`].
+    /// [`ControlHandler::has_dirty_entries`]; any are written to the
+    /// overlay's manifest, for a stop that leaves them behind.
     pub fn changed_entry_count(&self) -> VfsResult<usize> {
         if self.overlay.is_known_clean() {
             return Ok(0);
@@ -133,7 +134,7 @@ impl JjControlHandler {
         let context = self.fs.create_context(owner);
         let mut locked = lock_all(self.fs.store())?;
         let generation = self.overlay.current_generation();
-        let count = count_changes(&mut locked, &context, owner)?;
+        let count = count_and_record_changes(&mut locked, &context, owner, &self.overlay)?;
         if count == 0 {
             self.overlay.mark_clean(generation);
         }

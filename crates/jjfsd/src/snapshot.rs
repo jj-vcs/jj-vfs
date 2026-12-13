@@ -50,6 +50,8 @@
 //!   the workspace dirty again, since the walk had cleared the flag.
 //! * Clears nothing; `checkout` retires entries. Deletes the staging files of
 //!   closed orphans while it holds the lock.
+//! * Replaces the overlay's manifest (see `manifest`) when it finds changes,
+//!   under the lock, so a crash before their checkout leaves their paths.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -193,6 +195,9 @@ struct Walk<'l, 'a, 'c> {
     overlay: Option<&'c Overlay>,
     entries: Vec<ChangedEntry>,
     uploads: Vec<Upload>,
+    /// By entry index, the staging file of each dirty file, for the
+    /// manifest.
+    staging: Vec<(usize, PathBuf)>,
 }
 
 impl Walk<'_, '_, '_> {
@@ -336,11 +341,18 @@ impl Walk<'_, '_, '_> {
             return Ok(());
         }
         let generation = file.generation().unwrap_or_default();
+        let staging = match file.state() {
+            crate::backends::jj_file::JjFileState::Dirty { staging, .. } => Some(staging.clone()),
+            crate::backends::jj_file::JjFileState::Clean { .. } => None,
+        };
         let pin = match overlay {
             Some(overlay) => file.pin_for_upload(overlay)?,
             None => None,
         };
         let index = self.entries.len();
+        if let Some(staging) = staging {
+            self.staging.push((index, staging));
+        }
         if let Some(pin) = pin {
             let size = std::fs::metadata(&pin).map_or(0, |metadata| metadata.len());
             self.uploads.push(Upload {
@@ -385,6 +397,27 @@ impl Walk<'_, '_, '_> {
     }
 }
 
+/// What a walk found: the changed entries, the pins to upload and the
+/// staging files of the dirty files.
+struct Found {
+    entries: Vec<ChangedEntry>,
+    uploads: Vec<Upload>,
+    staging: Vec<(usize, PathBuf)>,
+}
+
+impl Found {
+    /// The manifest's text for these changes, on `root_tree_id` at
+    /// `generation`.
+    fn manifest(&self, root_tree_id: &crate::cas::TreeId, generation: u64) -> String {
+        let staging: Vec<(usize, &std::path::Path)> = self
+            .staging
+            .iter()
+            .map(|(index, path)| (*index, path.as_path()))
+            .collect();
+        crate::manifest::render(root_tree_id, generation, &self.entries, &staging)
+    }
+}
+
 /// Walks the whole workspace under the locked store. With `overlay`, pins
 /// every dirty file for an upload; without, it is a dry run whose dirty
 /// files carry an empty id.
@@ -393,7 +426,7 @@ fn walk(
     context: &FsContext<'_>,
     owner: UserContext,
     overlay: Option<&Overlay>,
-) -> VfsResult<(Vec<ChangedEntry>, Vec<Upload>)> {
+) -> VfsResult<Found> {
     let mut walk = Walk {
         locked,
         context,
@@ -401,12 +434,17 @@ fn walk(
         overlay,
         entries: Vec::new(),
         uploads: Vec::new(),
+        staging: Vec::new(),
     };
     if let Err(error) = walk.changes_in(INodeNo::ROOT, "") {
         delete_pins(&walk.uploads);
         return Err(error);
     }
-    Ok((walk.entries, walk.uploads))
+    Ok(Found {
+        entries: walk.entries,
+        uploads: walk.uploads,
+        staging: walk.staging,
+    })
 }
 
 fn delete_pins(uploads: &[Upload]) {
@@ -426,16 +464,23 @@ pub(crate) fn has_changes(
     context: &FsContext<'_>,
     owner: UserContext,
 ) -> VfsResult<bool> {
-    Ok(!walk(locked, context, owner, None)?.0.is_empty())
+    Ok(!walk(locked, context, owner, None)?.entries.is_empty())
 }
 
-/// How many entries a snapshot would report.
-pub(crate) fn count_changes(
+/// How many entries a snapshot would report, after writing them to the
+/// manifest when there are any: for a stop that leaves them behind.
+pub(crate) fn count_and_record_changes(
     locked: &mut LockedInodes<'_>,
     context: &FsContext<'_>,
     owner: UserContext,
+    overlay: &Overlay,
 ) -> VfsResult<usize> {
-    Ok(walk(locked, context, owner, None)?.0.len())
+    let found = walk(locked, context, owner, None)?;
+    if !found.entries.is_empty() {
+        overlay
+            .write_manifest(&found.manifest(&overlay.root_tree_id(), overlay.current_generation()));
+    }
+    Ok(found.entries.len())
 }
 
 fn internal(error: VfsError) -> ControlFailure {
@@ -511,11 +556,17 @@ pub fn snapshot(
         let start = overlay.begin_snapshot();
         overlay.clean_orphans(&mut locked);
         match walk(&mut locked, &context, owner, Some(overlay)) {
-            Ok((entries, uploads)) => {
-                if entries.is_empty() {
+            Ok(found) => {
+                if found.entries.is_empty() {
                     overlay.mark_clean(start.snapshot_gen);
+                } else {
+                    // Before the uploads: a crash while they run still
+                    // leaves the paths. One write of a file, no fsync.
+                    overlay.write_manifest(
+                        &found.manifest(&start.base_root_tree_id, start.snapshot_gen),
+                    );
                 }
-                (start, entries, uploads)
+                (start, found.entries, found.uploads)
             }
             Err(error) => {
                 // The walk cleared `dirty_announced`; the changes are still

@@ -22,7 +22,8 @@
 //! * **Ids** are opaque bytes minted by jj-daemon; jjfsd never parses them.
 //! * **Writes** stay in local staging files and an in-memory dirty set until
 //!   jj-daemon asks for a snapshot. There is no write-ahead log yet: a crash
-//!   before a snapshot loses them.
+//!   before a snapshot loses them from the workspace, and the next start moves
+//!   them to `lost-*` with the paths `manifest` recorded.
 //! * **Snapshot and checkout** follow the proto's "Snapshot semantics":
 //!   snapshotting clears nothing; a checkout with `keep_entries_after_gen`
 //!   retires what the snapshot saw.
@@ -45,6 +46,7 @@ pub mod checkout;
 pub mod cli;
 pub mod control;
 pub mod fake_cas;
+pub mod manifest;
 pub mod marker;
 pub mod overlay;
 pub mod snapshot;

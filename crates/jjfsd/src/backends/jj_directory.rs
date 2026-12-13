@@ -246,6 +246,10 @@ impl ChildFactory for JjChildFactory {
         let overlay = context.extensions.require::<Arc<Overlay>>()?;
         let staging = overlay.new_staging_path();
         let generation = overlay.record_mutation();
+        overlay.note_staging_origin(
+            &staging,
+            crate::manifest::Origin::New(&name.to_string_lossy()),
+        );
         Ok(Box::new(JjFile::new_empty(
             staging,
             generation,

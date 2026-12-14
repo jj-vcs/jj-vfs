@@ -258,6 +258,15 @@ where
         self.ensure_hydrated(context)?.remove_child(context, name)
     }
 
+    fn remove_child_to_move(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+    ) -> VfsResult<INodeNo> {
+        self.ensure_hydrated(context)?
+            .remove_child_to_move(context, name)
+    }
+
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
         self.ensure_hydrated(context)?.opendir(context, flags)
     }

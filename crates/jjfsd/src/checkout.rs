@@ -260,6 +260,7 @@ pub fn checkout(
             return Err(internal(error));
         }
         overlay.set_root_tree_id(root_tree_id.clone());
+        overlay.classifier().checkout_applied(keep);
         overlay.end_checkout(keep);
         std::mem::forget(unfinished);
         overlay.clean_orphans(&mut locked);

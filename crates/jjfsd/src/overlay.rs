@@ -50,6 +50,16 @@
 //!   a checkout clears it before it changes anything and sets it once it
 //!   succeeded, so a failed checkout leaves it unknown. A walk that finds
 //!   nothing sets it too.
+//! * Ignored entries (build outputs) are not dirty state:
+//!   [`Overlay::classifier`] decides at create time (see `classify`). Their
+//!   bytes live in `<state dir>/overlay/data` and every entry is recorded in
+//!   `<state dir>/overlay/index` before its create returns (see
+//!   `overlay_index`). [`Overlay::new`] replays the index; each directory
+//!   hydration adds the entries below it back, their parent marks them as
+//!   overlay entries, and the next snapshot re-evaluates them against the rules
+//!   of the tree it restarted on. Bytes that cannot come back (the tree has an
+//!   entry there, the directory is gone, no record names the file) are moved to
+//!   `lost-`, never deleted; a record with no bytes file is an empty file.
 //! * Unlinked files that are still open keep their staging file. Their inodes
 //!   are queued as orphans and their staging files deleted by the next snapshot
 //!   or checkout that finds them closed.
@@ -61,12 +71,14 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
+use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::inode::InodeKind;
 use core_vfs_reimpl::locking::LockedInodes;
 use core_vfs_reimpl::types::INodeNo;
@@ -74,8 +86,13 @@ use core_vfs_reimpl::types::INodeNo;
 use crate::backends::jj_file::JjFile;
 use crate::cas::FileId;
 use crate::cas::TreeId;
+use crate::classify::Classifier;
 use crate::control::DirtySignal;
 use crate::manifest;
+use crate::overlay_index;
+use crate::overlay_index::Journal;
+use crate::overlay_index::Persist;
+use crate::overlay_index::PersistKind;
 
 /// What the snapshot walk reads at its start, atomically.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -134,6 +151,28 @@ pub struct Overlay {
     /// `origins`, opened for appending; `None` until the first staging file
     /// after a start or a [`Overlay::forget_paths`].
     origins: Mutex<Option<fs::File>>,
+    /// Start time of this run in nanoseconds, in the names of its ignored
+    /// files.
+    run_id: u128,
+    classifier: Arc<Classifier>,
+    data_dir: PathBuf,
+    state_dir: PathBuf,
+    /// Overlay entries the index holds that no hydration has made yet, by
+    /// the path of their parent directory.
+    restored: Mutex<HashMap<String, Vec<(String, Persist)>>>,
+    /// The `lost-` directory of this run, once something needed it.
+    lost: Mutex<Option<PathBuf>>,
+    /// Called at the points a test names with [`Overlay::test_point`].
+    #[cfg(feature = "test-hooks")]
+    test_hook: Mutex<Option<TestHook>>,
+    /// Index-changing operations in flight; a compaction waits for none.
+    busy: AtomicU64,
+    /// Listings of trees read to decide whether a path is tracked, by tree id
+    /// (an id names its content for good, so an entry never goes stale).
+    listings: Mutex<HashMap<TreeId, Arc<TreeListing>>>,
+    /// Inodes a checkout took out of a directory behind the store's back, with
+    /// that directory: the next snapshot unlinks them in the store.
+    detached: Mutex<Vec<(INodeNo, INodeNo)>>,
     next_file: AtomicU64,
     /// Holds the `flock` on the state directory.
     _lock: fs::File,
@@ -167,12 +206,13 @@ fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Reserved for the ignored-files overlay. Never a leftover: [`Overlay::new`]
-/// does not move it on restart.
+/// Name, under the state directory, of the directory that holds ignored files
+/// (build outputs). Never a leftover: [`Overlay::new`] does not move it on
+/// restart.
 pub const OVERLAY_DIR_NAME: &str = "overlay";
 
 /// The directories under the state directory that a restart moves aside.
-/// [`OVERLAY_DIR_NAME`] is never in this list: it will hold ignored build
+/// [`OVERLAY_DIR_NAME`] is never in this list: it holds ignored build
 /// outputs that no snapshot reads, so they must survive a restart.
 const LEFTOVER_DIRS: [&str; 2] = ["staging", "pins"];
 
@@ -237,7 +277,491 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The names of a tree, each with the id of its subtree if it is one.
+pub type TreeListing = std::collections::BTreeMap<String, Option<TreeId>>;
+
+/// See [`Overlay::index_busy`].
+pub(crate) struct BusyGuard<'a>(&'a AtomicU64);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A test's callback for [`Overlay::test_point`].
+#[cfg(feature = "test-hooks")]
+pub type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A new unique `lost-<unix seconds>` directory under `state_dir`.
+fn new_lost_dir(state_dir: &Path) -> io::Result<PathBuf> {
+    let seconds = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut target = state_dir.join(format!("lost-{seconds}"));
+    let mut suffix = 1;
+    while target.exists() {
+        target = state_dir.join(format!("lost-{seconds}-{suffix}"));
+        suffix += 1;
+    }
+    fs::create_dir(&target)?;
+    Ok(target)
+}
+
+/// How many tree listings [`Overlay::tree_listing`] keeps before it starts
+/// over.
+const MAX_CACHED_LISTINGS: usize = 4096;
+
+/// Moves `file` into the run's `lost-` directory, creating it on first use.
+/// Never deletes; a failure is logged and the file stays where it is.
+fn move_to_lost(state_dir: &Path, lost: &mut Option<PathBuf>, file: &Path, why: &str) -> bool {
+    let result = (|| -> io::Result<PathBuf> {
+        let dir = match lost {
+            Some(dir) => dir.clone(),
+            None => {
+                let dir = new_lost_dir(state_dir)?;
+                *lost = Some(dir.clone());
+                dir
+            }
+        };
+        let target = dir
+            .join("overlay")
+            .join(file.file_name().unwrap_or_default());
+        fs::create_dir_all(target.parent().unwrap_or(&dir))?;
+        fs::rename(file, &target)?;
+        Ok(target)
+    })();
+    match result {
+        Ok(target) => {
+            tracing::warn!("{why}: its bytes are kept in {}", target.display());
+            true
+        }
+        Err(error) => {
+            tracing::error!("cannot move {} aside ({why}): {error}", file.display());
+            false
+        }
+    }
+}
+
+/// Reads the overlay index, drops what cannot come back (a bytes file that is
+/// gone), moves bytes files that no record names to `lost-`, and stores the
+/// live entries as the new index.
+fn load_overlay(
+    state_dir: &Path,
+    data_dir: &Path,
+    index_path: &Path,
+    lost: &mut Option<PathBuf>,
+) -> io::Result<std::collections::BTreeMap<String, Persist>> {
+    let mut entries = overlay_index::load(index_path)?;
+    // A record set aside in the middle of a rename that a crash cut short has
+    // no path to come back at: its bytes go to `lost-` with the unnamed ones.
+    entries.retain(|path, _| !crate::classify::is_aside(path));
+    // A record whose bytes file is missing is an empty file: it was created
+    // and never written (a crash can fall between the record and the first
+    // write), and an empty file has no bytes file until then.
+    let named: std::collections::HashSet<&str> = entries
+        .values()
+        .filter(|entry| matches!(entry.kind, PersistKind::File { .. }))
+        .map(|entry| entry.data.as_str())
+        .collect();
+    for stray in fs::read_dir(data_dir)? {
+        let stray = stray?.path();
+        let known = stray
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| named.contains(name));
+        if !known {
+            // Left where it is if it cannot move: nothing deletes it.
+            move_to_lost(state_dir, lost, &stray, "no record of this ignored file");
+        }
+    }
+    overlay_index::rewrite(index_path, &entries)?;
+    Ok(entries)
+}
+
 impl Overlay {
+    /// The entries, children of the directory `dir_path` (`""` for the root),
+    /// that the index holds and no hydration has made yet. A hydration takes
+    /// them once.
+    pub fn take_restored_children(&self, dir_path: &str) -> Vec<(String, Persist)> {
+        self.restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(dir_path)
+            .unwrap_or_default()
+    }
+
+    /// Installs a callback that runs at the interleaving points of the
+    /// restore and rename paths, where a test makes another operation run, so
+    /// races are tested without threads or timing.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_hook(&self, hook: Option<TestHook>) {
+        *self
+            .test_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// An interleaving point named `point`; see [`Self::set_test_hook`].
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn test_point(&self, point: &str) {
+        let hook = self
+            .test_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(point);
+        }
+    }
+
+    /// Without the `test-hooks` feature an interleaving point is nothing.
+    #[cfg(not(feature = "test-hooks"))]
+    #[inline]
+    pub(crate) fn test_point(&self, _point: &str) {}
+
+    /// The directories that hold entries of the index no hydration has made
+    /// yet, parents first. Entries set aside in the middle of a rename have no
+    /// directory to hydrate.
+    pub fn restored_dirs(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = self
+            .restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|dir| !crate::classify::is_aside(dir))
+            .cloned()
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    /// Makes the next `count` appends to the overlay index fail as on a full
+    /// disk, for tests of what follows.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_index_appends(&self, count: usize) {
+        self.classifier.fail_index_appends(count, false);
+    }
+
+    /// The same as [`Self::fail_index_appends`], with each failing append
+    /// writing half its line first (a short write).
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn short_index_appends(&self, count: usize) {
+        self.classifier.fail_index_appends(count, true);
+    }
+
+    /// Whether any entry of the index waits for its directory's hydration.
+    pub fn has_restored_pending(&self) -> bool {
+        !self
+            .restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Whether the index holds entries in the directory `dir_path` or below it
+    /// that no hydration has added yet.
+    pub fn has_restored_at_or_below(&self, dir_path: &str) -> bool {
+        let below = if dir_path.is_empty() {
+            String::new()
+        } else {
+            format!("{dir_path}/")
+        };
+        self.restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .any(|key| key == dir_path || key.starts_with(&below))
+    }
+
+    /// A tree directory moved from `old`: overlay entries below it move with
+    /// it in the index and, if no hydration made them yet, in the pending set.
+    pub fn note_dir_moved(&self, old: &str, ino: INodeNo) {
+        let moved = self.has_restored_pending() || self.classifier.has_ignored();
+        if !moved {
+            return;
+        }
+        let _busy = self.index_busy();
+        let displaced = self.classifier.dir_moved(old, ino);
+        // Below its new path the entries may be ignored differently (or, over a
+        // tracked path, not at all): the next snapshot re-evaluates them.
+        self.classifier.mark_rules_changed();
+        self.test_point("rename:moved");
+        for (path, aside) in displaced {
+            self.rekey_restored(&path, &aside);
+        }
+        if let Some(new) = self.classifier.dir_path(ino) {
+            self.rekey_restored(old, &new);
+        }
+    }
+
+    /// An overlay entry got the name `name` in `parent` (the second half of a
+    /// rename); see `Classifier::move_ignored`.
+    pub fn note_ignored_moved(&self, ino: INodeNo, parent: INodeNo, name: std::ffi::OsString) {
+        let _busy = self.index_busy();
+        for (path, aside) in self.classifier.move_ignored(ino, parent, name) {
+            self.rekey_restored(&path, &aside);
+        }
+    }
+
+    /// `ino` was dropped from the directory `parent` without the store
+    /// knowing; see `detached`.
+    pub fn queue_detach(&self, ino: INodeNo, parent: INodeNo) {
+        self.detached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((ino, parent));
+    }
+
+    /// Takes the queued detachments.
+    pub fn take_detached(&self) -> Vec<(INodeNo, INodeNo)> {
+        std::mem::take(
+            &mut *self
+                .detached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The path of the bytes file of a restored overlay file.
+    pub fn restored_data_path(&self, entry: &Persist) -> PathBuf {
+        self.data_dir.join(&entry.data)
+    }
+
+    /// An entry the index holds cannot be restored (the tree has an entry
+    /// there now): its record is removed and its bytes are moved to `lost-`,
+    /// with everything below a directory.
+    pub fn lose_restored(&self, path: &str, entry: &Persist) {
+        self.classifier.forget_path(path);
+        self.lose_bytes(path, entry);
+        if entry.kind == PersistKind::Dir {
+            for (name, child) in self.take_restored_children(path) {
+                self.lose_restored(&format!("{path}/{name}"), &child);
+            }
+        }
+    }
+
+    /// Moves the bytes of the live overlay entries `taken` (see
+    /// `Classifier::take_subtree`) to `lost-`.
+    pub fn lose_taken(&self, taken: &[(String, Persist)]) {
+        for (path, entry) in taken {
+            self.lose_bytes(path, entry);
+        }
+    }
+
+    fn lose_bytes(&self, path: &str, entry: &Persist) {
+        let why = format!("the tree has an entry at {path} now, so the ignored one is set aside");
+        match entry.kind {
+            PersistKind::File { .. } => {
+                let file = self.data_dir.join(&entry.data);
+                if file.exists() {
+                    let mut lost = self
+                        .lost
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !move_to_lost(&self.state_dir, &mut lost, &file, &why) {
+                        // Its node may still be cleaned up later: the bytes
+                        // must stay where they are, not be deleted with it.
+                        self.classifier.keep_bytes(file);
+                    }
+                }
+            }
+            PersistKind::Dir => tracing::warn!("{why} (an ignored directory)"),
+            PersistKind::Symlink => {
+                // A symlink has no bytes file: its target is kept in a file
+                // of its own, so it is not only in the log.
+                let mut lost = self
+                    .lost
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let file = self.data_dir.join(format!(
+                    "{}-symlink-{}",
+                    self.run_id,
+                    self.next_file_name()
+                ));
+                match fs::write(&file, entry.data.as_bytes()) {
+                    Ok(()) => {
+                        // Left in the data directory if it cannot move: the
+                        // next start sets it aside as bytes without a record.
+                        move_to_lost(
+                            &self.state_dir,
+                            &mut lost,
+                            &file,
+                            &format!("{why} (an ignored symlink, whose target is the file's text)"),
+                        );
+                    }
+                    Err(error) => tracing::error!(
+                        "{why}; cannot keep the ignored symlink to {}: {error}",
+                        entry.data
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The names of the directories below `dir_path` that the index holds
+    /// entries in and no hydration has made yet (the first component of each
+    /// pending path below it).
+    pub fn pending_subdirs(&self, dir_path: &str) -> Vec<String> {
+        let below = if dir_path.is_empty() {
+            String::new()
+        } else {
+            format!("{dir_path}/")
+        };
+        let restored = self
+            .restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut names: Vec<String> = restored
+            .keys()
+            .filter_map(|key| {
+                let rest = key.strip_prefix(&below)?;
+                (!rest.is_empty()).then(|| rest.split('/').next().unwrap_or(rest).to_owned())
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Sets aside every entry the index holds in `path` and below it (the tree
+    /// has a file where their directory would be).
+    pub fn lose_below(&self, path: &str) {
+        let below = format!("{path}/");
+        let keys: Vec<String> = self
+            .restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .filter(|key| key.as_str() == path || key.starts_with(&below))
+            .cloned()
+            .collect();
+        for key in keys {
+            let entries = self
+                .restored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key)
+                .unwrap_or_default();
+            for (name, entry) in entries {
+                self.lose_restored(&format!("{key}/{name}"), &entry);
+            }
+        }
+    }
+
+    /// The directory at `old` moved: entries the index holds below it, that no
+    /// hydration has made yet, move with it.
+    pub fn rekey_restored(&self, old: &str, new: &str) {
+        let below = format!("{old}/");
+        let mut restored = self
+            .restored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let moved: Vec<String> = restored
+            .keys()
+            .filter(|key| key.as_str() == old || key.starts_with(&below))
+            .cloned()
+            .collect();
+        for key in moved {
+            if let Some(entries) = restored.remove(&key) {
+                restored.insert(format!("{new}{}", &key[old.len()..]), entries);
+            }
+        }
+    }
+
+    /// The listing of the tree `tree_id` at `path`, read once. `None` when it
+    /// cannot be read.
+    pub fn tree_listing(
+        &self,
+        context: &FsContext<'_>,
+        path: &str,
+        tree_id: &TreeId,
+    ) -> Option<Arc<TreeListing>> {
+        if let Some(listing) = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tree_id)
+        {
+            return Some(Arc::clone(listing));
+        }
+        let cas = context.extensions.get::<Arc<dyn crate::cas::CasClient>>()?;
+        let workspace = context.extensions.get::<crate::cas::WorkspaceRef>()?;
+        let mut listing = TreeListing::new();
+        let mut page_token = String::new();
+        loop {
+            let page = context
+                .block_on(cas.read_tree(workspace, path, tree_id, &page_token, 0))
+                .ok()?;
+            for entry in page.entries {
+                let sub = match entry.kind {
+                    crate::cas::TreeEntryKind::Tree { tree_id } => Some(tree_id),
+                    _ => None,
+                };
+                listing.insert(entry.name, sub);
+            }
+            match page.next_page_token {
+                Some(token) if !token.is_empty() && token != page_token => page_token = token,
+                _ => break,
+            }
+        }
+        let listing = Arc::new(listing);
+        let mut listings = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Bounded: a listing is only a cache, read again when needed.
+        if listings.len() >= MAX_CACHED_LISTINGS {
+            listings.clear();
+        }
+        listings.insert(tree_id.clone(), Arc::clone(&listing));
+        Some(listing)
+    }
+
+    /// Sets how many dead index lines beyond twice the live ones a compaction
+    /// tolerates; see `Classifier::set_compaction_slack`.
+    pub fn set_compaction_slack(&self, slack: usize) {
+        self.classifier.set_compaction_slack(slack);
+    }
+
+    /// Marks an operation that moves entries between the pending set, the
+    /// classifier and the index; no compaction runs until the guard drops, so
+    /// none can see an entry that is in neither place.
+    pub(crate) fn index_busy(&self) -> BusyGuard<'_> {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        BusyGuard(&self.busy)
+    }
+
+    /// Rewrites the index when most of its lines are dead.
+    pub fn compact_index(&self) {
+        if self.busy.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let pending = {
+            let restored = self
+                .restored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            restored
+                .iter()
+                .flat_map(|(dir, entries)| {
+                    entries.iter().map(move |(name, entry)| {
+                        let path = if dir.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{dir}/{name}")
+                        };
+                        (path, entry.clone())
+                    })
+                })
+                .collect()
+        };
+        self.classifier.compact_index(pending);
+    }
+
     /// An overlay on `root_tree_id` with its files under `state_dir`, which is
     /// created if missing. Fails if another overlay (another jjfsd) holds the
     /// state directory. Files left by an earlier run are moved aside to a
@@ -254,12 +778,32 @@ impl Overlay {
             state_dir,
             &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
         )?;
-        for dir in [&staging_dir, &pins_dir] {
+        let ignored_dir = state_dir.join(OVERLAY_DIR_NAME);
+        let data_dir = ignored_dir.join("data");
+        for dir in [&staging_dir, &pins_dir, &data_dir] {
             fs::create_dir_all(dir)?;
         }
         // Empty ones were not moved aside; they describe nothing.
         for file in [&manifest_path, &origins_path] {
             remove_if_present(file)?;
+        }
+        let mut lost = None;
+        let index_path = ignored_dir.join("index");
+        let entries = load_overlay(state_dir, &data_dir, &index_path, &mut lost)?;
+        let classifier = Arc::new(Classifier::new());
+        classifier.set_journal(Journal::open(&index_path, entries.clone())?);
+        classifier.set_index_path(index_path.clone());
+        if !entries.is_empty() {
+            // The rules may differ from the ones that ignored these entries.
+            classifier.mark_rules_changed();
+        }
+        let mut restored: HashMap<String, Vec<(String, Persist)>> = HashMap::new();
+        for (path, entry) in entries {
+            let (parent, name) = match path.rsplit_once('/') {
+                Some((parent, name)) => (parent.to_owned(), name.to_owned()),
+                None => (String::new(), path),
+            };
+            restored.entry(parent).or_default().push((name, entry));
         }
         Ok(Self {
             state: Mutex::new(OverlayState {
@@ -279,6 +823,19 @@ impl Overlay {
             manifest_path,
             origins_path,
             origins: Mutex::new(None),
+            run_id: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+            classifier,
+            data_dir,
+            state_dir: state_dir.to_owned(),
+            restored: Mutex::new(restored),
+            lost: Mutex::new(lost),
+            detached: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-hooks")]
+            test_hook: Mutex::new(None),
+            busy: AtomicU64::new(0),
+            listings: Mutex::new(HashMap::new()),
             next_file: AtomicU64::new(1),
             _lock: lock,
         })
@@ -303,6 +860,46 @@ impl Overlay {
             self.signal.raise();
         }
         state.generation
+    }
+
+    /// At shutdown: rewrites the overlay index if an append to it failed,
+    /// best effort and without waiting (the classifier's drop does it too,
+    /// but a snapshot thread that outlives shutdown can keep it alive).
+    /// Logs what it could not do.
+    pub fn repair_index_at_shutdown(&self) {
+        match self.classifier.try_repair_index() {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                "another thread still holds the classifier, so the overlay index is not checked \
+                 at shutdown"
+            ),
+            Err(error) => tracing::error!(
+                "cannot rewrite the overlay index after a failed write: {error}; ignored files \
+                 whose record is missing are moved to a lost- directory at the next start"
+            ),
+        }
+    }
+
+    /// The classifier that tells ignored new entries from dirty ones.
+    pub fn classifier(&self) -> &Classifier {
+        &self.classifier
+    }
+
+    /// A shared handle to the classifier, for nodes that outlive a call.
+    pub fn classifier_handle(&self) -> Arc<Classifier> {
+        Arc::clone(&self.classifier)
+    }
+
+    /// Sets the rules that apply before every `.gitignore` (the excludes);
+    /// none by default.
+    pub fn set_base_ignore_rules(&self, rules: Vec<u8>) {
+        self.classifier.set_base_rules(rules);
+    }
+
+    /// A fresh path for the bytes of an ignored entry. Nothing is created.
+    pub fn new_ignored_path(&self) -> PathBuf {
+        self.data_dir
+            .join(format!("{}-{}", self.run_id, self.next_file_name()))
     }
 
     /// Announces the workspace dirty again, after a snapshot that cleared
@@ -338,7 +935,12 @@ impl Overlay {
     /// counter and the root tree. `None` when the walk must run.
     pub fn begin_clean_snapshot(&self) -> Option<SnapshotStart> {
         let mut state = self.state();
-        if state.clean_through != Some(state.generation) {
+        // An index line still to write is written by the snapshot's walk.
+        if state.clean_through != Some(state.generation)
+            || self.classifier.reclassify_pending()
+            || self.classifier.orphans_pending()
+            || self.classifier.index_unwritten()
+        {
             return None;
         }
         state.dirty_announced = false;
@@ -354,6 +956,8 @@ impl Overlay {
     pub fn is_known_clean(&self) -> bool {
         let state = self.state();
         state.clean_through == Some(state.generation)
+            && !self.classifier.reclassify_pending()
+            && !self.classifier.orphans_pending()
     }
 
     /// Called under the store lock by a walk that found nothing to report
@@ -553,6 +1157,7 @@ impl Overlay {
     /// Queues an inode that lost a directory entry, so its staging file can be
     /// deleted once it is unlinked and closed.
     pub fn add_orphan(&self, ino: INodeNo) {
+        self.classifier.note_orphan(ino);
         self.state().orphans.insert(ino);
     }
 
@@ -582,11 +1187,15 @@ impl Overlay {
     pub fn clean_orphans(&self, locked: &mut LockedInodes<'_>) {
         for ino in self.take_orphans() {
             let Ok(inode) = locked.get_mut(ino) else {
+                self.classifier.forget(ino);
                 continue;
             };
             if !inode.parents.is_empty() {
                 // Renamed, not removed.
                 continue;
+            }
+            if !matches!(&inode.kind, InodeKind::File { open_count, .. } if *open_count > 0) {
+                self.classifier.forget(ino);
             }
             let InodeKind::File {
                 backend,

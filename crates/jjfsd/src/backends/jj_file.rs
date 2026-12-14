@@ -37,10 +37,12 @@ use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
 
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::WorkspaceRef;
+use crate::classify::RuleCell;
 
 mod write;
 
@@ -70,6 +72,15 @@ pub struct JjFile {
     time: Option<SystemTime>,
     /// Local changes to attributes, and the upload pin (package A6).
     local: write::LocalAttrs,
+    /// The inode, for an overlay file: whether it is still one is the
+    /// classifier's answer for this inode.
+    overlay_ino: Option<INodeNo>,
+    /// For a file made as an overlay file: the classifier, which deletes its
+    /// bytes only once the index no longer records them on disk.
+    bytes_owner: Option<Arc<crate::classify::Classifier>>,
+    /// Where this file's bytes are, when it is a directory's `.gitignore`;
+    /// kept current so the classifier can read the rules (see `classify`).
+    rules: Option<Arc<RuleCell>>,
 }
 
 impl JjFile {
@@ -90,6 +101,9 @@ impl JjFile {
             content: None,
             time: None,
             local: write::LocalAttrs::default(),
+            overlay_ino: None,
+            bytes_owner: None,
+            rules: None,
         }
     }
 
@@ -106,6 +120,9 @@ impl JjFile {
             content: None,
             time: None,
             local: write::LocalAttrs::default(),
+            overlay_ino: None,
+            bytes_owner: None,
+            rules: None,
         }
     }
 
@@ -252,6 +269,14 @@ impl FileBackend for JjFile {
             self.content = None;
         }
         Ok(())
+    }
+
+    /// Nothing reaches this file any more: its bytes (a staging file, or an
+    /// ignored file's bytes under the overlay directory) are deleted now, not
+    /// at the next snapshot's cleanup, so a restart in between finds no bytes
+    /// without a record to set aside.
+    fn gone(&mut self, _context: &FsContext<'_>) {
+        self.discard_staging();
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

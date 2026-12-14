@@ -26,6 +26,19 @@
 //!   backends never learn their inode number, so a side table keyed by inode
 //!   could not be kept up to date. A name without a change still names its base
 //!   entry, whose node the walk visits for dirty files below it.
+//! * Skips overlay files and symlinks (ignored entries, see `classify`)
+//!   wherever it meets them, in the changed names and below them, but still
+//!   walks overlay directories, since a dirty entry can be renamed into one; an
+//!   entry that stopped being one (a rename or a rule change made it normal) is
+//!   reported and takes a real generation, since a checkout keeps only what has
+//!   one above its threshold. A dirty file or symlink that the rules ignore
+//!   where it is now (a rename or a rule change came after its create), and
+//!   that neither the base tree nor a snapshot since the last checkout holds,
+//!   moves into the overlay instead of being reported, as stock jj leaves it
+//!   untracked. At the start of a snapshot, a change to a rule file makes the
+//!   classifier re-evaluate the overlay entries first (after making those a
+//!   restart left waiting for their directory's hydration), so what no longer
+//!   matches is in this snapshot.
 //! * A child the hydrated directory has not handed to vfs_core yet is clean;
 //!   the walk registers it in the store only when it must report it.
 //! * Skips the walk, and the store lock, when no mutation happened since a
@@ -57,6 +70,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
@@ -78,6 +92,10 @@ use crate::backends::jj_symlink::JjSymlink;
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::WorkspaceRef;
+use crate::classify::Classifier;
+use crate::classify::GITIGNORE_NAME;
+use crate::classify::OVERLAY_GENERATION;
+use crate::classify::clean_reader;
 use crate::control::ChangedEntry;
 use crate::control::ChangedEntryKind;
 use crate::control::ControlFailure;
@@ -201,6 +219,18 @@ struct Walk<'l, 'a, 'c> {
 }
 
 impl Walk<'_, '_, '_> {
+    fn classifier(&self) -> Option<&Classifier> {
+        self.context
+            .extensions
+            .get::<Arc<Overlay>>()
+            .map(|overlay| overlay.classifier())
+    }
+
+    fn is_overlay(&self, ino: INodeNo) -> bool {
+        self.classifier()
+            .is_some_and(|classifier| classifier.is_ignored_node(ino))
+    }
+
     /// Reports the changes below the directory `ino`, whose own entry is
     /// unchanged (or already reported as `Tree` of its base).
     fn changes_in(&mut self, ino: INodeNo, path: &str) -> VfsResult<()> {
@@ -214,6 +244,35 @@ impl Walk<'_, '_, '_> {
             }
             let child_path = join_path(path, &name.to_string_lossy());
             let current = entries.get(name).copied();
+            // Overlay directories are still walked: a dirty entry renamed into
+            // one is not an overlay entry and must reach the snapshot.
+            if let Some((child, kind)) = current
+                && kind != FileType::Directory
+                && self.is_overlay(child)
+            {
+                // What the base had under this name is gone from the directory:
+                // an ignored file stands there now, which no snapshot reports.
+                if changes
+                    .get(name)
+                    .is_some_and(|change| change.base_kind.is_some())
+                {
+                    self.push(child_path, ChangedEntryKind::Deleted);
+                }
+                continue;
+            }
+            if let Some((child, kind)) = current
+                && kind != FileType::Directory
+                && self.locked.get(child).is_ok()
+            {
+                let base_kind = match changes.get(name) {
+                    Some(change) => change.base_kind,
+                    // An unchanged name names its base entry.
+                    None => Some(kind),
+                };
+                if self.demote(ino, name, child, kind, &child_path, base_kind)? {
+                    continue;
+                }
+            }
             match (changes.get(name), current) {
                 (Some(change), None) => {
                     if change.base_kind.is_some() {
@@ -222,6 +281,9 @@ impl Walk<'_, '_, '_> {
                 }
                 (Some(change), Some((child, kind))) => {
                     self.register(ino, name, child)?;
+                    if name == GITIGNORE_NAME && kind == FileType::RegularFile {
+                        self.bind_rules(child)?;
+                    }
                     self.whole(child, kind, child_path, change.base_kind.is_some())?;
                 }
                 (None, Some((child, kind))) => {
@@ -292,6 +354,19 @@ impl Walk<'_, '_, '_> {
                 };
                 for (name, (child, kind)) in entries {
                     self.register(ino, &name, child)?;
+                    if kind != FileType::Directory
+                        && (self.is_overlay(child)
+                            || self.demote(
+                                ino,
+                                &name,
+                                child,
+                                kind,
+                                &join_path(&path, &name.to_string_lossy()),
+                                None,
+                            )?)
+                    {
+                        continue;
+                    }
                     let child_path = join_path(&path, &name.to_string_lossy());
                     self.whole(child, kind, child_path, false)?;
                 }
@@ -299,6 +374,106 @@ impl Walk<'_, '_, '_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Moves the dirty file or symlink `child`, the entry `name` of `parent`
+    /// at `path`, into the overlay if it is an untracked new entry that the
+    /// rules ignore, as stock jj would leave it untracked: a rename, or a
+    /// rule change, made it ignored after its create. Tracked means in the
+    /// base tree or reported by a snapshot since the checkout that applied it
+    /// (stock jj's working-copy commit holds it then), and such an entry
+    /// stays dirty; so does any entry in doubt, and a clean one (it has no
+    /// bytes of its own). `base_kind` is what the base has under `name`,
+    /// whose removal is then reported. Returns whether it moved.
+    fn demote(
+        &mut self,
+        parent: INodeNo,
+        name: &OsString,
+        child: INodeNo,
+        kind: FileType,
+        path: &str,
+        base_kind: Option<FileType>,
+    ) -> VfsResult<bool> {
+        let Some(overlay) = self.context.extensions.get::<Arc<Overlay>>().cloned() else {
+            return Ok(false);
+        };
+        let classifier = overlay.classifier();
+        let dirty = match kind {
+            FileType::RegularFile => self.file(child)?.is_some_and(|file| {
+                file.is_dirty() && file.generation() != Some(OVERLAY_GENERATION)
+            }),
+            FileType::Symlink => self.symlink(child)?.is_some_and(|symlink| {
+                symlink.is_dirty() && symlink.generation() != Some(OVERLAY_GENERATION)
+            }),
+            _ => false,
+        };
+        let Some(utf8) = name.to_str() else {
+            return Ok(false);
+        };
+        if !dirty
+            || classifier.is_ignored_node(child)
+            || classifier.was_reported(path)
+            || classifier.verdict(parent, utf8, false, &clean_reader(self.context))
+                != crate::classify::Verdict::Ignored
+            || crate::classify::base_tracks(self.context, &overlay, path, false) != Some(false)
+        {
+            return Ok(false);
+        }
+        let entry = match kind {
+            FileType::RegularFile => {
+                let target = overlay.new_ignored_path();
+                let Some(file) = self.file(child)? else {
+                    return Ok(false);
+                };
+                match file.demote_to_overlay(target, child) {
+                    Ok(Some(entry)) => {
+                        file.own_bytes_by(overlay.classifier_handle());
+                        entry
+                    }
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        tracing::warn!("cannot move ignored file {path} into the overlay: {error}");
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {
+                let Some(target) = self.symlink(child)?.and_then(JjSymlink::demote_to_overlay)
+                else {
+                    return Ok(false);
+                };
+                crate::overlay_index::Persist {
+                    kind: crate::overlay_index::PersistKind::Symlink,
+                    data: target,
+                    perm: None,
+                }
+            }
+        };
+        classifier.mark_ignored(child, parent, name.clone(), entry);
+        if let Some(directory) = jj_directory(self.locked, parent)? {
+            directory.entry_demoted(name, base_kind, || overlay.record_mutation());
+        }
+        if base_kind.is_some() {
+            self.push(path.to_owned(), ChangedEntryKind::Deleted);
+        }
+        Ok(true)
+    }
+
+    /// A `.gitignore` that was renamed into place has no node reporting its
+    /// bytes to the classifier yet: it starts reporting now.
+    fn bind_rules(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let Some(classifier) = self.context.extensions.get::<Arc<Overlay>>() else {
+            return Ok(());
+        };
+        let classifier = classifier.classifier_handle();
+        if classifier.has_cell(ino) {
+            return Ok(());
+        }
+        if let Some(file) = self.file(ino)? {
+            file.attach_rules(classifier.cell_for(ino));
+            classifier.mark_rules_changed();
+        }
+        Ok(())
     }
 
     fn register(&mut self, parent: INodeNo, name: &OsString, ino: INodeNo) -> VfsResult<()> {
@@ -329,6 +504,11 @@ impl Walk<'_, '_, '_> {
             return Ok(());
         };
         let executable = file.executable();
+        if file.generation() == Some(OVERLAY_GENERATION)
+            && let Some(overlay) = overlay
+        {
+            file.heal_generation(overlay.record_mutation());
+        }
         if let crate::backends::jj_file::JjFileState::Clean { file_id, .. } = file.state() {
             let file_id = file_id.clone();
             self.push(
@@ -377,9 +557,15 @@ impl Walk<'_, '_, '_> {
 
     fn report_symlink(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
         let context = self.context;
+        let overlay = self.overlay;
         let Some(symlink) = self.symlink(ino)? else {
             return Ok(());
         };
+        if symlink.generation() == Some(OVERLAY_GENERATION)
+            && let Some(overlay) = overlay
+        {
+            symlink.heal_generation(overlay.record_mutation());
+        }
         if symlink.target().is_none() {
             // Loads a target the tree did not inline (one `ReadSymlink`).
             core_vfs_reimpl::backends::SymlinkBackend::getattr(symlink, context)?;
@@ -457,13 +643,165 @@ fn delete_pins(uploads: &[Upload]) {
     }
 }
 
+/// When a rule file changed, makes every `.gitignore` node report its bytes
+/// to the classifier (one renamed into place, or added by a checkout, has not
+/// yet), then re-evaluates the overlay entries. Entries whose rules are still
+/// unknown stay hidden, and the re-evaluation stays pending.
+pub(crate) fn prepare_classes(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: UserContext,
+) -> VfsResult<()> {
+    let Some(overlay) = context.extensions.get::<Arc<Overlay>>() else {
+        return Ok(());
+    };
+    for (ino, parent) in overlay.take_detached() {
+        if let Ok(inode) = locked.get_mut(ino) {
+            let _ = inode.add_remove_parent(None, Some(parent));
+        }
+    }
+    let classifier = overlay.classifier();
+    if !classifier.reclassify_pending() {
+        return Ok(());
+    }
+    if overlay.has_restored_pending() {
+        restore_everywhere(locked, context, &owner, overlay)?;
+    }
+    let name = OsString::from(GITIGNORE_NAME);
+    for (dir, file) in classifier.unbound_gitignores() {
+        if locked.get(dir).is_err() {
+            continue;
+        }
+        // A rule file that vfs_core has not seen is handed over by its
+        // directory's `lookup`, which binds its cell.
+        if register_child(locked, context, &owner, dir, &name, file).is_err() {
+            continue;
+        }
+        if let Ok(inode) = locked.get_mut(file)
+            && let InodeKind::File { backend, .. } = &mut inode.kind
+            && let Some(node) = backend
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<JjFile>())
+        {
+            node.attach_rules(classifier.cell_for(file));
+        }
+    }
+    classifier.reclassify(&clean_reader(context), &|path| {
+        // Asked for overlay files and symlinks only (see `reclassify`), so
+        // as a file: only a file or symlink in the tree tracks one.
+        crate::classify::base_tracks(context, overlay, path, false)
+    });
+    // A node that stopped being an overlay entry takes a real generation
+    // now, below the snapshot's, so the checkout that follows it retires the
+    // node like any other dirty entry.
+    for (ino, parent, name) in classifier.take_promoted() {
+        // An entry made from the overlay index that nothing looked up is not
+        // in the store yet; the walk can only report what is.
+        if locked.get(ino).is_err()
+            && register_child(locked, context, &owner, parent, &name, ino).is_err()
+        {
+            continue;
+        }
+        let Ok(inode) = locked.get_mut(ino) else {
+            continue;
+        };
+        let generation = match &inode.kind {
+            InodeKind::File { .. } | InodeKind::Symlink { .. } => overlay.record_mutation(),
+            InodeKind::Directory { .. } => continue,
+        };
+        match &mut inode.kind {
+            InodeKind::File { backend, .. } => {
+                if let Some(file) = backend
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<JjFile>())
+                {
+                    file.heal_generation(generation);
+                }
+            }
+            InodeKind::Symlink { backend } => {
+                if let Some(symlink) = backend
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<JjSymlink>())
+                {
+                    symlink.heal_generation(generation);
+                }
+            }
+            InodeKind::Directory { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Makes every entry the overlay index holds that no hydration has made yet,
+/// by hydrating and registering the directories on the way to it: the walk
+/// skips a directory nobody read, and the rules a restart came up with may no
+/// longer ignore an entry there, which must then reach this snapshot. A
+/// directory that cannot be read keeps its entries pending, hidden, for a later
+/// snapshot.
+fn restore_everywhere(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: &UserContext,
+    overlay: &Overlay,
+) -> VfsResult<()> {
+    // Every directory on the way to each pending entry is registered too,
+    // also those an earlier hydration made from the index: a promoted entry
+    // can only be reported where its parent is in the store.
+    for path in overlay.restored_dirs() {
+        let mut ino = INodeNo::ROOT;
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        loop {
+            let Some(directory) = jj_directory(locked, ino)? else {
+                break;
+            };
+            // A call through the directory adds the entries the index holds
+            // in it (hydrating it first) and reports its `.gitignore`.
+            if core_vfs_reimpl::backends::DirectoryBackend::is_empty(directory, context).is_err() {
+                break;
+            }
+            let Some(part) = parts.next() else {
+                break;
+            };
+            let name = OsString::from(part);
+            let Some((child, FileType::Directory)) = jj_directory(locked, ino)?
+                .and_then(|directory| directory.hydrated())
+                .and_then(|hydrated| hydrated.entry(&name))
+            else {
+                break;
+            };
+            if register_child(locked, context, owner, ino, &name, child).is_err() {
+                break;
+            }
+            ino = child;
+        }
+    }
+    Ok(())
+}
+
+/// Notes in the classifier what a snapshot at `generation` reports.
+fn note_reported(overlay: &Overlay, entries: &[ChangedEntry], generation: u64) {
+    for entry in entries {
+        let (subtree, deleted) = match entry.kind {
+            ChangedEntryKind::File { .. } | ChangedEntryKind::Symlink { .. } => (false, false),
+            ChangedEntryKind::Tree { .. } => (true, false),
+            ChangedEntryKind::Deleted => (false, true),
+        };
+        overlay
+            .classifier()
+            .note_reported(&entry.repo_path, generation, subtree, deleted);
+    }
+}
+
 /// Whether a snapshot would report anything. Empty local directories do not
-/// count.
+/// count. Like a snapshot's walk, this dry run moves into the overlay the
+/// dirty entries that are untracked and ignored where they are (see
+/// `Walk::demote`).
 pub(crate) fn has_changes(
     locked: &mut LockedInodes<'_>,
     context: &FsContext<'_>,
     owner: UserContext,
 ) -> VfsResult<bool> {
+    prepare_classes(locked, context, owner)?;
     Ok(!walk(locked, context, owner, None)?.entries.is_empty())
 }
 
@@ -475,6 +813,7 @@ pub(crate) fn count_and_record_changes(
     owner: UserContext,
     overlay: &Overlay,
 ) -> VfsResult<usize> {
+    prepare_classes(locked, context, owner)?;
     let found = walk(locked, context, owner, None)?;
     if !found.entries.is_empty() {
         overlay
@@ -553,8 +892,13 @@ pub fn snapshot(
     let context = fs.create_context(owner);
     let (start, mut entries, uploads, manifest) = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
+        if let Err(error) = prepare_classes(&mut locked, &context, owner) {
+            return Err(internal(error));
+        }
         let start = overlay.begin_snapshot();
         overlay.clean_orphans(&mut locked);
+        // Under the store lock, so no create, rename or hydration races it.
+        overlay.compact_index();
         match walk(&mut locked, &context, owner, Some(overlay)) {
             Ok(found) => {
                 let manifest = if found.entries.is_empty() {
@@ -563,6 +907,13 @@ pub fn snapshot(
                 } else {
                     Some(found.manifest(&start.base_root_tree_id, start.snapshot_gen))
                 };
+                // What this snapshot reports is tracked from now on, as in
+                // stock jj's working-copy commit, until a checkout applies
+                // it: no dirty entry there moves into the overlay. Noted
+                // under the store lock, before the upload, so no walk in
+                // between (a has-changes one, say) can move one; a failed
+                // upload leaves them noted, which errs toward tracked.
+                note_reported(overlay, &found.entries, start.snapshot_gen);
                 (start, found.entries, found.uploads, manifest)
             }
             Err(error) => {

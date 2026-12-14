@@ -134,6 +134,18 @@ pub trait DirectoryBackend: Send {
     /// `NotFound`. Does not update the child's `parents` (README).
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo>;
 
+    /// Like [`Self::remove_child`], for an entry that a rename moves: the same
+    /// rename gives the inode a name again with [`Self::add_child`] (also when
+    /// it rolls back). `remove_child` alone means the entry is gone. The
+    /// default does what `remove_child` does.
+    fn remove_child_to_move(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+    ) -> VfsResult<INodeNo> {
+        self.remove_child(context, name)
+    }
+
     /// Opens a listing stream.
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult>;
 

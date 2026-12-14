@@ -205,7 +205,10 @@ pub fn checkout(
     let context = fs.create_context(owner);
     overlay.start_checkout(root_tree_id);
     // Every way out but success, a panic included, ends the phase.
-    let unfinished = Unfinished(overlay);
+    let mut unfinished = Unfinished {
+        overlay,
+        applying: false,
+    };
     let invalidations = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
         let keep = match keep_entries_after_gen {
@@ -244,6 +247,8 @@ pub fn checkout(
         // Taken only once the reads succeeded, so a failed checkout keeps
         // them for the next one.
         merge.uploads = overlay.take_uploads();
+        // From here on a failure may leave some entries retired.
+        unfinished.applying = true;
         merge.apply = true;
         let applied = merge.merge_root(root_tree_id);
         let invalidations = std::mem::take(&mut merge.invalidations);
@@ -264,11 +269,20 @@ pub fn checkout(
 }
 
 /// Ends a checkout's phase in the overlay unless it reached `end_checkout`.
-struct Unfinished<'a>(&'a Overlay);
+/// One that failed or panicked in its apply pass (`applying`) may have
+/// retired some entries: the instance id changes, so that jj-daemon no
+/// longer takes this jjfsd as the one holding every write it reported.
+struct Unfinished<'a> {
+    overlay: &'a Overlay,
+    applying: bool,
+}
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
-        self.0.fail_checkout();
+        self.overlay.fail_checkout();
+        if self.applying {
+            crate::control::renew_instance_id();
+        }
     }
 }
 
@@ -847,5 +861,34 @@ impl Merge<'_, '_, '_> {
                 JjHydrator,
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unfinished;
+    use crate::cas::TreeId;
+    use crate::control::DirtySignal;
+    use crate::control::instance_id;
+    use crate::overlay::Overlay;
+
+    /// A checkout that ends unfinished changes the instance id only if it
+    /// got to its apply pass, which may have retired some entries.
+    #[test]
+    fn only_a_checkout_that_failed_while_applying_changes_the_instance_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signal, _receiver) = DirtySignal::new();
+        let overlay = Overlay::new(dir.path(), TreeId::new(b"root".to_vec()), signal).unwrap();
+        let before = instance_id();
+        drop(Unfinished {
+            overlay: &overlay,
+            applying: false,
+        });
+        assert_eq!(instance_id(), before, "failed while reading");
+        drop(Unfinished {
+            overlay: &overlay,
+            applying: true,
+        });
+        assert_ne!(instance_id(), before, "failed while applying");
     }
 }

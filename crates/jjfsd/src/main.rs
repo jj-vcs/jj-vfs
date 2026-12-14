@@ -581,9 +581,10 @@ async fn give_up(
         // At error level: jjfsd's default log filter shows nothing less.
         tracing::error!(
             "unmounting ({reason}) while jj-daemon's checkout of {tree} retires the writes no \
-             snapshot had seen, or before its answer left: jj-daemon publishes that operation \
-             only on the answer and drops it on the next attach, so the writes it retired may be \
-             lost. What is left stays in {staging}, and the next jjfsd start moves it to {lost}.",
+             snapshot had seen, or before its answer left: jj-daemon keeps that operation, \
+             unpublished, and merges it when the next jjfsd attaches; an older jj-daemon drops \
+             it, and the writes it retired may be lost. What is left stays in {staging}, and the \
+             next jjfsd start moves it to {lost}.",
             tree = checkout_tree(overlay),
             staging = state_dir.join("staging").display(),
             lost = state_dir.join("lost-<unix seconds>").display(),

@@ -222,6 +222,7 @@ fn control_messages_from_jjfsd_round_trip() {
         control_from_jjfsd::Msg::Attach(ControlAttach {
             workspace: workspace(),
             root_tree_id: vec![3, 0, 3],
+            instance_id: "0123456789abcdef0123456789abcdef".to_owned(),
         }),
         control_from_jjfsd::Msg::WorkspaceDirty(WorkspaceDirty {
             workspace: workspace(),

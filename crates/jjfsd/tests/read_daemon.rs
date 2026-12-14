@@ -176,6 +176,45 @@ fn unmounts_cleanly_on(signal: i32) {
     assert_eq!(fs::read_dir(&mount).unwrap().count(), 0);
 }
 
+/// Starts jjfsd on `mount`, returns the instance id of its first attach,
+/// and stops it.
+fn instance_id_of_a_run(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &mut Daemon,
+    dir: &Path,
+) -> String {
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    let mount = dir.join("mnt");
+    fs::create_dir_all(&mount).unwrap();
+    let mut child = spawn_jjfsd(&daemon.socket, &mount, &dir.join("state"));
+    wait_until_served(&mut child, &mount);
+    let mut session = runtime.block_on(daemon.next_session());
+    let id = match runtime.block_on(session.next()).msg {
+        Some(Msg::Attach(attach)) => attach.instance_id,
+        other => panic!("expected attach, got {other:?}"),
+    };
+    send_signal(&child, libc::SIGTERM);
+    let status = wait_for_exit(&mut child, Duration::from_secs(15));
+    assert!(status.success(), "{status}");
+    id
+}
+
+#[test]
+fn a_restarted_jjfsd_attaches_with_another_instance_id() {
+    // A restart loses the dirty entries, and jj-daemon tells it from a broken
+    // stream by this id.
+    if !can_mount() {
+        return;
+    }
+    let runtime = runtime();
+    let mut daemon = start_daemon(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let first = instance_id_of_a_run(&runtime, &mut daemon, dir.path());
+    let second = instance_id_of_a_run(&runtime, &mut daemon, dir.path());
+    assert!(!first.is_empty(), "no instance id");
+    assert_ne!(first, second, "a restarted jjfsd kept its instance id");
+}
+
 #[test]
 fn a_non_empty_mount_directory_is_refused() {
     let runtime = runtime();

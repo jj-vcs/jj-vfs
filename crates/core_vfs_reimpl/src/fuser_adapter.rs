@@ -32,6 +32,16 @@
 //!   does and a refused one is taken back before the reply. The writeback cache
 //!   is off by default: acknowledged writes would sit in kernel memory and be
 //!   dropped if the daemon crashed.
+//! * Passthrough is on by default (`AdapterConfig::passthrough`) and applies
+//!   only to opens and creates whose backend offers a backing file (overlay
+//!   files only; see `passthrough`): those bypass the daemon's write path. A
+//!   registration the kernel refuses with `EPERM` turns it off for the session
+//!   and the open is served normally. It wins over the writeback cache. A
+//!   passthrough reply carries no `FOPEN_KEEP_CACHE` (the kernel rejects it),
+//!   and the last passthrough `release` of an inode invalidates its cached
+//!   attributes only (no inode lock is taken, so this one invalidation is safe
+//!   inside a callback), as `mmap` writes through the backing file change them
+//!   unseen.
 //! * Mounts with `default_permissions` and without `allow_other` (C-D).
 //! * Implements [`InvalidationNotifier`] over `fuser::Notifier` and installs it
 //!   with `Filesystem::set_notifier` once the session runs.
@@ -52,6 +62,9 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -84,8 +97,9 @@ use crate::error::VfsResult;
 use crate::filesystem::FileAttr;
 use crate::filesystem::Filesystem;
 use crate::filesystem::InvalidationNotifier;
-use crate::filesystem::Opened;
 use crate::filesystem::SetAttrRequest;
+use crate::passthrough::OpenSink;
+use crate::passthrough::Passthrough;
 use crate::types::FileHandle;
 use crate::types::FileType;
 use crate::types::INodeNo;
@@ -140,6 +154,28 @@ pub struct AdapterConfig {
     /// `O_APPEND` itself from its cached size, and set `mtime` and `ctime`
     /// with `setattr`, all of which the adapter handles.
     pub writeback_cache: bool,
+    /// Use FUSE passthrough, so the kernel reads and writes the local
+    /// backing files that [`Filesystem::backing_file`] offers directly,
+    /// without a round trip to the daemon. ON by default: it only applies to
+    /// opens and creates of files a backend offers (overlay files), and when
+    /// the kernel offers no passthrough or refuses a registration (it needs
+    /// `CAP_SYS_ADMIN`), the open is served through the daemon and the
+    /// session carries on. The one open it fails is a backend offering a
+    /// different file for an inode already open through passthrough (`EBUSY`;
+    /// see `passthrough`). It bypasses the daemon's
+    /// write path, which is why the backend decides what may use it (see
+    /// [`crate::filesystem::BackingFile`]); the default hook offers nothing.
+    /// Set it to `false` to rule it out. Even when on, it is requested from
+    /// the kernel only if the backend returns `true` from
+    /// [`Filesystem::supports_passthrough`], because the request makes the
+    /// kernel count the mount as one level of filesystem stacking: backing
+    /// files must then not be on a stacked filesystem such as overlayfs
+    /// themselves (`ELOOP`), though the mount can still be the lower layer of
+    /// one. Incompatible with
+    /// `writeback_cache`: if both are set, passthrough wins and the writeback
+    /// cache stays off, because writes through passthrough land in the backing
+    /// filesystem and survive a daemon crash, while writeback pages do not.
+    pub passthrough: bool,
 }
 
 impl Default for AdapterConfig {
@@ -158,6 +194,7 @@ impl Default for AdapterConfig {
             max_background: 64,
             readdirplus: true,
             writeback_cache: false,
+            passthrough: true,
         }
     }
 }
@@ -166,14 +203,24 @@ impl Default for AdapterConfig {
 pub struct FuserAdapter {
     fs: Arc<dyn Filesystem>,
     config: AdapterConfig,
+    passthrough: Passthrough<fuser::BackingId>,
+    /// The session's notifier, set once the mount runs.
+    notifier: Arc<OnceLock<fuser::Notifier>>,
 }
 
 /// A running mount. Dropping it unmounts.
 pub struct MountSession {
     session: fuser::BackgroundSession,
+    passthrough_active: Arc<AtomicBool>,
 }
 
 impl MountSession {
+    /// Whether passthrough is currently on: requested, granted by the kernel
+    /// and not yet switched off by a refused backing file.
+    pub fn passthrough_active(&self) -> bool {
+        self.passthrough_active.load(Ordering::Relaxed)
+    }
+
     /// Waits until the filesystem is unmounted from outside (for example
     /// with `fusermount -u`). Mirrors `fuser::BackgroundSession::join`.
     pub fn join(self) -> VfsResult<()> {
@@ -189,7 +236,13 @@ impl MountSession {
 
 impl FuserAdapter {
     pub fn new(fs: Arc<dyn Filesystem>, config: AdapterConfig) -> Self {
-        Self { fs, config }
+        let passthrough = Passthrough::new(Arc::new(AtomicBool::new(false)));
+        Self {
+            fs,
+            config,
+            passthrough,
+            notifier: Arc::default(),
+        }
     }
 
     /// Mounts on `mountpoint` and serves requests on background threads.
@@ -203,9 +256,15 @@ impl FuserAdapter {
         options.acl = SessionACL::Owner;
         options.n_threads = Some(self.config.n_threads.max(1));
         let fs = Arc::clone(&self.fs);
+        let passthrough_active = self.passthrough.active_flag();
+        let notifier = Arc::clone(&self.notifier);
         let session = fuser::spawn_mount(self, mountpoint, &options)?;
+        let _ = notifier.set(session.notifier());
         fs.set_notifier(Arc::new(FuserNotifier(session.notifier())));
-        Ok(MountSession { session })
+        Ok(MountSession {
+            session,
+            passthrough_active,
+        })
     }
 
     fn reply_entry(&self, reply: ReplyEntry, result: VfsResult<FileAttr>, op: &str) {
@@ -305,13 +364,37 @@ fn to_fuser_attr(attr: &FileAttr) -> fuser::FileAttr {
 }
 
 /// The flags of an open reply. A file the kernel may cache keeps its page
-/// cache across opens; jjfsd invalidates it when a checkout changes the
-/// file. Directories never get `FOPEN_CACHE_DIR` (see `Filesystem::opendir`).
-fn fopen_flags(opened: &Opened) -> FopenFlags {
-    if opened.can_cache {
+/// cache across opens (`can_cache` and `keep_cache`, which the passthrough
+/// module withholds for an inode whose pages it cannot vouch for); jjfsd
+/// invalidates it when a checkout changes the file. Directories never get
+/// `FOPEN_CACHE_DIR` (see `Filesystem::opendir`).
+///
+/// A reply that carries a backing id (`passthrough`) gets no flags at all:
+/// the kernel accepts only `FOPEN_DIRECT_IO`, `FOPEN_PARALLEL_DIRECT_WRITES`
+/// and `FOPEN_NOFLUSH` besides the passthrough flag, and fails the open with
+/// `EINVAL` on any other (`FOPEN_KEEP_CACHE` included, which would mean
+/// nothing there, as the kernel's page cache is bypassed).
+pub(crate) fn fopen_flags(can_cache: bool, keep_cache: bool, passthrough: bool) -> FopenFlags {
+    if can_cache && keep_cache && !passthrough {
         FopenFlags::FOPEN_KEEP_CACHE
     } else {
         FopenFlags::empty()
+    }
+}
+
+/// Invalidates the kernel's cached attributes of `ino` (and nothing else: a
+/// negative offset skips the page cache), once the last passthrough handle of
+/// it is closed, because the kernel never saw `mmap` writes through the
+/// backing file change its size and times. This takes no inode lock, so it is
+/// safe inside a FUSE callback, unlike the invalidations the module docs rule
+/// out there.
+fn invalidate_attributes(notifier: &OnceLock<fuser::Notifier>, ino: INodeNo) {
+    let Some(notifier) = notifier.get() else {
+        return;
+    };
+    if let Err(error) = notifier.inval_inode(fuser_ino(ino), -1, 0) {
+        // The kernel forgot the inode (ENOENT): nothing cached to drop.
+        tracing::debug!(ino = %ino, %error, "could not invalidate attributes after passthrough");
     }
 }
 
@@ -363,6 +446,14 @@ impl FuserAdapter {
     /// refuses one only costs speed, never correctness, so each refusal is
     /// logged and skipped.
     fn configure_kernel(&self, config: &mut KernelConfig) {
+        let passthrough = self.config.passthrough && self.fs.supports_passthrough();
+        let writeback_cache = self.config.writeback_cache && !passthrough;
+        if self.config.writeback_cache && passthrough {
+            tracing::warn!(
+                "passthrough and the writeback cache are both requested; using passthrough and \
+                 leaving the writeback cache off"
+            );
+        }
         let wanted = [
             (self.config.parallel_dirops, InitFlags::FUSE_PARALLEL_DIROPS),
             (self.config.readdirplus, InitFlags::FUSE_DO_READDIRPLUS),
@@ -370,18 +461,130 @@ impl FuserAdapter {
             // and attributes on every listing, even of directories nobody
             // stats.
             (self.config.readdirplus, InitFlags::FUSE_READDIRPLUS_AUTO),
-            (self.config.writeback_cache, InitFlags::FUSE_WRITEBACK_CACHE),
+            (writeback_cache, InitFlags::FUSE_WRITEBACK_CACHE),
         ];
         for (enabled, flag) in wanted {
             if enabled && let Err(unsupported) = config.add_capabilities(flag) {
                 tracing::warn!("the kernel refuses {unsupported:?}; continuing without it");
             }
         }
+        if passthrough {
+            self.configure_passthrough(config);
+        }
         let max_background = self.config.max_background.max(1);
         // Both setters only reject values below 1 or above a kernel limit
         // they report; the nearest accepted value is good enough.
         let _ = config.set_max_background(max_background);
         let _ = config.set_congestion_threshold((max_background / 4 * 3).max(1));
+    }
+}
+
+impl FuserAdapter {
+    /// The backend's backing file for an open of `ino`, asked for only when
+    /// the open may use one (see `Passthrough::wants_offer`).
+    fn offer_backing_file(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+    ) -> Option<crate::filesystem::BackingFile> {
+        if self.passthrough.wants_offer(ino) {
+            self.fs.backing_file(user(req), ino, flags)
+        } else {
+            None
+        }
+    }
+
+    /// Releases the backend's handle of an open that was failed after the
+    /// backend opened it: the kernel never learns of that handle, so it will
+    /// never send a `release` for it.
+    fn release_refused(&self, req: &Request, ino: INodeNo, handle: crate::types::FileHandle) {
+        if let Err(error) = self.fs.release(user(req), ino, handle) {
+            tracing::warn!(ino = %ino, %error, "releasing the handle of a refused open failed");
+        }
+    }
+
+    /// Turns passthrough on only if the kernel offers it, logging once when
+    /// it does not. A stack depth of 1 allows backing files on an ordinary
+    /// filesystem (not on a stacked one such as overlayfs) and still lets this
+    /// mount be the lower layer of one level of stacking. It is set even if
+    /// the process lacks `CAP_SYS_ADMIN` (the first registration then fails
+    /// with `EPERM` and switches passthrough off): that costs nothing, and
+    /// the kernel, not a guess from `/proc`, decides who may register.
+    fn configure_passthrough(&self, config: &mut KernelConfig) {
+        let granted = config.add_capabilities(InitFlags::FUSE_PASSTHROUGH);
+        let depth = config.set_max_stack_depth(1);
+        match (granted, depth) {
+            (Ok(()), Ok(_)) => self.passthrough.set_active(true),
+            _ => {
+                tracing::warn!("the kernel offers no FUSE passthrough; serving every open normally")
+            }
+        }
+    }
+}
+
+/// An `open` reply that can carry a passthrough backing id.
+struct OpenReply {
+    reply: ReplyOpen,
+    fh: fuser::FileHandle,
+    can_cache: bool,
+}
+
+impl OpenSink for OpenReply {
+    type Backing = fuser::BackingId;
+
+    fn open_backing(&self, file: &std::fs::File) -> io::Result<fuser::BackingId> {
+        self.reply.open_backing(file)
+    }
+
+    fn reply(self, backing: Option<&fuser::BackingId>, keep_cache: bool) {
+        let flags = fopen_flags(self.can_cache, keep_cache, backing.is_some());
+        match backing {
+            Some(id) => self.reply.opened_passthrough(self.fh, flags, id),
+            None => self.reply.opened(self.fh, flags),
+        }
+    }
+
+    fn refuse(self, errno: i32) {
+        self.reply.error(Errno::from_i32(errno));
+    }
+}
+
+/// A `create` reply that can carry a passthrough backing id.
+struct CreateReply {
+    reply: ReplyCreate,
+    ttl: Duration,
+    attr: fuser::FileAttr,
+    fh: fuser::FileHandle,
+    can_cache: bool,
+}
+
+impl OpenSink for CreateReply {
+    type Backing = fuser::BackingId;
+
+    fn open_backing(&self, file: &std::fs::File) -> io::Result<fuser::BackingId> {
+        self.reply.open_backing(file)
+    }
+
+    fn reply(self, backing: Option<&fuser::BackingId>, keep_cache: bool) {
+        let flags = fopen_flags(self.can_cache, keep_cache, backing.is_some());
+        match backing {
+            Some(id) => self.reply.created_passthrough(
+                &self.ttl,
+                &self.attr,
+                Generation(0),
+                self.fh,
+                flags,
+                id,
+            ),
+            None => self
+                .reply
+                .created(&self.ttl, &self.attr, Generation(0), self.fh, flags),
+        }
+    }
+
+    fn refuse(self, errno: i32) {
+        self.reply.error(Errno::from_i32(errno));
     }
 }
 
@@ -574,8 +777,23 @@ impl fuser::Filesystem for FuserAdapter {
     }
 
     fn open(&self, req: &Request, ino_: fuser::INodeNo, flags: fuser::OpenFlags, reply: ReplyOpen) {
-        match self.fs.open(user(req), ino(ino_), OpenFlags::new(flags.0)) {
-            Ok(opened) => reply.opened(fuser_fh(opened.fh), fopen_flags(&opened)),
+        let open_flags = OpenFlags::new(flags.0);
+        match self.fs.open(user(req), ino(ino_), open_flags) {
+            Ok(opened) => {
+                // The backend's `release` still runs for this handle.
+                let offer = self.offer_backing_file(req, ino(ino_), open_flags);
+                let sink = OpenReply {
+                    reply,
+                    fh: fuser_fh(opened.fh),
+                    can_cache: opened.can_cache,
+                };
+                let refused = self
+                    .passthrough
+                    .open(sink, ino(ino_), opened.fh, open_flags, offer);
+                if refused.is_err() {
+                    self.release_refused(req, ino(ino_), opened.fh);
+                }
+            }
             Err(error) => reply.error(errno("open", &error)),
         }
     }
@@ -645,6 +863,9 @@ impl fuser::Filesystem for FuserAdapter {
         reply: ReplyEmpty,
     ) {
         let result = self.fs.release(user(req), ino(ino_), fh(fh_));
+        if let Some(ino) = self.passthrough.release(fh(fh_)) {
+            invalidate_attributes(&self.notifier, ino);
+        }
         self.reply_empty(reply, result, "release");
     }
 
@@ -784,21 +1005,32 @@ impl fuser::Filesystem for FuserAdapter {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        match self.fs.create(
-            user(req),
-            ino(parent),
-            name,
-            mode,
-            umask,
-            OpenFlags::new(flags),
-        ) {
-            Ok((attr, opened)) => reply.created(
-                &self.config.entry_ttl,
-                &to_fuser_attr(&attr),
-                Generation(0),
-                fuser_fh(opened.fh),
-                fopen_flags(&opened),
-            ),
+        let open_flags = OpenFlags::new(flags);
+        match self
+            .fs
+            .create(user(req), ino(parent), name, mode, umask, open_flags)
+        {
+            Ok((attr, opened)) => {
+                // Files a build creates are overlay files too: the same
+                // hook and rules as `open`.
+                let offer = self.offer_backing_file(req, attr.ino, open_flags);
+                let sink = CreateReply {
+                    reply,
+                    ttl: self.config.entry_ttl,
+                    attr: to_fuser_attr(&attr),
+                    fh: fuser_fh(opened.fh),
+                    can_cache: opened.can_cache,
+                };
+                let refused = self
+                    .passthrough
+                    .open(sink, attr.ino, opened.fh, open_flags, offer);
+                if refused.is_err() {
+                    // The kernel got an error, not the entry the create
+                    // counted.
+                    self.release_refused(req, attr.ino, opened.fh);
+                    self.fs.forget(attr.ino, 1);
+                }
+            }
             Err(error) => reply.error(errno("create", &error)),
         }
     }

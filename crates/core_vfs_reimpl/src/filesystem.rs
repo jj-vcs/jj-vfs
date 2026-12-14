@@ -41,11 +41,13 @@
 //!   (`DirectoryBackend::link_child`): jj trees have no hard links, so a
 //!   product allows them only where no tree sees them (jjfsd: between ignored
 //!   files).
-//! * `open` takes no `ReplyOpen`: passthrough is off, so there is no backing
-//!   file to register. Contract note: it comes back with passthrough.
+//! * `open` takes no `ReplyOpen`. A backend offers a backing file for FUSE
+//!   passthrough through [`Filesystem::backing_file`] instead, and the adapter
+//!   registers it (see [`BackingFile`] for the contract).
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fs::File;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -80,6 +82,71 @@ pub struct FileAttr {
     pub gid: u32,
     pub rdev: u32,
     pub blksize: u32,
+}
+
+/// Why a backend may let the kernel read and write a file directly
+/// (FUSE passthrough). The kernel then bypasses the daemon for that handle, so
+/// the daemon never sees the I/O: no new generation, no copy away from a
+/// snapshot's pin, no dirty notification. That is only safe where nothing
+/// needs to see it, and the scope states which case this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingScope {
+    /// An overlay file: an ignored build output that is a real file on local
+    /// disk and is not part of any snapshot. Any open may use passthrough.
+    /// This is the only scope: a clean file of the tree is never offered,
+    /// because the kernel refuses to mix passthrough and normal opens of one
+    /// inode (the later open fails with `EIO`), and a reader on passthrough
+    /// next to an editor saving the file would produce exactly that mix.
+    Overlay,
+}
+
+/// A local file a backend offers as the backing store of one open, from
+/// [`Filesystem::backing_file`].
+///
+/// The contract:
+/// * The file holds exactly the bytes the mount shows for the inode, and keeps
+///   doing so for as long as the handle is open.
+/// * With passthrough, reads and writes of the handle go straight to this file
+///   and never reach [`Filesystem::read`] or [`Filesystem::write`]. So the
+///   backend must not keep a second, buffered copy of an overlay file: a write
+///   to it would otherwise sit in the kernel's backing file while the backend
+///   serves or snapshots older bytes, and a later write-back of the backend's
+///   copy would overwrite it, losing the write. The backend must answer
+///   `getattr` (size, times) from this same file.
+/// * Truncation never arrives with the open: fuser does not negotiate
+///   `FUSE_ATOMIC_O_TRUNC`, so the kernel sends `O_TRUNC` as a `setattr` of the
+///   size. A backend serving passthrough must apply that size change (and every
+///   other `setattr`) to this file.
+/// * The file's own open mode gives no protection: the kernel reopens the
+///   registered path with the caller's flags and the daemon's credentials, so a
+///   read-only `File` does not stop a writable open from writing.
+/// * A backend must not reclassify an inode out of [`BackingScope::Overlay`]
+///   while it has passthrough handles open. If it must, it treats the file as
+///   dirty-unknown and rehashes it at the next snapshot, since writes through
+///   those handles were never seen.
+/// * Offer a file for every open of an inode or for none. An inode is on one
+///   path at a time: while a registration is live, the adapter reuses it for
+///   every open of the inode, and a different file offered meanwhile is refused
+///   (that open fails with `EBUSY`, and the backend's handle is released).
+/// * The adapter releases the registration at the inode's last handle; the
+///   backend's own `release` still runs for each.
+/// * The kernel may refuse the registration (it needs `CAP_SYS_ADMIN`). The
+///   open is then served normally, so a backend must keep serving `read` and
+///   `write` correctly for the same file.
+#[derive(Debug)]
+pub struct BackingFile {
+    pub file: File,
+    pub scope: BackingScope,
+}
+
+impl BackingFile {
+    /// Whether the open with `flags` may use passthrough. The one place the
+    /// scope rule is applied; the adapter asks it before registering.
+    pub fn permits(&self, _flags: OpenFlags) -> bool {
+        match self.scope {
+            BackingScope::Overlay => true,
+        }
+    }
 }
 
 /// Receives one `readdirplus` entry: its attributes, the offset to resume
@@ -231,6 +298,31 @@ pub trait Filesystem: Send + Sync {
     }
 
     fn open(&self, user: UserContext, ino: INodeNo, flags: OpenFlags) -> VfsResult<Opened>;
+
+    /// Whether this filesystem ever offers backing files from
+    /// [`Self::backing_file`]. Default `false`. The adapter asks the kernel
+    /// for passthrough only if this is `true`: the request makes the kernel
+    /// count the mount as one level of filesystem stacking, which forbids
+    /// backing files on a stacked filesystem and counts against the stacking
+    /// depth of anything mounted on top, a price only a backend that uses
+    /// passthrough should make its mount pay.
+    fn supports_passthrough(&self) -> bool {
+        false
+    }
+
+    /// Called by the adapter after a successful `open` of `ino` with `flags`
+    /// when passthrough is on: the local file to back this open, or `None`
+    /// for the standard path (the default). Also called for `create`, with
+    /// the new inode. See [`BackingFile`] for the contract; the adapter
+    /// applies [`BackingFile::permits`] to `flags`.
+    fn backing_file(
+        &self,
+        _user: UserContext,
+        _ino: INodeNo,
+        _flags: OpenFlags,
+    ) -> Option<BackingFile> {
+        None
+    }
 
     /// Creates and opens a regular file: `mknod` followed by `open`.
     fn create(

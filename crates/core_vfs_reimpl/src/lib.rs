@@ -47,6 +47,7 @@ pub mod inode_store;
 pub mod locking;
 pub mod logical_file_handles;
 pub mod memory_nodes;
+mod passthrough;
 #[cfg(test)]
 mod tests;
 pub mod types;

@@ -35,9 +35,14 @@
 //!   new`, and the refusal of a strict checkout. The commands run the fork's
 //!   `jj` in the mount directory, where the test writes the `.jj` marker that
 //!   jjfsd would serve.
-//! * **Mount test** (FUSE; skipped without FUSE unless `JJ_VFS_REQUIRE_E2E=1`):
-//!   the `jjfsd` binary serves the workspace; the mount matches the fixture,
-//!   and `jj status`, `jj describe`, `jj new` and `jj log` run in the mount.
+//! * **Mount tests** (FUSE; skipped without FUSE unless
+//!   `JJ_VFS_REQUIRE_E2E=1`): the `jjfsd` binary serves the workspace. The
+//!   mount matches the fixture (a 10 MiB file, a directory of 1,500 entries);
+//!   `jj status`, `jj describe`, `jj new`, `jj edit` and `jj log` run in it; an
+//!   editor's save (write, fsync, rename over), chmod and a directory rename
+//!   are recorded; rapid saves are throttled and an unchanged save makes no
+//!   operation; jj-daemon restarting, or gone for good, leaves the mount
+//!   serving what it has.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
@@ -77,10 +82,10 @@ const REPOSITORY_ID: &str = "conformance";
 const WORKSPACE_NAME: &str = "ws";
 
 /// Entries in `many/`: more than one page of anything a server may choose.
-const MANY: usize = 1100;
+const MANY: usize = 1500;
 
-/// Size of `big.bin`: several 1 MiB chunks plus a tail.
-const BIG: usize = 3 * 1024 * 1024 + 123;
+/// Size of `big.bin`: ten 1 MiB chunks plus a tail.
+const BIG: usize = 10 * 1024 * 1024 + 123;
 
 /// A node of the fixture, as the mount must show it.
 #[derive(Clone, PartialEq, Eq)]
@@ -211,7 +216,11 @@ fn binaries_or_skip(test: &str) -> Option<Binaries> {
                 jj.is_file(),
                 "{jj:?} is not a file: set JJ_BIN to the jj fork's jj"
             );
-            Some(Binaries { daemon, jj })
+            // Absolute, since jj also runs with the mount as its directory.
+            Some(Binaries {
+                daemon: daemon.canonicalize().unwrap(),
+                jj: jj.canonicalize().unwrap(),
+            })
         }
         _ => {
             assert!(
@@ -356,6 +365,32 @@ impl Daemon {
             .env_remove("RUST_LOG");
     }
 
+    /// [`Self::jj_in`], killed after `within`: fails the test rather than
+    /// hang it.
+    fn jj_in_within(&self, cwd: &Path, args: &[&str], within: Duration) -> Output {
+        let mut command = Command::new(&self.binaries.jj);
+        self.isolate(&mut command);
+        // Small outputs: polling cannot fill the pipes and block jj.
+        let mut child = command
+            .current_dir(cwd)
+            .args(args)
+            .args(["--color", "never", "--no-pager"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + within;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("jj {args:?} still running after {within:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.wait_with_output().unwrap()
+    }
+
     /// Runs the fork's jj in `cwd`, with the test's configuration.
     fn jj_in(&self, cwd: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(&self.binaries.jj);
@@ -389,15 +424,18 @@ impl Daemon {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    /// Waits until jj-daemon accepts connections, not only until its socket
+    /// file exists: it creates the file when it binds, a moment before it
+    /// listens, and a connect in that moment is refused.
     fn wait_for_socket(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.socket.exists() {
+        while std::os::unix::net::UnixStream::connect(&self.socket).is_err() {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("jj-daemon exited early: {status}");
             }
             assert!(
                 Instant::now() < deadline,
-                "jj-daemon never created its socket"
+                "jj-daemon never accepted a connection on its socket"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -579,7 +617,7 @@ async fn a_different_major_version_is_refused() {
 /// jj-daemon does not page yet: it ignores `page_size` and returns every
 /// tree in one page, without a token, although the proto makes `page_size` a
 /// maximum. Real paging is pending (see the proto's `ReadTreeRequest`). This
-/// checks what jj-daemon does today, on a directory of 1,100 entries: one
+/// checks what jj-daemon does today, on a directory of 1,500 entries: one
 /// sorted page whatever the page size, and the client's paging loop still
 /// reads it whole. When jj-daemon pages, the `page_size` 7 loop below must
 /// see pages of at most 7 entries.
@@ -1179,12 +1217,30 @@ fn can_mount() -> bool {
 struct Jjfsd {
     child: Child,
     mount: PathBuf,
+    /// The debug log, when it goes to a file: printed if the test fails,
+    /// before the temporary directory that holds it is deleted.
+    log: Option<PathBuf>,
+    /// Set once the child is reaped: its pid may then belong to another
+    /// process, so it must not be signalled again.
+    exited: bool,
 }
 
 impl Jjfsd {
     fn start(daemon: &Daemon) -> Jjfsd {
+        Jjfsd::start_with_log(daemon, None)
+    }
+
+    /// With `log`, jjfsd's debug log goes to that file instead of stderr.
+    fn start_with_log(daemon: &Daemon, log: Option<&Path>) -> Jjfsd {
         let mut command = Command::new(env!("CARGO_BIN_EXE_jjfsd"));
         daemon.isolate(&mut command);
+        if let Some(log) = log {
+            command
+                .env("RUST_LOG", "jjfsd=debug")
+                .stderr(std::fs::File::create(log).unwrap());
+        } else {
+            command.stderr(Stdio::inherit());
+        }
         let child = command
             .arg("--daemon-socket")
             .arg(&daemon.socket)
@@ -1194,12 +1250,13 @@ impl Jjfsd {
             .arg("--state-dir")
             .arg(daemon.home.join("jjfsd-state"))
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
             .spawn()
             .expect("cannot start jjfsd");
         let mut jjfsd = Jjfsd {
             child,
             mount: daemon.mount.clone(),
+            log: log.map(Path::to_owned),
+            exited: false,
         };
         let marker = daemon.mount.join(".jj/working_copy/type");
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1212,10 +1269,45 @@ impl Jjfsd {
         }
         jjfsd
     }
+
+    /// Sends SIGTERM and waits at most 30 s for jjfsd to exit.
+    fn terminate(&mut self) -> std::process::ExitStatus {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = eventually("jjfsd exiting on SIGTERM", || {
+            self.child
+                .try_wait()
+                .unwrap()
+                .ok_or_else(|| "still running".to_owned())
+        });
+        self.exited = true;
+        status
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
 }
 
 impl Drop for Jjfsd {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(log) = &self.log
+        {
+            let log = std::fs::read_to_string(log).unwrap_or_default();
+            let tail: Vec<_> = log.lines().rev().take(200).collect();
+            eprintln!("jjfsd log, last {} lines:", tail.len());
+            for line in tail.into_iter().rev() {
+                eprintln!("  {line}");
+            }
+        }
+        // Reaped already (by `terminate`, or by `is_running` after jjfsd
+        // died): its pid may belong to another process now.
+        if self.exited || matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         // SAFETY: kill has no memory-safety preconditions.
         unsafe {
             libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
@@ -1317,6 +1409,9 @@ fn jjfsd_mount_serves_the_workspace_and_runs_jj() {
         status.contains("The working copy has no changes"),
         "{status}"
     );
+    let big = daemon.jj_in(&mount, &["file", "show", "-r", "@", "big.bin"]);
+    assert!(big.status.success(), "{}", describe(&big));
+    assert!(big.stdout == big_content(), "jj file show big.bin differs");
 
     // `jj new` on the fixture commit updates the mount.
     daemon.jj_ok(&["new", &daemon.fixture_commit]);
@@ -1391,4 +1486,438 @@ fn jjfsd_mount_recovers_when_jj_daemon_restarts() {
     assert!(status.contains("A offline.txt"), "{status}");
 
     drop(jjfsd);
+}
+
+/// Starts jj-daemon and jjfsd on its workspace, and waits until jj works in
+/// the mount: jjfsd attaches its `Control` stream only after mounting.
+fn mounted(test: &str) -> Option<(Daemon, Jjfsd)> {
+    let binaries = binaries_or_skip(test)?;
+    if !can_mount() {
+        return None;
+    }
+    let daemon = Daemon::start(binaries);
+    let jjfsd = Jjfsd::start(&daemon);
+    eventually("jj status in the new mount", || daemon.jj_try(&["status"]));
+    Some((daemon, jjfsd))
+}
+
+fn mount_nodes(mount: &Path) -> BTreeMap<String, Node> {
+    let mut nodes = BTreeMap::new();
+    walk_mount(mount, "", &mut nodes);
+    nodes
+}
+
+/// Whether the kernel's mount table has `mount`, also a dead FUSE mount (whose
+/// stat fails with ENOTCONN). Field 5 of mountinfo is the mount point; the
+/// test's paths have nothing mountinfo escapes.
+fn is_mounted(mount: &Path) -> bool {
+    let mount = mount.to_str().unwrap();
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .any(|line| line.split(' ').nth(4) == Some(mount))
+}
+
+fn commit_of_at(daemon: &Daemon) -> String {
+    daemon.jj_ok(&["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+}
+
+/// The first line of every operation's description, newest first, read
+/// without snapshotting.
+fn operations(daemon: &Daemon) -> Vec<String> {
+    daemon
+        .jj_ok(&[
+            "op",
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-T",
+            "description.first_line() ++ \"\\n\"",
+        ])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn snapshot_operations(daemon: &Daemon) -> usize {
+    operations(daemon)
+        .iter()
+        .filter(|description| description.starts_with("snapshot working copy"))
+        .count()
+}
+
+/// How many `WriteFile` requests jj-daemon has served, from `jj-daemon debug
+/// stats` (JSON with a `"vfs_requests": {.., "write_file": N}` object).
+fn write_file_requests(daemon: &Daemon) -> u64 {
+    let output = daemon
+        .daemon_command()
+        .args(["debug", "stats", "--socket"])
+        .arg(&daemon.socket)
+        .output()
+        .expect("cannot run JJ_DAEMON_BIN");
+    assert!(
+        output.status.success(),
+        "debug stats: {}",
+        describe(&output)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    let (_, rest) = json
+        .split_once("\"write_file\":")
+        .unwrap_or_else(|| panic!("no write_file count in {json}"));
+    rest.trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no write_file count in {json}"))
+}
+
+/// An editor's save (a temporary file written and fsynced, then renamed over
+/// the original, then the directory fsynced), chmod in both directions and a
+/// directory rename show in `jj status`, survive its snapshot, and are what jj
+/// recorded: the mount shows them again after leaving the commit and coming
+/// back.
+#[test]
+fn jjfsd_mount_records_editor_saves_chmod_and_directory_renames() {
+    let Some((daemon, _jjfsd)) =
+        mounted("jjfsd_mount_records_editor_saves_chmod_and_directory_renames")
+    else {
+        return;
+    };
+    let mount = daemon.mount.clone();
+    let mut expected = fixture();
+
+    let saved = b"pub fn answer() -> u32 { 44 }\n";
+    let swap = mount.join("src/.lib.rs.swp");
+    let mut file = std::fs::File::create(&swap).unwrap();
+    std::io::Write::write_all(&mut file, saved).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::rename(&swap, mount.join("src/lib.rs")).unwrap();
+    std::fs::File::open(mount.join("src"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    assert_eq!(std::fs::read(mount.join("src/lib.rs")).unwrap(), saved);
+
+    std::fs::set_permissions(
+        mount.join("src/lib.rs"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        mount.join("bin/run.sh"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::rename(mount.join("src/nested"), mount.join("src/moved")).unwrap();
+    expected.insert(
+        "src/lib.rs".to_owned(),
+        Node::File {
+            content: saved.to_vec(),
+            executable: true,
+        },
+    );
+    expected.insert(
+        "bin/run.sh".to_owned(),
+        Node::File {
+            content: b"#!/bin/sh\necho run\n".to_vec(),
+            executable: false,
+        },
+    );
+    let deep = expected.remove("src/nested/deep.txt").unwrap();
+    expected.insert("src/moved/deep.txt".to_owned(), deep);
+
+    let status = daemon.jj_ok(&["status"]);
+    assert!(status.contains("M src/lib.rs"), "{status}");
+    assert!(status.contains("M bin/run.sh"), "{status}");
+    assert!(status.contains("moved"), "{status}");
+    assert!(!status.contains("swp"), "{status}");
+    let recorded = daemon.jj_ok(&["file", "show", "-r", "@", "src/lib.rs"]);
+    assert_eq!(recorded.as_bytes(), saved);
+    assert_same_nodes(&mount_nodes(&mount), &expected);
+    assert!(!mount.join("src/nested").exists());
+
+    daemon.jj_ok(&["describe", "-m", "editor save, chmod, directory rename"]);
+    let changed = commit_of_at(&daemon);
+    daemon.jj_ok(&["new", &daemon.fixture_commit]);
+    assert_same_nodes(&mount_nodes(&mount), &fixture());
+    daemon.jj_ok(&["new", &changed]);
+    assert_same_nodes(&mount_nodes(&mount), &expected);
+    assert!(!mount.join("src/nested").exists());
+}
+
+/// What a shell does in a checkout: run a script, make nested directories
+/// with a file, remove a file and then its directory, create a symlink, and
+/// rename a file. Each shows in `jj status`, and jj records them: the mount
+/// shows them again after leaving the commit and coming back.
+#[test]
+fn jjfsd_mount_records_new_directories_removals_symlinks_and_renames() {
+    let Some((daemon, _jjfsd)) =
+        mounted("jjfsd_mount_records_new_directories_removals_symlinks_and_renames")
+    else {
+        return;
+    };
+    let mount = daemon.mount.clone();
+    let mut expected = fixture();
+
+    let run = Command::new(mount.join("bin/run.sh")).output().unwrap();
+    assert!(run.status.success(), "{}", describe(&run));
+    assert_eq!(run.stdout, b"run\n");
+
+    std::fs::create_dir_all(mount.join("newdir/sub")).unwrap();
+    std::fs::write(mount.join("newdir/sub/file.txt"), "in a new directory\n").unwrap();
+    expected.insert(
+        "newdir/sub/file.txt".to_owned(),
+        Node::File {
+            content: b"in a new directory\n".to_vec(),
+            executable: false,
+        },
+    );
+
+    std::fs::remove_file(mount.join("src/nested/deep.txt")).unwrap();
+    std::fs::remove_dir(mount.join("src/nested")).unwrap();
+    assert!(!mount.join("src/nested").exists());
+    expected.remove("src/nested/deep.txt");
+
+    std::os::unix::fs::symlink("src/lib.rs", mount.join("new-link")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(mount.join("new-link")).unwrap(),
+        "pub fn answer() -> u32 { 42 }\n"
+    );
+    expected.insert(
+        "new-link".to_owned(),
+        Node::Symlink("src/lib.rs".to_owned()),
+    );
+
+    std::fs::rename(mount.join("README.md"), mount.join("README.txt")).unwrap();
+    let readme = expected.remove("README.md").unwrap();
+    expected.insert("README.txt".to_owned(), readme);
+
+    let status = daemon.jj_ok(&["status"]);
+    for line in [
+        "A newdir/sub/file.txt",
+        "D src/nested/deep.txt",
+        "A new-link",
+    ] {
+        assert!(
+            status.lines().any(|seen| seen == line),
+            "{line:?} missing from:\n{status}"
+        );
+    }
+    // jj shows the rename as one, or as a deletion and an addition.
+    let renamed = status
+        .lines()
+        .any(|line| line == "R {README.md => README.txt}")
+        || (status.lines().any(|line| line == "D README.md")
+            && status.lines().any(|line| line == "A README.txt"));
+    assert!(renamed, "the README rename is missing from:\n{status}");
+    assert_same_nodes(&mount_nodes(&mount), &expected);
+
+    daemon.jj_ok(&["describe", "-m", "mkdir, rmdir, symlink, rename"]);
+    let changed = commit_of_at(&daemon);
+    daemon.jj_ok(&["new", &daemon.fixture_commit]);
+    assert_same_nodes(&mount_nodes(&mount), &fixture());
+    daemon.jj_ok(&["new", &changed]);
+    assert_same_nodes(&mount_nodes(&mount), &expected);
+    assert!(!mount.join("src/nested").exists());
+    assert!(!mount.join("README.md").exists());
+}
+
+/// `jj edit` checks out the edited commit in the mount, and back.
+#[test]
+fn jjfsd_mount_follows_jj_edit() {
+    let Some((daemon, _jjfsd)) = mounted("jjfsd_mount_follows_jj_edit") else {
+        return;
+    };
+    let mount = daemon.mount.clone();
+    std::fs::write(mount.join("edited.txt"), "edited\n").unwrap();
+    daemon.jj_ok(&["describe", "-m", "to edit"]);
+    let changed = commit_of_at(&daemon);
+    let mut expected = fixture();
+    expected.insert(
+        "edited.txt".to_owned(),
+        Node::File {
+            content: b"edited\n".to_vec(),
+            executable: false,
+        },
+    );
+
+    daemon.jj_ok(&["edit", &daemon.fixture_commit]);
+    assert_eq!(commit_of_at(&daemon), daemon.fixture_commit);
+    assert_same_nodes(&mount_nodes(&mount), &fixture());
+    daemon.jj_ok(&["edit", &changed]);
+    assert_eq!(commit_of_at(&daemon), changed);
+    assert_same_nodes(&mount_nodes(&mount), &expected);
+}
+
+/// jj-daemon snapshots on `WorkspaceDirty` at most once every 2 s, so 30
+/// saves in quick succession make a few snapshot operations, the last of
+/// which records the last save. A save that leaves the content as it was is
+/// snapshotted too, and makes no operation.
+#[test]
+fn jjfsd_mount_throttles_rapid_saves_and_skips_unchanged_ones() {
+    let Some((daemon, _jjfsd)) =
+        mounted("jjfsd_mount_throttles_rapid_saves_and_skips_unchanged_ones")
+    else {
+        return;
+    };
+    let path = daemon.mount.join("throttled.txt");
+    let before = snapshot_operations(&daemon);
+    let started = Instant::now();
+    for i in 1..=30 {
+        std::fs::write(&path, format!("save {i}\n")).unwrap();
+        // Paces the saves, as typing does; nothing waits on it.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let saving = started.elapsed();
+    // --ignore-working-copy: what the background snapshots recorded, without
+    // a snapshot of this command.
+    eventually("the background snapshots recording the last save", || {
+        let shown = daemon.jj_try(&[
+            "file",
+            "show",
+            "--ignore-working-copy",
+            "-r",
+            "@",
+            "throttled.txt",
+        ])?;
+        if shown == "save 30\n" {
+            Ok(())
+        } else {
+            Err(format!("@ has {shown:?}"))
+        }
+    });
+    let made = snapshot_operations(&daemon) - before;
+    // Snapshots start at least 2 s apart, from the first save until at most
+    // 2 s after the last one; the bound follows from how long the saves
+    // took, so a slow machine does not fail it.
+    let bound = saving.as_millis() / 2000 + 2;
+    assert!(
+        made >= 1 && made as u128 <= bound,
+        "30 saves in {saving:?} made {made} snapshot operations, at most {bound} allowed"
+    );
+
+    let operations_before = operations(&daemon);
+    let uploads = write_file_requests(&daemon);
+    std::fs::write(&path, "save 30\n").unwrap();
+    // jjfsd uploads a written file when jj-daemon snapshots it, so a new
+    // WriteFile shows that the background snapshot of the save has run.
+    eventually("the background snapshot of the unchanged save", || {
+        let now = write_file_requests(&daemon);
+        if now > uploads {
+            Ok(())
+        } else {
+            Err(format!("still {now} WriteFile requests"))
+        }
+    });
+    // A command waits for a background snapshot still writing its result,
+    // and snapshots too.
+    daemon.jj_ok(&["status"]);
+    assert_eq!(operations(&daemon), operations_before);
+}
+
+/// With jj-daemon gone for good, jjfsd keeps the mount and keeps
+/// reconnecting: what it has read, and what was written in the mount, still
+/// read; new writes work; what it never read, and jj, fail at once rather
+/// than hang. When jj-daemon is back, the same jjfsd reconnects and jj sees
+/// those writes. SIGTERM then ends jjfsd and unmounts, and a new jjfsd on the
+/// same state directory serves the workspace as recorded.
+#[test]
+fn jjfsd_mount_keeps_serving_when_jj_daemon_is_gone_for_good() {
+    let Some(binaries) =
+        binaries_or_skip("jjfsd_mount_keeps_serving_when_jj_daemon_is_gone_for_good")
+    else {
+        return;
+    };
+    if !can_mount() {
+        return;
+    }
+    let mut daemon = Daemon::start(binaries);
+    let log = daemon.home.join("jjfsd.log");
+    let mut jjfsd = Jjfsd::start_with_log(&daemon, Some(&log));
+    let mount = daemon.mount.clone();
+    eventually("jj status in the new mount", || daemon.jj_try(&["status"]));
+    let readme = "hello from the fixture\n";
+    assert_eq!(
+        std::fs::read_to_string(mount.join("README.md")).unwrap(),
+        readme
+    );
+    std::fs::write(mount.join("before.txt"), "written before\n").unwrap();
+
+    daemon.kill();
+    // jjfsd retries with a backoff that doubles from 200 ms up to 2 s. Six
+    // retries take it past that cap twice: jj-daemon has been away longer
+    // than any of its waits.
+    let retries = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("Control stream is down; retrying")
+            .count()
+    };
+    eventually(
+        "jjfsd retrying past its longest backoff",
+        || match retries() {
+            count if count >= 6 => Ok(()),
+            count => Err(format!("{count} retries in {}", log.display())),
+        },
+    );
+
+    assert!(jjfsd.is_running(), "jjfsd exited without jj-daemon");
+    assert!(is_mounted(&mount));
+    assert_eq!(
+        std::fs::read_to_string(mount.join("README.md")).unwrap(),
+        readme
+    );
+    assert_eq!(
+        std::fs::read_to_string(mount.join("before.txt")).unwrap(),
+        "written before\n"
+    );
+    std::fs::write(mount.join("during.txt"), "written during\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(mount.join("during.txt")).unwrap(),
+        "written during\n"
+    );
+    let started = Instant::now();
+    // On a thread: a jjfsd that blocks instead of failing must fail the test,
+    // not hang it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let unread = mount.join("src/nested");
+    std::thread::spawn(move || {
+        let _ = sender.send(std::fs::read_dir(unread).map(|_| ()));
+    });
+    let error = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("listing an unread directory without jj-daemon hangs")
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EIO), "{error}");
+    let status = daemon.jj_in_within(&mount, &["status"], Duration::from_secs(30));
+    assert!(!status.status.success(), "{}", describe(&status));
+    let stderr = String::from_utf8_lossy(&status.stderr);
+    assert!(stderr.contains("jj-daemon"), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+
+    // jj-daemon back after an outage longer than any backoff: the same
+    // jjfsd reconnects, and jj sees the writes made before and during it.
+    daemon.serve();
+    let status = eventually("jj status after the long outage", || {
+        daemon.jj_try(&["status"])
+    });
+    assert!(status.contains("A before.txt"), "{status}");
+    assert!(status.contains("A during.txt"), "{status}");
+    assert!(jjfsd.is_running());
+
+    let exit = jjfsd.terminate();
+    assert!(exit.success(), "jjfsd on SIGTERM: {exit}");
+    assert!(!is_mounted(&mount), "jjfsd left its mount");
+
+    // A new jjfsd on the same state directory serves @ as recorded.
+    let _jjfsd = Jjfsd::start(&daemon);
+    let status = eventually("jj status after restarting jjfsd", || {
+        daemon.jj_try(&["status"])
+    });
+    assert!(status.contains("A during.txt"), "{status}");
+    assert_eq!(
+        std::fs::read_to_string(mount.join("during.txt")).unwrap(),
+        "written during\n"
+    );
 }

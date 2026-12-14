@@ -51,6 +51,7 @@ use jjfsd_proto::v1alpha::WriteFileRequest;
 use jjfsd_proto::v1alpha::WriteFileResponse;
 use jjfsd_proto::v1alpha::WriteSymlinkRequest;
 use jjfsd_proto::v1alpha::WriteSymlinkResponse;
+use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToClient;
 use jjfsd_proto::v1alpha::vfs_control_server::VfsControl;
 use jjfsd_proto::v1alpha::vfs_control_server::VfsControlServer;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjects;
@@ -108,9 +109,51 @@ impl Session {
     }
 }
 
+/// What the fake sends in reply to a `ControlAttach`, before anything else.
+#[derive(Clone, Debug)]
+pub enum SettingsReply {
+    /// This `Settings` message.
+    Settings(jjfsd_proto::v1alpha::Settings),
+    /// Nothing: jj-daemon that never answers the attach.
+    Never,
+    /// Good settings with no excludes, after this long.
+    Delayed(Duration),
+    /// A `SnapshotRequest` first, as a jj-daemon that breaks the protocol.
+    SnapshotFirst,
+}
+
+impl SettingsReply {
+    /// Good settings: jjfsd's own jj-lib version, these excludes.
+    pub fn good(excludes: &[(&str, &str)]) -> Self {
+        Self::Settings(jjfsd_proto::v1alpha::Settings {
+            excludes: excludes
+                .iter()
+                .map(|(origin, content)| jjfsd_proto::v1alpha::IgnoreFile {
+                    origin: (*origin).to_owned(),
+                    content: content.as_bytes().to_vec(),
+                })
+                .collect(),
+            jj_lib_version: jjfsd::settings::JJ_LIB_VERSION.to_owned(),
+        })
+    }
+
+    /// Settings that name another jj-lib version.
+    pub fn version(version: &str) -> Self {
+        Self::Settings(jjfsd_proto::v1alpha::Settings {
+            excludes: vec![],
+            jj_lib_version: version.to_owned(),
+        })
+    }
+}
+
 /// Everything the fake serves and records.
 #[derive(Default)]
 pub struct Fake {
+    /// The replies to the next attaches, one per attach in order; once empty,
+    /// good settings with no excludes.
+    pub settings_replies: Mutex<std::collections::VecDeque<SettingsReply>>,
+    /// The number of attaches the fake has answered with a reply.
+    pub attaches_answered: AtomicUsize,
     /// The major version `Hello` answers with; 0 means the real one.
     pub hello_major: Mutex<u32>,
     /// Makes `Hello` fail with this status.
@@ -494,8 +537,58 @@ impl VfsControl for Control {
         let mut inbound = request.into_inner();
         let (from_tx, from_rx) = mpsc::unbounded_channel();
         let (to_tx, to_rx) = mpsc::unbounded_channel();
+        let fake = self.0.clone();
+        // Weak, so that dropping the `Session` still ends the stream.
+        let reply_tx = to_tx.downgrade();
         tokio::spawn(async move {
+            let mut first = true;
             while let Ok(Some(message)) = inbound.message().await {
+                // Like jj-daemon, answer the attach before anything else.
+                if std::mem::take(&mut first) {
+                    let reply = fake
+                        .settings_replies
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| SettingsReply::good(&[]));
+                    fake.attaches_answered.fetch_add(1, Ordering::SeqCst);
+                    let message = match reply {
+                        SettingsReply::Settings(settings) => Some(ControlFromDaemon {
+                            msg: Some(ToClient::Settings(settings)),
+                            ..Default::default()
+                        }),
+                        SettingsReply::Never => None,
+                        SettingsReply::Delayed(delay) => {
+                            let reply_tx = reply_tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                let SettingsReply::Settings(settings) = SettingsReply::good(&[])
+                                else {
+                                    unreachable!()
+                                };
+                                if let Some(reply_tx) = reply_tx.upgrade() {
+                                    let _ = reply_tx.send(Ok(ControlFromDaemon {
+                                        msg: Some(ToClient::Settings(settings)),
+                                        ..Default::default()
+                                    }));
+                                }
+                            });
+                            None
+                        }
+                        SettingsReply::SnapshotFirst => Some(ControlFromDaemon {
+                            msg: Some(ToClient::SnapshotRequest(
+                                jjfsd_proto::v1alpha::SnapshotRequest {
+                                    request_id: 1,
+                                    workspace: None,
+                                },
+                            )),
+                            ..Default::default()
+                        }),
+                    };
+                    if let (Some(message), Some(reply_tx)) = (message, reply_tx.upgrade()) {
+                        let _ = reply_tx.send(Ok(message));
+                    }
+                }
                 if from_tx.send(message).is_err() {
                     break;
                 }

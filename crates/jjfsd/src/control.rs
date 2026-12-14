@@ -22,6 +22,22 @@
 //!   that failed halfway. If jjfsd holds dirty entries
 //!   ([`ControlHandler::has_dirty_entries`]), it sends `WorkspaceDirty` right
 //!   after attaching, whatever the overlay's `dirty_announced` flag says.
+//! * Waits for `Settings`, the first message jj-daemon sends, the reply to the
+//!   attach, for [`ControlOptions::settings_timeout`]. Until it has arrived and
+//!   passed (its jj-lib version equals jjfsd's) the stream is not attached and
+//!   no request is served. A stream that closes first ends the attempt like a
+//!   broken stream (retried, at most 2 s apart); a wrong or missing first
+//!   message is a failure that backs off up to 30 s, like an error jj-daemon
+//!   returns. Another jj-lib version is an error by design (jj-daemon and jjfsd
+//!   are upgraded and restarted together) that jjfsd never loses a write to: it
+//!   first makes the mount read-only (every change fails with `EROFS`,
+//!   in-flight ones finish and count), then, if no write is unsnapshotted, ends
+//!   with the error, and otherwise keeps the mount read-only and asks again
+//!   every 30 s; good `Settings` lift the read-only state. Good `Settings`
+//!   replace the stored ones, also when sent again later on the stream; bad
+//!   ones are never stored. With [`ControlOptions::give_up_before_settings`], a
+//!   failure before the first `Settings` ends [`run_control_with`] with its
+//!   error: at startup nothing is mounted yet.
 //! * Serves requests one at a time, in the order they arrive (jj-daemon sends
 //!   at most one at a time). Each `SnapshotRequest` and `CheckoutRequest` is
 //!   answered exactly once, with the same request id: the handler's result, or
@@ -81,6 +97,9 @@ use tonic::Request;
 use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::settings::JJ_LIB_VERSION;
+use crate::settings::Settings;
+use crate::settings::SettingsHandle;
 use crate::telemetry;
 
 /// What changed at one path, as reported by a snapshot (proto
@@ -156,6 +175,18 @@ pub trait ControlHandler: Send + Sync + 'static {
 
     /// Whether any dirty entry exists, to re-announce after attaching.
     fn has_dirty_entries(&self) -> bool;
+
+    /// How many changes no snapshot has seen, if it can tell, for messages.
+    fn unsaved_changes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Makes the mount refuse every change with `EROFS` (`true`), or take
+    /// them again (`false`). Returns once the changes in flight have finished,
+    /// so a [`Self::has_dirty_entries`] that follows counts them, and none
+    /// that starts later is acknowledged. Blocking, like every method here. A
+    /// handler with no mount to switch does nothing.
+    fn set_read_only(&self, _read_only: bool) {}
 }
 
 /// Raised by the overlay to send `WorkspaceDirty`. Cheap, non-blocking and
@@ -332,6 +363,9 @@ fn is_answer(message: &v1alpha::ControlFromJjfsd) -> bool {
     )
 }
 
+/// How long jjfsd waits for `Settings` after the stream is open.
+pub const SETTINGS_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Timing of [`run_control`]'s reconnects and deadlines. The defaults are what
 /// the binary uses; tests shorten them.
 #[derive(Clone, Debug)]
@@ -365,6 +399,19 @@ pub struct ControlOptions {
     /// a repository load), which can take longer than `Hello`, and an attempt
     /// given up too early would only queue another reconcile.
     pub attach_timeout: Duration,
+    /// How long to wait for `Settings`, the first message jj-daemon sends as
+    /// the reply to the attach, once the stream is open. A stream that sends
+    /// nothing in that time, or another message first, or `Settings` of
+    /// another jj-lib version, is a failed attach.
+    pub settings_timeout: Duration,
+    /// Where the `Settings` of each attach are stored.
+    pub settings: SettingsHandle,
+    /// The jj-lib version `Settings` must name.
+    pub jj_lib_version: String,
+    /// Ends [`run_control_with`] with the error of a failed attach while no
+    /// `Settings` has ever arrived, instead of retrying: nothing is mounted
+    /// before them, so there is no write to keep a mount for. For startup.
+    pub give_up_before_settings: bool,
 }
 
 impl Default for ControlOptions {
@@ -377,6 +424,10 @@ impl Default for ControlOptions {
             error_backoff_max: Duration::from_secs(30),
             open_timeout: Duration::from_secs(10),
             attach_timeout: Duration::from_secs(120),
+            settings_timeout: SETTINGS_TIMEOUT,
+            settings: SettingsHandle::new(),
+            jj_lib_version: JJ_LIB_VERSION.to_owned(),
+            give_up_before_settings: false,
         }
     }
 }
@@ -407,12 +458,18 @@ impl Default for ControlOptions {
 ///   handler runs on `spawn_blocking`, which cannot be cancelled or bounded, so
 ///   a stuck handler keeps its thread, and holds back the attach, until the
 ///   process exits.
-/// * **Ending.** Only `FAILED_PRECONDITION` (a workspace jj-daemon does not
-///   serve, a root it cannot reconcile, or a different major version) ends it,
-///   with that error, and only if the handler holds no dirty entry: the binary
-///   unmounts when this returns, and the writes not yet snapshotted would be
-///   lost, though jj-daemon's own hint tells users to copy them out of the
-///   mount. With dirty entries it logs an error and asks again every 30 s,
+/// * **jj-lib mismatch.** `Settings` of another jj-lib version stop the mount
+///   from taking writes ([`ControlHandler::set_read_only`]) before anything
+///   else, so that none is acknowledged and then lost. With no dirty entry the
+///   loop then ends with the error (the binary unmounts). With dirty entries it
+///   logs an error and asks again every 30 s, read-only, until a matching
+///   jj-daemon sends good `Settings`, which lift it.
+/// * **Ending.** Otherwise only `FAILED_PRECONDITION` (a workspace jj-daemon
+///   does not serve, a root it cannot reconcile, or a different major version)
+///   ends it, with that error, and only if the handler holds no dirty entry:
+///   the binary unmounts when this returns, and the writes not yet snapshotted
+///   would be lost, though jj-daemon's own hint tells users to copy them out of
+///   the mount. With dirty entries it logs an error and asks again every 30 s,
 ///   until jj-daemon accepts or the workspace is clean. Every other failure,
 ///   including a panicking handler, is retried. It never returns `Ok`.
 /// * **Shutdown.** There is no shutdown parameter, to keep this signature. On a
@@ -452,12 +509,58 @@ pub async fn run_control_with(
         dirty_open: true,
         lingering: None,
         outage: None,
+        read_only: false,
     };
     let mut backoff = options.backoff_initial;
     loop {
         let end = run_session(&channel, &workspace, &handler, &mut carried, &options).await;
+        // Before the first Settings nothing is mounted, so nothing is lost by
+        // giving up: the caller wants the error, not a retry.
+        if options.give_up_before_settings && options.settings.current().is_none() {
+            match end {
+                SessionEnd::Final(Err(error))
+                | SessionEnd::Mismatch(error)
+                | SessionEnd::Broken { error, .. } => {
+                    return Err(error);
+                }
+                SessionEnd::Final(Ok(())) => return Ok(()),
+            }
+        }
         let (error, attached_at, broke_at, slow) = match end {
             SessionEnd::Final(Ok(())) => return Ok(()),
+            SessionEnd::Mismatch(error) => {
+                // Stop taking writes first, then look: a write that lands
+                // after the look would be acknowledged and then lost with the
+                // unmount. A refused one is the application's to see.
+                set_read_only(&handler, true).await;
+                carried.read_only = true;
+                if !holds_dirty_entries(&handler).await {
+                    return Err(error);
+                }
+                record_failure(&mut carried.outage, tokio::time::Instant::now());
+                let unsaved = match unsaved_changes(&handler).await {
+                    Some(1) => "its 1 unsaved change is".to_owned(),
+                    Some(count) => format!("its {count} unsaved changes are"),
+                    None => "its unsaved changes are".to_owned(),
+                };
+                tracing::error!(
+                    %workspace,
+                    %error,
+                    retry_in = ?options.error_backoff_max,
+                    "this workspace cannot be synced while jj-daemon and jjfsd run different \
+                     jj-lib versions. jjfsd keeps the mount, but it is read-only now: new \
+                     writes, creates, renames and deletes fail with EROFS, files can still be \
+                     read, and {unsaved} kept. To keep them: start the jj-daemon that matches \
+                     this jjfsd (same jj-lib version) and let it take the snapshot, which \
+                     lifts the read-only state; jjfsd asks jj-daemon again every 30 s. Only \
+                     then stop jjfsd and then jj-daemon, upgrade both, and restart them \
+                     together. Stopping jjfsd before that snapshot moves the unsaved changes \
+                     to lost-*. With no unsaved changes, it is simpler: Upgrade jj-daemon and jjfsd \
+                     together and restart them together."
+                );
+                tokio::time::sleep(options.error_backoff_max).await;
+                continue;
+            }
             SessionEnd::Final(Err(error)) => {
                 if !holds_dirty_entries(&handler).await {
                     return Err(error);
@@ -539,6 +642,25 @@ async fn holds_dirty_entries(handler: &Arc<dyn ControlHandler>) -> bool {
         .unwrap_or(true)
 }
 
+/// Switches the handler's mount to read-only or back; see
+/// [`ControlHandler::set_read_only`]. A handler that panics is left as it is.
+async fn set_read_only(handler: &Arc<dyn ControlHandler>, read_only: bool) {
+    let handler = handler.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || handler.set_read_only(read_only)).await
+    {
+        tracing::error!(%error, read_only, "cannot switch the mount's read-only state");
+    }
+}
+
+/// See [`ControlHandler::unsaved_changes`].
+async fn unsaved_changes(handler: &Arc<dyn ControlHandler>) -> Option<usize> {
+    let handler = handler.clone();
+    tokio::task::spawn_blocking(move || handler.unsaved_changes())
+        .await
+        .ok()
+        .flatten()
+}
+
 /// How often a lasting outage is logged as a warning.
 const OUTAGE_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -559,11 +681,18 @@ struct Carried {
     lingering: Option<JoinHandle<v1alpha::ControlFromJjfsd>>,
     /// The outage in progress, if the last stream did not last.
     outage: Option<Outage>,
+    /// The mount was made read-only by a jj-lib mismatch; the next good
+    /// `Settings` lifts it.
+    read_only: bool,
 }
 
 enum SessionEnd {
     /// Stop for good, with this result.
     Final(VfsResult<()>),
+    /// jj-daemon runs another jj-lib than jjfsd. Not retried like a refusal:
+    /// jjfsd makes the mount read-only first, and only then decides whether
+    /// it may exit.
+    Mismatch(VfsError),
     /// The stream broke or never opened; retry.
     Broken {
         error: VfsError,
@@ -920,6 +1049,64 @@ async fn run_session(
         }
     };
 
+    // The first message is the reply to the attach: Settings, before any
+    // request. Until it has arrived and passed, nothing is served from this
+    // stream and it does not count as attached.
+    let first = match tokio::time::timeout(options.settings_timeout, inbound.message()).await {
+        Ok(Ok(Some(message))) => message,
+        Ok(Ok(None)) => {
+            return broken(
+                VfsError::unavailable(
+                    "the Control stream closed before jj-daemon sent Settings, the reply to the \
+                     attach",
+                ),
+                None,
+            );
+        }
+        Ok(Err(status)) => return end_for_status(&status, None),
+        Err(_) => {
+            // An older jj-daemon never sends Settings: retrying at the short
+            // backoff would make it reconcile the workspace every few seconds,
+            // so this backs off like a refusal.
+            return failed(
+                VfsError::deadline_exceeded(format!(
+                    "jj-daemon sent no Settings message, the reply to the attach, within {:?}. \
+                     jj-daemon is probably older than this jjfsd: upgrade it and restart it.",
+                    options.settings_timeout
+                )),
+                None,
+            );
+        }
+    };
+    match first.msg {
+        Some(FromDaemon::Settings(message)) => {
+            match Settings::from_proto(message, &options.jj_lib_version) {
+                Ok(settings) => options.settings.replace(settings),
+                Err(error) => return SessionEnd::Mismatch(error),
+            }
+            if carried.read_only {
+                set_read_only(handler, false).await;
+                carried.read_only = false;
+                tracing::info!(
+                    %workspace,
+                    "jj-daemon runs the same jj-lib as jjfsd again: the mount takes writes again"
+                );
+            }
+        }
+        other => {
+            // Like the timeout above: most likely an older jj-daemon.
+            return failed(
+                VfsError::internal(format!(
+                    "protocol error: the first message on the Control stream must be Settings, \
+                     the reply to the attach, but jj-daemon sent {}. jj-daemon is probably older \
+                     than this jjfsd: upgrade it and restart it.",
+                    describe(other.as_ref())
+                )),
+                None,
+            );
+        }
+    }
+
     let attached_at = tokio::time::Instant::now();
     let attached = AttachedGuard::new(&dirty.stream, &session);
     if let Some(outage) = carried.outage.as_mut()
@@ -1009,6 +1196,15 @@ async fn run_session(
                             },
                         });
                     }
+                    Some(FromDaemon::Settings(message)) => {
+                        // jj-daemon sends them again when a setting changes. One
+                        // that cannot be used is never stored: the old ones stay
+                        // until a new attach brings good ones.
+                        match Settings::from_proto(message, &options.jj_lib_version) {
+                            Ok(settings) => options.settings.replace(settings),
+                            Err(error) => break SessionEnd::Mismatch(error),
+                        }
+                    }
                     None => tracing::warn!("ignoring a Control message of unknown kind"),
                 },
                 Ok(None) => {
@@ -1040,6 +1236,16 @@ async fn run_session(
         *lingering = Some(running);
     }
     end
+}
+
+/// Names a message kind for the protocol error of a wrong first message.
+fn describe(message: Option<&FromDaemon>) -> &'static str {
+    match message {
+        Some(FromDaemon::SnapshotRequest(_)) => "a SnapshotRequest",
+        Some(FromDaemon::CheckoutRequest(_)) => "a CheckoutRequest",
+        Some(FromDaemon::Settings(_)) => "Settings",
+        None => "a message of unknown kind",
+    }
 }
 
 fn dirty_message(workspace: &WorkspaceRef, stream: &StreamState) -> v1alpha::ControlFromJjfsd {

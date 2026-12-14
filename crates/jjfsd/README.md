@@ -3,7 +3,7 @@
 jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
 content through jj-daemon over the `jjfsd.v1alpha` protocol
 ([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
-links no `jj_lib`. jj-daemon owns the repository, the operation log and the
+opens no repository (it links `jj_lib` only for the gitignore matcher, and reports its version in errors). jj-daemon owns the repository, the operation log and the
 commits; jjfsd owns the mount, the inodes and the writes not yet snapshotted.
 
 Status: proposal for demo 3. Everything here may still change.
@@ -33,11 +33,11 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 
 jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
 from outside, or jj-daemon refusing the workspace on the `Control` stream
-(`FAILED_PRECONDITION`, exit status 1) while no write is unsnapshotted, and
-unmounts when it exits. A stop that leaves changes no snapshot has seen exits
-with status 3, after an error that says where their bytes are. It refuses a
-`--mount` directory that is not empty, and creates the state directory with mode
-0700.
+(`FAILED_PRECONDITION`, exit status 1) or running another jj-lib (see below)
+while no write is unsnapshotted, and unmounts when it exits. A stop that leaves
+changes no snapshot has seen exits with status 3, after an error that says where
+their bytes are. It refuses a `--mount` directory that is not empty, and creates
+the state directory with mode 0700.
 
 While jj-daemon is down or restarting, however long, the mount stays and jjfsd
 keeps reconnecting, at least every 2 s. Writes, and reads of what jjfsd already
@@ -59,6 +59,47 @@ after that walk. Both are plain text, one tab-separated line per entry. Each
 walk syncs both, and an `fsync` of a changed file syncs `origins`, so they
 survive a crash of the machine as of then; lines added to `origins` since
 survive only a crash of jjfsd.
+
+jj-daemon's settings (the global and repository excludes files, and the jj-lib
+version it is built with) arrive as the first message of every `Control` stream,
+the reply to the attach. jjfsd mounts nothing until the first ones have arrived,
+and exits with an error, mounting nothing, when they cannot: jj-daemon is not
+reachable, sends nothing within 3 s, sends another message first, or is built
+with another jj-lib version (the error names both versions). On a later attach
+the new settings replace the old; if that attach fails to bring good ones while
+writes are unsnapshotted, the mount stays and jjfsd tries again like after any
+other failed attach (a mismatch is the exception: the mount goes read-only, see
+below). Settings are never written to disk.
+
+jj-daemon and jjfsd must run the same jj-lib: upgrade them together and restart
+them together. A mismatch is an error by design, not a state jjfsd supports, and
+jjfsd never loses a write because of it. At startup, jjfsd refuses to mount. On
+a re-attach, it first stops taking writes (they fail with `EROFS`, and a write
+already in flight finishes and counts). A mount with no unsnapshotted write then
+exits and unmounts; one with unsnapshotted writes stays mounted read-only, logs
+an error that names both versions, keeps its writes readable, and asks again
+every 30 s, so a matching jj-daemon takes the snapshot and lifts the read-only
+state.
+
+With unsaved writes, keep them like this: first start the jj-daemon that
+matches the running jjfsd (the same jj-lib version) and let it take the
+snapshot; then stop jjfsd and then jj-daemon, upgrade both, and restart them
+together. Stopping jjfsd before that snapshot moves the writes to `lost-*`,
+whichever jj-daemon is running. With no unsaved writes, just upgrade both and
+restart them together.
+
+The write gate covers the operations that reach jjfsd as filesystem calls.
+Stores into a `mmap(MAP_SHARED)` mapping of a file do not: the kernel accepts
+them into its page cache without asking jjfsd. Once the mount is read-only the
+kernel's later writeback of those pages fails with `EROFS` and the bytes are
+dropped; only a process that calls `msync` or `fsync` sees the error.
+
+Limitation: one jj-daemon runs per OS user and serves all of that user's mounts,
+so every mount gets the same global settings. A different `$HOME` or
+`$XDG_CONFIG_HOME` under one uid (sudo with a preserved environment, environment
+overrides, containers, a shell with a project-local config) is not supported yet.
+A later version can carry the client's config location in the attach, so that
+jj-daemon reads global settings per workspace.
 
 ## Registration With jj-daemon
 

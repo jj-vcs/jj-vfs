@@ -89,6 +89,7 @@ use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
 use crate::overlay::Overlay;
+use crate::read_only::WriteGate;
 use crate::snapshot::count_and_record_changes;
 use crate::snapshot::has_changes;
 use crate::snapshot::jj_directory;
@@ -101,6 +102,7 @@ pub struct JjControlHandler {
     overlay: Arc<Overlay>,
     cas: Arc<dyn CasClient>,
     workspace: WorkspaceRef,
+    gate: Arc<WriteGate>,
 }
 
 impl JjControlHandler {
@@ -117,7 +119,15 @@ impl JjControlHandler {
             overlay,
             cas,
             workspace,
+            gate: WriteGate::new(),
         }
+    }
+
+    /// The switch behind [`ControlHandler::set_read_only`]. It takes effect
+    /// only on a filesystem wrapped in a
+    /// [`GatedFilesystem`](crate::read_only::GatedFilesystem) built with it.
+    pub fn write_gate(&self) -> Arc<WriteGate> {
+        self.gate.clone()
     }
 }
 
@@ -164,6 +174,14 @@ impl ControlHandler for JjControlHandler {
 
     fn current_root(&self) -> TreeId {
         self.overlay.root_tree_id()
+    }
+
+    fn unsaved_changes(&self) -> Option<usize> {
+        self.changed_entry_count().ok()
+    }
+
+    fn set_read_only(&self, read_only: bool) {
+        self.gate.set_read_only(read_only);
     }
 
     fn has_dirty_entries(&self) -> bool {

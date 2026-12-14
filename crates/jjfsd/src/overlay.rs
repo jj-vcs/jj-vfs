@@ -160,7 +160,7 @@ fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
 
 /// Moves every non-empty directory of `dirs` into a new
 /// `<state_dir>/lost-<unix seconds>/`, keeping its name.
-fn move_leftovers_aside(state_dir: &Path, dirs: &[&Path]) -> io::Result<()> {
+fn move_leftovers_aside(state_dir: &Path, dirs: &[&Path]) -> io::Result<Option<PathBuf>> {
     let mut lost: Option<PathBuf> = None;
     for dir in dirs {
         let has_files = match fs::read_dir(dir) {
@@ -191,13 +191,13 @@ fn move_leftovers_aside(state_dir: &Path, dirs: &[&Path]) -> io::Result<()> {
         let name = dir.file_name().unwrap_or_default();
         fs::rename(dir, target.join(name))?;
     }
-    if let Some(lost) = lost {
+    if let Some(lost) = &lost {
         tracing::warn!(
             "an earlier jjfsd left writes no snapshot saw; they are in {}",
             lost.display()
         );
     }
-    Ok(())
+    Ok(lost)
 }
 
 impl Overlay {
@@ -210,9 +210,20 @@ impl Overlay {
         let lock = lock_state_dir(state_dir)?;
         let staging_dir = state_dir.join("staging");
         let pins_dir = state_dir.join("pins");
-        move_leftovers_aside(state_dir, &[&staging_dir, &pins_dir])?;
+        let lost = move_leftovers_aside(state_dir, &[&staging_dir, &pins_dir])?;
         for dir in [&staging_dir, &pins_dir] {
             fs::create_dir_all(dir)?;
+        }
+        // Syncing `staging/` (on fsync) makes its entries durable, not its
+        // own entry, made fresh here: sync the state directory (and its
+        // parent, on the first start), and the `lost-*` directory the old
+        // files moved to, so that a synced staging file has a name after a
+        // crash of the machine.
+        let mut dirs = vec![state_dir.to_owned()];
+        dirs.extend(state_dir.parent().map(Path::to_owned));
+        dirs.extend(lost);
+        for dir in dirs {
+            fs::File::open(&dir)?.sync_all()?;
         }
         Ok(Self {
             state: Mutex::new(OverlayState {

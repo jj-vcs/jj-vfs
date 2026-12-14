@@ -305,7 +305,12 @@ impl JjFile {
             return Ok(());
         }
         let copy = overlay.new_staging_path();
-        let copied = fs::copy(&staging, &copy).and_then(|_| fs::rename(&copy, &staging));
+        // The copy's data is synced before it replaces the staging file: an
+        // fsync may already have made the old content durable, and a crash
+        // after the rename must not leave an unsynced copy in its place.
+        let copied = fs::copy(&staging, &copy)
+            .and_then(|_| fs::File::open(&copy)?.sync_data())
+            .and_then(|()| fs::rename(&copy, &staging));
         if let Err(error) = copied {
             remove_if_present(&copy);
             return Err(self.staging_error(error));

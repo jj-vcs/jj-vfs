@@ -686,6 +686,28 @@ fn fsync_syncs_the_staging_file() {
     }
 }
 
+/// A write while an upload holds the pin replaces the fsynced staging file
+/// with a copy (synced before the rename), which keeps the fsynced bytes
+/// and gets the new ones; the pin keeps what the walk saw.
+#[test]
+fn a_write_after_fsync_and_pin_replaces_the_staging_file_with_a_copy() {
+    use std::os::unix::fs::MetadataExt as _;
+    let env = env();
+    let mut file = clean_file(&env, b"one");
+    file.write(&env.context(), None, 0, b"two").unwrap();
+    file.fsync(&env.context(), FileDescriptor::Stateless, true)
+        .unwrap();
+    let inode = |file: &JjFile| std::fs::metadata(staging(file)).unwrap().ino();
+    let before = inode(&file);
+    let pin = file.pin_for_upload(&env.overlay).unwrap().unwrap();
+    file.write(&env.context(), None, 3, b"!").unwrap();
+    assert_ne!(inode(&file), before, "the staging file is a new copy");
+    assert_eq!(std::fs::read(staging(&file)).unwrap(), b"two!");
+    assert_eq!(std::fs::read(&pin).unwrap(), b"two");
+    file.fsync(&env.context(), FileDescriptor::Stateless, false)
+        .unwrap();
+}
+
 /// A clean file has nothing local to sync, and a new file never written
 /// has no staging file yet: `fsync` succeeds and fetches nothing.
 #[test]

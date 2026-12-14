@@ -109,11 +109,11 @@ pub trait FileBackend: Send {
         Ok(())
     }
 
-    /// Makes the file's content durable: once this returns `Ok`, the bytes
-    /// written so far survive a crash of the process or of the machine.
+    /// Puts the bytes written so far on stable storage (`fsync`).
     /// `datasync` asks only for the content and the size (`fdatasync`), not
-    /// the other attributes. The default does nothing, for a backend whose
-    /// content is never only in memory or in an unsynced local file.
+    /// the other attributes. Runs under the store lock (see `locking`). The
+    /// default does nothing: right for a backend with nothing of its own to
+    /// persist (content held elsewhere, or in-memory test nodes).
     fn fsync(
         &mut self,
         _context: &FsContext<'_>,

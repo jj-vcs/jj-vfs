@@ -30,7 +30,9 @@
 //!   the demo). [`Overlay::new`] never deletes what a previous run left: it
 //!   moves it, with the `manifest` and `origins` files that name the staging
 //!   files' paths (see `manifest`), to `<state dir>/lost-<unix seconds>/` and
-//!   logs the path, so a user can still put the changes back by hand.
+//!   logs the path, so a user can still put the changes back by hand. `<state
+//!   dir>/overlay` ([`OVERLAY_DIR_NAME`], reserved for ignored files) is never
+//!   moved.
 //! * One jjfsd per state directory: [`Overlay::new`] takes an exclusive `flock`
 //!   on `<state dir>/lock`, held as long as the overlay lives, and a second
 //!   instance fails instead of moving the live one's files away.
@@ -165,6 +167,15 @@ fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Reserved for the ignored-files overlay. Never a leftover: [`Overlay::new`]
+/// does not move it on restart.
+pub const OVERLAY_DIR_NAME: &str = "overlay";
+
+/// The directories under the state directory that a restart moves aside.
+/// [`OVERLAY_DIR_NAME`] is never in this list: it will hold ignored build
+/// outputs that no snapshot reads, so they must survive a restart.
+const LEFTOVER_DIRS: [&str; 2] = ["staging", "pins"];
+
 /// Whether `path` is a non-empty directory or file.
 fn has_content(path: &Path) -> io::Result<bool> {
     let metadata = match fs::metadata(path) {
@@ -234,8 +245,9 @@ impl Overlay {
     pub fn new(state_dir: &Path, root_tree_id: TreeId, signal: DirtySignal) -> io::Result<Self> {
         fs::create_dir_all(state_dir)?;
         let lock = lock_state_dir(state_dir)?;
-        let staging_dir = state_dir.join("staging");
-        let pins_dir = state_dir.join("pins");
+        let [staging_name, pins_name] = LEFTOVER_DIRS;
+        let staging_dir = state_dir.join(staging_name);
+        let pins_dir = state_dir.join(pins_name);
         let manifest_path = state_dir.join(manifest::MANIFEST);
         let origins_path = state_dir.join(manifest::ORIGINS);
         move_leftovers_aside(

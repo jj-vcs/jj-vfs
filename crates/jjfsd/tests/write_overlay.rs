@@ -16,6 +16,7 @@
 
 use jjfsd::cas::TreeId;
 use jjfsd::control::DirtySignal;
+use jjfsd::overlay::OVERLAY_DIR_NAME;
 use jjfsd::overlay::Overlay;
 
 fn overlay(dir: &std::path::Path) -> (Overlay, jjfsd::control::DirtyReceiver) {
@@ -177,6 +178,41 @@ fn an_empty_origins_file_is_no_leftover() {
         })
         .count();
     assert_eq!(lost, 0);
+}
+
+#[test]
+fn a_restart_keeps_the_overlay_directory_and_moves_staging_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir
+        .path()
+        .join(OVERLAY_DIR_NAME)
+        .join("target")
+        .join("debug")
+        .join("app");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(&app, b"build output").unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    std::fs::write(dir.path().join("staging").join("7"), b"unsnapshotted").unwrap();
+
+    let (_overlay, _receiver) = overlay(dir.path());
+
+    assert_eq!(std::fs::read(&app).unwrap(), b"build output");
+    let lost: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("lost-")
+        })
+        .collect();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(
+        std::fs::read(lost[0].join("staging").join("7")).unwrap(),
+        b"unsnapshotted"
+    );
+    assert!(!lost[0].join(OVERLAY_DIR_NAME).exists());
 }
 
 #[test]

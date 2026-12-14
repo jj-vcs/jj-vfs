@@ -16,7 +16,10 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 ```
 
 * `--daemon-socket`: jj-daemon's Unix socket. jjfsd connects, calls `Hello`,
-  and exits if the protocol's major version differs.
+  and exits if the protocol's major version differs. It trusts only this
+  user's jj-daemon: the socket's directory (symlinks resolved) must belong to
+  this user with mode 0700, as jj-daemon creates it, and the process on the
+  other end must run as this user. Otherwise it refuses the connection.
 * `--workspace`: the workspace to serve, as jj-daemon registered it. Exactly
   one `/` separates the repository id from the workspace name.
 * `--mount`: an existing, empty directory to mount on.

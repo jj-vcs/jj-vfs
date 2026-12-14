@@ -162,7 +162,14 @@ async fn connect_checks_the_directory_the_socket_link_resolves_to() {
     chmod(daemon.socket.parent().unwrap(), 0o755);
     let result = GrpcCasClient::connect(&link).await;
     chmod(daemon.socket.parent().unwrap(), 0o700);
-    assert!(result.is_err(), "connect must refuse the link");
+    let Err(error) = result else {
+        panic!("connect must refuse the link");
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("is accessible to group or others"),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

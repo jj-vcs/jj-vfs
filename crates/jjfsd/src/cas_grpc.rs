@@ -109,8 +109,11 @@ fn answer_deadline(timeout: Duration, sent: u64) -> Duration {
 /// and others, and the process at the other end runs as this user. jj-daemon
 /// makes the same checks on its side.
 async fn connect_trusted(socket: &Path) -> std::io::Result<UnixStream> {
-    verify_socket_dir(socket)?;
-    let stream = UnixStream::connect(socket).await?;
+    // The path checked, not `socket` again: a link changed in between
+    // can't lead elsewhere. Resolved on every reconnect, so a moved
+    // jj-daemon is still found through the link.
+    let real = verify_socket_dir(socket)?;
+    let stream = UnixStream::connect(&real).await?;
     let peer_uid = stream.peer_cred()?.uid();
     if peer_uid != euid() {
         return Err(std::io::Error::new(
@@ -128,8 +131,8 @@ async fn connect_trusted(socket: &Path) -> std::io::Result<UnixStream> {
 
 /// Checks that the directory of `socket`, with symlinks resolved, belongs
 /// to this user and gives group and others no access, so that no other user
-/// can have put a socket there.
-fn verify_socket_dir(socket: &Path) -> std::io::Result<()> {
+/// can have put a socket there. Returns the resolved path, to connect to.
+fn verify_socket_dir(socket: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
 
     let real = std::fs::canonicalize(socket)?;
@@ -140,7 +143,7 @@ fn verify_socket_dir(socket: &Path) -> std::io::Result<()> {
     } else if metadata.mode() & 0o077 != 0 {
         "is accessible to group or others (expected mode 0700)"
     } else {
-        return Ok(());
+        return Ok(real);
     };
     Err(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,

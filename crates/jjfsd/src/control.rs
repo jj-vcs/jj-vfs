@@ -35,9 +35,16 @@
 //!   with the error, and otherwise keeps the mount read-only and asks again
 //!   every 30 s; good `Settings` lift the read-only state. Good `Settings`
 //!   replace the stored ones, also when sent again later on the stream; bad
-//!   ones are never stored. With [`ControlOptions::give_up_before_settings`], a
-//!   failure before the first `Settings` ends [`run_control_with`] with its
-//!   error: at startup nothing is mounted yet.
+//!   ones are never stored. The handler applies them
+//!   ([`ControlHandler::apply_settings`]): those of an attach before they are
+//!   stored and before the stream counts as attached, those sent again in turn
+//!   with the requests, so a request queued behind them runs with them. One
+//!   that cannot be applied ends the stream, and the next attach applies the
+//!   settings again; so do queued ones a broken stream drops (the handle and
+//!   the classifier converge then). With
+//!   [`ControlOptions::give_up_before_settings`], a failure before the first
+//!   `Settings` ends [`run_control_with`] with its error: at startup nothing is
+//!   mounted yet.
 //! * Serves requests one at a time, in the order they arrive (jj-daemon sends
 //!   at most one at a time). Each `SnapshotRequest` and `CheckoutRequest` is
 //!   answered exactly once, with the same request id: the handler's result, or
@@ -187,6 +194,15 @@ pub trait ControlHandler: Send + Sync + 'static {
     /// that starts later is acknowledged. Blocking, like every method here. A
     /// handler with no mount to switch does nothing.
     fn set_read_only(&self, _read_only: bool) {}
+
+    /// Applies the `Settings` of an attach, or ones jj-daemon sent again.
+    /// Called on a blocking thread, in order with the requests: one that
+    /// arrived before a request has been applied when the request starts.
+    /// An error (or a panic) ends the stream like a failed request, so that
+    /// the next attach applies the settings again. Does nothing by default.
+    fn apply_settings(&self, _settings: &Settings) -> Result<(), ControlFailure> {
+        Ok(())
+    }
 }
 
 /// Raised by the overlay to send `WorkspaceDirty`. Cheap, non-blocking and
@@ -678,7 +694,7 @@ struct Carried {
     dirty: DirtyReceiver,
     dirty_open: bool,
     /// A request that outlived its stream.
-    lingering: Option<JoinHandle<v1alpha::ControlFromJjfsd>>,
+    lingering: Option<JoinHandle<Completed>>,
     /// The outage in progress, if the last stream did not last.
     outage: Option<Outage>,
     /// The mount was made read-only by a jj-lib mismatch; the next good
@@ -768,6 +784,10 @@ enum PendingRequest {
         /// `ControlFromDaemon.trace_context`.
         trace_context: HashMap<String, String>,
     },
+    /// `Settings` jj-daemon sent again on the stream: applied through the
+    /// handler in turn, so every request queued behind it sees them. Has no
+    /// answer.
+    Settings(Settings),
 }
 
 fn error_message(request_id: u64, failure: ControlFailure) -> v1alpha::ControlFromJjfsd {
@@ -824,74 +844,96 @@ fn outcome_to_proto(request_id: u64, outcome: SnapshotOutcome) -> v1alpha::Contr
 fn spawn_request(
     handler: &Arc<dyn ControlHandler>,
     request: PendingRequest,
-) -> JoinHandle<v1alpha::ControlFromJjfsd> {
+) -> JoinHandle<Completed> {
     let handler = handler.clone();
-    tokio::task::spawn_blocking(move || match request {
-        PendingRequest::Reject {
-            kind,
-            request_id,
-            message,
-            trace_context,
-        } => {
-            let span = telemetry::request_span(kind, request_id, &trace_context);
-            telemetry::record_failure(&span, "rejected");
-            error_message(request_id, ControlFailure::Internal(message))
-        }
-        PendingRequest::Snapshot {
-            request_id,
-            trace_context,
-        } => {
-            // In the trace of the jj command that asked, the uploads included.
-            let span = telemetry::request_span("snapshot", request_id, &trace_context);
-            span.in_scope(
-                || match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
-                    Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
-                    Ok(Err(failure)) => {
-                        telemetry::record_failure(&span, failure_kind(&failure));
-                        error_message(request_id, failure)
-                    }
-                    Err(_) => {
-                        telemetry::record_failure(&span, "panic");
-                        error_message(
-                            request_id,
-                            ControlFailure::Internal("snapshot handler panicked".to_owned()),
-                        )
-                    }
-                },
-            )
-        }
-        PendingRequest::Checkout {
-            request_id,
-            root,
-            keep,
-            trace_context,
-        } => {
-            let span = telemetry::request_span("checkout", request_id, &trace_context);
-            span.in_scope(|| {
-                match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
-                    Ok(Ok(())) => v1alpha::ControlFromJjfsd {
-                        msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
-                            request_id,
-                        })),
+    if let PendingRequest::Settings(settings) = request {
+        return tokio::task::spawn_blocking(move || apply(&*handler, &settings).map(|()| None));
+    }
+    tokio::task::spawn_blocking(move || {
+        Ok(Some(match request {
+            PendingRequest::Reject {
+                kind,
+                request_id,
+                message,
+                trace_context,
+            } => {
+                let span = telemetry::request_span(kind, request_id, &trace_context);
+                telemetry::record_failure(&span, "rejected");
+                error_message(request_id, ControlFailure::Internal(message))
+            }
+            PendingRequest::Settings(_) => unreachable!("handled above"),
+            PendingRequest::Snapshot {
+                request_id,
+                trace_context,
+            } => {
+                // In the trace of the jj command that asked, the uploads
+                // included.
+                let span = telemetry::request_span("snapshot", request_id, &trace_context);
+                span.in_scope(
+                    || match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
+                        Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
+                        Ok(Err(failure)) => {
+                            telemetry::record_failure(&span, failure_kind(&failure));
+                            error_message(request_id, failure)
+                        }
+                        Err(_) => {
+                            telemetry::record_failure(&span, "panic");
+                            error_message(
+                                request_id,
+                                ControlFailure::Internal("snapshot handler panicked".to_owned()),
+                            )
+                        }
                     },
-                    Ok(Err(failure)) => {
-                        telemetry::record_failure(&span, failure_kind(&failure));
-                        error_message(request_id, failure)
+                )
+            }
+            PendingRequest::Checkout {
+                request_id,
+                root,
+                keep,
+                trace_context,
+            } => {
+                let span = telemetry::request_span("checkout", request_id, &trace_context);
+                span.in_scope(|| {
+                    match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
+                        Ok(Ok(())) => v1alpha::ControlFromJjfsd {
+                            msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+                                request_id,
+                            })),
+                        },
+                        Ok(Err(failure)) => {
+                            telemetry::record_failure(&span, failure_kind(&failure));
+                            error_message(request_id, failure)
+                        }
+                        Err(_) => {
+                            // It may have panicked halfway through retiring
+                            // entries.
+                            renew_instance_id();
+                            telemetry::record_failure(&span, "panic");
+                            error_message(
+                                request_id,
+                                ControlFailure::Internal("checkout handler panicked".to_owned()),
+                            )
+                        }
                     }
-                    Err(_) => {
-                        // It may have panicked halfway through retiring
-                        // entries.
-                        renew_instance_id();
-                        telemetry::record_failure(&span, "panic");
-                        error_message(
-                            request_id,
-                            ControlFailure::Internal("checkout handler panicked".to_owned()),
-                        )
-                    }
-                }
-            })
-        }
+                })
+            }
+        }))
     })
+}
+
+/// What a queued item completes with: an answer to send, nothing to send, or
+/// the reason the stream must end.
+type Completed = Result<Option<v1alpha::ControlFromJjfsd>, String>;
+
+/// Applies `settings` through the handler; a failure or a panic is an error.
+fn apply(handler: &dyn ControlHandler, settings: &Settings) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(|| handler.apply_settings(settings))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(failure)) => Err(format!(
+            "the handler failed to apply the settings: {failure:?}"
+        )),
+        Err(_) => Err("the handler panicked while applying the settings".to_owned()),
+    }
 }
 
 /// The instance id sent in every `ControlAttach`: 32 lowercase hex digits,
@@ -1081,7 +1123,22 @@ async fn run_session(
     match first.msg {
         Some(FromDaemon::Settings(message)) => {
             match Settings::from_proto(message, &options.jj_lib_version) {
-                Ok(settings) => options.settings.replace(settings),
+                Ok(settings) => {
+                    // Applied before the handle shows them: startup mounts as
+                    // soon as it does, and the mount must classify with them.
+                    let applied = {
+                        let handler = handler.clone();
+                        let settings = settings.clone();
+                        tokio::task::spawn_blocking(move || apply(&*handler, &settings)).await
+                    };
+                    if let Err(reason) = applied
+                        .map_err(|error| format!("the settings task failed: {error}"))
+                        .and_then(|result| result)
+                    {
+                        return failed(VfsError::internal(reason), None);
+                    }
+                    options.settings.replace(settings);
+                }
                 Err(error) => return SessionEnd::Mismatch(error),
             }
             if carried.read_only {
@@ -1136,7 +1193,7 @@ async fn run_session(
     }
 
     let mut queue: VecDeque<PendingRequest> = VecDeque::new();
-    let mut running: Option<JoinHandle<v1alpha::ControlFromJjfsd>> = None;
+    let mut running: Option<JoinHandle<Completed>> = None;
     let end = loop {
         if running.is_none()
             && let Some(request) = queue.pop_front()
@@ -1147,10 +1204,17 @@ async fn run_session(
             joined = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
                 running = None;
                 match joined {
-                    Ok(answer) => {
+                    Ok(Ok(Some(answer))) => {
                         if sender.send(answer).await.is_err() {
                             break broken(VfsError::unavailable("Control stream closed"), Some(attached_at));
                         }
+                    }
+                    Ok(Ok(None)) => {}
+                    // Settings that could not be applied: the handle holds
+                    // them but the classifier does not, so end the stream and
+                    // let the next attach apply them again.
+                    Ok(Err(reason)) => {
+                        break failed(VfsError::internal(reason), Some(attached_at));
                     }
                     Err(error) => {
                         break failed(
@@ -1197,11 +1261,17 @@ async fn run_session(
                         });
                     }
                     Some(FromDaemon::Settings(message)) => {
-                        // jj-daemon sends them again when a setting changes. One
-                        // that cannot be used is never stored: the old ones stay
-                        // until a new attach brings good ones.
+                        // jj-daemon sends them again when a setting changes, and
+                        // queues them before the request that depends on them.
+                        // One that cannot be used is never stored: the old ones
+                        // stay until a new attach brings good ones. A good one
+                        // is applied in turn with the requests, so the one
+                        // behind it runs with it; the handle shows it at once.
                         match Settings::from_proto(message, &options.jj_lib_version) {
-                            Ok(settings) => options.settings.replace(settings),
+                            Ok(settings) => {
+                                options.settings.replace(settings.clone());
+                                queue.push_back(PendingRequest::Settings(settings));
+                            }
                             Err(error) => break SessionEnd::Mismatch(error),
                         }
                     }

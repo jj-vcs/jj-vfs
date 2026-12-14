@@ -184,6 +184,11 @@ impl ControlHandler for JjControlHandler {
         self.gate.set_read_only(read_only);
     }
 
+    fn apply_settings(&self, settings: &crate::settings::Settings) -> Result<(), ControlFailure> {
+        self.overlay.apply_settings(settings);
+        Ok(())
+    }
+
     fn has_dirty_entries(&self) -> bool {
         if self.overlay.is_known_clean() {
             return false;

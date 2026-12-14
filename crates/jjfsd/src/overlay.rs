@@ -1022,6 +1022,11 @@ impl Overlay {
         self.classifier.set_base_rules(rules);
     }
 
+    /// Applies the excludes of `settings`.
+    pub fn apply_settings(&self, settings: &crate::settings::Settings) -> bool {
+        self.classifier.apply_excludes(&settings.excludes)
+    }
+
     /// A fresh path for the bytes of an ignored entry. Nothing is created.
     pub fn new_ignored_path(&self) -> PathBuf {
         self.data_dir

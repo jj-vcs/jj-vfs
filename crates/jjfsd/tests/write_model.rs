@@ -24,6 +24,11 @@
 //!   reports no ignored one, and reports no committed file as deleted unless
 //!   the model removed it.
 //!
+//! A second family of runs also changes the excludes that jj-daemon's
+//! `Settings` carry (the lowest-precedence rules), at random and at every
+//! restart, from a random generator of its own, so the sequences of the first
+//! family, and the seeds fixed below, stay what they were.
+//!
 //! A failure prints its seed and the steps that led to it.
 
 mod write_support;
@@ -41,6 +46,9 @@ use jjfsd::control::ControlHandler as _;
 use jjfsd::fake_cas::FakeCas;
 use write_support_dirs::Mount;
 
+/// Excludes files the model switches between (no negations, so a path is
+/// ignored when any of the rules of the excludes or a `.gitignore` match).
+const EXCLUDES: [&str; 5] = ["", "*.o\n", "t/\n", "*.env\n", "*.o\n*.env\n"];
 const RULES: [&str; 4] = ["", "*.o\n", "t/\n", "*.env\n*.o\n"];
 const DIRS: [&str; 4] = ["src", "src2", "t", "u"];
 const NAMES: [&str; 3] = ["lib.rs", "y.o", "z.txt"];
@@ -105,6 +113,10 @@ struct Model {
     reported: BTreeMap<String, Option<Vec<String>>>,
     version: u32,
     log: Vec<String>,
+    /// The excludes in force, and the generator that changes them; none in
+    /// the runs that leave them alone.
+    excludes: String,
+    excludes_rng: Option<Rng>,
 }
 
 impl Drop for Model {
@@ -172,11 +184,34 @@ impl Model {
         panic!("seed {}: {what}", self.seed);
     }
 
+    /// The rules in force: the `.gitignore` text and the excludes.
     fn rules(&self) -> String {
-        self.files
+        let gitignore = self
+            .files
             .get(".gitignore")
             .map(|(bytes, _)| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        format!("{gitignore}\n{}", self.excludes)
+    }
+
+    fn settings(&self) -> jjfsd::settings::Settings {
+        jjfsd::settings::Settings {
+            excludes: vec![jjfsd::settings::IgnoreFile {
+                origin: "excludes".to_owned(),
+                content: self.excludes.clone().into_bytes(),
+            }],
+            jj_lib_version: jjfsd::settings::JJ_LIB_VERSION.to_owned(),
+        }
+    }
+
+    /// jj-daemon sends other excludes: the entries are re-evaluated at the
+    /// next snapshot, new creates follow them at once.
+    fn change_excludes(&mut self) {
+        let rng = self.excludes_rng.as_mut().unwrap();
+        self.excludes = rng.pick(&EXCLUDES).to_string();
+        self.log.push(format!("excludes {:?}", self.excludes));
+        let settings = self.settings();
+        self.mount().handler().apply_settings(&settings).unwrap();
     }
 
     fn fresh(&mut self, what: &str) -> Vec<u8> {
@@ -283,6 +318,12 @@ impl Model {
     }
 
     fn step(&mut self) {
+        if let Some(rng) = self.excludes_rng.as_mut()
+            && rng.below(100) < 8
+        {
+            self.change_excludes();
+            return;
+        }
         match self.rng.below(100) {
             0..=24 => {
                 let path = self.random_path();
@@ -592,6 +633,19 @@ impl Model {
         let m = self.m.take().unwrap().restart(id);
         m.env.overlay.set_compaction_slack(2);
         self.m = Some(m);
+        // The new attach brings its settings before anything is served, and
+        // they may differ from the last run's.
+        if let Some(rng) = self.excludes_rng.as_mut()
+            && rng.below(2) == 0
+        {
+            self.excludes = rng.pick(&EXCLUDES).to_string();
+            self.log
+                .push(format!("excludes at restart {:?}", self.excludes));
+        }
+        if self.excludes_rng.is_some() {
+            let settings = self.settings();
+            self.mount().handler().apply_settings(&settings).unwrap();
+        }
         let mut files = BTreeMap::new();
         for (path, bytes) in &self.base {
             files.insert(path.clone(), (bytes.clone(), Class::Clean));
@@ -775,6 +829,10 @@ fn lost_bytes(m: &Mount) -> Vec<Vec<u8>> {
 }
 
 fn run(seed: u64, steps: usize) {
+    run_with(seed, steps, false);
+}
+
+fn run_with(seed: u64, steps: usize, change_excludes: bool) {
     let cas = Arc::new(FakeCas::new());
     let mut model = Model {
         seed,
@@ -790,6 +848,9 @@ fn run(seed: u64, steps: usize) {
         reported: BTreeMap::new(),
         version: 0,
         log: Vec::new(),
+        excludes: String::new(),
+        excludes_rng: change_excludes
+            .then(|| Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ 0x5851_F42D_4C95_7F2D | 1)),
     };
     let rules = RULES[model.rng.below(RULES.len())];
     let mut base = BTreeMap::new();
@@ -800,6 +861,10 @@ fn run(seed: u64, steps: usize) {
     let mount = Mount::new(cas, id.clone());
     // Compact often, so the sequences exercise it.
     mount.env.overlay.set_compaction_slack(2);
+    if let Some(rng) = model.excludes_rng.as_mut() {
+        model.excludes = rng.pick(&EXCLUDES).to_string();
+        mount.handler().apply_settings(&model.settings()).unwrap();
+    }
     model.m = Some(mount);
     model.base_id = id;
     for (path, bytes) in &base {
@@ -830,6 +895,25 @@ fn random_sequences_never_lose_hide_or_upload_wrongly() {
     let mut failed = Vec::new();
     for seed in first..first + count {
         if std::panic::catch_unwind(|| run(seed, 25)).is_err() {
+            failed.push(seed);
+        }
+    }
+    assert!(failed.is_empty(), "failing seeds: {failed:?}");
+}
+
+#[test]
+fn random_sequences_with_changing_excludes_never_lose_hide_or_upload_wrongly() {
+    let first: u64 = std::env::var("MODEL_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let count: u64 = std::env::var("MODEL_COUNT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let mut failed = Vec::new();
+    for seed in first..first + count {
+        if std::panic::catch_unwind(|| run_with(seed, 25, true)).is_err() {
             failed.push(seed);
         }
     }

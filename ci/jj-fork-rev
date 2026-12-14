@@ -1,4 +1,4 @@
-# PIN: this PR pins the head of jj fork PR #100 (pashadia/overlay-excludes).
+# PIN: this PR pins the tip of pashadia/jj-vfs-ci-pin, a merge of the head of jj fork PR #101 (pashadia/overlay-untrack).
 # (pin for this PR only: move it to the commit that landed in the fork before this PR merges.)
 # The commit of the jj fork (https://github.com/pashadia/jj) whose jj-daemon
 # and jj the conformance job in .github/workflows/ci.yml builds and tests
@@ -9,12 +9,12 @@
 # fails for every jj-vfs PR once GitHub collects it. The fork's branch
 # pashadia/jj-vfs-ci-pin exists for that: it points at the pinned commit, and
 # nothing else moves it or deletes it. The job warns when the two differ.
-# Today the pin is the head of pashadia/jj#100, in review on top of
-# pashadia/jj#99 and the fork's main (which has pashadia/jj#88, whose jj-daemon
-# fills ControlFromDaemon.trace_context). Its jj-daemon answers the attach with
-# Settings, applies the excludes and sends Settings again when they change. The
-# job's warning that the pin differs from the branch tip is expected until
-# then: this PR pins that PR's head, not the branch. Once the fork's stack
+# Today the pin is the tip of pashadia/jj-vfs-ci-pin: a merge of the head of
+# pashadia/jj#101, which is in review on top of pashadia/jj#99 and #100 and the
+# fork's main (which has pashadia/jj#88, whose jj-daemon fills
+# ControlFromDaemon.trace_context), and the previous pin, so that every earlier
+# pin stays reachable. Its jj-daemon answers the attach with Settings, applies
+# the excludes and untracks files in a VFS workspace. Once the fork's stack
 # merges, pin a commit on the fork's main.
 #
 # To bump it:
@@ -32,4 +32,4 @@
 #
 # The pin moves the cache key too, so the first run after a bump builds the
 # fork from scratch.
-1371ac7be362bb2ecbedf4c063547e56a2526405
+0a9923c5f37c45da30231482bc9955318d7d54cc

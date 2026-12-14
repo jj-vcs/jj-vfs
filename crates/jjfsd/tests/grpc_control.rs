@@ -77,6 +77,7 @@ fn checkout_request(request_id: u64, root: &[u8], keep: Option<u64>) -> ControlF
             workspace: proto_ws(),
             root_tree_id: root.to_vec(),
             keep_entries_after_gen: keep,
+            keep_paths: vec![],
         })),
         ..Default::default()
     }
@@ -90,6 +91,8 @@ struct Handler {
     overlapped: AtomicBool,
     dirty: AtomicBool,
     checkout_fails_dirty: AtomicBool,
+    /// Whether the handler says it keeps files (`ControlAttach.capabilities`).
+    keeps: AtomicBool,
     root: Mutex<Vec<u8>>,
     /// Makes the next snapshot take this much longer.
     slow_next_snapshot: Mutex<Option<Duration>>,
@@ -164,6 +167,26 @@ impl ControlHandler for Handler {
                 },
             ],
         })
+    }
+
+    fn keeps_paths(&self) -> bool {
+        self.keeps.load(Ordering::SeqCst)
+    }
+
+    fn checkout_keeping(
+        &self,
+        root_tree_id: &TreeId,
+        keep_entries_after_gen: Option<u64>,
+        keep_paths: &[String],
+    ) -> Result<(), ControlFailure> {
+        if keep_paths.is_empty() {
+            return self.checkout(root_tree_id, keep_entries_after_gen);
+        }
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("keep {keep_paths:?} {root_tree_id}"));
+        self.checkout(root_tree_id, keep_entries_after_gen)
     }
 
     fn checkout(
@@ -286,6 +309,31 @@ async fn attach_is_the_first_message_with_the_current_root() {
     assert!(session.silent_for(Duration::from_millis(200)).await);
 }
 
+/// The attach tells jj-daemon whether this jjfsd keeps files at a checkout, so
+/// that jj-daemon never sends `keep_paths` to one that would delete them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_attach_carries_the_capabilities_of_the_handler() {
+    let mut rig = start_with(Handler {
+        keeps: AtomicBool::new(true),
+        ..Handler::default()
+    })
+    .await;
+    let mut session = rig.daemon.next_session().await;
+    match session.next().await.msg {
+        Some(FromClient::Attach(attach)) => {
+            assert_eq!(attach.capabilities, [jjfsd::control::CAP_KEEP_PATHS]);
+            assert_eq!(jjfsd::control::CAP_KEEP_PATHS, "checkout.keep_paths");
+        }
+        other => panic!("expected attach, got {other:?}"),
+    }
+    let mut rig = start().await;
+    let mut session = rig.daemon.next_session().await;
+    match session.next().await.msg {
+        Some(FromClient::Attach(attach)) => assert!(attach.capabilities.is_empty()),
+        other => panic!("expected attach, got {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dirty_signals_are_forwarded() {
     let mut rig = start().await;
@@ -359,6 +407,33 @@ async fn a_checkout_request_is_answered_with_done() {
     assert_eq!(
         rig.handler.log(),
         ["checkout 0102 Some(9)", "checkout 03 None"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keep_paths_of_a_checkout_request_reach_the_handler() {
+    let mut rig = start().await;
+    let mut session = rig.daemon.next_session().await;
+    expect_attach(session.next().await, b"root0");
+    let mut request = checkout_request(5, b"\x01", Some(9));
+    if let Some(ToClient::CheckoutRequest(checkout)) = &mut request.msg {
+        checkout.keep_paths = vec!["target/a.o".to_owned(), "x".to_owned()];
+    }
+    session.send(request);
+    match session.next().await.msg {
+        Some(FromClient::CheckoutDone(done)) => assert_eq!(done.request_id, 5),
+        other => panic!("expected checkout_done, got {other:?}"),
+    }
+    session.send(checkout_request(6, b"\x02", Some(9)));
+    let _ = session.next().await;
+    assert_eq!(
+        rig.handler.log(),
+        [
+            "keep [\"target/a.o\", \"x\"] 01",
+            "checkout 01 Some(9)",
+            "checkout 02 Some(9)"
+        ],
+        "a request without keep_paths is an ordinary checkout"
     );
 }
 

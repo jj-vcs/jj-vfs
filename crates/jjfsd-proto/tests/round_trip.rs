@@ -225,6 +225,7 @@ fn control_messages_from_jjfsd_round_trip() {
             workspace: workspace(),
             root_tree_id: vec![3, 0, 3],
             instance_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            capabilities: vec!["checkout.keep_paths".to_owned()],
         }),
         control_from_jjfsd::Msg::WorkspaceDirty(WorkspaceDirty {
             workspace: workspace(),
@@ -290,6 +291,7 @@ fn control_messages_from_daemon_round_trip() {
                 workspace: workspace(),
                 root_tree_id: vec![8, 8],
                 keep_entries_after_gen: keep,
+                keep_paths: vec![],
             })),
             ..Default::default()
         });
@@ -311,6 +313,20 @@ fn control_request_trace_context_round_trips() {
             ("tracestate".to_owned(), "vendor=value".to_owned()),
         ]
         .into(),
+    });
+}
+
+#[test]
+fn checkout_request_keep_paths_round_trip() {
+    round_trip(&ControlFromDaemon {
+        msg: Some(control_from_daemon::Msg::CheckoutRequest(CheckoutRequest {
+            request_id: 3,
+            workspace: workspace(),
+            root_tree_id: vec![9],
+            keep_entries_after_gen: Some(7),
+            keep_paths: vec!["target/a.o".to_owned(), "x y/z".to_owned()],
+        })),
+        ..Default::default()
     });
 }
 

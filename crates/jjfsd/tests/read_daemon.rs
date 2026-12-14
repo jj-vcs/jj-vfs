@@ -695,6 +695,7 @@ fn a_signal_waits_for_jj_daemon_to_snapshot_a_fresh_write() {
             workspace: ws_ref(),
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });
@@ -932,6 +933,7 @@ fn a_second_signal_is_not_held_up_by_a_running_checkout() {
             workspace: ws_ref(),
             root_tree_id: b"slow".to_vec(),
             keep_entries_after_gen: Some(0),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });
@@ -1073,6 +1075,7 @@ fn a_running_checkout_outlasts_the_wait() {
             workspace: ws_ref(),
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });
@@ -1211,6 +1214,7 @@ fn a_checkout_cut_short_leaves_the_writes_in_staging() {
             workspace: ws_ref(),
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });
@@ -1308,6 +1312,7 @@ fn a_snapshot_answered_after_the_deadline_waits_for_its_checkout() {
             workspace: ws_ref(),
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });
@@ -1385,6 +1390,7 @@ fn a_checkout_answer_lost_with_its_stream_does_not_hold_up_a_stop() {
             workspace: ws_ref(),
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });

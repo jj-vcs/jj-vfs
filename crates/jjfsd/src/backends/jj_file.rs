@@ -21,6 +21,8 @@
 //!   and serves every later read from there, not one `ReadFile` per `read`. The
 //!   last `release` drops it again. Contract note: provisional, part of the
 //!   I/O-under-the-lock decision.
+//! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
+//!   overlay entry (see `checkout`): same inode, so open handles go on.
 //! * On the first write, truncate or change of the executable bit, the content
 //!   moves to a staging file, which then serves every read and write (see
 //!   `write`).

@@ -45,6 +45,19 @@
 //!   upload returned, with no write since) has only its attributes invalidated:
 //!   the kernel's pages already hold the committed bytes, so a read after the
 //!   snapshot needs no `ReadFile`.
+//! * `keep_paths` (set only by `jj file untrack`): a file or symlink at one of
+//!   those paths that the new tree has nothing at becomes an overlay entry in
+//!   place, instead of being retired and deleted: same inode (open handles go
+//!   on), its current bytes (a dirty file's, including writes newer than the
+//!   snapshot, from its staging file; a clean file's from jj-daemon, read in
+//!   the first pass with the other reads, under the store lock) copied to
+//!   `<state dir>/overlay/data` and recorded in the overlay index before the
+//!   checkout answers. A failed first pass changes nothing and removes the
+//!   copies. Nothing is kept for a path the new tree has an entry at (the tree
+//!   wins, as in any checkout). Whether the rules ignore the kept path is not
+//!   decided here: the next snapshot re-evaluates every overlay entry, and one
+//!   no rule ignores becomes an ordinary dirty entry, so nothing is deleted or
+//!   hidden on a wrong guess.
 //! * Strict and keeping checkouts share one rule: a change with a generation
 //!   above the threshold is kept as it is; everything else takes the new tree's
 //!   state. A strict checkout uses the current generation, after checking that
@@ -53,7 +66,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use core_vfs_reimpl::backends::NewChild;
@@ -61,6 +76,7 @@ use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::filesystem::Filesystem as _;
 use core_vfs_reimpl::fs_context::FsContext;
+use core_vfs_reimpl::inode::Inode;
 use core_vfs_reimpl::inode::InodeKind;
 use core_vfs_reimpl::inode_store::InodeAllocator;
 use core_vfs_reimpl::locking::LockedInodes;
@@ -84,11 +100,14 @@ use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::classify::OVERLAY_GENERATION;
 use crate::control::ControlFailure;
 use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
 use crate::overlay::Overlay;
+use crate::overlay_index::Persist;
+use crate::overlay_index::PersistKind;
 use crate::snapshot::count_and_record_changes;
 use crate::snapshot::has_changes;
 use crate::snapshot::jj_directory;
@@ -162,6 +181,27 @@ impl ControlHandler for JjControlHandler {
         )
     }
 
+    fn checkout_keeping(
+        &self,
+        root_tree_id: &TreeId,
+        keep_entries_after_gen: Option<u64>,
+        keep_paths: &[String],
+    ) -> Result<(), ControlFailure> {
+        checkout_keeping(
+            &self.fs,
+            &self.overlay,
+            &*self.cas,
+            &self.workspace,
+            root_tree_id,
+            keep_entries_after_gen,
+            keep_paths,
+        )
+    }
+
+    fn keeps_paths(&self) -> bool {
+        true
+    }
+
     fn current_root(&self) -> TreeId {
         self.overlay.root_tree_id()
     }
@@ -207,8 +247,39 @@ pub fn checkout(
     root_tree_id: &TreeId,
     keep_entries_after_gen: Option<u64>,
 ) -> Result<(), ControlFailure> {
+    checkout_keeping(
+        fs,
+        overlay,
+        cas,
+        workspace,
+        root_tree_id,
+        keep_entries_after_gen,
+        &[],
+    )
+}
+
+/// [`checkout`] that also keeps `keep_paths` (see the module documentation).
+pub fn checkout_keeping(
+    fs: &VfsCore,
+    overlay: &Overlay,
+    cas: &dyn CasClient,
+    workspace: &WorkspaceRef,
+    root_tree_id: &TreeId,
+    keep_entries_after_gen: Option<u64>,
+    keep_paths: &[String],
+) -> Result<(), ControlFailure> {
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
+    let keep_paths: HashSet<String> = keep_paths
+        .iter()
+        .filter(|path| {
+            !path.is_empty()
+                && path
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
+        })
+        .cloned()
+        .collect();
     overlay.start_checkout(root_tree_id);
     // Every way out but success, a panic included, ends the phase.
     let mut unfinished = Unfinished {
@@ -228,6 +299,9 @@ pub fn checkout(
                 overlay.current_generation()
             }
         };
+        for path in &keep_paths {
+            hydrate_path(&mut locked, &context, &owner, path).map_err(internal)?;
+        }
         let mut merge = Merge {
             locked: &mut locked,
             context: &context,
@@ -236,6 +310,8 @@ pub fn checkout(
             workspace,
             overlay,
             keep,
+            keep_paths: &keep_paths,
+            prepared: HashMap::new(),
             apply: false,
             trees: HashMap::new(),
             uploads: HashMap::new(),
@@ -256,8 +332,18 @@ pub fn checkout(
         // From here on a failure may leave some entries retired.
         unfinished.applying = true;
         merge.apply = true;
-        let applied = merge.merge_root(root_tree_id);
+        let applied = merge.merge_root(root_tree_id).and_then(|()| {
+            // A line a failed attempt left queued (the entry is an overlay
+            // entry already, so the retry keeps nothing again) is written
+            // before this one answers.
+            if !keep_paths.is_empty() && overlay.classifier().index_unwritten() {
+                overlay.classifier().repair_index()?;
+            }
+            Ok(())
+        });
         let invalidations = std::mem::take(&mut merge.invalidations);
+        // Releases the borrow of `locked`, and deletes unused kept copies.
+        drop(merge);
         if let Err(error) = applied {
             // What changed before the failure must reach the kernel too.
             drop(locked);
@@ -273,6 +359,49 @@ pub fn checkout(
     };
     invalidations.send(fs);
     Ok(())
+}
+
+/// Loads every directory on `path`, and its last entry, into the store, so
+/// that the merge sees the entry to keep even where nobody looked: the
+/// directory may never have been listed. A missing entry is fine (nothing to
+/// keep). Reads trees under the lock, as a hydration does.
+fn hydrate_path(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: &UserContext,
+    path: &str,
+) -> VfsResult<()> {
+    let mut parent = INodeNo::ROOT;
+    let parts: Vec<&str> = path.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        let name = OsString::from(part);
+        let InodeKind::Directory { backend } = &mut locked.get_mut(parent)?.kind else {
+            return Ok(());
+        };
+        let looked_up = match backend.lookup(context, &name) {
+            Ok(looked_up) => looked_up,
+            Err(error) if error.errno() == libc::ENOENT => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let ino = looked_up.ino;
+        if locked.get(ino).is_err()
+            && let Some(child) = looked_up.new_child
+        {
+            locked.insert(Inode::new(ino, Some(parent), owner, child.into()))?;
+        }
+        if index + 1 < parts.len() {
+            parent = ino;
+        }
+    }
+    Ok(())
+}
+
+/// What the first pass prepared for a kept entry.
+enum Prepared {
+    /// A new file under `overlay/data` holding the bytes.
+    File(PathBuf),
+    /// The target of a symlink.
+    Symlink(String),
 }
 
 /// Ends a checkout's phase in the overlay unless it reached `end_checkout`.
@@ -392,12 +521,29 @@ struct Merge<'l, 'a, 'c> {
     workspace: &'c WorkspaceRef,
     overlay: &'c Overlay,
     keep: u64,
+    /// The paths `jj file untrack` asked to keep (see the module docs).
+    keep_paths: &'c HashSet<String>,
+    /// Kept entries made ready by the first pass; whatever is left when the
+    /// checkout ends, failed or not, is deleted again.
+    prepared: HashMap<INodeNo, Prepared>,
     /// `false` for the first pass, which only reads trees.
     apply: bool,
     trees: HashMap<TreeId, BTreeMap<String, TreeEntryKind>>,
     /// What the last snapshot uploaded (see `Overlay::note_upload`).
     uploads: HashMap<INodeNo, (u64, FileId)>,
     invalidations: Invalidations,
+}
+
+impl Drop for Merge<'_, '_, '_> {
+    fn drop(&mut self) {
+        for (_, prepared) in self.prepared.drain() {
+            if let Prepared::File(path) = prepared
+                && let Err(error) = std::fs::remove_file(&path)
+            {
+                tracing::warn!("cannot remove {}: {error}", path.display());
+            }
+        }
+    }
 }
 
 impl Merge<'_, '_, '_> {
@@ -525,6 +671,16 @@ impl Merge<'_, '_, '_> {
             let new = new_entries.get(&utf8);
             let base_kind = new.map(kind_of);
             let cur = current.get(&name).copied();
+            if new.is_none()
+                && self.keep_paths.contains(&child_path)
+                && let Some((child, kind)) = cur
+                && self.keep_entry(ino, &name, child, kind)?
+            {
+                // An overlay entry now: no record in `new_changes`, which
+                // would hide a later committed file of that name.
+                kept_inside = true;
+                continue;
+            }
             if let Some(change) = changes.get(&name)
                 && change.generation > self.keep
             {
@@ -583,6 +739,113 @@ impl Merge<'_, '_, '_> {
             }
         }
         Ok(kept_inside)
+    }
+
+    /// Keeps the file or symlink `child`, entry `name` of `parent`, as an
+    /// overlay entry (see the module docs): the first pass copies its bytes
+    /// aside, the second makes it the overlay entry. Returns `false` for an
+    /// entry this does not apply to (a directory, one that already is an
+    /// overlay entry); the ordinary rules then decide.
+    fn keep_entry(
+        &mut self,
+        parent: INodeNo,
+        name: &OsString,
+        child: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<bool> {
+        if !matches!(kind, FileType::RegularFile | FileType::Symlink) {
+            return Ok(false);
+        }
+        register_child(self.locked, self.context, &self.owner, parent, name, child)?;
+        let (context, overlay) = (self.context, self.overlay);
+        let classifier = overlay.classifier();
+        if !self.apply {
+            // A record without a path would not survive a restart: refuse
+            // before anything changes rather than keep a file that is lost
+            // later.
+            if !classifier.child_path_known(parent, name) {
+                return Err(VfsError::internal(format!(
+                    "cannot record the kept entry {} in the overlay index: its directory is \
+                     unknown",
+                    name.to_string_lossy()
+                )));
+            }
+            let prepared = if kind == FileType::RegularFile {
+                let Some(file) = self.file(child)? else {
+                    return Ok(false);
+                };
+                if file.generation() == Some(OVERLAY_GENERATION) {
+                    return Ok(false);
+                }
+                let dest = overlay.new_ignored_path();
+                file.copy_for_overlay(context, &dest)?;
+                Prepared::File(dest)
+            } else {
+                let Some(symlink) = self.symlink(child)? else {
+                    return Ok(false);
+                };
+                if symlink.generation() == Some(OVERLAY_GENERATION) {
+                    return Ok(false);
+                }
+                Prepared::Symlink(symlink.load_target(context)?)
+            };
+            self.prepared.insert(child, prepared);
+            return Ok(true);
+        }
+        let Some(prepared) = self.prepared.remove(&child) else {
+            // Not prepared: the first pass declined it.
+            return Ok(false);
+        };
+        let entry = match prepared {
+            Prepared::File(dest) => {
+                let Some(file) = self.file(child)? else {
+                    return Err(VfsError::internal("a kept file is gone"));
+                };
+                let executable = file.executable();
+                let data = dest
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let perm = file.become_overlay(dest, child);
+                file.own_bytes_by(overlay.classifier_handle());
+                Persist {
+                    kind: PersistKind::File { executable },
+                    data,
+                    perm: Some(perm),
+                }
+            }
+            Prepared::Symlink(target) => {
+                let Some(symlink) = self.symlink(child)? else {
+                    return Err(VfsError::internal("a kept symlink is gone"));
+                };
+                symlink.become_overlay();
+                Persist {
+                    kind: PersistKind::Symlink,
+                    data: target,
+                    perm: None,
+                }
+            }
+        };
+        classifier.mark_ignored(child, parent, name.clone(), entry);
+        // The record must be on disk before the checkout answers: a stop
+        // while its line is only queued would lose the kept entry at the next
+        // start. Failing here fails the apply pass visibly; the file is
+        // already an overlay entry (visible, its bytes in place), and the
+        // queued line is written by the next repair, or at shutdown.
+        if classifier.index_unwritten() {
+            classifier.repair_index().map_err(|error| {
+                VfsError::eio(format!(
+                    "cannot record the kept entry {} in the overlay index: {error}",
+                    name.to_string_lossy()
+                ))
+            })?;
+        }
+        // The next snapshot asks the rules: an entry no rule ignores becomes
+        // an ordinary change, never a deleted or hidden one.
+        classifier.mark_rules_changed();
+        self.invalidations.attributes.insert(child);
+        overlay.test_point("checkout:kept");
+        Ok(true)
     }
 
     /// Merges the current node `ino` (of `kind`) with the new tree's entry at

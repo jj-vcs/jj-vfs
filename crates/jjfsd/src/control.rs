@@ -170,6 +170,33 @@ pub trait ControlHandler: Send + Sync + 'static {
         keep_entries_after_gen: Option<u64>,
     ) -> Result<(), ControlFailure>;
 
+    /// Like [`Self::checkout`], and also keeps the files and symlinks at
+    /// `keep_paths` that the new tree has nothing at, as overlay entries
+    /// instead of deleting them (proto `CheckoutRequest.keep_paths`, set by
+    /// `jj file untrack`). The default refuses a non-empty list: a handler
+    /// that cannot keep must not silently delete what was asked to be kept.
+    fn checkout_keeping(
+        &self,
+        root_tree_id: &TreeId,
+        keep_entries_after_gen: Option<u64>,
+        keep_paths: &[String],
+    ) -> Result<(), ControlFailure> {
+        if keep_paths.is_empty() {
+            self.checkout(root_tree_id, keep_entries_after_gen)
+        } else {
+            Err(ControlFailure::Internal(
+                "this handler cannot keep files across a checkout".to_owned(),
+            ))
+        }
+    }
+
+    /// Whether [`Self::checkout_keeping`] keeps files. Announced to jj-daemon
+    /// in `ControlAttach.capabilities` as [`CAP_KEEP_PATHS`]. `false` by
+    /// default, like the refusing default of `checkout_keeping`.
+    fn keeps_paths(&self) -> bool {
+        false
+    }
+
     /// The root tree currently served, for `ControlAttach`.
     fn current_root(&self) -> TreeId;
 
@@ -683,6 +710,7 @@ enum PendingRequest {
         request_id: u64,
         root: TreeId,
         keep: Option<u64>,
+        keep_paths: Vec<String>,
     },
     /// Answered with `ControlError(INTERNAL)` without calling the handler.
     Reject {
@@ -775,7 +803,10 @@ fn spawn_request(
                 request_id,
                 root,
                 keep,
-            } => match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
+                keep_paths,
+            } => match catch_unwind(AssertUnwindSafe(|| {
+                handler.checkout_keeping(&root, keep, &keep_paths)
+            })) {
                 Ok(Ok(())) => v1alpha::ControlFromJjfsd {
                     msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
                         request_id,
@@ -846,6 +877,10 @@ fn draw_instance_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The capability name of `ControlAttach.capabilities` for keeping files at a
+/// checkout (`CheckoutRequest.keep_paths`).
+pub const CAP_KEEP_PATHS: &str = "checkout.keep_paths";
+
 /// One `Control` stream, from attach to its end.
 async fn run_session(
     channel: &tonic::transport::Channel,
@@ -907,6 +942,11 @@ async fn run_session(
             workspace: proto_workspace(workspace),
             root_tree_id: root.into_bytes(),
             instance_id: instance_id(),
+            capabilities: handler
+                .keeps_paths()
+                .then(|| CAP_KEEP_PATHS.to_owned())
+                .into_iter()
+                .collect(),
         })),
     };
     // The attach is queued before the call, so it is the first message.
@@ -1099,6 +1139,7 @@ async fn run_session(
                                 request_id: request.request_id,
                                 root: TreeId::new(request.root_tree_id),
                                 keep: request.keep_entries_after_gen,
+                                keep_paths: request.keep_paths,
                             },
                             Err(message) => PendingRequest::Reject {
                                 request_id: request.request_id,

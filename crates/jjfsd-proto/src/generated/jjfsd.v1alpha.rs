@@ -348,8 +348,13 @@ pub struct WorkspaceDirty {
     /// snapshot has recorded by then leaves the workspace. jj-daemon snapshots
     /// at once, without waiting for the interval between its snapshots or for
     /// a failed snapshot's retry. jjfsd sets it on every WorkspaceDirty it sends
-    /// from the start of the stop, on a new stream too. A jj-daemon that does
-    /// not know the field treats the message as an ordinary WorkspaceDirty.
+    /// from the start of the stop, on a new stream too, including the one that
+    /// announces the changes again after a failed snapshot. When a snapshot
+    /// fails while jjfsd is stopping, jj-daemon tries again after a short fixed
+    /// delay (about a second) instead of its usual backoff: a retry still fits
+    /// in jjfsd's wait, and a store that fails at once doesn't turn the wait
+    /// into back-to-back walks and uploads. A jj-daemon that does not know the
+    /// field treats the message as an ordinary WorkspaceDirty.
     #[prost(bool, tag = "2")]
     pub stopping: bool,
 }

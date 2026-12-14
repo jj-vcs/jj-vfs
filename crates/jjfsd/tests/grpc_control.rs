@@ -203,6 +203,7 @@ fn fast() -> ControlOptions {
         attach_timeout: Duration::from_secs(2),
         stable_after: Duration::from_millis(100),
         handler_wait: Duration::from_secs(2),
+        ..ControlOptions::default()
     }
 }
 

@@ -17,10 +17,11 @@
 //! A6, and [`run_control`] the one with the binary (A5).
 //!
 //! * Opens `VfsControl.Control` once per workspace after `Hello` and sends
-//!   `ControlAttach` with [`ControlHandler::current_root`]. If jjfsd holds
-//!   dirty entries ([`ControlHandler::has_dirty_entries`]), it sends
-//!   `WorkspaceDirty` right after attaching, whatever the overlay's
-//!   `dirty_announced` flag says.
+//!   `ControlAttach` with [`ControlHandler::current_root`] and the
+//!   [`instance_id`], the same on every reconnect until a restart or a checkout
+//!   that failed halfway. If jjfsd holds dirty entries
+//!   ([`ControlHandler::has_dirty_entries`]), it sends `WorkspaceDirty` right
+//!   after attaching, whatever the overlay's `dirty_announced` flag says.
 //! * Serves requests one at a time, in the order they arrive (jj-daemon sends
 //!   at most one at a time). Each `SnapshotRequest` and `CheckoutRequest` is
 //!   answered exactly once, with the same request id: the handler's result, or
@@ -699,12 +700,52 @@ fn spawn_request(
                 })),
             },
             Ok(Err(failure)) => error_message(request_id, failure),
-            Err(_) => error_message(
-                request_id,
-                ControlFailure::Internal("checkout handler panicked".to_owned()),
-            ),
+            Err(_) => {
+                // It may have panicked halfway through retiring entries.
+                renew_instance_id();
+                error_message(
+                    request_id,
+                    ControlFailure::Internal("checkout handler panicked".to_owned()),
+                )
+            }
         },
     })
+}
+
+/// The instance id sent in every `ControlAttach`: 32 lowercase hex digits,
+/// drawn at the first call and kept on every reconnect, so that jj-daemon
+/// can tell that jjfsd still holds every write it hasn't retired. A
+/// restart draws another (the overlay keeps no dirty entry across one), and
+/// so does a checkout whose apply pass failed or panicked
+/// ([`renew_instance_id`]): it may have retired some entries, and the next
+/// attach must not claim they are still held.
+pub fn instance_id() -> String {
+    instance_id_slot()
+        .lock()
+        .expect("instance id lock")
+        .get_or_insert_with(draw_instance_id)
+        .clone()
+}
+
+/// Draws a new instance id, which the next attach carries: called when a
+/// checkout may have retired some dirty entries but failed or panicked, so
+/// that jj-daemon no longer takes this process as the one holding the
+/// writes it reported.
+pub fn renew_instance_id() {
+    let new = draw_instance_id();
+    tracing::info!(instance_id = %new, "a checkout failed halfway: new instance id");
+    *instance_id_slot().lock().expect("instance id lock") = Some(new);
+}
+
+fn instance_id_slot() -> &'static Mutex<Option<String>> {
+    static ID: Mutex<Option<String>> = Mutex::new(None);
+    &ID
+}
+
+fn draw_instance_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the OS random source");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// One `Control` stream, from attach to its end.
@@ -767,6 +808,7 @@ async fn run_session(
         msg: Some(FromJjfsd::Attach(v1alpha::ControlAttach {
             workspace: proto_workspace(workspace),
             root_tree_id: root.into_bytes(),
+            instance_id: instance_id(),
         })),
     };
     // The attach is queued before the call, so it is the first message.

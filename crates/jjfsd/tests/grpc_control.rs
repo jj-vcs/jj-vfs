@@ -419,6 +419,45 @@ async fn a_broken_stream_reconnects_and_attaches_again() {
     }
 }
 
+/// The instance id of an attach message.
+fn attach_instance_id(message: jjfsd_proto::v1alpha::ControlFromJjfsd) -> String {
+    match message.msg {
+        Some(FromClient::Attach(attach)) => attach.instance_id,
+        other => panic!("expected attach, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_instance_id_is_the_same_on_every_reconnect() {
+    // jj-daemon tells a broken stream (the same process, which still holds
+    // its dirty entries) from a restart by this id.
+    let mut rig = start().await;
+    let mut first = rig.daemon.next_session().await;
+    let id = attach_instance_id(first.next().await);
+    assert_eq!(id.len(), 32, "{id:?}");
+    assert!(
+        id.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "{id:?}"
+    );
+    first.break_stream();
+    let mut second = rig.daemon.next_session().await;
+    assert_eq!(attach_instance_id(second.next().await), id);
+    drop(second);
+    let mut third = rig.daemon.next_session().await;
+    assert_eq!(attach_instance_id(third.next().await), id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_control_client_of_a_process_sends_its_instance_id() {
+    let mut one = start().await;
+    let mut two = start().await;
+    let first = attach_instance_id(one.daemon.next_session().await.next().await);
+    let second = attach_instance_id(two.daemon.next_session().await.next().await);
+    assert!(!first.is_empty());
+    assert_eq!(first, second, "one id per process");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clean_close_also_reconnects() {
     let mut rig = start().await;

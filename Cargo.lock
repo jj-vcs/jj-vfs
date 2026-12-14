@@ -2121,6 +2121,7 @@ dependencies = [
  "core_vfs_reimpl",
  "fuser",
  "futures",
+ "getrandom",
  "hyper-util",
  "jjfsd-proto",
  "libc",

@@ -14,12 +14,16 @@
 
 //! jjfsd: the FUSE daemon that serves one jj workspace from jj-daemon.
 //!
-//! jjfsd links jj-lib for one thing only: the `.gitignore` matcher in `ignore`,
-//! so its answers equal stock jj's. It builds on `core_vfs_reimpl` for the FUSE
+//! jjfsd opens no repository: jj-daemon owns it. It links jj-lib only for the
+//! gitignore matcher, and `settings::JJ_LIB_VERSION` is the version it links,
+//! which jj-daemon's must equal. It builds on `core_vfs_reimpl` for the FUSE
 //! layer and talks to jj-daemon over `jjfsd.v1alpha` (crate `jjfsd-proto`), as
 //! the gRPC client of jj-daemon's Unix socket. See `README.md` in this crate
 //! for the command line, the `.jj` marker and permissions.
 //!
+//! * **Settings** (the excludes files and jj-daemon's jj-lib version) arrive as
+//!   the first message of every `Control` stream, are kept in memory only, and
+//!   gate startup: nothing is mounted before the first ones arrive.
 //! * **Ids** are opaque bytes minted by jj-daemon; jjfsd never parses them.
 //! * **Writes** stay in local staging files and an in-memory dirty set until
 //!   jj-daemon asks for a snapshot. There is no write-ahead log yet: a crash
@@ -51,4 +55,5 @@ pub mod ignore;
 pub mod manifest;
 pub mod marker;
 pub mod overlay;
+pub mod settings;
 pub mod snapshot;

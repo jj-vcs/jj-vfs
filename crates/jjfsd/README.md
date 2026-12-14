@@ -3,7 +3,7 @@
 jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
 content through jj-daemon over the `jjfsd.v1alpha` protocol
 ([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
-links no `jj_lib`. jj-daemon owns the repository, the operation log and the
+opens no repository (it links `jj_lib` only for the gitignore matcher, and reports its version in errors). jj-daemon owns the repository, the operation log and the
 commits; jjfsd owns the mount, the inodes and the writes not yet snapshotted.
 
 Status: proposal for demo 3. Everything here may still change.
@@ -56,6 +56,16 @@ next to them, `manifest` lists every change the last snapshot walk (or the
 count at a stop) saw, with the staging file of each written file, and
 `origins` names the path each staging file was made for, including those made
 after that walk. Both are plain text, one tab-separated line per entry. Each walk syncs both, so they survive a crash of the machine as of the last walk; lines added to `origins` since then survive only a crash of jjfsd.
+
+jj-daemon's settings (the global and repository excludes files, and the jj-lib
+version it is built with) arrive as the first message of every `Control` stream,
+the reply to the attach. jjfsd mounts nothing until the first ones have arrived,
+and exits with an error, mounting nothing, when they cannot: jj-daemon is not
+reachable, sends nothing within 3 s, sends another message first, or is built
+with another jj-lib version (the error names both versions). On a later attach
+the new settings replace the old; if that attach fails to bring good ones while
+writes are unsnapshotted, the mount stays and jjfsd tries again like after any
+other failed attach. Settings are never written to disk.
 
 ## Registration With jj-daemon
 

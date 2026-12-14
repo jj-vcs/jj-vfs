@@ -22,6 +22,17 @@
 //!   that failed halfway. If jjfsd holds dirty entries
 //!   ([`ControlHandler::has_dirty_entries`]), it sends `WorkspaceDirty` right
 //!   after attaching, whatever the overlay's `dirty_announced` flag says.
+//! * Waits for `Settings`, the first message jj-daemon sends, the reply to the
+//!   attach, for [`ControlOptions::settings_timeout`]. Until it has arrived and
+//!   passed (its jj-lib version equals jjfsd's) the stream is not attached and
+//!   no request is served. A wrong or missing first message, or a stream that
+//!   closes first, ends the attempt like a broken stream (retried, at most 2 s
+//!   apart); another jj-lib version ends it like `FAILED_PRECONDITION` (final,
+//!   unless writes are unsnapshotted, then retried every 30 s). Good `Settings`
+//!   replace the stored ones, also when sent again later on the stream; bad
+//!   ones are never stored. With [`ControlOptions::give_up_before_settings`], a
+//!   failure before the first `Settings` ends [`run_control_with`] with its
+//!   error: at startup nothing is mounted yet.
 //! * Serves requests one at a time, in the order they arrive (jj-daemon sends
 //!   at most one at a time). Each `SnapshotRequest` and `CheckoutRequest` is
 //!   answered exactly once, with the same request id: the handler's result, or
@@ -80,6 +91,9 @@ use tonic::Request;
 use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::settings::JJ_LIB_VERSION;
+use crate::settings::Settings;
+use crate::settings::SettingsHandle;
 
 /// What changed at one path, as reported by a snapshot (proto
 /// `ChangedEntry`).
@@ -330,6 +344,9 @@ fn is_answer(message: &v1alpha::ControlFromJjfsd) -> bool {
     )
 }
 
+/// How long jjfsd waits for `Settings` after the stream is open.
+pub const SETTINGS_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Timing of [`run_control`]'s reconnects and deadlines. The defaults are what
 /// the binary uses; tests shorten them.
 #[derive(Clone, Debug)]
@@ -363,6 +380,19 @@ pub struct ControlOptions {
     /// a repository load), which can take longer than `Hello`, and an attempt
     /// given up too early would only queue another reconcile.
     pub attach_timeout: Duration,
+    /// How long to wait for `Settings`, the first message jj-daemon sends as
+    /// the reply to the attach, once the stream is open. A stream that sends
+    /// nothing in that time, or another message first, or `Settings` of
+    /// another jj-lib version, is a failed attach.
+    pub settings_timeout: Duration,
+    /// Where the `Settings` of each attach are stored.
+    pub settings: SettingsHandle,
+    /// The jj-lib version `Settings` must name.
+    pub jj_lib_version: String,
+    /// Ends [`run_control_with`] with the error of a failed attach while no
+    /// `Settings` has ever arrived, instead of retrying: nothing is mounted
+    /// before them, so there is no write to keep a mount for. For startup.
+    pub give_up_before_settings: bool,
 }
 
 impl Default for ControlOptions {
@@ -375,6 +405,10 @@ impl Default for ControlOptions {
             error_backoff_max: Duration::from_secs(30),
             open_timeout: Duration::from_secs(10),
             attach_timeout: Duration::from_secs(120),
+            settings_timeout: SETTINGS_TIMEOUT,
+            settings: SettingsHandle::new(),
+            jj_lib_version: JJ_LIB_VERSION.to_owned(),
+            give_up_before_settings: false,
         }
     }
 }
@@ -454,6 +488,16 @@ pub async fn run_control_with(
     let mut backoff = options.backoff_initial;
     loop {
         let end = run_session(&channel, &workspace, &handler, &mut carried, &options).await;
+        // Before the first Settings nothing is mounted, so nothing is lost by
+        // giving up: the caller wants the error, not a retry.
+        if options.give_up_before_settings && options.settings.current().is_none() {
+            match end {
+                SessionEnd::Final(Err(error)) | SessionEnd::Broken { error, .. } => {
+                    return Err(error);
+                }
+                SessionEnd::Final(Ok(())) => return Ok(()),
+            }
+        }
         let (error, attached_at, broke_at, slow) = match end {
             SessionEnd::Final(Ok(())) => return Ok(()),
             SessionEnd::Final(Err(error)) => {
@@ -872,6 +916,50 @@ async fn run_session(
         }
     };
 
+    // The first message is the reply to the attach: Settings, before any
+    // request. Until it has arrived and passed, nothing is served from this
+    // stream and it does not count as attached.
+    let first = match tokio::time::timeout(options.settings_timeout, inbound.message()).await {
+        Ok(Ok(Some(message))) => message,
+        Ok(Ok(None)) => {
+            return broken(
+                VfsError::unavailable(
+                    "the Control stream closed before jj-daemon sent Settings, the reply to the \
+                     attach",
+                ),
+                None,
+            );
+        }
+        Ok(Err(status)) => return end_for_status(&status, None),
+        Err(_) => {
+            return broken(
+                VfsError::deadline_exceeded(format!(
+                    "jj-daemon sent no Settings message, the reply to the attach, within {:?}",
+                    options.settings_timeout
+                )),
+                None,
+            );
+        }
+    };
+    match first.msg {
+        Some(FromDaemon::Settings(message)) => {
+            match Settings::from_proto(message, &options.jj_lib_version) {
+                Ok(settings) => options.settings.replace(settings),
+                Err(error) => return SessionEnd::Final(Err(error)),
+            }
+        }
+        other => {
+            return broken(
+                VfsError::internal(format!(
+                    "protocol error: the first message on the Control stream must be Settings, \
+                     the reply to the attach, but jj-daemon sent {}",
+                    describe(other.as_ref())
+                )),
+                None,
+            );
+        }
+    }
+
     let attached_at = tokio::time::Instant::now();
     let attached = AttachedGuard::new(&dirty.stream, &session);
     if let Some(outage) = carried.outage.as_mut()
@@ -955,6 +1043,15 @@ async fn run_session(
                             },
                         });
                     }
+                    Some(FromDaemon::Settings(message)) => {
+                        // jj-daemon sends them again when a setting changes. One
+                        // that cannot be used is never stored: the old ones stay
+                        // until a new attach brings good ones.
+                        match Settings::from_proto(message, &options.jj_lib_version) {
+                            Ok(settings) => options.settings.replace(settings),
+                            Err(error) => break SessionEnd::Final(Err(error)),
+                        }
+                    }
                     None => tracing::warn!("ignoring a Control message of unknown kind"),
                 },
                 Ok(None) => {
@@ -986,6 +1083,16 @@ async fn run_session(
         *lingering = Some(running);
     }
     end
+}
+
+/// Names a message kind for the protocol error of a wrong first message.
+fn describe(message: Option<&FromDaemon>) -> &'static str {
+    match message {
+        Some(FromDaemon::SnapshotRequest(_)) => "a SnapshotRequest",
+        Some(FromDaemon::CheckoutRequest(_)) => "a CheckoutRequest",
+        Some(FromDaemon::Settings(_)) => "Settings",
+        None => "a message of unknown kind",
+    }
 }
 
 fn dirty_message(workspace: &WorkspaceRef, stream: &StreamState) -> v1alpha::ControlFromJjfsd {

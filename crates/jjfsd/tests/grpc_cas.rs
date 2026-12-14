@@ -1000,12 +1000,16 @@ async fn a_call_that_never_answers_hits_the_deadline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_upload_may_take_longer_than_the_deadline_to_answer() {
     let daemon = Daemon::start();
-    *daemon.fake.write_answer_delay.lock().unwrap() = Duration::from_secs(2);
+    // The fake answers 1.5 s after the stream ended, which is after the
+    // client sent its last byte and started to wait: past the 1 s deadline
+    // however slowly the upload went. The client waits 1 s plus 24 MiB at
+    // 8 MiB/s, 4 s in all, which leaves 2.5 s for the last bytes still
+    // in flight when it started to wait.
+    *daemon.fake.write_answer_delay.lock().unwrap() = Duration::from_millis(1500);
     let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_secs(1))
         .await
         .unwrap();
-    // 1 s plus 16 MiB at 8 MiB/s: 3 s to answer, 1 s more than needed.
-    let data = pattern(16 << 20);
+    let data = pattern(24 << 20);
     let id = client
         .write_file(&ws(), "big", Some(data.len() as u64), &mut data.as_slice())
         .await

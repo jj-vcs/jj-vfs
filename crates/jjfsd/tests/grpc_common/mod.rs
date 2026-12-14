@@ -392,6 +392,9 @@ impl VfsObjects for Objects {
             sizes.push(bytes.len());
             data.extend(bytes);
         }
+        // The answer delay counts from here, so the time spent hashing and
+        // storing the content below does not add to it.
+        let ended = tokio::time::Instant::now();
         self.0.write_stream_ends.lock().unwrap().push(data.len());
         // Hyper turns a client's CANCEL reset into a clean end of the body, so
         // only the header's length tells a partial upload from a complete one;
@@ -410,7 +413,7 @@ impl VfsObjects for Objects {
         self.0.files.lock().unwrap().insert(id.clone(), data);
         self.0.write_chunks.lock().unwrap().push(sizes);
         let delay = *self.0.write_answer_delay.lock().unwrap();
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep_until(ended + delay).await;
         Ok(Response::new(WriteFileResponse { file_id: id }))
     }
 

@@ -96,13 +96,52 @@ pub fn fixture() -> (Arc<FakeCas>, TreeId) {
     (cas, root)
 }
 
+/// [`fixture`] plus a committed root `.gitignore` of `rules`.
+pub fn fixture_with_rules(rules: &str) -> (Arc<FakeCas>, TreeId) {
+    let cas = Arc::new(FakeCas::new());
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"main")),
+        tree("deep", deep),
+    ]);
+    let root = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(rules.as_bytes())),
+        file("a.txt", cas.insert_file(b"alpha")),
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ]);
+    (cas, root)
+}
+
 impl Mount {
     pub fn new(cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
+        let env = Env::new(cas.clone(), root_tree_id.clone());
+        Self::with_env(env, cas, root_tree_id)
+    }
+
+    /// Stops the mount and starts a new one on `root_tree_id` over the same
+    /// state directory, as a restart of jjfsd does.
+    pub fn restart(self, root_tree_id: TreeId) -> Self {
+        let Self { env, fs } = self;
+        drop(fs);
+        let Env {
+            cas,
+            overlay,
+            state_dir,
+            extensions,
+            ..
+        } = env;
+        drop((overlay, extensions));
+        let env = Env::new_in(cas.clone(), root_tree_id.clone(), state_dir);
+        Self::with_env(env, cas, root_tree_id)
+    }
+
+    fn with_env(env: Env, cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
         use jjfsd::backends::jj_directory::JjDirectory;
         use jjfsd::backends::jj_directory::JjHydrator;
         use jjfsd::backends::jj_directory::JjNotHydrated;
 
-        let env = Env::new(cas.clone(), root_tree_id.clone());
         let root = JjDirectory::new(
             JjNotHydrated {
                 origin_path: String::new(),

@@ -3,8 +3,9 @@
 jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
 content through jj-daemon over the `jjfsd.v1alpha` protocol
 ([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
-links no `jj_lib`. jj-daemon owns the repository, the operation log and the
-commits; jjfsd owns the mount, the inodes and the writes not yet snapshotted.
+links `jj_lib` only for its `.gitignore` matcher. jj-daemon owns the repository,
+the operation log and the commits; jjfsd owns the mount, the inodes and the
+writes not yet snapshotted.
 
 Status: proposal for demo 3. Everything here may still change.
 

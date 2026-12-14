@@ -271,10 +271,11 @@ impl VfsCore {
                 if *open_count == 0 {
                     backend.release(context, fd)?;
                 }
-                Ok(())
             }
-            kind => Err(not_a_file(kind)),
+            kind => return Err(not_a_file(kind)),
         }
+        notify_if_gone(context, locked, ino);
+        Ok(())
     }
 
     /// Hands the kernel an entry for a file just opened as `opened`. If the
@@ -409,6 +410,25 @@ fn remove_entry_quietly(
     }
 }
 
+/// Rollback step of a rename: removes the entry `name` from `parent`, whose
+/// inode the same rollback puts back elsewhere, logging failure.
+fn remove_moved_entry_quietly(
+    context: &FsContext<'_>,
+    locked: &mut LockedInodes<'_>,
+    parent: INodeNo,
+    name: &OsStr,
+) {
+    let result = directory(locked, parent).and_then(|dir| dir.remove_child_to_move(context, name));
+    if let Err(error) = result {
+        tracing::error!(
+            parent = %parent,
+            name = %name.to_string_lossy(),
+            error = %error,
+            "rollback failed to remove an entry"
+        );
+    }
+}
+
 /// Rollback step: puts the entry `name -> ino` back into `parent`, logging
 /// failure.
 fn restore_entry(
@@ -452,7 +472,27 @@ fn remove_entry(
         restore_entry(context, locked, parent, name, child, kind);
         return Err(error);
     }
+    notify_if_gone(context, locked, child);
     Ok(())
+}
+
+/// Tells a file that has no name and no open handle left that it is gone
+/// ([`crate::backends::FileBackend::gone`]); does nothing for any other inode.
+fn notify_if_gone(context: &FsContext<'_>, locked: &mut LockedInodes<'_>, ino: INodeNo) {
+    let Ok(inode) = locked.get_mut(ino) else {
+        return;
+    };
+    if !inode.parents.is_empty() {
+        return;
+    }
+    if let InodeKind::File {
+        backend,
+        open_count: 0,
+        ..
+    } = &mut inode.kind
+    {
+        backend.gone(context);
+    }
 }
 
 /// Moves the entry `src_name -> src_child` to `tgt_parent/tgt_name`, which
@@ -464,7 +504,7 @@ fn rename_move(
     (tgt_parent, tgt_name): (INodeNo, &OsStr),
 ) -> VfsResult<()> {
     let kind = entry_kind(context, locked.get_mut(src_child)?)?;
-    directory(locked, src_parent)?.remove_child(context, src_name)?;
+    directory(locked, src_parent)?.remove_child_to_move(context, src_name)?;
     if let Err(error) = directory(locked, tgt_parent)
         .and_then(|dir| dir.add_child(context, tgt_name, src_child, kind))
     {
@@ -491,7 +531,7 @@ fn rename_overwrite(
     let tgt_kind = entry_kind(context, locked.get_mut(tgt_child)?)?;
     directory(locked, tgt_parent)?.remove_child(context, tgt_name)?;
     if let Err(error) =
-        directory(locked, src_parent).and_then(|dir| dir.remove_child(context, src_name))
+        directory(locked, src_parent).and_then(|dir| dir.remove_child_to_move(context, src_name))
     {
         restore_entry(context, locked, tgt_parent, tgt_name, tgt_child, tgt_kind);
         return Err(error);
@@ -511,6 +551,7 @@ fn rename_overwrite(
             .get_mut(src_child)?
             .add_remove_parent(Some(tgt_parent), Some(src_parent))?;
     }
+    notify_if_gone(context, locked, tgt_child);
     Ok(())
 }
 
@@ -524,9 +565,9 @@ fn rename_exchange(
 ) -> VfsResult<()> {
     let src_kind = entry_kind(context, locked.get_mut(src_child)?)?;
     let tgt_kind = entry_kind(context, locked.get_mut(tgt_child)?)?;
-    directory(locked, src_parent)?.remove_child(context, src_name)?;
+    directory(locked, src_parent)?.remove_child_to_move(context, src_name)?;
     if let Err(error) =
-        directory(locked, tgt_parent).and_then(|dir| dir.remove_child(context, tgt_name))
+        directory(locked, tgt_parent).and_then(|dir| dir.remove_child_to_move(context, tgt_name))
     {
         restore_entry(context, locked, src_parent, src_name, src_child, src_kind);
         return Err(error);
@@ -541,7 +582,7 @@ fn rename_exchange(
     if let Err(error) = directory(locked, tgt_parent)
         .and_then(|dir| dir.add_child(context, tgt_name, src_child, src_kind))
     {
-        remove_entry_quietly(context, locked, src_parent, src_name);
+        remove_moved_entry_quietly(context, locked, src_parent, src_name);
         restore_entry(context, locked, src_parent, src_name, src_child, src_kind);
         restore_entry(context, locked, tgt_parent, tgt_name, tgt_child, tgt_kind);
         return Err(error);

@@ -79,6 +79,29 @@ impl JjSymlink {
         }
     }
 
+    /// Gives a symlink that stopped being an overlay entry the real
+    /// generation `generation`. Does nothing for any other symlink.
+    pub fn heal_generation(&mut self, generation: u64) {
+        if let JjSymlinkState::Local {
+            generation: own, ..
+        } = &mut self.state
+            && *own == crate::classify::OVERLAY_GENERATION
+        {
+            *own = generation;
+        }
+    }
+
+    /// Makes this local symlink an overlay entry (an ignored one): it takes
+    /// no generation any more. Returns its target; `None` for a symlink from
+    /// the tree, which stays as it is.
+    pub fn demote_to_overlay(&mut self) -> Option<String> {
+        let JjSymlinkState::Local { target, generation } = &mut self.state else {
+            return None;
+        };
+        *generation = crate::classify::OVERLAY_GENERATION;
+        Some(target.clone())
+    }
+
     pub fn state(&self) -> &JjSymlinkState {
         &self.state
     }

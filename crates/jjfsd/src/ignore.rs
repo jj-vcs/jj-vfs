@@ -73,6 +73,71 @@ pub fn chain_directory(
         .ok()
 }
 
+/// What entering a directory from the root finds out.
+#[derive(Clone, Debug)]
+pub enum Entered {
+    /// The directory, or one above it, is ignored: so is everything below.
+    Ignored,
+    /// A rule source was unknown, so nothing can be said.
+    Doubt,
+    /// The matcher for the entries of the directory.
+    Chain(Arc<GitIgnoreFile>),
+}
+
+/// Enters the directory made of `dirs` (components from the root, none for
+/// the root itself) the way stock jj's walk does, asking `gitignore_of` for
+/// the `.gitignore` of each directory (`""` for the root) down to the first
+/// ignored one.
+pub fn enter(
+    base: &Arc<GitIgnoreFile>,
+    dirs: &[&str],
+    gitignore_of: &mut dyn FnMut(&str) -> RuleSource,
+) -> Entered {
+    let mut chain = Arc::clone(base);
+    let mut dir = String::new();
+    for index in 0..=dirs.len() {
+        if index > 0 {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(dirs[index - 1]);
+            let Ok(path) = RepoPath::from_internal_string(&dir) else {
+                return Entered::Doubt;
+            };
+            if chain.matches_dir(path) {
+                return Entered::Ignored;
+            }
+        }
+        match gitignore_of(&dir) {
+            RuleSource::Absent => {}
+            RuleSource::Bytes(bytes) => match chain_directory(&chain, &dir, &bytes) {
+                Some(chained) => chain = chained,
+                None => return Entered::Doubt,
+            },
+            RuleSource::Unknown => return Entered::Doubt,
+        }
+    }
+    Entered::Chain(chain)
+}
+
+/// Whether the entry `name` of the directory `dir` matches `chain`, the
+/// matcher [`enter`] returned for `dir`.
+pub fn entry_matches(chain: &Arc<GitIgnoreFile>, dir: &str, name: &str, is_dir: bool) -> bool {
+    let full = if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    };
+    let Ok(path) = RepoPath::from_internal_string(&full) else {
+        return false;
+    };
+    if is_dir {
+        chain.matches_dir(path)
+    } else {
+        chain.matches_file(path)
+    }
+}
+
 /// Whether the new entry at `path` (components from the root) is ignored.
 /// `base` comes from [`base_matcher`]; `gitignore_of` gets a directory path
 /// (`""` for the root) and says what its `.gitignore` is, and is called for
@@ -83,33 +148,14 @@ pub fn is_ignored(
     is_dir: bool,
     gitignore_of: &mut dyn FnMut(&str) -> RuleSource,
 ) -> bool {
-    let mut chain = Arc::clone(base);
-    let mut dir = String::new();
-    for (index, name) in components.iter().enumerate() {
-        match gitignore_of(&dir) {
-            RuleSource::Absent => {}
-            RuleSource::Bytes(bytes) => match chain_directory(&chain, &dir, &bytes) {
-                Some(chained) => chain = chained,
-                None => return false,
-            },
-            RuleSource::Unknown => return false,
-        }
-        if !dir.is_empty() {
-            dir.push('/');
-        }
-        dir.push_str(name);
-        let Ok(path) = RepoPath::from_internal_string(&dir) else {
-            return false;
-        };
-        let last = index + 1 == components.len();
-        if chain.matches_dir(path) && (!last || is_dir) {
-            return true;
-        }
-        if last && !is_dir && chain.matches_file(path) {
-            return true;
-        }
+    let Some((name, dirs)) = components.split_last() else {
+        return false;
+    };
+    match enter(base, dirs, gitignore_of) {
+        Entered::Ignored => true,
+        Entered::Doubt => false,
+        Entered::Chain(chain) => entry_matches(&chain, &dirs.join("/"), name, is_dir),
     }
-    false
 }
 
 #[cfg(test)]

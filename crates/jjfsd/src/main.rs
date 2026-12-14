@@ -325,6 +325,9 @@ fn run(args: Args) -> VfsResult<Stopped> {
     // runtime shutdown below.
     control.abort();
     runtime.shutdown_timeout(Duration::from_secs(2));
+    // A thread that outlived the shutdown above may keep the overlay, and its
+    // last chance to repair the index on drop, alive past exit.
+    overlay.repair_index_at_shutdown();
     result.map(|()| {
         if settled {
             Stopped::Clean

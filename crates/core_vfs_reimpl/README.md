@@ -9,7 +9,7 @@ Includes persistence hooks that can be treated as optional.
 ### DirectoryBackend
 
 Defines all operations on a single directory node:
-- **Membership & lookup**: `is_empty`, `lookup`, `find_name_by_inode`, `get_children_count` (excluding `.` and `..`), `add_child`, `remove_child`. Note that `add_child` and `remove_child` do not update the child's `parents` list; callers (such as vfs_core) own parent-link consistency.
+- **Membership & lookup**: `is_empty`, `lookup`, `find_name_by_inode`, `get_children_count` (excluding `.` and `..`), `add_child`, `remove_child`, and `remove_child_to_move`, which a rename calls instead of `remove_child` for an entry it gives a name again (by default the same as `remove_child`). Note that `add_child` and `remove_child` do not update the child's `parents` list; callers (such as vfs_core) own parent-link consistency.
 - **Directory enumeration**: `opendir` (returns `OpendirResult` with `directory_handle` and `can_cache`), `readdir` (invokes `ReaddirCallback` with `(INodeNo, offset, FileType, &OsStr)`), and `releasedir`.
 - **Entry creation**: `mknod`, `mkdir`, `symlink`, and `register_file` (defaulting to `ENOTSUP`/unimplemented; used for pre-registering CAS-backed files with digest, size, and pull urgency).
 - **Attributes, digests & persistence**: `getattr`, `setattr`, `get_digest` (SHA-256 of entries), `to_persisted_backend`, and `get_persisted_metadata`.
@@ -17,7 +17,7 @@ Defines all operations on a single directory node:
 ### FileBackend
 
 Defines I/O and lifecycle for regular files and special file nodes:
-- **Data path**: `open` returns `OpenResult { fd: FileDescriptor, can_cache }`, where `FileDescriptor` is either `Stateless` (VFS routes `read`/`write` through `FileBackend::read` and `FileBackend::write`) or `NativeHandle(FileHandle)` (kernel or FUSE passthrough reads/writes directly against an OS file descriptor). `release` is called asynchronously by FUSE on handle close.
+- **Data path**: `open` returns `OpenResult { fd: FileDescriptor, can_cache }`, where `FileDescriptor` is either `Stateless` (VFS routes `read`/`write` through `FileBackend::read` and `FileBackend::write`) or `NativeHandle(FileHandle)` (kernel or FUSE passthrough reads/writes directly against an OS file descriptor). `release` is called asynchronously by FUSE on handle close. `gone` tells a file that it lost its last name for good (an unlink, or a rename over it, past any rollback) and has no open handle, at the removal or at the last release after it, so its content can never be read again.
 - **Metadata & allocation**: `getattr`, `setattr` (supports `FileSizeUpdate` and timestamps/permissions), and `fallocate`.
 - **CAS & persistence hooks**: `get_digest`, `snapshot_local_file`, `is_dirty`, `to_persisted_backend`, and `get_persisted_metadata`.
 

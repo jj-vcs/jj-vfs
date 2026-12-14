@@ -18,6 +18,7 @@ fuser = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
 hyper-util = { workspace = true }
+jj-lib = { workspace = true }
 jjfsd-proto = { workspace = true }
 libc = { workspace = true }
 prost = { workspace = true }

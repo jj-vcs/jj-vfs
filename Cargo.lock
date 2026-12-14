@@ -2123,6 +2123,7 @@ dependencies = [
  "futures",
  "getrandom",
  "hyper-util",
+ "jj-lib",
  "jjfsd-proto",
  "libc",
  "prost",

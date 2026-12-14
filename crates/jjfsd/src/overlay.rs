@@ -28,8 +28,9 @@
 //! * Written bytes live in staging files under `<state dir>/staging`; a crash
 //!   before a snapshot loses them from the workspace (no write-ahead log for
 //!   the demo). [`Overlay::new`] never deletes what a previous run left: it
-//!   moves it to `<state dir>/lost-<unix seconds>/` and logs the path, so a
-//!   user can still recover the bytes by hand.
+//!   moves it, with the `manifest` and `origins` files that name the staging
+//!   files' paths (see `manifest`), to `<state dir>/lost-<unix seconds>/` and
+//!   logs the path, so a user can still put the changes back by hand.
 //! * One jjfsd per state directory: [`Overlay::new`] takes an exclusive `flock`
 //!   on `<state dir>/lock`, held as long as the overlay lives, and a second
 //!   instance fails instead of moving the live one's files away.
@@ -72,6 +73,7 @@ use crate::backends::jj_file::JjFile;
 use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::control::DirtySignal;
+use crate::manifest;
 
 /// What the snapshot walk reads at its start, atomically.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -125,6 +127,11 @@ pub struct Overlay {
     signal: DirtySignal,
     staging_dir: PathBuf,
     pins_dir: PathBuf,
+    manifest_path: PathBuf,
+    origins_path: PathBuf,
+    /// `origins`, opened for appending; `None` until the first staging file
+    /// after a start or a [`Overlay::forget_paths`].
+    origins: Mutex<Option<fs::File>>,
     next_file: AtomicU64,
     /// Holds the `flock` on the state directory.
     _lock: fs::File,
@@ -158,17 +165,26 @@ fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Moves every non-empty directory of `dirs` into a new
+/// Whether `path` is a non-empty directory or file.
+fn has_content(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_dir() {
+        Ok(fs::read_dir(path)?.next().is_some())
+    } else {
+        Ok(metadata.len() > 0)
+    }
+}
+
+/// Moves every non-empty directory or file of `paths` into a new
 /// `<state_dir>/lost-<unix seconds>/`, keeping its name.
-fn move_leftovers_aside(state_dir: &Path, dirs: &[&Path]) -> io::Result<()> {
+fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
     let mut lost: Option<PathBuf> = None;
-    for dir in dirs {
-        let has_files = match fs::read_dir(dir) {
-            Ok(mut entries) => entries.next().is_some(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
-        if !has_files {
+    for dir in paths {
+        if !has_content(dir)? {
             continue;
         }
         let target = match &lost {
@@ -193,11 +209,21 @@ fn move_leftovers_aside(state_dir: &Path, dirs: &[&Path]) -> io::Result<()> {
     }
     if let Some(lost) = lost {
         tracing::warn!(
-            "an earlier jjfsd left writes no snapshot saw; they are in {}",
-            lost.display()
+            "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` \
+             name the path of each staging file",
+            lost.display(),
+            manifest::MANIFEST,
+            manifest::ORIGINS,
         );
     }
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 impl Overlay {
@@ -210,9 +236,18 @@ impl Overlay {
         let lock = lock_state_dir(state_dir)?;
         let staging_dir = state_dir.join("staging");
         let pins_dir = state_dir.join("pins");
-        move_leftovers_aside(state_dir, &[&staging_dir, &pins_dir])?;
+        let manifest_path = state_dir.join(manifest::MANIFEST);
+        let origins_path = state_dir.join(manifest::ORIGINS);
+        move_leftovers_aside(
+            state_dir,
+            &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
+        )?;
         for dir in [&staging_dir, &pins_dir] {
             fs::create_dir_all(dir)?;
+        }
+        // Empty ones were not moved aside; they describe nothing.
+        for file in [&manifest_path, &origins_path] {
+            remove_if_present(file)?;
         }
         Ok(Self {
             state: Mutex::new(OverlayState {
@@ -229,6 +264,9 @@ impl Overlay {
             signal,
             staging_dir,
             pins_dir,
+            manifest_path,
+            origins_path,
+            origins: Mutex::new(None),
             next_file: AtomicU64::new(1),
             _lock: lock,
         })
@@ -312,6 +350,7 @@ impl Overlay {
         let mut state = self.state();
         if state.generation == generation {
             state.clean_through = Some(generation);
+            self.forget_paths();
         }
     }
 
@@ -348,6 +387,9 @@ impl Overlay {
         let mut state = self.state();
         state.clean_through = Some(keep.min(state.generation));
         state.checkout_phase = CheckoutPhase::Retired;
+        if keep >= state.generation {
+            self.forget_paths();
+        }
     }
 
     /// Called by a checkout that ends without [`Self::end_checkout`]: it
@@ -407,6 +449,89 @@ impl Overlay {
     /// snapshot walk for an upload outside the store lock.
     pub fn new_pin_path(&self) -> PathBuf {
         self.pins_dir.join(self.next_file_name())
+    }
+
+    /// Notes in `origins` what the staging file `staging` was made for (see
+    /// `manifest`). A failure is only logged: the change itself is made, and
+    /// the note only helps a recovery by hand.
+    pub fn note_staging_origin(&self, staging: &Path, origin: manifest::Origin<'_>) {
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = (|| {
+            if origins.is_none() {
+                *origins = Some(
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.origins_path)?,
+                );
+            }
+            let file = origins.as_mut().expect("opened above");
+            io::Write::write_all(file, manifest::origin_line(staging, origin).as_bytes())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(
+                "cannot note the path of {} in {}: {error}",
+                staging.display(),
+                self.origins_path.display()
+            );
+        }
+    }
+
+    /// Replaces the manifest with `text` (see `manifest`), and makes it and
+    /// `origins` durable: synced, with the state directory. Call it without
+    /// the store lock, as it waits for the disk. A failure is only logged,
+    /// like [`Self::note_staging_origin`].
+    pub fn write_manifest(&self, text: &str) {
+        let temporary = self.manifest_path.with_extension("new");
+        let result = (|| {
+            let mut file = fs::File::create(&temporary)?;
+            io::Write::write_all(&mut file, text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &self.manifest_path)?;
+            self.sync_paths()
+        })();
+        if let Err(error) = result {
+            tracing::warn!("cannot write {}: {error}", self.manifest_path.display());
+        }
+    }
+
+    /// Syncs `origins` and the state directory, so that the lines written so
+    /// far, and a manifest renamed into place, survive a crash of the
+    /// machine. Lines are not synced one by one: that would add a disk wait
+    /// to the first write of every file.
+    pub fn sync_paths(&self) -> io::Result<()> {
+        let origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = origins.as_ref() {
+            file.sync_data()?;
+        }
+        drop(origins);
+        let state_dir = self
+            .manifest_path
+            .parent()
+            .ok_or_else(|| io::Error::other("the manifest has no directory"))?;
+        fs::File::open(state_dir)?.sync_all()
+    }
+
+    /// Deletes the manifest and `origins` once nothing is dirty: they
+    /// describe staging files that are gone.
+    fn forget_paths(&self) {
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *origins = None;
+        for file in [&self.manifest_path, &self.origins_path] {
+            if let Err(error) = remove_if_present(file) {
+                tracing::warn!("cannot delete {}: {error}", file.display());
+            }
+        }
     }
 
     fn next_file_name(&self) -> String {

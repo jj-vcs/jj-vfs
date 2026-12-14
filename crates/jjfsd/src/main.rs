@@ -34,8 +34,9 @@
 //! still waits for its checkout. A second signal, the end of that wait, or
 //! no attached stream stops the wait with an error that counts the changes
 //! left behind, and jjfsd exits with status 3: their staging files stay
-//! under `--state-dir` and the next start moves them to `lost-*`, because
-//! staging files carry no path and cannot be adopted again. From then on no
+//! under `--state-dir` and the next start moves them to `lost-*`, with the
+//! files that name their paths (see `manifest`): nothing replays them yet.
+//! From then on no
 //! checkout may start retiring entries (`Overlay::close_checkouts`), since
 //! nothing would deliver its answer and staging is all that is left; one
 //! retiring entries, or whose answer has not left, gets a few seconds to
@@ -748,9 +749,12 @@ fn warn_left_behind(count: Option<usize>, reason: &str, state_dir: &Path) {
     tracing::error!(
         "unmounting with {count} that no snapshot has seen ({reason}); they leave the workspace. \
          The written bytes stay in {staging}, and the next jjfsd start moves them to {lost} where \
-         they can be copied back by hand; deletions and renames among them are lost.",
+         they can be put back by hand: `{manifest}` there lists the changes with their paths, \
+         deletions and renames included, and `{origins}` the path of each staging file.",
         staging = state_dir.join("staging").display(),
         lost = state_dir.join("lost-<unix seconds>").display(),
+        manifest = jjfsd::manifest::MANIFEST,
+        origins = jjfsd::manifest::ORIGINS,
     );
 }
 

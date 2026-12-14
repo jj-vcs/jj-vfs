@@ -197,6 +197,9 @@ impl JjFile {
             }
             return Err(error.into());
         }
+        if let Some(origin_path) = self.origin_path() {
+            overlay.note_staging_origin(&staging, crate::manifest::Origin::Committed(origin_path));
+        }
         self.state = JjFileState::Dirty {
             staging,
             generation: 0,

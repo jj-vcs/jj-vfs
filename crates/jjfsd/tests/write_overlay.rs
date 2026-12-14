@@ -122,6 +122,64 @@ fn leftovers_of_an_earlier_run_are_moved_aside_not_deleted() {
 }
 
 #[test]
+fn the_paths_of_the_staging_files_move_aside_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (overlay, _receiver) = overlay(dir.path());
+        let staging = overlay.new_staging_path();
+        std::fs::write(&staging, b"unsnapshotted").unwrap();
+        overlay.note_staging_origin(&staging, jjfsd::manifest::Origin::Committed("src/lib.rs"));
+        overlay.write_manifest("root-tree\t01\n");
+    }
+    let (_overlay, _receiver) = overlay(dir.path());
+    let lost: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("lost-")
+        })
+        .collect();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(
+        std::fs::read_to_string(lost[0].join("origins")).unwrap(),
+        "staging/1\tcommitted\tsrc/lib.rs\n"
+    );
+    assert_eq!(
+        std::fs::read(lost[0].join("staging").join("1")).unwrap(),
+        b"unsnapshotted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lost[0].join("manifest")).unwrap(),
+        "root-tree\t01\n"
+    );
+    assert!(!dir.path().join("origins").exists());
+    assert!(!dir.path().join("manifest").exists());
+}
+
+#[test]
+fn an_empty_origins_file_is_no_leftover() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("origins"), b"").unwrap();
+    drop(overlay(dir.path()));
+    assert!(!dir.path().join("origins").exists());
+    let lost = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("lost-")
+        })
+        .count();
+    assert_eq!(lost, 0);
+}
+
+#[test]
 fn empty_leftovers_leave_no_lost_directory() {
     let dir = tempfile::tempdir().unwrap();
     drop(overlay(dir.path()));

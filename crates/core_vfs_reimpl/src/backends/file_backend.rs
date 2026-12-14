@@ -160,6 +160,12 @@ pub trait FileBackend: Send {
         None
     }
 
+    /// The file lost its last name for good (an unlink, or a rename over it,
+    /// that will not be rolled back) and no handle is open, so its content
+    /// can never be read again. Called once, by vfs_core, at the removal or
+    /// at the last release after it. The default does nothing.
+    fn gone(&mut self, _context: &FsContext<'_>) {}
+
     /// Returns true if this file has unpersisted/dirty modifications that need
     /// to be snapshotted to local CAS when closed.
     fn is_dirty(&self) -> bool {

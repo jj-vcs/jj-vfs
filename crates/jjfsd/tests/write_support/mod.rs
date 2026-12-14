@@ -63,7 +63,11 @@ pub struct Env {
 impl Env {
     /// An environment whose overlay sits on `root_tree_id`.
     pub fn new(cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
-        let state_dir = tempfile::tempdir().unwrap();
+        Self::new_in(cas, root_tree_id, tempfile::tempdir().unwrap())
+    }
+
+    /// Like [`Self::new`], over an existing state directory: a restart.
+    pub fn new_in(cas: Arc<FakeCas>, root_tree_id: TreeId, state_dir: tempfile::TempDir) -> Self {
         let (signal, receiver) = DirtySignal::new();
         let overlay = Arc::new(Overlay::new(state_dir.path(), root_tree_id, signal).unwrap());
         let extensions = extensions(&cas, &overlay).build();

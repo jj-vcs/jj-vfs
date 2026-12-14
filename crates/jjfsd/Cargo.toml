@@ -11,6 +11,11 @@ build = "build.rs"
 name = "jjfsd"
 path = "src/main.rs"
 
+[features]
+# Interleaving hooks for deterministic race tests; never enabled in a build of
+# the daemon (tests enable it through the dev-dependency below).
+test-hooks = []
+
 [dependencies]
 async-trait = { workspace = true }
 clap = { workspace = true }
@@ -37,4 +42,5 @@ tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+jjfsd = { path = ".", features = ["test-hooks"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

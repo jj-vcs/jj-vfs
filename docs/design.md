@@ -132,7 +132,7 @@ flowchart LR
     subgraph Vfs["jj-vfs (VFS + chunking)"]
         VfsKernelApi("Kernel API<br/>lookup, getattr, readdir<br/>open, read(off, len), write<br/>FUSE_PASSTHROUGH"):::api
         VfsInternalApi("Internal API<br/>snapshot(ws) → dirty entries<br/>checkout(ws, tree_id)"):::api
-        VfsInternals("Internals (no jj_lib)<br/>Writable overlay, chunking<br/>Live inode table"):::inner
+        VfsInternals("Internals (jj_lib only for ignore rules)<br/>Writable overlay, chunking<br/>Live inode table"):::inner
     end
 
     subgraph Daemon["jj-daemon (VCS + cache)"]

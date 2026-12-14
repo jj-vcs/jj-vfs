@@ -57,6 +57,9 @@ use crate::cas::CasClient;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::classify::NextClass;
+use crate::classify::OVERLAY_GENERATION;
+use crate::classify::take_next_class;
 use crate::marker::MARKER_NAME;
 use crate::marker::MarkerConfig;
 use crate::marker::marker_directory;
@@ -122,29 +125,7 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                         continue;
                     }
                     let origin_path = join_path(&state.origin_path, &entry.name);
-                    let (kind, child) = match entry.kind {
-                        TreeEntryKind::Tree { tree_id } => {
-                            let not_hydrated = JjNotHydrated {
-                                origin_path,
-                                tree_id,
-                            };
-                            let child: Box<dyn DirectoryBackend> =
-                                Box::new(JjDirectory::new(not_hydrated, attr, JjHydrator));
-                            (FileType::Directory, NewChild::Directory(child))
-                        }
-                        TreeEntryKind::File {
-                            file_id,
-                            executable,
-                            size,
-                        } => {
-                            let file = JjFile::clean(file_id, origin_path, executable, size);
-                            (FileType::RegularFile, NewChild::File(Box::new(file)))
-                        }
-                        TreeEntryKind::Symlink { symlink_id, target } => {
-                            let symlink = JjSymlink::clean(symlink_id, origin_path, target);
-                            (FileType::Symlink, NewChild::Symlink(Box::new(symlink)))
-                        }
-                    };
+                    let (kind, child) = tree_child(entry.kind, origin_path, attr);
                     directory.insert_new_child(
                         OsString::from(entry.name),
                         allocator.next_for_workspace(None),
@@ -168,6 +149,37 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
             }
             Ok(directory)
         })
+    }
+}
+
+/// The node for the tree entry `kind` at `origin_path`.
+pub(crate) fn tree_child(
+    kind: TreeEntryKind,
+    origin_path: String,
+    attr: BackendAttr,
+) -> (FileType, NewChild) {
+    match kind {
+        TreeEntryKind::Tree { tree_id } => {
+            let not_hydrated = JjNotHydrated {
+                origin_path,
+                tree_id,
+            };
+            let child: Box<dyn DirectoryBackend> =
+                Box::new(JjDirectory::new(not_hydrated, attr, JjHydrator));
+            (FileType::Directory, NewChild::Directory(child))
+        }
+        TreeEntryKind::File {
+            file_id,
+            executable,
+            size,
+        } => {
+            let file = JjFile::clean(file_id, origin_path, executable, size);
+            (FileType::RegularFile, NewChild::File(Box::new(file)))
+        }
+        TreeEntryKind::Symlink { symlink_id, target } => {
+            let symlink = JjSymlink::clean(symlink_id, origin_path, target);
+            (FileType::Symlink, NewChild::Symlink(Box::new(symlink)))
+        }
     }
 }
 
@@ -230,13 +242,14 @@ impl ChildFactory for JjChildFactory {
     fn new_file(
         &self,
         context: &FsContext<'_>,
-        _ino: INodeNo,
+        ino: INodeNo,
         name: &OsStr,
         kind: FileType,
         perm: u16,
         _rdev: u32,
     ) -> VfsResult<Box<dyn FileBackend>> {
         writable::utf8_name(name)?;
+        let class = take_next_class();
         if kind != FileType::RegularFile {
             return Err(VfsError::permission_denied(
                 "jj trees hold only files, symlinks and directories",
@@ -244,6 +257,15 @@ impl ChildFactory for JjChildFactory {
             .with_errno(libc::EPERM));
         }
         let overlay = context.extensions.require::<Arc<Overlay>>()?;
+        if class == NextClass::Ignored {
+            // The directory decided this entry is ignored: no generation and
+            // no dirty signal, and the bytes go to the overlay directory.
+            let path =
+                crate::classify::take_next_path().unwrap_or_else(|| overlay.new_ignored_path());
+            let mut file = JjFile::new_overlay(path, perm, ino);
+            file.own_bytes_by(overlay.classifier_handle());
+            return Ok(Box::new(file));
+        }
         let staging = overlay.new_staging_path();
         let generation = overlay.record_mutation();
         overlay.note_staging_origin(
@@ -286,6 +308,9 @@ impl ChildFactory for JjChildFactory {
     ) -> VfsResult<Box<dyn SymlinkBackend>> {
         writable::utf8_name(name)?;
         let target = writable::utf8_name(target)?.to_owned();
+        if take_next_class() == NextClass::Ignored {
+            return Ok(Box::new(JjSymlink::local(target, OVERLAY_GENERATION)));
+        }
         let overlay = context.extensions.require::<Arc<Overlay>>()?;
         let generation = overlay.record_mutation();
         Ok(Box::new(JjSymlink::local(target, generation)))
@@ -296,3 +321,9 @@ mod writable;
 
 pub use writable::EntryChange;
 pub use writable::JjDirectory;
+#[cfg(feature = "test-hooks")]
+pub use writable::fail_add_child;
+#[cfg(feature = "test-hooks")]
+pub use writable::fail_nth_add_child;
+#[cfg(feature = "test-hooks")]
+pub use writable::fail_nth_move_removal;

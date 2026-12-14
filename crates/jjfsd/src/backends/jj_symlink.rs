@@ -79,6 +79,56 @@ impl JjSymlink {
         }
     }
 
+    /// Gives a symlink that stopped being an overlay entry the real
+    /// generation `generation`. Does nothing for any other symlink.
+    pub fn heal_generation(&mut self, generation: u64) {
+        if let JjSymlinkState::Local {
+            generation: own, ..
+        } = &mut self.state
+            && *own == crate::classify::OVERLAY_GENERATION
+        {
+            *own = generation;
+        }
+    }
+
+    /// Makes this local symlink an overlay entry (an ignored one): it takes
+    /// no generation any more. Returns its target; `None` for a symlink from
+    /// the tree, which stays as it is.
+    pub fn demote_to_overlay(&mut self) -> Option<String> {
+        let JjSymlinkState::Local { target, generation } = &mut self.state else {
+            return None;
+        };
+        *generation = crate::classify::OVERLAY_GENERATION;
+        Some(target.clone())
+    }
+
+    /// The target of a clean symlink, read now if the tree did not inline it;
+    /// `None` when it cannot be read.
+    pub fn clean_target(&mut self, context: &FsContext<'_>) -> Option<String> {
+        SymlinkBackend::getattr(self, context).ok()?;
+        self.target().map(str::to_owned)
+    }
+
+    /// Makes this clean symlink an overlay entry: its target, read now if
+    /// the tree did not inline it, is what the overlay keeps, and the
+    /// committed tree keeps its own copy. Returns the target; `None` for a
+    /// symlink that is not clean or whose target cannot be read.
+    pub fn demote_clean_to_overlay(&mut self, context: &FsContext<'_>) -> Option<String> {
+        if !matches!(self.state, JjSymlinkState::Clean { .. }) {
+            return None;
+        }
+        SymlinkBackend::getattr(self, context).ok()?;
+        let JjSymlinkState::Clean { target, .. } = &self.state else {
+            return None;
+        };
+        let target = target.clone()?;
+        self.state = JjSymlinkState::Local {
+            target: target.clone(),
+            generation: crate::classify::OVERLAY_GENERATION,
+        };
+        Some(target)
+    }
+
     pub fn state(&self) -> &JjSymlinkState {
         &self.state
     }

@@ -278,6 +278,7 @@ pub fn checkout(
             return Err(internal(error));
         }
         overlay.set_root_tree_id(root_tree_id.clone());
+        overlay.classifier().checkout_applied(keep);
         overlay.end_checkout(keep);
         std::mem::forget(unfinished);
         overlay.clean_orphans(&mut locked);
@@ -560,6 +561,17 @@ impl Merge<'_, '_, '_> {
             match outcome {
                 Outcome::Merged { kept } => kept_inside |= kept,
                 Outcome::Kept { generation } => {
+                    // The tree's entry is of another kind (an ignored entry
+                    // it now tracks): it takes the name over at the next
+                    // call, so the kernel must not go on serving the node it
+                    // knows under it.
+                    if self.apply
+                        && let (Some((_, kind)), Some(base_kind)) = (cur, base_kind)
+                        && base_kind != kind
+                    {
+                        self.invalidations.entries.push((ino, name.clone()));
+                        listing_changed = true;
+                    }
                     new_changes.insert(
                         name.clone(),
                         EntryChange {

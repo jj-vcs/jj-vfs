@@ -981,3 +981,61 @@ fn a_build_script_hard_linked_in_target_runs() {
     assert!(handler.snapshot().unwrap().entries.is_empty());
     session.unmount().unwrap();
 }
+
+/// An ignored file is offered to the kernel for passthrough. Whether the kernel
+/// takes it depends on its privileges (it needs `CAP_SYS_ADMIN`; without it the
+/// adapter serves the same opens normally), and either way the file behaves
+/// the same: its bytes and size are what was written, also through a second
+/// open of the inode, and it is never part of a snapshot.
+#[test]
+fn an_ignored_file_behaves_the_same_with_or_without_passthrough() {
+    use std::io::Read as _;
+    use std::io::Seek as _;
+    use std::io::Write as _;
+
+    let Some(m) = Mounted::fixture() else {
+        return;
+    };
+    fs::write(m.path(".gitignore"), b"*.o\n").unwrap();
+    let outcome = m.handler.snapshot().unwrap();
+    assert_eq!(outcome.entries.len(), 1, "{:?}", outcome.entries);
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(m.path("build.o"))
+        .unwrap();
+    file.write_all(b"first, second").unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 13);
+    assert_eq!(m.len("build.o"), 13, "a stat of the path sees the write");
+    file.set_len(5).unwrap();
+    file.seek(std::io::SeekFrom::End(0)).unwrap();
+    file.write_all(b" and more").unwrap();
+    file.seek(std::io::SeekFrom::Start(0)).unwrap();
+    let mut seen = String::new();
+    file.read_to_string(&mut seen).unwrap();
+    assert_eq!(seen, "first and more");
+    assert_eq!(m.len("build.o"), 14);
+    assert_eq!(cat(&m.path("build.o")), b"first and more");
+
+    // Another open of the same inode, while the first is still open.
+    let mut again = fs::OpenOptions::new()
+        .append(true)
+        .open(m.path("build.o"))
+        .unwrap();
+    again.write_all(b"!").unwrap();
+    drop(again);
+    assert_eq!(cat(&m.path("build.o")), b"first and more!");
+
+    let outcome = m.handler.snapshot().unwrap();
+    assert!(
+        outcome.entries.iter().all(|e| e.repo_path != "build.o"),
+        "an ignored file is never snapshotted: {:?}",
+        outcome.entries
+    );
+    drop(file);
+    assert_eq!(cat(&m.path("build.o")), b"first and more!");
+    assert_eq!(m.len("build.o"), 15);
+}

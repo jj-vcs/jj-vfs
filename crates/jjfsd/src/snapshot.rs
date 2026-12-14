@@ -260,11 +260,30 @@ impl Walk<'_, '_, '_> {
             {
                 // What the base had under this name is gone from the directory:
                 // an ignored file stands there now, which no snapshot reports.
+                // Not while the file only waits for its passthrough handle to
+                // close: it becomes a normal entry then, and its real content
+                // replaces the base entry in the next snapshot, so reporting a
+                // deletion now would record one that never happened.
+                let waiting = self
+                    .classifier()
+                    .is_some_and(|classifier| classifier.is_promotion_deferred(child));
                 if changes
                     .get(name)
                     .is_some_and(|change| change.base_kind.is_some())
                 {
-                    self.push(child_path, ChangedEntryKind::Deleted);
+                    if waiting {
+                        // The commit of this snapshot still has the base
+                        // entry, and the checkout of it must not bring it
+                        // back over the held file (which would set the file
+                        // aside): a change newer than the snapshot is kept.
+                        if let Some(overlay) = self.overlay
+                            && let Some(directory) = jj_directory(self.locked, ino)?
+                        {
+                            directory.restamp_change(name, || overlay.take_generation());
+                        }
+                    } else {
+                        self.push(child_path, ChangedEntryKind::Deleted);
+                    }
                 }
                 continue;
             }
@@ -463,6 +482,8 @@ impl Walk<'_, '_, '_> {
         };
         if !(dirty || clean)
             || classifier.is_ignored_node(child)
+            // A held file's class changes only at its last release.
+            || classifier.is_held(child)
             || classifier.was_reported_as_file(path)
             || self.came_with_a_reported_tree(&overlay, path)
             || classifier.verdict(parent, utf8, false, &clean_reader(self.context))
@@ -488,8 +509,7 @@ impl Walk<'_, '_, '_> {
                     return Ok(false);
                 }
                 let moved = if dirty {
-                    file.demote_to_overlay(target, child)
-                        .map_err(core_vfs_reimpl::error::VfsError::from)
+                    file.demote_to_overlay(&overlay, target, child)
                 } else {
                     file.demote_clean_to_overlay(context, &overlay, target, child)
                 };

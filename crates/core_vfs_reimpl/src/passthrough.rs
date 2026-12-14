@@ -218,6 +218,7 @@ impl<B> Passthrough<B> {
     /// must be atomic, or two opens racing on it could pick different paths,
     /// which the kernel turns into `EIO`. The ioctl and the reply write are
     /// short and do not wait on the daemon.
+    #[cfg(test)]
     pub(crate) fn open<S: OpenSink<Backing = B>>(
         &self,
         sink: S,
@@ -226,7 +227,26 @@ impl<B> Passthrough<B> {
         flags: OpenFlags,
         offer: Option<BackingFile>,
     ) -> Result<(), OpenRefused> {
+        self.open_with(sink, ino, fh, flags, offer, || {})
+    }
+
+    /// [`Self::open`], calling `unused` if an offer was made and the open is
+    /// served the standard way anyway (the kernel refused the file, or the
+    /// rules did not allow it). It runs under the state lock, so no other
+    /// open can register the inode between the decision and the call: the
+    /// backend may then release what it held for the offer. It must not call
+    /// back into this module.
+    pub(crate) fn open_with<S: OpenSink<Backing = B>>(
+        &self,
+        sink: S,
+        ino: INodeNo,
+        fh: FileHandle,
+        flags: OpenFlags,
+        offer: Option<BackingFile>,
+        unused: impl FnOnce(),
+    ) -> Result<(), OpenRefused> {
         let mut state = self.state();
+        let offered = offer.is_some();
         let offer = offer.filter(|offer| offer.permits(flags));
 
         if state.by_inode.contains_key(&ino) {
@@ -268,6 +288,9 @@ impl<B> Passthrough<B> {
                 identity(&offer.file).map_or(true, |(dev, _)| !state.refused_devices.contains(&dev))
             });
         let Some(offer) = offer.filter(|_| usable) else {
+            if offered {
+                unused();
+            }
             self.open_normally(state, sink, ino, fh);
             return Ok(());
         };
@@ -325,6 +348,7 @@ impl<B> Passthrough<B> {
                 } else {
                     self.warn_rate_limited(&error);
                 }
+                unused();
                 self.open_normally(state, sink, ino, fh);
             }
         }
@@ -375,5 +399,22 @@ impl<B> Passthrough<B> {
             }
         }
         None
+    }
+
+    /// Releases `fh`: first the kernel registration, then `release_backend`
+    /// (the backend's own release, which ends what it holds for the file).
+    /// In that order an open that lands in between finds the registration
+    /// gone and makes its own offer; the other way round it joined a
+    /// registration of a file the backend no longer held, and its writes
+    /// bypassed the backend with nothing to see them. Returns the backend's
+    /// result and what [`Self::release`] returned.
+    #[must_use]
+    pub(crate) fn release_then<R>(
+        &self,
+        fh: FileHandle,
+        release_backend: impl FnOnce() -> R,
+    ) -> (R, Option<INodeNo>) {
+        let released = self.release(fh);
+        (release_backend(), released)
     }
 }

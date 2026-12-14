@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 use crate::error::VfsError;
 use crate::error::VfsResult;
+use crate::filesystem::BackingFile;
 use crate::fs_context::FsContext;
 use crate::types::BackendAttr;
 use crate::types::FileHandle;
@@ -95,6 +96,21 @@ pub trait FileBackend: Send {
             can_cache: true,
         })
     }
+
+    /// A local file that may back an open of this file with `flags` (FUSE
+    /// passthrough), called by [`Filesystem::backing_file`] after a
+    /// successful [`Self::open`] or create. The contract is [`BackingFile`]'s.
+    /// Default: none, the standard path.
+    ///
+    /// [`Filesystem::backing_file`]: crate::filesystem::Filesystem::backing_file
+    fn backing_file(&mut self, _context: &FsContext<'_>, _flags: OpenFlags) -> Option<BackingFile> {
+        None
+    }
+
+    /// An offer of [`Self::backing_file`] was not used (the kernel refused
+    /// the file; the open is served by `read` and `write`). Called once per
+    /// such offer. Default: nothing.
+    fn backing_file_unused(&mut self, _context: &FsContext<'_>) {}
 
     /// Releases a previously opened [`FileDescriptor`].
     ///

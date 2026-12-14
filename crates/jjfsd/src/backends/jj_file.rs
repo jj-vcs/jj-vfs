@@ -26,6 +26,31 @@
 //! * On the first write, truncate or change of the executable bit, the content
 //!   moves to a staging file, which then serves every read and write (see
 //!   `write`).
+//! * FUSE passthrough: an overlay file (never a tree file, a dirty file or a
+//!   rule file) offers its data file to the kernel, which then writes to it
+//!   without jjfsd seeing any write. Never lose such a write: from the offer
+//!   until the inode's last `release` the file is *held* in the classifier and
+//!   stays an overlay file whatever its class would otherwise become (a rule
+//!   change, a rename out of an ignored directory, a checkout that tracks its
+//!   path), so no snapshot pins or uploads bytes that keep changing and no
+//!   checkout retires them; the last release announces a file whose change
+//!   waited. While held, size and times are the open data file's (never earlier
+//!   than jjfsd showed before), and the release keeps them as jjfsd's record. A
+//!   refused offer is undone completely.
+//! * A mapping made through passthrough outlives the handle, so a data file
+//!   ever lent (`lent`) may change behind jjfsd for the rest of its life: it is
+//!   digested (content) when pinned, a checkout keeps it dirty when it changed
+//!   since, its pin is a copy, and it is set aside in `lost-` where it would be
+//!   deleted by a retire. A restart does not end mappings, so a file restored
+//!   from the index counts as lent if its state directory ever lent a data file
+//!   (the `lent` marker file, written before the first offer reaches the kernel
+//!   and removed again if every offer of that run was refused); on a state
+//!   directory that never did, restored files are as any others. Cost: a lent
+//!   file is digested, copied and digested again under the store lock when
+//!   pinned, so one large lent file (a build directory that stops being
+//!   ignored) delays every other request for as long as that takes. A store
+//!   through a mapping after the last release sends no dirty signal; the next
+//!   snapshot or checkout finds it by content.
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -36,10 +61,12 @@ use core_vfs_reimpl::backends::FileBackend;
 use core_vfs_reimpl::backends::FileDescriptor;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::BackingFile;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::types::OpenFlags;
 
 use crate::cas::CasClient;
 use crate::cas::FileId;
@@ -101,6 +128,41 @@ pub struct JjFile {
     /// Where this file's bytes are, when it is a directory's `.gitignore`;
     /// kept current so the classifier can read the rules (see `classify`).
     rules: Option<Arc<RuleCell>>,
+    /// While the kernel may write to the overlay file directly (FUSE
+    /// passthrough, see `backing_file`): the open data file. Its metadata, not
+    /// this node's record, is the size and the times, and it keeps answering
+    /// when the path moves (a checkout sets the file aside in `lost-`).
+    held: Option<std::fs::File>,
+    /// Offers of the data file not yet reported unused; the file stops being
+    /// held when the last one is (the kernel refused the file) or at release.
+    offers: usize,
+    /// What the offers of the current hold change, to put back if the kernel
+    /// refuses them all.
+    undo: Option<write::OfferUndo>,
+    /// The data file was lent to the kernel at some time (or may have been: a
+    /// file restored after a restart by a state directory that lent files). A
+    /// mapping made through passthrough outlives every handle (the kernel keeps
+    /// the backing file mapped), so such a file may change behind jjfsd for the
+    /// rest of its life: it is digested when pinned, a checkout keeps it dirty
+    /// if its content changed since, it is copied (never hard-linked) into a
+    /// pin and never replaced, and where it would be deleted it is set aside in
+    /// `lost-`.
+    lent: bool,
+    /// The state of the data file when jjfsd last looked at it, for a lent
+    /// file.
+    digest: Option<write::Digest>,
+    /// A checkout removed this file (not the user): see
+    /// `discard_unreachable_staging`.
+    removed_by_checkout: bool,
+    /// The times shown when the file was last offered, while it is held: a
+    /// held file never shows earlier ones.
+    floor: Option<(
+        std::time::SystemTime,
+        std::time::SystemTime,
+        std::time::SystemTime,
+    )>,
+    /// Where a lent data file is set aside (`lost-`).
+    aside: Option<crate::overlay::LostDir>,
 }
 
 impl JjFile {
@@ -128,6 +190,14 @@ impl JjFile {
             bytes_owner: None,
             handed_over: None,
             rules: None,
+            held: None,
+            offers: 0,
+            undo: None,
+            lent: false,
+            digest: None,
+            removed_by_checkout: false,
+            aside: None,
+            floor: None,
         }
     }
 
@@ -151,6 +221,14 @@ impl JjFile {
             bytes_owner: None,
             handed_over: None,
             rules: None,
+            held: None,
+            offers: 0,
+            undo: None,
+            lent: false,
+            digest: None,
+            removed_by_checkout: false,
+            aside: None,
+            floor: None,
         }
     }
 
@@ -342,24 +420,36 @@ impl FileBackend for JjFile {
         self.sync_local(context, datasync)
     }
 
+    fn backing_file(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> Option<BackingFile> {
+        self.offer_backing_file(context, flags)
+    }
+
+    fn backing_file_unused(&mut self, context: &FsContext<'_>) {
+        self.offer_unused(context);
+    }
+
     /// vfs_core calls this when the last handle closes. A clean file drops
     /// the content its first read cached, so a tree-wide `grep` does not keep
-    /// every file in memory; the next open fetches it again.
+    /// every file in memory; the next open fetches it again. A file the
+    /// kernel wrote to directly takes back its size, times and class changes
+    /// that waited for the handle (see `write`).
     fn release(
         &mut self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _file_descriptor: FileDescriptor,
     ) -> VfsResult<()> {
         if !self.is_dirty() {
             self.content = None;
         }
+        self.release_backing_file(context);
         Ok(())
     }
 
     /// Nothing reaches this file any more: its bytes (a staging file, or an
     /// ignored file's bytes under the overlay directory) are deleted now, not
     /// at the next snapshot's cleanup, so a restart in between finds no bytes
-    /// without a record to set aside.
+    /// without a record to set aside. A lent file (see `lent`) is deleted when
+    /// the user removed it, and set aside in `lost-` when a checkout did.
     fn gone(&mut self, context: &FsContext<'_>) {
         // No older time may come back for a path whose file is gone.
         if let (Some(path), Some(overlay)) = (
@@ -368,7 +458,7 @@ impl FileBackend for JjFile {
         ) {
             overlay.clean_times().forget(path);
         }
-        self.discard_staging();
+        self.discard_unreachable_staging();
     }
 
     fn moved(&mut self, _context: &FsContext<'_>) {

@@ -232,6 +232,8 @@ fn run(args: Args) -> VfsResult<Stopped> {
     };
     let (dirty_signal, dirty_receiver) = DirtySignal::new();
     let attach_state = dirty_signal.clone();
+    // Before the overlay computes how many files it may hold open.
+    jjfsd::overlay::raise_open_file_limit();
     let overlay =
         Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal).map_err(|error| {
             VfsError::failed_precondition(format!(

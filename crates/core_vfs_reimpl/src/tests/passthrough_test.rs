@@ -460,3 +460,74 @@ fn test_eloop_from_a_stacked_backing_filesystem_is_not_retried_and_logged_per_in
         "every new inode on the stacked filesystem logged a warning"
     );
 }
+
+impl Setup {
+    /// Like `open`, counting the calls of the "offer unused" hook.
+    fn open_counting(&self, ino: u64, fh: u64, offer: Option<BackingFile>) -> usize {
+        let unused = std::cell::Cell::new(0);
+        self.passthrough
+            .open_with(
+                FakeOpen(self.kernel.clone()),
+                INodeNo::new(ino),
+                FileHandle::new(fh),
+                OpenFlags::new(libc::O_RDWR),
+                offer,
+                || unused.set(unused.get() + 1),
+            )
+            .expect("the open was refused");
+        unused.get()
+    }
+}
+
+#[test]
+fn an_offer_the_kernel_used_is_not_reported_unused() {
+    let s = setup();
+    assert_eq!(
+        s.open_counting(10, 1, backing(BackingScope::Overlay)),
+        0,
+        "registered"
+    );
+    // A second open joins the registration: the offer is used too.
+    assert_eq!(s.open_counting(10, 2, backing(BackingScope::Overlay)), 0);
+    // No offer, nothing to report.
+    assert_eq!(s.open_counting(11, 3, None), 0);
+}
+
+#[test]
+fn an_offer_the_kernel_refused_is_reported_unused_once() {
+    let s = setup();
+    s.kernel.borrow_mut().refuse_with = Some(libc::EPERM);
+    assert_eq!(s.open_counting(10, 1, backing(BackingScope::Overlay)), 1);
+    // Session off: later offers (if a backend still makes one) are unused too.
+    assert_eq!(s.open_counting(11, 2, backing(BackingScope::Overlay)), 1);
+
+    let s = setup();
+    s.kernel.borrow_mut().refuse_with = Some(libc::EMFILE);
+    assert_eq!(s.open_counting(10, 1, backing(BackingScope::Overlay)), 1);
+}
+
+#[test]
+fn an_offer_for_an_inode_with_a_normal_open_is_reported_unused() {
+    let s = setup();
+    s.open(10, 1, libc::O_RDWR, None);
+    assert_eq!(s.open_counting(10, 2, backing(BackingScope::Overlay)), 1);
+}
+
+#[test]
+fn an_open_between_the_two_halves_of_a_release_makes_its_own_registration() {
+    // The registration goes before the backend's release does: an open that
+    // lands between the two must not join a registration of a file the
+    // backend no longer holds (its writes would bypass the backend unseen).
+    let s = setup();
+    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    assert_eq!(s.kernel.borrow().registered, vec![1]);
+    let (_, released) = s.passthrough.release_then(FileHandle::new(1), || {
+        s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    });
+    assert_eq!(released, Some(INodeNo::new(10)));
+    assert_eq!(
+        s.kernel.borrow().registered,
+        vec![1, 2],
+        "the open in between joined the registration that was being dropped"
+    );
+}

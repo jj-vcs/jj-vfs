@@ -39,6 +39,12 @@
 //!   The snapshot also moves into the overlay a dirty entry that the rules now
 //!   ignore, unless tracked: in the base tree, or reported by a snapshot since
 //!   the checkout that applied it (`note_reported`).
+//! * A held overlay file (the kernel writes to its data file directly, FUSE
+//!   passthrough; see [`Classifier::hold`]) never stops being an overlay entry
+//!   while held: [`Classifier::unmark`] defers, the re-evaluation stays
+//!   pending, and the last release ([`Classifier::release_hold`]) tells the
+//!   caller to announce it so the next snapshot promotes it with its final
+//!   bytes.
 //! * An entry that is gone for good leaves the index at once. One that a rename
 //!   moves is registered at its records' path for that rename only (at most one
 //!   per path); a rename onto the path of the other entry it moves (an
@@ -63,6 +69,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -427,6 +434,18 @@ struct State {
     /// `(inode, directory)` parent links the store still has for names the
     /// classifier dropped behind its back; the next snapshot removes them.
     detached: Vec<(INodeNo, INodeNo)>,
+    /// Overlay files the kernel may write to directly (FUSE passthrough), from
+    /// the open that was offered their data file until the inode's last
+    /// release. Such a file stays an overlay entry: see [`Classifier::hold`].
+    held: HashSet<INodeNo>,
+    /// Held files that a class change was due for and that waited: the last
+    /// release announces them so the next snapshot makes them normal entries.
+    deferred: HashSet<INodeNo>,
+    /// The subset of `deferred` whose own promotion waits (filled by
+    /// [`Classifier::unmark`], not by a waiting split): only for these does
+    /// the snapshot hold back a base entry's deletion, as the entry becomes
+    /// a normal one, replacing it, once the handle closes.
+    promotion_deferred: HashSet<INodeNo>,
     /// Where the overlay index is appended; `None` without one (tests).
     journal: Option<Journal>,
     /// The next compaction fails to open the index it wrote, for tests.
@@ -513,6 +532,9 @@ impl Classifier {
                 promoted: Vec::new(),
                 splits: Vec::new(),
                 detached: Vec::new(),
+                held: HashSet::new(),
+                deferred: HashSet::new(),
+                promotion_deferred: HashSet::new(),
                 journal: None,
                 #[cfg(feature = "test-hooks")]
                 fail_compaction_reopen: false,
@@ -732,6 +754,22 @@ impl Classifier {
                 .retained
                 .insert(entry.data.clone(), (path.to_owned(), entry.clone()));
         }
+    }
+
+    /// Whether some record of the index still names the bytes file `path`: a
+    /// further name of the file that waits to be linked again after a
+    /// restart. Its bytes are that name's, whoever else lets go of them.
+    pub fn names_bytes_file(&self, path: &Path) -> bool {
+        let mut state = self.state();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        // The file is retired: its own record, kept until now, goes first.
+        Self::release_retained(&mut state, name, None);
+        state
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.names_bytes_file(name))
     }
 
     /// The set-aside of the bytes file `path` into `lost-` failed: it stays
@@ -1554,8 +1592,21 @@ impl Classifier {
     /// made visible: each must leave its inode as a file of its own, with a
     /// copy of the bytes, before the walk reports it (see `snapshot`).
     /// [`Self::finish_split`] then drops the name here and from the index.
+    ///
+    /// A split of a file the kernel may be writing to (see [`Self::hold`])
+    /// waits for the last release, as every other class change does: the
+    /// copy of a data file that is being written would be torn. It stays
+    /// queued, and the release announces it ([`Self::release_hold`]).
     pub fn take_splits(&self) -> Vec<Split> {
-        std::mem::take(&mut self.state().splits)
+        let mut state = self.state();
+        let (waiting, ready): (Vec<Split>, Vec<Split>) = std::mem::take(&mut state.splits)
+            .into_iter()
+            .partition(|split| state.held.contains(&split.ino));
+        for split in &waiting {
+            state.deferred.insert(split.ino);
+        }
+        state.splits = waiting;
+        ready
     }
 
     /// A split of `name` in `parent` off the overlay file `ino` is done: the
@@ -2246,21 +2297,32 @@ impl Classifier {
     /// its own at the next snapshot. A directory with overlay entries below
     /// it keeps its index record, which restores it; so does a file, until the
     /// checkout retires it; any other entry leaves the index.
-    pub fn unmark(&self, ino: INodeNo) {
+    ///
+    /// Returns `false` when the entry is [held](Self::hold): it stays an
+    /// overlay entry (hidden, bytes on disk) and the change waits for the
+    /// last release, which announces it; the next snapshot's re-evaluation
+    /// then makes it a normal entry with a generation of its own.
+    pub fn unmark(&self, ino: INodeNo) -> bool {
         let mut state = self.state();
         let Some(node) = state.ignored.get(&ino) else {
-            return;
+            return true;
         };
+        if state.held.contains(&ino) {
+            state.deferred.insert(ino);
+            state.promotion_deferred.insert(ino);
+            state.reclassify = true;
+            return false;
+        }
         // A file with hard links never becomes a normal entry whole: its
         // visible names split off first (see `reclassify`), so nothing is
         // promoted while another name is ignored.
         if node.names.len() > 1 {
             state.reclassify = true;
-            return;
+            return true;
         }
         let Some((parent, name)) = node.names.first().cloned() else {
             Self::unmark_locked(&mut state, ino);
-            return;
+            return true;
         };
         let keeps_kids = node.entry.kind == PersistKind::Dir
             && state.kids.get(&ino).is_some_and(|kids| !kids.is_empty());
@@ -2288,6 +2350,56 @@ impl Classifier {
         state.promoted.push((ino, parent, name));
         Self::unmark_locked(&mut state, ino);
         state.reclassify = true;
+        true
+    }
+
+    /// The kernel may read and write the overlay file `ino` directly from
+    /// now until [`Self::release_hold`] (FUSE passthrough): `true` if it may,
+    /// `false` for anything else (not an overlay file, or a rule file, whose
+    /// writes the classifier must see).
+    ///
+    /// Those writes bypass jjfsd, so a held file must stay what it is: an
+    /// overlay entry, which no snapshot reads, pins or uploads and no
+    /// checkout retires. Every transition out of it ([`Self::unmark`]) waits,
+    /// and nothing may rename it to a rule file (`is_held`). A write is never
+    /// lost; at worst the file is hidden from a snapshot until its handle
+    /// closes.
+    pub fn hold(&self, ino: INodeNo) -> bool {
+        let mut state = self.state();
+        let holdable = state.ignored.get(&ino).is_some_and(|node| {
+            matches!(node.entry.kind, PersistKind::File { .. })
+                && node.names.iter().all(|(_, name)| name != GITIGNORE_NAME)
+        });
+        if holdable {
+            state.held.insert(ino);
+        }
+        holdable
+    }
+
+    /// Whether the kernel may write to `ino` directly (see [`Self::hold`]).
+    pub fn is_held(&self, ino: INodeNo) -> bool {
+        self.state().held.contains(&ino)
+    }
+
+    /// Whether the promotion of the held file `ino` to a normal entry is
+    /// waiting for its last release (see [`Self::unmark`]). A waiting split
+    /// of one of its other names does not count: `ino` itself stays an
+    /// overlay entry then.
+    pub fn is_promotion_deferred(&self, ino: INodeNo) -> bool {
+        self.state().promotion_deferred.contains(&ino)
+    }
+
+    /// The last handle of `ino` is released: nothing writes behind jjfsd's
+    /// back any more. Returns whether a class change waited for this, which
+    /// the caller announces (a mutation, so a snapshot runs).
+    pub fn release_hold(&self, ino: INodeNo) -> bool {
+        let mut state = self.state();
+        state.held.remove(&ino);
+        // `promotion_deferred` stays: the file is an overlay entry until the
+        // next snapshot promotes it, and the checkout of the snapshot that
+        // held its deletion back must still skip it. `reclassify` drops the
+        // names that no handle holds any more.
+        state.deferred.remove(&ino)
     }
 
     /// Takes the entries that stopped being overlay entries.
@@ -2314,6 +2426,9 @@ impl Classifier {
     pub fn forget(&self, ino: INodeNo) {
         let mut state = self.state();
         state.orphans.remove(&ino);
+        state.held.remove(&ino);
+        state.deferred.remove(&ino);
+        state.promotion_deferred.remove(&ino);
         Self::take_moving(&mut state, ino);
         Self::unmark_locked(&mut state, ino);
         state.kids.remove(&ino);
@@ -2556,6 +2671,11 @@ impl Classifier {
         let mut work: Vec<INodeNo> = {
             let mut state = self.state();
             state.reclassify = false;
+            // A promotion that waited for a handle that closed since is done
+            // (or dropped) by this pass; one still held is added again below.
+            let held = std::mem::take(&mut state.held);
+            state.promotion_deferred.retain(|ino| held.contains(ino));
+            state.held = held;
             state
                 .ignored
                 .iter()
@@ -2638,7 +2758,11 @@ impl Classifier {
                         kept_records.push((ino, parent, OsString::from(&name)));
                     }
                     emptied.push(parent);
-                    self.unmark(ino);
+                    if !self.unmark(ino) {
+                        // A passthrough handle is open: it waits.
+                        doubt = true;
+                        continue;
+                    }
                     work.extend(kids);
                     changed = true;
                 }

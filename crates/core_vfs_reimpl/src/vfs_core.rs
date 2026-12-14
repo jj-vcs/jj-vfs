@@ -33,8 +33,11 @@
 //! open handle of that inode closes, with that last handle's descriptor
 //! (README, `PassthroughData`: `open_count`). That is enough while every
 //! backend returns `FileDescriptor::Stateless`. A backend that hands each
-//! open its own descriptor would never see the earlier ones released; revisit
-//! this when passthrough returns.
+//! open its own descriptor would never see the earlier ones released. A
+//! backend that offers a backing file (`FileBackend::backing_file`) relies on
+//! this the other way round: the kernel writes to that file until the inode's
+//! last handle is released, so its `release` is the moment nothing can write
+//! behind its back any more.
 //!
 //! **Two handle tables.** Files and directories each get a
 //! `LogicalFileHandles` table (README: `next_directory_handle_id`); a
@@ -68,9 +71,11 @@ use crate::error::VfsErrorKind;
 use crate::error::VfsResult;
 use crate::extensions::Extensions;
 use crate::extensions::ExtensionsBuilder;
+use crate::filesystem::BackingFile;
 use crate::filesystem::FileAttr;
 use crate::filesystem::Filesystem;
 use crate::filesystem::InvalidationNotifier;
+use crate::filesystem::OffersBackingFiles;
 use crate::filesystem::Opened;
 use crate::filesystem::SetAttrRequest;
 use crate::filesystem::StatFs;
@@ -974,6 +979,36 @@ impl Filesystem for VfsCore {
         let context = self.create_context(user);
         let mut locked = lock_inode(&self.store, ino)?;
         self.open_locked(&context, &mut locked, ino, flags)
+    }
+
+    fn supports_passthrough(&self) -> bool {
+        self.extensions.get::<OffersBackingFiles>().is_some()
+    }
+
+    fn backing_file(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        flags: OpenFlags,
+    ) -> Option<BackingFile> {
+        let context = self.create_context(user);
+        let mut locked = lock_inode(&self.store, ino).ok()?;
+        match &mut locked.get_mut(ino).ok()?.kind {
+            InodeKind::File { backend, .. } => backend.backing_file(&context, flags),
+            _ => None,
+        }
+    }
+
+    fn backing_file_unused(&self, user: UserContext, ino: INodeNo) {
+        let context = self.create_context(user);
+        let Ok(mut locked) = lock_inode(&self.store, ino) else {
+            return;
+        };
+        if let Ok(inode) = locked.get_mut(ino)
+            && let InodeKind::File { backend, .. } = &mut inode.kind
+        {
+            backend.backing_file_unused(&context);
+        }
     }
 
     fn create(

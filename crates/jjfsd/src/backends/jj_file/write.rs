@@ -55,10 +55,13 @@ use std::time::SystemTime;
 use core_vfs_reimpl::backends::FileBackend as _;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::BackingFile;
+use core_vfs_reimpl::filesystem::BackingScope;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::types::OpenFlags;
 
 use super::JjFile;
 use super::JjFileState;
@@ -107,6 +110,62 @@ impl LocalAttrs {
     }
 }
 
+/// What a data file the kernel may write to held when a snapshot pinned it:
+/// its length and a hash of its bytes. A timestamp cannot say whether the
+/// bytes changed: a store through a mapping to a page that is already dirty
+/// changes no ctime until writeback, and filesystems with coarse timestamps
+/// give two stores one ctime. Only the content can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Digest {
+    len: u64,
+    hash: u64,
+}
+
+/// The digest of the whole of `file`.
+fn digest_of(file: &fs::File) -> io::Result<Digest> {
+    use std::hash::Hasher as _;
+    let mut hasher = std::hash::DefaultHasher::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    let mut offset = 0u64;
+    loop {
+        match file.read_at(&mut buffer, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.write(&buffer[..n]);
+                offset += n as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Digest {
+        len: offset,
+        hash: hasher.finish(),
+    })
+}
+
+/// What a declined offer puts back.
+pub(super) struct OfferUndo {
+    lent: bool,
+    unwritten: bool,
+    /// The offer created the (empty) data file of a file never written.
+    created: bool,
+}
+
+/// The status-change time of `metadata`.
+fn ctime_of(metadata: &fs::Metadata) -> SystemTime {
+    let seconds = metadata.ctime();
+    let nanos = u32::try_from(metadata.ctime_nsec()).unwrap_or(0);
+    match u64::try_from(seconds) {
+        Ok(seconds) => SystemTime::UNIX_EPOCH + std::time::Duration::new(seconds, nanos),
+        Err(_) => SystemTime::UNIX_EPOCH,
+    }
+}
+
+fn is_overlay_generation(generation: u64) -> bool {
+    generation == OVERLAY_GENERATION
+}
+
 fn overlay(context: &FsContext<'_>) -> VfsResult<Arc<Overlay>> {
     context.extensions.require::<Arc<Overlay>>().cloned()
 }
@@ -147,8 +206,12 @@ impl JjFile {
     }
 
     /// Opens the staging file for writing; only a file never written may
-    /// create it.
+    /// create it. A held file's open data file is used, not its path, which
+    /// may name another file by now (a checkout sets the data file aside).
     fn open_staging_for_write(&self) -> VfsResult<fs::File> {
+        if let Some(held) = &self.held {
+            return Ok(held.try_clone()?);
+        }
         OpenOptions::new()
             .write(true)
             .create(self.local.unwritten)
@@ -383,6 +446,11 @@ impl JjFile {
         }
         if content_changed {
             self.local.uploaded = None;
+            // jjfsd's own write: the digest of the last pin no longer says
+            // what the data file held when a snapshot looked, and a pin that
+            // compared it would take this write for one the kernel made
+            // behind jjfsd's back. The next pin digests the file again.
+            self.digest = None;
         }
         if self.overlay_ino.is_some() {
             // A file made as an overlay file takes its times from its bytes
@@ -408,9 +476,6 @@ impl JjFile {
         if self.overlay_ino.is_none() || (atime.is_none() && mtime.is_none()) {
             return;
         }
-        let Ok(path) = self.staging_path() else {
-            return;
-        };
         let mut times = fs::FileTimes::new();
         if let Some(atime) = atime {
             times = times.set_accessed(atime);
@@ -418,6 +483,17 @@ impl JjFile {
         if let Some(mtime) = mtime {
             times = times.set_modified(mtime);
         }
+        if let Some(held) = &self.held {
+            // The open data file, not its path, which a checkout may have
+            // vacated: creating a file there would leave a stray empty one.
+            if let Err(error) = held.set_times(times) {
+                tracing::warn!("cannot keep the times of a held ignored file: {error}");
+            }
+            return;
+        }
+        let Ok(path) = self.staging_path() else {
+            return;
+        };
         let stored = OpenOptions::new()
             .write(true)
             .create(true)
@@ -442,8 +518,13 @@ impl JjFile {
             // snapshot walk made to pin it), and its name is only in memory.
             return Ok(());
         }
-        let file =
-            fs::File::open(self.staging_path()?).map_err(|error| self.staging_error(error))?;
+        let file = match &self.held {
+            // The open data file: its path may have been vacated by a checkout.
+            Some(held) => held.try_clone()?,
+            None => {
+                fs::File::open(self.staging_path()?).map_err(|error| self.staging_error(error))?
+            }
+        };
         let synced = if datasync {
             file.sync_data()
         } else {
@@ -583,12 +664,30 @@ impl JjFile {
         } else if perm.is_some() || atime.is_some() || mtime.is_some() {
             self.local.ctime = Some(context.clock.now());
         }
+        if let Some(held) = &self.held
+            && (atime.is_some() || mtime.is_some())
+        {
+            // The file's own times are the ones shown while the kernel writes
+            // to it.
+            let mut times = fs::FileTimes::new();
+            if let Some(atime) = atime {
+                times = times.set_accessed(atime);
+            }
+            if let Some(mtime) = mtime {
+                times = times.set_modified(mtime);
+            }
+            held.set_times(times)?;
+        }
         self.getattr(context)
     }
 
     pub(super) fn read_dirty(&self, offset: usize, buffer: &mut [u8]) -> VfsResult<usize> {
         let offset = offset as u64;
-        let file = match fs::File::open(self.staging_path()?) {
+        let opened = match &self.held {
+            Some(held) => held.try_clone(),
+            None => fs::File::open(self.staging_path()?),
+        };
+        let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => {
                 return Ok(0);
@@ -608,6 +707,28 @@ impl JjFile {
     }
 
     pub(super) fn dirty_attr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
+        if let Some(held) = &self.held {
+            // The kernel writes to this file behind jjfsd's back: its size
+            // and times are the file's, never a record from before those
+            // writes. And never earlier than what was shown before the file
+            // was lent (the file's own times can be older: a restart, a
+            // clock jjfsd owns).
+            let metadata = held.metadata()?;
+            let (atime, mtime, ctime) = self.held_times(context, &metadata);
+            let perm = self
+                .local
+                .perm
+                .unwrap_or(if self.executable { 0o755 } else { 0o644 });
+            return Ok(BackendAttr {
+                size: metadata.len(),
+                blksize: 4096,
+                atime,
+                mtime,
+                ctime,
+                perm,
+                kind: FileType::RegularFile,
+            });
+        }
         let metadata = match fs::metadata(self.staging_path()?) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => None,
@@ -675,8 +796,35 @@ impl JjFile {
                 .truncate(false)
                 .open(staging)?;
         }
-        fs::hard_link(staging, &pin).map_err(|error| self.staging_error(error))?;
-        self.local.pinned = true;
+        if self.lent {
+            // The kernel may write to this inode behind jjfsd's back, now or
+            // through a mapping later: the pin is a copy, so the inode stays
+            // in place and nothing ever has to replace it (a copy-away would
+            // leave later stores in an inode no name reaches). Content that
+            // changed since an earlier pin takes a new generation first, so
+            // one generation never stands for two contents.
+            self.heal_unseen_writes_with(overlay, false);
+            let staging = self.staging_path()?.to_owned();
+            if let Err(error) = fs::copy(&staging, &pin) {
+                // A copy that failed half way (a full disk) leaves a partial
+                // file the walk never hears of.
+                remove_if_present(&pin);
+                return Err(self.staging_error(error));
+            }
+            // What the upload will have: the copy, read back. A pin that
+            // cannot be read back fails the snapshot (visibly) rather than
+            // leave no digest, which the next pin would take for a first look.
+            match fs::File::open(&pin).and_then(|file| digest_of(&file)) {
+                Ok(digest) => self.digest = Some(digest),
+                Err(error) => {
+                    remove_if_present(&pin);
+                    return Err(self.staging_error(error));
+                }
+            }
+        } else {
+            fs::hard_link(staging, &pin).map_err(|error| self.staging_error(error))?;
+            self.local.pinned = true;
+        }
         Ok(Some(pin))
     }
 
@@ -719,7 +867,12 @@ impl JjFile {
                 // The staging file holds the committed bytes: its length
                 // spares a `StatFile` when the tree carries no size.
                 if size.is_none() {
-                    size = fs::metadata(staging).ok().map(|metadata| metadata.len());
+                    // A lent file may change under us: the length of what was
+                    // uploaded, never of the file as it is now.
+                    size = match (self.lent, self.digest) {
+                        (true, digest) => digest.map(|digest| digest.len),
+                        (false, _) => fs::metadata(staging).ok().map(|metadata| metadata.len()),
+                    };
                 }
             }
             JjFileState::Dirty { .. } => {
@@ -795,11 +948,16 @@ impl JjFile {
 
     /// An overlay file made from the index: its bytes are already in `path`,
     /// and its times are that file's. `perm` is the permission bits recorded.
+    /// `aside` is where a data file that may be mapped is set aside, and
+    /// `lent` whether an earlier run lent data files to the kernel
+    /// (`Overlay::lent_before_start`).
     pub fn restored_overlay(
         path: PathBuf,
         executable: bool,
         perm: Option<u16>,
         ino: INodeNo,
+        aside: crate::overlay::LostDir,
+        lent: bool,
     ) -> Self {
         // A file created and never written has no bytes file; this one may be
         // that, so it is read as empty until the first write creates it.
@@ -807,6 +965,11 @@ impl JjFile {
         let mut file = Self::new_empty(path, OVERLAY_GENERATION, mode);
         file.overlay_ino = Some(ino);
         file.local.perm = perm;
+        // A session before the restart may have lent it to the kernel, and a
+        // mapping made then outlives jjfsd: assume it did, but only if that
+        // state directory ever lent anything.
+        file.lent = lent;
+        file.aside = Some(aside);
         file
     }
 
@@ -845,13 +1008,13 @@ impl JjFile {
             return Ok(None);
         }
         self.make_dirty(context, overlay, None)?;
-        match self.demote_to_overlay(path, ino) {
+        match self.demote_to_overlay(overlay, path, ino) {
             Ok(entry) => Ok(entry),
             Err(error) => {
                 // Dirty with the committed bytes: a change like any other,
                 // announced as one.
                 self.record(context, overlay, false);
-                Err(error.into())
+                Err(error)
             }
         }
     }
@@ -876,11 +1039,22 @@ impl JjFile {
     /// move to `path` under the overlay directory, it takes no generation any
     /// more, and its times move with it. Returns how the index records it;
     /// `None` for a clean file, which has no bytes of its own to move.
+    ///
+    /// A staging file an upload still holds a pin of (a second link to the
+    /// same inode) gets its private copy first (`unpin`): the inode that
+    /// moves into the overlay may be offered to the kernel, whose writes
+    /// must never reach the bytes an upload reads, and a later truncate must
+    /// never replace the inode the kernel writes to.
     pub fn demote_to_overlay(
         &mut self,
+        overlay: &Overlay,
         path: PathBuf,
         ino: INodeNo,
-    ) -> io::Result<Option<Persist>> {
+    ) -> VfsResult<Option<Persist>> {
+        if !matches!(self.state, JjFileState::Dirty { .. }) {
+            return Ok(None);
+        }
+        self.unpin(overlay)?;
         let JjFileState::Dirty { staging, .. } = &self.state else {
             return Ok(None);
         };
@@ -891,7 +1065,7 @@ impl JjFile {
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => {
                 fs::File::create_new(&path)?;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
         self.state = JjFileState::Dirty {
             staging: path.clone(),
@@ -964,9 +1138,23 @@ impl JjFile {
     ///
     /// The file keeps the times it shows now: the new bytes file is newer than
     /// the file it stands for, and stock jj leaves an untracked file alone.
-    pub fn become_overlay(&mut self, context: &FsContext<'_>, data: PathBuf, ino: INodeNo) -> u16 {
+    ///
+    /// A file lent to the kernel moves its own inode into `data` instead
+    /// (replacing the copy), as a demotion by the rules does: a store through
+    /// a mapping that outlives the handle then reaches the file that stays at
+    /// the path, not a set-aside one. It stays lent. If the move is not
+    /// possible the copy serves and the lent inode is set aside.
+    pub fn become_overlay(
+        &mut self,
+        context: &FsContext<'_>,
+        overlay: &Overlay,
+        data: PathBuf,
+        ino: INodeNo,
+    ) -> u16 {
         self.keep_shown_times(context);
-        self.discard_staging();
+        if !self.move_lent_into(overlay, &data) {
+            self.discard_staging();
+        }
         self.state = JjFileState::Dirty {
             staging: data,
             generation: OVERLAY_GENERATION,
@@ -986,6 +1174,44 @@ impl JjFile {
         self.store_times(self.local.atime, self.local.mtime);
         self.publish_rules();
         perm
+    }
+
+    /// Renames the lent staging file over `data` (see
+    /// [`Self::become_overlay`]); `false`, with nothing changed, for any file
+    /// that is not lent or whose bytes another record names.
+    fn move_lent_into(&mut self, overlay: &Overlay, data: &Path) -> bool {
+        if !self.lent || self.held.is_some() {
+            return false;
+        }
+        if !matches!(self.state, JjFileState::Dirty { .. }) || self.unpin(overlay).is_err() {
+            return false;
+        }
+        let JjFileState::Dirty { staging, .. } = &self.state else {
+            return false;
+        };
+        let staging = staging.clone();
+        // Another record names these bytes: they stay in place for it.
+        if let Some(classifier) = &self.bytes_owner
+            && classifier.names_bytes_file(&staging)
+        {
+            return false;
+        }
+        if fs::rename(&staging, data).is_err() {
+            return false;
+        }
+        // A file that was an overlay file before keeps a record of the old
+        // bytes file until it is retired: hand that over, as a discard does
+        // (the path is gone, so only the record and the count are settled).
+        if let Some(classifier) = &self.bytes_owner
+            && self.handed_over.as_ref() != Some(&staging)
+        {
+            classifier.discard_bytes(staging.clone());
+            self.handed_over = Some(staging);
+        }
+        if let Some(cell) = &self.rules {
+            cell.set(RuleBytes::Gone);
+        }
+        true
     }
 
     /// Records the times the file shows now as set locally, so that they
@@ -1034,6 +1260,236 @@ impl JjFile {
         }
     }
 
+    /// The data file of an overlay file for the kernel to read and write
+    /// directly (FUSE passthrough), or `None` for the standard path. Offered
+    /// for every open of an overlay file that is not a rule file, and never
+    /// for another class: the kernel's writes bypass jjfsd, so only a file no
+    /// snapshot reads is safe to give away.
+    ///
+    /// Until the inode's last handle is released the file stays an overlay
+    /// file, whatever happens to its class meanwhile (see `Classifier::hold`),
+    /// so the bytes the kernel writes are never pinned, uploaded or retired
+    /// behind its back. Afterwards a mapping can still write (see `lent`).
+    ///
+    /// Nothing about the file changes until the kernel uses the offer, but
+    /// that is only known when it does not (`offer_unused` puts it all back).
+    pub(super) fn offer_backing_file(
+        &mut self,
+        context: &FsContext<'_>,
+        _flags: OpenFlags,
+    ) -> Option<BackingFile> {
+        let overlay = overlay(context).ok()?;
+        if !self.is_overlay(&overlay) {
+            return None;
+        }
+        if self.held.is_none() {
+            let ino = self.overlay_ino?;
+            // Each held file keeps a descriptor open: past a bound (below the
+            // process's limit, which tracked files and uploads need too) the
+            // file is served by jjfsd, as when the kernel refuses.
+            if !overlay.take_hold_slot() {
+                return None;
+            }
+            // What is shown now is the floor of what is shown while held.
+            let shown = self
+                .dirty_attr(context)
+                .ok()
+                .map(|attr| (attr.atime, attr.mtime, attr.ctime));
+            let Ok(path) = self.staging_path().map(Path::to_owned) else {
+                overlay.give_back_hold_slot();
+                return None;
+            };
+            let existed = path.exists();
+            // A file created and never written has no data file yet.
+            let Ok(file) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(self.local.unwritten)
+                .truncate(false)
+                .open(&path)
+            else {
+                overlay.give_back_hold_slot();
+                return None;
+            };
+            let created = !existed && self.local.unwritten;
+            if !overlay.classifier().hold(ino) {
+                if created {
+                    remove_if_present(&path);
+                }
+                overlay.give_back_hold_slot();
+                return None;
+            }
+            self.undo = Some(OfferUndo {
+                lent: self.lent,
+                unwritten: self.local.unwritten,
+                created,
+            });
+            self.floor = shown;
+            self.lent = true;
+            self.aside = Some(overlay.lost_dir());
+            self.local.unwritten = false;
+            self.held = Some(file);
+        }
+        let file = self.held.as_ref()?.try_clone().ok();
+        self.offers += 1;
+        // Before the kernel gets the file, so that no run lends one without
+        // leaving the marker a restart reads. Without the marker there is no
+        // offer: the file is served by jjfsd.
+        let marker = overlay.note_offer();
+        let Some(file) = file.filter(|_| marker.is_ok()) else {
+            match marker {
+                Err(error) => {
+                    tracing::warn!("cannot record that a data file is lent, so none is: {error}");
+                }
+                Ok(()) => overlay.note_offer_declined(),
+            }
+            self.withdraw_offer(context);
+            return None;
+        };
+        Some(BackingFile {
+            file,
+            scope: BackingScope::Overlay,
+        })
+    }
+
+    /// An offer was not used: the kernel refused the file, so that open is
+    /// served by jjfsd. With no other offer left (each use of one is paid by
+    /// the release), the kernel never had the file: everything the offer did
+    /// is undone, the times and the record included (none was touched).
+    pub(super) fn offer_unused(&mut self, context: &FsContext<'_>) {
+        if let Ok(overlay) = overlay(context) {
+            overlay.note_offer_declined();
+        }
+        self.withdraw_offer(context);
+    }
+
+    /// Takes one offer back (see [`Self::offer_unused`]).
+    fn withdraw_offer(&mut self, context: &FsContext<'_>) {
+        self.offers = self.offers.saturating_sub(1);
+        if self.offers > 0 {
+            return;
+        }
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        if let Some(undo) = self.undo.take() {
+            self.lent = undo.lent;
+            self.local.unwritten = undo.unwritten;
+            if undo.created
+                && held.metadata().is_ok_and(|metadata| metadata.len() == 0)
+                && let Ok(path) = self.staging_path()
+            {
+                remove_if_present(path);
+            }
+        }
+        self.end_hold(context);
+    }
+
+    /// The last handle is released: nothing writes through a handle behind
+    /// jjfsd's back any more. What jjfsd showed becomes its record (so the
+    /// times never go backwards). A mapping may still write afterwards, which
+    /// `heal_unseen_writes` finds by content.
+    pub(super) fn release_backing_file(&mut self, context: &FsContext<'_>) {
+        self.offers = 0;
+        self.undo = None;
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        if let Ok(metadata) = held.metadata() {
+            let (atime, mtime, ctime) = self.held_times(context, &metadata);
+            self.local.atime = Some(atime);
+            self.local.mtime = Some(mtime);
+            self.local.ctime = Some(ctime);
+        }
+        self.end_hold(context);
+    }
+
+    /// Ends the classifier's hold; a class change that waited for it is
+    /// announced, so the next snapshot makes it.
+    fn end_hold(&mut self, context: &FsContext<'_>) {
+        self.floor = None;
+        if let Ok(overlay) = overlay(context) {
+            overlay.give_back_hold_slot();
+        }
+        if let (Some(ino), Ok(overlay)) = (self.overlay_ino, overlay(context))
+            && overlay.classifier().release_hold(ino)
+        {
+            overlay.record_mutation();
+        }
+    }
+
+    /// The times of a held file: the data file's, but never earlier than
+    /// jjfsd's record (or, without one, the times shown when the file was
+    /// offered: a file restored after a restart has no record, and the clock
+    /// would make an untouched file look newer than what was built from it).
+    fn held_times(
+        &mut self,
+        context: &FsContext<'_>,
+        metadata: &fs::Metadata,
+    ) -> (SystemTime, SystemTime, SystemTime) {
+        let (floor_atime, floor_mtime, floor_ctime) = match self.floor {
+            Some(floor) => floor,
+            None => {
+                let now = *self.time.get_or_insert_with(|| context.clock.now());
+                (now, now, now)
+            }
+        };
+        let recorded = self.local.mtime.unwrap_or(floor_mtime);
+        let mtime = metadata.modified().unwrap_or(recorded).max(recorded);
+        let atime = metadata
+            .accessed()
+            .unwrap_or(floor_atime)
+            .max(self.local.atime.unwrap_or(floor_atime));
+        let ctime = ctime_of(metadata).max(self.local.ctime.unwrap_or(floor_ctime));
+        (atime, mtime, ctime)
+    }
+
+    /// The digest of the data file now.
+    fn current_digest(&self) -> Option<Digest> {
+        let file = match &self.held {
+            Some(held) => held.try_clone().ok()?,
+            None => fs::File::open(self.staging_path().ok()?).ok()?,
+        };
+        digest_of(&file).ok()
+    }
+
+    /// Writes the kernel made to a data file after the last snapshot pinned it
+    /// (a mapping outlives the handle it was made through) are changes no
+    /// snapshot has: such a dirty file takes a new generation, so a checkout
+    /// of an older snapshot keeps it and the next snapshot reports it again.
+    /// Does nothing for a file never lent, an overlay file or a clean one.
+    ///
+    /// Judged by content (see [`Digest`]): the whole data file is read, but
+    /// only of a lent file that was promoted and pinned, which is rare. A file
+    /// with no digest was never pinned, so nothing says what a snapshot saw:
+    /// here that counts as changed (a checkout must not retire what it cannot
+    /// vouch for).
+    pub fn heal_unseen_writes(&mut self, overlay: &Overlay) {
+        self.heal_unseen_writes_with(overlay, true);
+    }
+
+    /// `unknown_is_change`: whether a file with no digest counts as changed.
+    /// Not at a pin: the first pin is the first look, not a change.
+    fn heal_unseen_writes_with(&mut self, overlay: &Overlay, unknown_is_change: bool) {
+        if !self.lent || self.held.is_some() || self.generation().is_none_or(is_overlay_generation)
+        {
+            return;
+        }
+        let now = self.current_digest();
+        match (self.digest, now) {
+            (Some(seen), Some(now)) if seen == now => return,
+            (None, _) if !unknown_is_change => return,
+            _ => {}
+        }
+        // A data file that cannot be read now (`now` is `None`) counts as
+        // changed too: nothing vouches that the snapshot saw its bytes.
+        if let JjFileState::Dirty { generation, .. } = &mut self.state {
+            *generation = overlay.record_mutation();
+        }
+        self.local.uploaded = None;
+        self.digest = now;
+    }
+
     /// Makes this file the source of a `.gitignore`'s rules: `cell` always
     /// says where its bytes are.
     pub fn attach_rules(&mut self, cell: Arc<RuleCell>) {
@@ -1070,23 +1526,81 @@ impl JjFile {
     /// and its unsnapshotted bytes must survive for the next run's `lost-`
     /// directory. Once `forget` evicts inodes, eviction must not delete
     /// staging files either.
+    ///
+    /// A file the kernel may still write to (see `lent`) is set aside in
+    /// `lost-`, not deleted: a store through a mapping that lands later must
+    /// reach a file somebody can find.
     pub fn discard_staging(&mut self) {
+        self.discard(self.lent);
+    }
+
+    /// [`Self::discard_staging`] for a file no entry reaches any more (an
+    /// unlinked file, closed): the user deleted it, so there is no entry a
+    /// late store could be lost from, and setting aside every deleted build
+    /// output would fill the disk.
+    ///
+    /// Unless a checkout removed it (`set_removed_by_checkout`): then the user
+    /// did not delete it, and a lent file is set aside like a retired one.
+    pub fn discard_unreachable_staging(&mut self) {
+        self.discard(self.lent && self.removed_by_checkout);
+    }
+
+    /// A checkout removed this file from the workspace (the new tree lacks
+    /// it); see [`Self::discard_unreachable_staging`].
+    ///
+    /// Never reset: the file has no name left, and an inode a checkout
+    /// removed is not linked again.
+    pub fn set_removed_by_checkout(&mut self) {
+        self.removed_by_checkout = true;
+    }
+
+    fn discard(&mut self, set_aside: bool) {
         if let JjFileState::Dirty { staging, .. } = &self.state {
-            match &self.bytes_owner {
-                // Handed over once already: by now another inode may use it.
-                Some(_) if self.handed_over.as_ref() == Some(staging) => {}
-                // An overlay file's record may still be on disk (its removal
-                // queued after a failed append): its bytes go after it, or a
-                // crash would bring the record back as an empty file.
-                Some(classifier) => {
-                    classifier.discard_bytes(staging.clone());
-                    self.handed_over = Some(staging.clone());
+            let named_elsewhere = set_aside
+                && self
+                    .bytes_owner
+                    .as_ref()
+                    .is_some_and(|classifier| classifier.names_bytes_file(staging));
+            if named_elsewhere {
+                // Another record names these bytes (a name of the file that
+                // waits to be linked): they are that name's, in place, and
+                // its inode is the one a mapping reaches. As for a deletion
+                // (`Classifier::discard_bytes`), a record that names them
+                // decides.
+                tracing::debug!("keeping {}: a record still names it", staging.display());
+            } else if set_aside && let Some(aside) = &self.aside {
+                aside.set_aside_data_file(
+                    staging,
+                    "the data file was lent to the kernel, which may still write to it",
+                );
+            } else if set_aside {
+                tracing::error!(
+                    "not deleting {}, which the kernel may still write to",
+                    staging.display()
+                );
+            } else {
+                match &self.bytes_owner {
+                    // Handed over once already: by now another inode may use
+                    // it.
+                    Some(_) if self.handed_over.as_ref() == Some(staging) => {}
+                    // An overlay file's record may still be on disk (its
+                    // removal queued after a failed append): its bytes go
+                    // after it, or a crash would bring the record back as an
+                    // empty file.
+                    Some(classifier) => {
+                        classifier.discard_bytes(staging.clone());
+                        self.handed_over = Some(staging.clone());
+                    }
+                    None => remove_if_present(staging),
                 }
-                None => remove_if_present(staging),
             }
             if let Some(cell) = &self.rules {
                 cell.set(RuleBytes::Gone);
             }
+        }
+        if set_aside {
+            self.lent = false;
+            self.digest = None;
         }
         self.local.pinned = false;
     }

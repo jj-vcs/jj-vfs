@@ -1058,6 +1058,16 @@ impl JjDirectory {
         // must stay reported.
         let ignored = overlay.classifier().is_ignored_node(ino);
         overlay.classifier().removed(ino, moving);
+        // An ignored entry shows times at its path too, and `record` below
+        // runs only for a change a snapshot could report.
+        if moving && base_kind.is_some() {
+            // A tree entry moving away takes its clean files and symlinks,
+            // and those below it, with it: they must not record times for
+            // the path they leave.
+            self.forget_moved_times(&overlay, name);
+        } else {
+            self.forget_times(&overlay, name);
+        }
         if base_kind.is_some() || !ignored {
             self.record(&overlay, name, base_kind);
         }
@@ -1069,7 +1079,33 @@ impl JjDirectory {
         Ok(ino)
     }
 
+    /// A new, renamed or removed entry at a tree path, of any class (tracked,
+    /// or ignored and so no change to record): no older time recorded there,
+    /// or below it, may come back (see `clean_times`).
+    fn forget_times(&self, overlay: &Overlay, name: &OsStr) {
+        if let Some(path) = self.tree_path(name) {
+            overlay.clean_times().forget_tree(&path);
+        }
+    }
+
+    /// [`Self::forget_times`] for a tree entry that a rename moves away.
+    fn forget_moved_times(&self, overlay: &Overlay, name: &OsStr) {
+        if let Some(path) = self.tree_path(name) {
+            overlay.clean_times().forget_moved_tree(&path);
+        }
+    }
+
+    fn tree_path(&self, name: &OsStr) -> Option<String> {
+        let (base, name) = (self.base.as_ref()?, name.to_str()?);
+        Some(if base.origin_path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}/{name}", base.origin_path)
+        })
+    }
+
     fn record(&mut self, overlay: &Overlay, name: &OsStr, base_kind: Option<FileType>) {
+        self.forget_times(overlay, name);
         let generation = overlay.record_mutation();
         self.changes.insert(
             name.to_owned(),
@@ -1278,6 +1314,7 @@ impl DirectoryBackend for JjDirectory {
         };
         if ignored {
             let entry = persist_of_file(&mut file, perm);
+            self.forget_times(&overlay, name);
             self.record_ignored(name, ino, entry);
         } else {
             self.record(&overlay, name, base_kind);
@@ -1323,6 +1360,7 @@ impl DirectoryBackend for JjDirectory {
             };
         self.adopt_directory(name, ino, &mut directory);
         if ignored {
+            self.forget_times(&overlay, name);
             self.record_ignored(name, ino, dir);
         } else {
             self.record(&overlay, name, base_kind);
@@ -1371,6 +1409,7 @@ impl DirectoryBackend for JjDirectory {
             }
         };
         if ignored {
+            self.forget_times(&overlay, name);
             self.record_ignored(name, ino, link);
         } else {
             self.record(&overlay, name, base_kind);
@@ -1624,6 +1663,7 @@ impl JjDirectory {
             return Err(VfsError::internal("add_child fails (test hook)").with_errno(libc::EIO));
         }
         let (overlay, base_kind) = self.before_change(context, name)?;
+        self.forget_times(&overlay, name);
         let was_overlay = overlay.classifier().is_ignored_node(ino);
         let is_dir = kind == FileType::Directory;
         // The index lines of the move are written first: a rename whose

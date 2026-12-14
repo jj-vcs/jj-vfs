@@ -1,0 +1,990 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The times a clean (tracked, unchanged) file showed, kept across restarts.
+//!
+//! A clean file (or symlink) has no timestamps in the tree, so jjfsd shows the
+//! clock of its first `getattr`. Without this store a restart forgot them,
+//! every file showed the new mount time, and `cargo build` rebuilt every crate.
+//!
+//! * One file, `<state dir>/clean-times`, of tab-separated lines appended as
+//!   times are first shown: `<path> <file id in hex> <f|x> <seconds> <nanos>`
+//!   (`x` for an executable file). Fields escape `\`, tab, newline and carriage
+//!   return. The last line for a path wins.
+//! * Invariant: a record on disk for a path is never older than the newest time
+//!   shown for that path since it was written. So every place that shows a new
+//!   time for a path (a first stat, a checkout that retires or replaces a file,
+//!   a file made dirty, created, renamed away or removed) either persists that
+//!   time at once or forgets the path. A forgotten path shows the clock at its
+//!   next stat, which is later than any time shown before.
+//! * A record applies only while the path still has the same content id and
+//!   executable bit; otherwise the file's content changed, and the time is the
+//!   clock again, so it moves forward (a revert to older content too).
+//! * Records are written lazily, one `write` each when a file is first stat'ed
+//!   (no fsync, and no buffer outside a checkout, which batches its lines: a
+//!   killed jjfsd loses nothing outside a batch, a power loss costs the tail,
+//!   which only means those files show a later time). The store holds no user
+//!   data: a lost or corrupt line costs a rebuild, never a write.
+//! * Only the mtime is kept. After a restart the atime and the ctime show the
+//!   stored mtime too.
+//! * Bounded: at load the file is rewritten (temporary file and rename) when it
+//!   has many more lines than live paths, and at most [`MAX_RECORDS`] paths are
+//!   kept, the oldest times dropped first (their files then show a later time,
+//!   the safe direction). A line that does not parse is dropped.
+//! * When the file cannot be kept up to date (an append fails, or a torn file
+//!   cannot be rewritten) it is removed: a stale file would bring older times
+//!   back, a missing one costs only rebuild checks.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::io::Write as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::time::Duration;
+use std::time::SystemTime;
+
+use crate::cas::FileId;
+use crate::cas::SymlinkId;
+
+/// Name of the store under the state directory.
+pub const FILE_NAME: &str = "clean-times";
+
+/// Most paths the store keeps.
+pub const MAX_RECORDS: usize = 1_000_000;
+
+/// A load rewrites the file when it holds more than this many lines per live
+/// record (plus a floor), so repeated first stats of changing files cannot
+/// grow it for ever.
+const SLACK_FACTOR: usize = 2;
+const SLACK_FLOOR: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Record {
+    /// The raw content id.
+    id: Vec<u8>,
+    executable: bool,
+    time: SystemTime,
+}
+
+/// The id a symlink's record carries: tagged, so a file and a symlink that
+/// share a blob id never match each other's record.
+fn symlink_key(symlink_id: &SymlinkId) -> Vec<u8> {
+    let mut key = b"symlink:".to_vec();
+    key.extend_from_slice(symlink_id.as_bytes());
+    key
+}
+
+/// Tombstones that removed a held record are fsynced in batches of this many.
+const SYNC_BATCH: usize = 1024;
+
+/// A batch writes out its lines early once they reach this size.
+const BATCH_BYTES: usize = 1 << 20;
+
+struct Inner {
+    /// Sorted, so a subtree is a key range.
+    records: BTreeMap<String, Record>,
+    path: PathBuf,
+    /// Lines in the file, live or not.
+    lines: usize,
+    /// In a batch (a checkout is applying), lines wait here and are written
+    /// at its end, one `write` instead of one per file.
+    batching: bool,
+    buffer: String,
+    /// Tombstones appended since the last fsync that removed a held record.
+    unsynced: usize,
+    /// Tree paths whose entries a rename moved away. A file or symlink still
+    /// holding an origin path at or below one is no longer there, so no time
+    /// is recorded for it, until a successful checkout gives the nodes it
+    /// visits their current paths (see [`CleanTimes::placed_again`]). A failed
+    /// or refused checkout, and any that keeps a change (it does not descend
+    /// into it), leave the paths.
+    ///
+    /// A `JjFile` also has its own `moved` flag, and both are needed: the flag
+    /// follows one file for as long as it stands away from its origin path (a
+    /// file renamed twice around a snapshot is still covered after the
+    /// checkout cleared its first path), while only the set covers symlinks
+    /// and the nodes below a renamed directory, which have no flag, and a path
+    /// at which a new entry now stands.
+    moved_away: BTreeSet<String>,
+    /// Open for append; `None` when it could not be opened (times then stay
+    /// in memory only).
+    file: Option<fs::File>,
+}
+
+impl Inner {
+    /// Whether `path` is, or is below, a tree path a rename moved away.
+    fn is_moved_away(&self, path: &str) -> bool {
+        if self.moved_away.is_empty() {
+            return false;
+        }
+        let mut prefix = path;
+        loop {
+            if self.moved_away.contains(prefix) {
+                return true;
+            }
+            match prefix.rfind('/') {
+                Some(at) => prefix = &prefix[..at],
+                None => return false,
+            }
+        }
+    }
+
+    fn write_out(&mut self, text: &str) {
+        if let Some(file) = &mut self.file
+            && let Err(error) = file.write_all(text.as_bytes())
+        {
+            tracing::warn!("cannot record a file time: {error}");
+            // Later lines would be dropped and the next start would load
+            // the old records, so no file is better than a stale one: losing
+            // it costs only rebuild checks.
+            self.file = None;
+            self.buffer.clear();
+            self.unsynced = 0;
+            discard_file(&self.path);
+        }
+    }
+
+    fn flush(&mut self) {
+        let text = std::mem::take(&mut self.buffer);
+        self.write_out(&text);
+    }
+
+    fn append(&mut self, text: &str) {
+        if self.batching {
+            self.buffer.push_str(text);
+            if self.buffer.len() >= BATCH_BYTES {
+                self.flush();
+            }
+        } else {
+            self.write_out(text);
+        }
+        self.lines += 1;
+        // Many more lines than live records (churn of untracked files in
+        // tracked directories): rewrite, amortised over the appends since.
+        if self.lines > self.records.len() * SLACK_FACTOR + SLACK_FLOOR {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        match rewrite(&self.path, &self.records) {
+            Ok(()) => {
+                // The rewrite holds every record, buffered ones included.
+                self.buffer.clear();
+                self.lines = self.records.len();
+                self.unsynced = 0;
+                self.file = reopen(&self.path);
+                if self.file.is_none() {
+                    // As for a failed append: no file is better than a stale
+                    // one.
+                    discard_file(&self.path);
+                }
+            }
+            Err(error) => {
+                tracing::warn!("cannot compact {}: {error}", self.path.display());
+                // Retry after as many appends again, not on every one.
+                self.lines = self.records.len();
+            }
+        }
+    }
+
+    /// A handle to fsync outside the lock, if tombstones are waiting for one.
+    fn take_sync(&mut self, force: bool) -> Option<fs::File> {
+        // In a batch the lines are still in `buffer`, not written: only the
+        // `sync` that ends it can make them durable.
+        if self.unsynced == 0 || (!force && (self.batching || self.unsynced < SYNC_BATCH)) {
+            return None;
+        }
+        self.unsynced = 0;
+        self.file.as_ref()?.try_clone().ok()
+    }
+
+    /// Back down to 7/8 of the cap, oldest times first (their files show a
+    /// later time next, the safe direction). Runs once per cap/8 inserts.
+    fn evict_oldest(&mut self) {
+        let keep = MAX_RECORDS - MAX_RECORDS / 8;
+        let mut times: Vec<SystemTime> = self.records.values().map(|record| record.time).collect();
+        let (_, cut, _) = times.select_nth_unstable(self.records.len() - keep);
+        let cut = *cut;
+        self.records.retain(|_, record| record.time >= cut);
+    }
+}
+
+/// The persisted times of clean files. See the module documentation.
+pub struct CleanTimes {
+    inner: Mutex<Inner>,
+}
+
+fn escape(field: &str) -> std::borrow::Cow<'_, str> {
+    if !field.contains(['\\', '\t', '\n', '\r']) {
+        return std::borrow::Cow::Borrowed(field);
+    }
+    std::borrow::Cow::Owned(
+        field
+            .replace('\\', "\\\\")
+            .replace('\t', "\\t")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r"),
+    )
+}
+
+fn unescape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    out
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    // `is_ascii` first: slicing a multi-byte character by byte offset panics.
+    if text.is_empty() || !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
+}
+
+fn forget_line(path: &str) -> String {
+    format!("{}\t-\n", escape(path))
+}
+
+fn line(path: &str, record: &Record) -> String {
+    let since = record
+        .time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        escape(path),
+        hex(&record.id),
+        if record.executable { 'x' } else { 'f' },
+        since.as_secs(),
+        since.subsec_nanos()
+    )
+}
+
+/// What a line says about a path.
+enum Line {
+    Set(String, Record),
+    Forget(String),
+    ForgetTree(String),
+}
+
+fn parse(line: &str) -> Option<Line> {
+    let mut fields = line.split('\t');
+    let path = unescape(fields.next()?);
+    let id = fields.next()?;
+    if id == "-" {
+        return match (fields.next(), fields.next()) {
+            (None, _) => Some(Line::Forget(path)),
+            (Some("/"), None) => Some(Line::ForgetTree(path)),
+            _ => None,
+        };
+    }
+    let id = unhex(id)?;
+    let executable = match fields.next()? {
+        "x" => true,
+        "f" => false,
+        _ => return None,
+    };
+    let seconds: u64 = fields.next()?.parse().ok()?;
+    let nanos: u32 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || nanos >= 1_000_000_000 {
+        return None;
+    }
+    let time = SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))?;
+    Some(Line::Set(
+        path,
+        Record {
+            id,
+            executable,
+            time,
+        },
+    ))
+}
+
+/// Removes `path` and everything below it; how many records went.
+fn remove_tree(records: &mut BTreeMap<String, Record>, path: &str) -> usize {
+    // Keys below `path` are those in `path/` .. `path0` ('0' follows '/').
+    let below: Vec<String> = records
+        .range(format!("{path}/")..format!("{path}0"))
+        .map(|(name, _)| name.clone())
+        .chain(records.contains_key(path).then(|| path.to_owned()))
+        .collect();
+    for name in &below {
+        records.remove(name);
+    }
+    below.len()
+}
+
+/// Replays `path`; returns the live records, the number of lines read, and
+/// whether the file ends in a torn line.
+fn load(path: &Path) -> (BTreeMap<String, Record>, usize, bool) {
+    let Ok(bytes) = fs::read(path) else {
+        return (BTreeMap::new(), 0, false);
+    };
+    let torn = bytes.last().is_some_and(|last| *last != b'\n');
+    let text = String::from_utf8_lossy(&bytes);
+    let mut records = BTreeMap::new();
+    let mut lines = 0;
+    // A last line without its newline is a short write: drop it.
+    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+    for raw in complete.split('\n') {
+        lines += 1;
+        match parse(raw) {
+            Some(Line::Set(path, record)) => {
+                records.insert(path, record);
+            }
+            Some(Line::Forget(path)) => {
+                records.remove(&path);
+            }
+            Some(Line::ForgetTree(path)) => {
+                remove_tree(&mut records, &path);
+            }
+            None => {}
+        }
+    }
+    (records, lines, torn)
+}
+
+/// Removes the store's file, for a store that can no longer be kept up to
+/// date: a start without it loses only times, a start with a stale one could
+/// bring older times back.
+fn discard_file(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!("cannot remove {}: {error}", path.display());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next [`reopen`] on this thread fail.
+    static FAIL_REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opens the file of a compacted store for append.
+fn reopen(path: &Path) -> Option<fs::File> {
+    #[cfg(test)]
+    if FAIL_REOPEN.with(|fail| fail.replace(false)) {
+        return None;
+    }
+    fs::OpenOptions::new().append(true).open(path).ok()
+}
+
+fn rewrite(path: &Path, records: &BTreeMap<String, Record>) -> io::Result<()> {
+    let temporary: PathBuf = path.with_extension("tmp");
+    let written = write_and_rename(&temporary, path, records);
+    if written.is_err() {
+        // Do not keep holding the space of a partial copy.
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+fn write_and_rename(
+    temporary: &Path,
+    path: &Path,
+    records: &BTreeMap<String, Record>,
+) -> io::Result<()> {
+    let mut out = io::BufWriter::new(fs::File::create(temporary)?);
+    for (name, record) in records {
+        out.write_all(line(name, record).as_bytes())?;
+    }
+    out.flush()?;
+    out.into_inner()
+        .map_err(io::IntoInnerError::into_error)?
+        .sync_all()?;
+    fs::rename(temporary, path)?;
+    // Make the rename itself durable.
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+impl CleanTimes {
+    /// The store under `state_dir`, loaded and, if it has grown slack,
+    /// compacted. Never fails: what cannot be read or written only means
+    /// that times are not remembered.
+    pub fn open(state_dir: &Path) -> Self {
+        let path = state_dir.join(FILE_NAME);
+        let (mut records, mut lines, torn) = load(&path);
+        // A torn last line would swallow the next record appended to it.
+        let mut compact = torn || lines > records.len() * SLACK_FACTOR + SLACK_FLOOR;
+        if records.len() > MAX_RECORDS {
+            let mut times: Vec<SystemTime> = records.values().map(|record| record.time).collect();
+            times.sort_unstable();
+            let cut = times[records.len() - MAX_RECORDS];
+            records.retain(|_, record| record.time >= cut);
+            compact = true;
+        }
+        if compact && let Err(error) = rewrite(&path, &records) {
+            tracing::warn!("cannot compact {}: {error}", path.display());
+            // The file may still end in a torn line, which would swallow the
+            // next record appended to it, or hold records the cap dropped.
+            discard_file(&path);
+            records.clear();
+            compact = false;
+            lines = 0;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| {
+                tracing::warn!("cannot open {}: {error}", path.display());
+                // No tombstone can be written: as for a failed append, no
+                // file is better than a stale one.
+                discard_file(&path);
+            })
+            .ok();
+        Self {
+            inner: Mutex::new(Inner {
+                lines: if compact { records.len() } else { lines },
+                records,
+                path,
+                unsynced: 0,
+                moved_away: BTreeSet::new(),
+                batching: false,
+                buffer: String::new(),
+                file,
+            }),
+        }
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The time shown for `path` last time, if its content id and executable
+    /// bit are still the ones recorded.
+    pub fn get(&self, path: &str, file_id: &FileId, executable: bool) -> Option<SystemTime> {
+        self.get_raw(path, file_id.as_bytes(), executable)
+    }
+
+    /// [`Self::get`] for a symlink, valid while it has the same id.
+    pub fn get_symlink(&self, path: &str, symlink_id: &SymlinkId) -> Option<SystemTime> {
+        self.get_raw(path, &symlink_key(symlink_id), false)
+    }
+
+    fn get_raw(&self, path: &str, id: &[u8], executable: bool) -> Option<SystemTime> {
+        let inner = self.inner();
+        let record = inner.records.get(path)?;
+        (record.executable == executable && record.id == id).then_some(record.time)
+    }
+
+    /// Records `time` as shown for `path` with this content, unless already so.
+    pub fn put(&self, path: &str, file_id: &FileId, executable: bool, time: SystemTime) {
+        self.put_raw(path, file_id.as_bytes().to_vec(), executable, time);
+    }
+
+    /// [`Self::put`] for a symlink.
+    pub fn put_symlink(&self, path: &str, symlink_id: &SymlinkId, time: SystemTime) {
+        self.put_raw(path, symlink_key(symlink_id), false, time);
+    }
+
+    fn put_raw(&self, path: &str, id: Vec<u8>, executable: bool, time: SystemTime) {
+        let record = Record {
+            id,
+            executable,
+            time,
+        };
+        let mut inner = self.inner();
+        if inner.records.get(path) == Some(&record) {
+            return;
+        }
+        // A checkout (a batch) puts the paths its nodes have now.
+        if !inner.batching && inner.is_moved_away(path) {
+            return;
+        }
+        // Inserted first: an append that compacts rewrites from the map.
+        inner.records.insert(path.to_owned(), record.clone());
+        inner.append(&line(path, &record));
+        if inner.records.len() > MAX_RECORDS + MAX_RECORDS / 8 {
+            inner.evict_oldest();
+        }
+    }
+
+    /// Drops the record of `path`, for good: its file turned dirty or went
+    /// away, so no older time may come back for the path later (after a
+    /// revert, or a restart), whatever content it then has.
+    ///
+    /// Always appends the tombstone (eviction trims the map, not the file).
+    /// It is not fsynced here: a batch of them is, outside the lock, and
+    /// [`Self::sync`] ends a checkout's.
+    pub fn forget(&self, path: &str) {
+        let mut inner = self.inner();
+        let held = inner.records.remove(path).is_some();
+        inner.append(&forget_line(path));
+        if held {
+            inner.unsynced += 1;
+        }
+        let sync = inner.take_sync(false);
+        drop(inner);
+        Self::sync_file(sync);
+    }
+
+    /// [`Self::forget`] for `path` and everything below it, for a directory
+    /// that was renamed or removed.
+    pub fn forget_tree(&self, path: &str) {
+        let mut inner = self.inner();
+        let removed = remove_tree(&mut inner.records, path);
+        inner.append(&format!("{}\t-\t/\n", escape(path)));
+        if removed > 0 {
+            inner.unsynced += 1;
+        }
+        let sync = inner.take_sync(false);
+        drop(inner);
+        Self::sync_file(sync);
+    }
+
+    /// [`Self::forget_tree`] for an entry a rename moves away from `path`:
+    /// besides the tombstone, no time is recorded for `path` or below it
+    /// again until a checkout that succeeds places them, because the nodes that
+    /// still carry those origin paths now stand elsewhere, and a new entry may
+    /// stand at `path` (its time would then be taken from a moved file's older
+    /// touch).
+    pub fn forget_moved_tree(&self, path: &str) {
+        self.inner().moved_away.insert(path.to_owned());
+        self.forget_tree(path);
+    }
+
+    /// Ends the `moved_away` of a checkout that succeeded: the nodes it
+    /// visited have their current paths now. While the checkout kept any
+    /// change (`kept` is not empty), every path stays. It does not descend
+    /// into a kept entry, and a kept entry can be a rename that was made
+    /// twice around a snapshot (`link` to `link2`, a snapshot, `link2` to
+    /// `link3`): the node at `link3` still carries the origin `link`, and a
+    /// symlink or a node below a renamed directory has no `moved` flag of its
+    /// own, so only this set keeps `link` unrecorded. Keeping every path
+    /// while any change is kept is coarse, and it only costs records: the old
+    /// paths stay unrecorded until a later checkout that keeps nothing places
+    /// everything, and an unrecorded path never gets an older time. A
+    /// checkout that failed or was refused calls nothing, so every path stays.
+    pub fn placed_again(&self, kept: &HashSet<String>) {
+        if !kept.is_empty() {
+            return;
+        }
+        self.inner().moved_away.clear();
+    }
+
+    /// Starts a batch: until [`Self::sync`], lines are collected and written
+    /// at once. For a checkout, which touches thousands of paths. A crash of
+    /// jjfsd inside the batch loses its lines (older records may come back for
+    /// those paths, as after a power loss).
+    pub fn begin_batch(&self) {
+        self.inner().batching = true;
+    }
+
+    /// Ends a batch, writing what it collected, and makes the tombstones so
+    /// far durable: a power loss after this cannot
+    /// bring back an older record. Called at the end of a checkout, the only
+    /// place a burst of tombstones is made; none is ever fsynced under the
+    /// lock.
+    pub fn sync(&self) {
+        let mut inner = self.inner();
+        inner.batching = false;
+        inner.flush();
+        let sync = inner.take_sync(true);
+        drop(inner);
+        Self::sync_file(sync);
+    }
+
+    fn sync_file(file: Option<fs::File>) {
+        if let Some(file) = file
+            && let Err(error) = file.sync_data()
+        {
+            tracing::warn!("cannot sync the file time records: {error}");
+        }
+    }
+
+    /// Number of paths held.
+    pub fn len(&self) -> usize {
+        self.inner().records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Drop for CleanTimes {
+    fn drop(&mut self) {
+        self.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(byte: u8) -> FileId {
+        FileId::new(vec![byte; 4])
+    }
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::new(seconds, 7)
+    }
+
+    #[test]
+    fn a_record_comes_back_after_a_reopen_only_for_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("a\tb\n.rs", &id(1), false, at(10));
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("a\tb\n.rs", &id(1), false), Some(at(10)));
+        assert_eq!(store.get("a\tb\n.rs", &id(2), false), None);
+        assert_eq!(store.get("a\tb\n.rs", &id(1), true), None);
+        assert_eq!(store.get("other", &id(1), false), None);
+    }
+
+    #[test]
+    fn a_forgotten_path_stays_forgotten_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        store.forget("p");
+        assert_eq!(store.get("p", &id(1), false), None);
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("p", &id(1), false), None);
+    }
+
+    #[test]
+    fn the_last_record_wins_and_slack_is_compacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        // A file left with much slack (as an older run, or a crash, may).
+        let mut slack = String::new();
+        for round in 0..(SLACK_FLOOR as u64 * 2) {
+            let record = Record {
+                id: id(1).as_bytes().to_vec(),
+                executable: false,
+                time: at(round),
+            };
+            slack.push_str(&line("p", &record));
+        }
+        fs::write(&path, slack).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().lines().count() > SLACK_FLOOR);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(
+            store.get("p", &id(1), false),
+            Some(at(SLACK_FLOOR as u64 * 2 - 1))
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn churn_while_running_is_compacted_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("keep", &id(1), false, at(1));
+        for round in 0..(SLACK_FLOOR * 5) {
+            store.forget(&format!("untracked{round}"));
+        }
+        let path = dir.path().join(FILE_NAME);
+        let lines = fs::read_to_string(&path).unwrap().lines().count();
+        assert!(lines <= SLACK_FACTOR + SLACK_FLOOR + 1, "{lines} lines");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("keep", &id(1), false), Some(at(1)));
+    }
+
+    #[test]
+    fn garbage_and_a_short_last_line_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("good", &id(1), true, at(5));
+        drop(store);
+        let path = dir.path().join(FILE_NAME);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"not a record\nx\t01\tq\t1\t1\nshort\t0101\tf\t9")
+            .unwrap();
+        drop(file);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get("good", &id(1), true), Some(at(5)));
+        assert_eq!(store.get("short", &id(1), false), None);
+    }
+
+    #[test]
+    fn an_evicted_record_does_not_come_back_after_its_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        let n = MAX_RECORDS + MAX_RECORDS / 8 + 1;
+        let victim_rank = 200_000usize;
+        for i in 0..n {
+            let name = if i == victim_rank {
+                "victim".to_owned()
+            } else {
+                format!("f{i}")
+            };
+            store.put(&name, &id(1), false, at(i as u64));
+        }
+        // The eviction dropped "victim" from memory; it then turns dirty.
+        assert_eq!(store.get("victim", &id(1), false), None, "evicted");
+        store.forget("victim");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(
+            store.get("victim", &id(1), false),
+            None,
+            "came back after forget"
+        );
+    }
+
+    #[test]
+    fn a_forgotten_tree_stays_forgotten_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("d/a", &id(1), false, at(1));
+        store.put("d/e/b", &id(1), false, at(1));
+        store.put("dd/c", &id(1), false, at(1));
+        store.forget_tree("d");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("d/a", &id(1), false), None);
+        assert_eq!(store.get("d/e/b", &id(1), false), None);
+        assert_eq!(store.get("dd/c", &id(1), false), Some(at(1)));
+    }
+
+    #[test]
+    fn a_batch_writes_its_lines_at_sync_and_at_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("a", &id(1), false, at(1));
+        store.begin_batch();
+        store.put("b", &id(1), false, at(2));
+        store.forget("a");
+        let path = dir.path().join(FILE_NAME);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+        store.sync();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 3);
+        store.begin_batch();
+        store.put("c", &id(1), false, at(3));
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("a", &id(1), false), None);
+        assert_eq!(store.get("b", &id(1), false), Some(at(2)));
+        assert_eq!(store.get("c", &id(1), false), Some(at(3)));
+    }
+
+    #[test]
+    fn a_checkout_that_forgets_a_full_sync_batch_still_fsyncs_its_tombstones() {
+        // The last `forget` of a batch reaches `SYNC_BATCH`; the tombstones
+        // are still buffered then, so counting them as synced would make the
+        // `sync` at the end of the checkout skip the fsync.
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        // Enough other records that no compaction runs (it would fsync).
+        for i in 0..(SYNC_BATCH * 8) {
+            store.put(&format!("keep{i}"), &id(1), false, at(1));
+        }
+        for i in 0..SYNC_BATCH {
+            store.put(&format!("f{i}"), &id(1), false, at(1));
+        }
+        store.begin_batch();
+        for i in 0..SYNC_BATCH {
+            store.forget(&format!("f{i}"));
+        }
+        let inner = store.inner();
+        let buffered = inner.buffer.matches("\t-\n").count();
+        assert!(
+            buffered == 0 || inner.unsynced > 0,
+            "{buffered} tombstones still buffered, but unsynced is {}: `sync` will not fsync them",
+            inner.unsynced
+        );
+    }
+
+    #[test]
+    fn a_put_that_triggers_a_compaction_keeps_its_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        // Churn that stops one line short of a compaction.
+        let churn = SLACK_FLOOR + SLACK_FACTOR - 1;
+        for round in 0..churn {
+            store.forget(&format!("untracked{round}"));
+        }
+        // This one compacts.
+        store.put("p", &id(1), false, at(2));
+        assert_eq!(store.get("p", &id(1), false), Some(at(2)));
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("p", &id(1), false), Some(at(2)));
+    }
+
+    #[test]
+    fn a_failed_append_removes_the_file_so_no_older_record_is_loaded_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        // A disk that is full: every write fails.
+        store.inner().file = Some(
+            fs::OpenOptions::new()
+                .append(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
+        store.forget("p");
+        store.forget("q");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("p", &id(1), false), None);
+    }
+
+    #[test]
+    fn a_failed_rewrite_of_a_torn_file_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        drop(store);
+        let path = dir.path().join(FILE_NAME);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"torn\t0101\tf\t9").unwrap();
+        drop(file);
+        // The rewrite cannot create its temporary file.
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("q", &id(1), false, at(3));
+        drop(store);
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        let store = CleanTimes::open(dir.path());
+        // The torn file is gone, so `q` was appended to a fresh one.
+        assert_eq!(store.get("torn", &id(1), false), None);
+        assert_eq!(store.get("q", &id(1), false), Some(at(3)));
+    }
+
+    #[test]
+    fn a_store_that_cannot_open_its_file_for_append_does_not_keep_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        drop(store);
+        // Readable, but not writable: the records load, the append open fails.
+        let path = dir.path().join(FILE_NAME);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("p", &id(1), false), Some(at(1)));
+        // `p` turns dirty: its tombstone cannot be written.
+        store.forget("p");
+        drop(store);
+        if path.exists() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(
+            store.get("p", &id(1), false),
+            None,
+            "a forgotten record came back"
+        );
+    }
+
+    #[test]
+    fn a_store_that_cannot_reopen_its_file_after_a_compaction_does_not_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        // The compaction's rewrite succeeds, the reopen after it fails.
+        FAIL_REOPEN.with(|fail| fail.set(true));
+        for round in 0..(SLACK_FLOOR + SLACK_FACTOR) {
+            store.forget(&format!("untracked{round}"));
+        }
+        assert!(store.inner().file.is_none(), "the reopen did not fail");
+        // `p` turns dirty: its tombstone cannot be written.
+        store.forget("p");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(
+            store.get("p", &id(1), false),
+            None,
+            "a forgotten record came back"
+        );
+    }
+
+    /// The store's file is replaced by a directory while the store keeps its
+    /// append handle, so the compaction's rename fails.
+    fn store_whose_compaction_fails(dir: &Path) -> CleanTimes {
+        let store = CleanTimes::open(dir);
+        store.put("keep", &id(1), false, at(1));
+        let path = dir.join(FILE_NAME);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        // Enough churn for one compaction, which fails.
+        for round in 0..(SLACK_FLOOR + SLACK_FACTOR) {
+            store.forget(&format!("untracked{round}"));
+        }
+        store
+    }
+
+    #[test]
+    fn a_failed_compaction_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let _store = store_whose_compaction_fails(dir.path());
+        let temporary = dir.path().join(FILE_NAME).with_extension("tmp");
+        assert!(
+            !temporary.exists(),
+            "a failed compaction left {}",
+            temporary.display()
+        );
+    }
+
+    #[test]
+    fn a_failed_compaction_is_not_retried_on_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_whose_compaction_fails(dir.path());
+        let inner = store.inner();
+        assert!(
+            inner.lines <= inner.records.len() * SLACK_FACTOR + SLACK_FLOOR,
+            "after a failed compaction {} lines for {} records: the next append compacts again",
+            inner.lines,
+            inner.records.len()
+        );
+    }
+}

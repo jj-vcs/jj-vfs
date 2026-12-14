@@ -16,6 +16,7 @@
 
 mod support {
     pub mod debug_fmt;
+    pub mod vfs_stubs;
 }
 
 mod atomic_file_writer_test;
@@ -29,6 +30,7 @@ mod file_type_test;
 mod flags_test;
 mod fs_observer_test;
 mod inode_id_test;
+mod inode_test;
 mod locking_test;
 mod logical_file_handles_test;
 mod open_and_ids_test;

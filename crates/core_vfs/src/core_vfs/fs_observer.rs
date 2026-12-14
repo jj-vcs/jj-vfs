@@ -27,14 +27,15 @@ use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::inode::Inode;
 use crate::core_vfs::inode::InodeKind;
 use crate::core_vfs::types::FileAttr;
+use crate::core_vfs::types::FileHandle;
 use crate::core_vfs::types::FileType;
 use crate::core_vfs::types::InodeId;
+use crate::core_vfs::types::OpenFlags;
 use crate::core_vfs::user_context::UserContext;
 
 /// Observer of core filesystem events.
 ///
-/// Implementations decide how to respond (e.g. auditing, journaling, background
-/// promotion).
+/// Implementations decide how to respond (e.g. auditing, journaling).
 pub trait FsObserver: Send + Sync {
     /// Returns whether this observer needs full paths for an upcoming
     /// operation.
@@ -61,18 +62,23 @@ pub trait FsObserver: Send + Sync {
 }
 
 /// Kind of upcoming filesystem operation passed to [`FsObserver::needs_paths`].
-///
-/// Starts with [`OpKind::Mknod`] for early end-to-end verification; remaining
-/// operations are added once `mknod` is wired and verified through all
-/// observers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpKind {
     Mknod,
+    Mkdir,
     Lookup,
     Getattr,
     Opendir,
     Readlink,
     Setattr,
+    Open,
+    Release,
+    Unlink,
+    Rmdir,
+    Rename,
+    Symlink,
+    Link,
+    Fsync,
 }
 
 /// Metadata describing an upcoming filesystem operation, queried before
@@ -81,6 +87,7 @@ pub enum OpKind {
 pub struct PendingOp<'a> {
     pub caller: &'a UserContext,
     pub kind: OpKind,
+    pub fh: Option<FileHandle>,
 }
 
 /// A filesystem event delivered synchronously to registered [`FsObserver`]s.
@@ -91,18 +98,19 @@ pub struct FsEvent<'a> {
 
 /// Payload for a filesystem event.
 ///
-/// Starts with [`FsEventKind::Created`] for `mknod` so observers can be wired
-/// and verified end-to-end before plumbing the remaining operations.
-///
 /// The inode an event is about is passed as a [`LockedInode`]; parent
 /// directories are passed as [`InodeSnapshot`]s.
 pub enum FsEventKind<'a> {
-    /// Emitted after creating a new inode (e.g. via `mknod`) for consumers such
-    /// as journaling, event tapping, or local CAS promotion.
+    /// Emitted after creating a new inode (via `mknod`, `mkdir`, or `symlink`)
+    /// for consumers such as journaling.
+    ///
+    /// When `symlink_target` is `Some`, the new inode is a symlink pointing to
+    /// that target.
     Created {
         parent: &'a InodeSnapshot<'a>,
         name: &'a OsStr,
         child: LockedInode<'a>,
+        symlink_target: Option<&'a OsStr>,
     },
     /// Lookup of `name` inside `parent`; `child` is `None` for a negative
     /// lookup.
@@ -112,13 +120,13 @@ pub enum FsEventKind<'a> {
         name: &'a OsStr,
         child: Option<LockedInode<'a>>,
     },
+    /// Emitted after reading an inode's attributes.
     Getattr {
         inode: LockedInode<'a>,
         attr: &'a FileAttr,
     },
-    Opendir {
-        inode: LockedInode<'a>,
-    },
+    /// Emitted after opening a directory.
+    Opendir { inode: LockedInode<'a> },
     /// Emitted after releasing the symlink inode lock (`inode` is an identifier
     /// only).
     Readlink {
@@ -127,9 +135,65 @@ pub enum FsEventKind<'a> {
     },
     /// Emitted after `setattr` changes an inode's attributes (mode, ownership,
     /// size, or timestamps).
-    AttrChanged {
+    AttrChanged { inode: LockedInode<'a> },
+    /// Emitted after opening a file, before replying to the caller.
+    Open {
+        inode: LockedInode<'a>,
+        flags: OpenFlags,
+        fh: FileHandle,
+    },
+    /// Emitted after releasing an open file handle while the inode lock is
+    /// held.
+    Release {
+        inode: LockedInode<'a>,
+        fh: FileHandle,
+    },
+    /// Emitted after removing an entry from `parent`, while parent and child
+    /// locks are held.
+    Removed {
+        parent: &'a InodeSnapshot<'a>,
+        name: &'a OsStr,
+        child: LockedInode<'a>,
+        last_link: bool,
+    },
+    /// Emitted after renaming an entry while participating locks are held.
+    ///
+    /// Also emitted for a no-op rename (source and destination refer to the
+    /// same inode), with `destination: RenameDestination::NoOp`.
+    Renamed {
+        from: &'a InodeSnapshot<'a>,
+        from_name: &'a OsStr,
+        to: &'a InodeSnapshot<'a>,
+        to_name: &'a OsStr,
+        moved: LockedInode<'a>,
+        destination: RenameDestination,
+    },
+    /// Emitted after linking an existing `inode` under `parent`/`name` while
+    /// participating locks are held.
+    Linked {
+        parent: &'a InodeSnapshot<'a>,
+        name: &'a OsStr,
         inode: LockedInode<'a>,
     },
+    /// Emitted for `fsync` and `fsyncdir` to flush observer state to durable
+    /// storage.
+    ///
+    /// Runs with no inode locks held and propagates errors returned by
+    /// observers back to the caller.
+    Fsync { inode: InodeId, datasync: bool },
+}
+
+/// What was at a rename destination and what happened to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameDestination {
+    /// The destination entry did not exist.
+    Vacant,
+    /// The destination entry was overwritten; its inode lost that link.
+    Overwritten { ino: InodeId, was_last_link: bool },
+    /// Exchange rename: the destination inode moved to the source entry.
+    Exchanged { ino: InodeId },
+    /// Source and destination resolved to the same entry (no-op rename).
+    NoOp,
 }
 
 /// Snapshot of an inode's state taken under its lock (used for parent
@@ -148,9 +212,7 @@ pub enum BackendMut<'a> {
     Symlink(&'a mut dyn SymlinkBackend),
 }
 
-/// Lazy access to an inode that no other thread can touch while observers run
-/// (either held locked by the core filesystem or newly constructed before being
-/// inserted into the inode store).
+/// Lazy access to an inode held locked while observers run.
 pub struct LockedInode<'a> {
     inode: &'a mut Inode,
     context: &'a FsContext<'a>,
@@ -159,7 +221,7 @@ pub struct LockedInode<'a> {
 }
 
 impl<'a> LockedInode<'a> {
-    /// Creates a view over a locked or not-yet-stored `inode`.
+    /// Creates a view over a locked `inode`.
     pub fn new(
         inode: &'a mut Inode,
         context: &'a FsContext<'a>,
@@ -208,6 +270,15 @@ impl<'a> LockedInode<'a> {
 
     pub fn gid(&self) -> u32 {
         self.inode.gid
+    }
+
+    /// Returns the number of open handles for a file inode, or `0` for
+    /// non-file inodes.
+    pub fn open_count(&self) -> u32 {
+        match &self.inode.inode_kind {
+            InodeKind::File { open_count, .. } => *open_count,
+            InodeKind::Directory { .. } | InodeKind::Symlink { .. } => 0,
+        }
     }
 
     /// Returns the operation context for calling backend methods while

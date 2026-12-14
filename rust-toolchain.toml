@@ -1,0 +1,6 @@
+# An exact version, so a new Rust release cannot turn CI red through new lints.
+# Bump it deliberately. CI installs the same version in the clippy job.
+# Formatting is the exception: rustfmt.toml needs `cargo +nightly fmt`.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

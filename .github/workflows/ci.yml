@@ -39,9 +39,10 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
-          toolchain: stable
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.100.1
           components: clippy
-      - run: cargo +stable clippy --all-features --workspace --all-targets -- -D warnings
+      - run: cargo clippy --all-features --workspace --all-targets -- -D warnings
 
   check:
     name: Check

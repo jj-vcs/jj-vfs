@@ -1081,6 +1081,9 @@ async fn control_snapshot_and_checkout() {
     assert_eq!(our_workspace(&client).await.root_tree_id, root0);
 
     // 5. A refused strict checkout fails the command and publishes nothing.
+    // jj-daemon snapshots the mount again after the refusal and, as that
+    // snapshot changes nothing, sends the strict checkout once more, which
+    // is refused too.
     let operation = our_workspace(&client).await.operation_id;
     *handler.refuse_checkouts.lock().unwrap() = true;
     let refused = jj(&daemon, &["new", &changed_commit]).await;
@@ -1089,7 +1092,12 @@ async fn control_snapshot_and_checkout() {
     assert!(stderr.contains("retry"), "{stderr}");
     assert_eq!(
         drain(&requests),
-        [Request::Snapshot, Request::Checkout(root1.clone(), None)]
+        [
+            Request::Snapshot,
+            Request::Checkout(root1.clone(), None),
+            Request::Snapshot,
+            Request::Checkout(root1.clone(), None),
+        ]
     );
     let unchanged = our_workspace(&client).await;
     assert_eq!(unchanged.root_tree_id, root0);

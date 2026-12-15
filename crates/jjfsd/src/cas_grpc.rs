@@ -67,6 +67,7 @@ use jjfsd_proto::MAX_MESSAGE_BYTES;
 use jjfsd_proto::PROTOCOL_VERSION;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
+use opentelemetry::context::FutureExt as _;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
@@ -76,9 +77,11 @@ use tokio_util::task::AbortOnDropHandle;
 use tonic::Code;
 use tonic::Request;
 use tonic::Status;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 use tonic::transport::Uri;
+use tracing::Instrument as _;
 
 use crate::cas::CasClient;
 use crate::cas::FileId;
@@ -90,6 +93,8 @@ use crate::cas::TreeId;
 use crate::cas::TreePage;
 use crate::cas::WorkspaceInfo;
 use crate::cas::WorkspaceRef;
+use crate::telemetry;
+use crate::telemetry::TraceContextInterceptor;
 
 /// The deadline of every call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -244,8 +249,14 @@ impl GrpcCasClient {
         self.channel.clone()
     }
 
-    fn objects(&self) -> VfsObjectsClient<Channel> {
-        VfsObjectsClient::new(self.channel.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES)
+    /// The `VfsObjects` client. Its calls carry the current trace context, such
+    /// as that of a `Control` request (see [`telemetry`]).
+    fn objects(&self) -> VfsObjectsClient<InterceptedService<Channel, TraceContextInterceptor>> {
+        VfsObjectsClient::with_interceptor(
+            self.channel.clone(),
+            telemetry::with_trace_context as TraceContextInterceptor,
+        )
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
     }
 
     fn request<T>(&self, message: T) -> Request<T> {
@@ -538,15 +549,21 @@ impl CasClient for GrpcCasClient {
         );
         let mut client = self.objects();
         // Aborted when dropped, so a cancelled or failed call never leaves an
-        // upload running that could end as a complete file.
-        let upload = AbortOnDropHandle::new(tokio::spawn({
-            let ended = ended.clone();
-            async move {
-                let result = client.write_file(Request::new(requests)).await;
-                // Read at the moment the answer arrived.
-                (result, ended.load(Ordering::SeqCst))
+        // upload running that could end as a complete file. In the current
+        // span, and with the current trace context, which the call carries
+        // (see `objects`).
+        let upload = AbortOnDropHandle::new(tokio::spawn(
+            {
+                let ended = ended.clone();
+                async move {
+                    let result = client.write_file(Request::new(requests)).await;
+                    // Read at the moment the answer arrived.
+                    (result, ended.load(Ordering::SeqCst))
+                }
             }
-        }));
+            .in_current_span()
+            .with_current_context(),
+        ));
         let header = v1alpha::WriteFileRequest {
             msg: Some(Msg::Header(v1alpha::WriteFileHeader {
                 workspace: proto_workspace(workspace),

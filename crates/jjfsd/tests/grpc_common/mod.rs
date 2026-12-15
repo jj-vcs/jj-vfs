@@ -137,6 +137,9 @@ pub struct Fake {
     pub write_finished: tokio::sync::Notify,
     /// `repo_path` and workspace of each request: "<rpc> <repo>/<ws> <path>".
     pub seen: Mutex<Vec<String>>,
+    /// The `traceparent` header of each `StatFile` and `WriteFile`, if any:
+    /// "<rpc> <traceparent>".
+    pub traceparents: Mutex<Vec<String>>,
     /// Makes the next `Control` call fail with this status.
     pub control_status: Mutex<Option<Code>>,
     /// Makes every `Control` call fail with this status.
@@ -207,6 +210,15 @@ impl Fake {
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .expect("the server did not finish the WriteFile calls");
+    }
+
+    fn note_traceparent(&self, rpc: &str, metadata: &tonic::metadata::MetadataMap) {
+        if let Some(traceparent) = metadata.get("traceparent") {
+            self.traceparents
+                .lock()
+                .unwrap()
+                .push(format!("{rpc} {}", traceparent.to_str().unwrap()));
+        }
     }
 
     pub fn seen(&self) -> Vec<String> {
@@ -295,6 +307,7 @@ impl VfsObjects for Objects {
         &self,
         request: Request<StatFileRequest>,
     ) -> Result<Response<StatFileResponse>, Status> {
+        self.0.note_traceparent("stat_file", request.metadata());
         let request = request.into_inner();
         self.0
             .note("stat_file", &request.workspace, &request.repo_path);
@@ -367,6 +380,7 @@ impl VfsObjects for Objects {
         }
         self.0.writes_started.fetch_add(1, Ordering::SeqCst);
         let _finished = Finished(&self.0);
+        self.0.note_traceparent("write_file", request.metadata());
         let mut stream = request.into_inner();
         let first = stream
             .message()

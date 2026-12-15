@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use grpc_common::Daemon;
 use grpc_common::Session;
+use jjfsd::cas::CasClient as _;
 use jjfsd::cas::FileId;
 use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
@@ -94,6 +95,8 @@ struct Handler {
     slow_next_snapshot: Mutex<Option<Duration>>,
     /// Makes the next checkout take this much longer.
     slow_next_checkout: Mutex<Option<Duration>>,
+    /// Each snapshot and checkout makes one `StatFile` call with it.
+    calls_with: Mutex<Option<GrpcCasClient>>,
 }
 
 impl Handler {
@@ -105,6 +108,13 @@ impl Handler {
             self.overlapped.store(true, Ordering::SeqCst);
         }
         self.log.lock().unwrap().push(what);
+        let client = self.calls_with.lock().unwrap().take();
+        if let Some(client) = client {
+            let id = FileId::new(b"none".to_vec());
+            // The fake notes the trace context, and has no such file.
+            let _ = tokio::runtime::Handle::current().block_on(client.stat_file(&ws(), "f", &id));
+            *self.calls_with.lock().unwrap() = Some(client);
+        }
         std::thread::sleep(Duration::from_millis(30));
     }
 
@@ -547,6 +557,106 @@ async fn a_different_major_version_on_reconnect_is_final() {
     assert_eq!(
         result.unwrap_err().kind(),
         core_vfs_reimpl::error::VfsErrorKind::FailedPrecondition
+    );
+}
+
+/// The handler runs in the trace that the request names, a rejected request is
+/// in its trace too, and a failure's span says what kind it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_are_handled_in_the_trace_they_name() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    const TRACES: [&str; 3] = [
+        "11111111111111111111111111111111",
+        "22222222222222222222222222222222",
+        "33333333333333333333333333333333",
+    ];
+    let in_trace = |mut request: ControlFromDaemon, trace: &str| {
+        request.trace_context.insert(
+            "traceparent".to_owned(),
+            format!("00-{trace}-00f067aa0ba902b7-01"),
+        );
+        request
+    };
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    // The handlers run on threads of the runtime, so for the whole process: the
+    // other tests' requests name no trace, and only add spans of their own.
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
+    )
+    .unwrap();
+
+    let mut rig = start().await;
+    let mut session = rig.daemon.next_session().await;
+    expect_attach(session.next().await, b"root0");
+    *rig.handler.calls_with.lock().unwrap() =
+        Some(GrpcCasClient::connect(&rig.daemon.socket).await.unwrap());
+
+    session.send(in_trace(snapshot_request(1), TRACES[0]));
+    let answer = session.next().await.msg;
+    assert!(
+        matches!(answer, Some(FromClient::SnapshotResult(_))),
+        "{answer:?}"
+    );
+    rig.handler
+        .checkout_fails_dirty
+        .store(true, Ordering::SeqCst);
+    session.send(in_trace(checkout_request(2, b"r", None), TRACES[1]));
+    let answer = session.next().await.msg;
+    assert!(matches!(answer, Some(FromClient::Error(_))), "{answer:?}");
+    let mut elsewhere = snapshot_request(3);
+    if let Some(ToClient::SnapshotRequest(request)) = &mut elsewhere.msg {
+        request.workspace.as_mut().unwrap().workspace_name = "other".to_owned();
+    }
+    session.send(in_trace(elsewhere, TRACES[2]));
+    let answer = session.next().await.msg;
+    assert!(matches!(answer, Some(FromClient::Error(_))), "{answer:?}");
+
+    // The calls carry the trace and the request's span, not jj-daemon's.
+    provider.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    let span_of = |trace: &str| {
+        let mut found = spans
+            .iter()
+            .filter(|span| span.span_context.trace_id().to_string() == trace);
+        let span = found.next().expect("no span in the trace");
+        assert!(found.next().is_none(), "more than one span in {trace}");
+        span
+    };
+    let attribute = |trace: &str, key: &str| {
+        span_of(trace)
+            .attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| attribute.value.to_string())
+    };
+    let calls: Vec<_> = TRACES[..2]
+        .iter()
+        .map(|trace| {
+            let span_id = span_of(trace).span_context.span_id();
+            format!("stat_file 00-{trace}-{span_id}-01")
+        })
+        .collect();
+    assert_eq!(*rig.daemon.fake.traceparents.lock().unwrap(), calls);
+    let requests = TRACES.map(|trace| {
+        (
+            attribute(trace, "control.request").unwrap(),
+            attribute(trace, "error.type"),
+        )
+    });
+    assert_eq!(
+        requests,
+        [
+            ("snapshot".to_owned(), None),
+            ("checkout".to_owned(), Some("dirty".to_owned())),
+            ("snapshot".to_owned(), Some("rejected".to_owned())),
+        ]
     );
 }
 

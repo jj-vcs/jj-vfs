@@ -52,3 +52,4 @@ pub mod manifest;
 pub mod marker;
 pub mod overlay;
 pub mod snapshot;
+pub mod telemetry;

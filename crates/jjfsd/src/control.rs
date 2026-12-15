@@ -50,6 +50,7 @@
 //!   still waits for its checkout, so the binary's shutdown can wait for a
 //!   snapshot without dropping the answer jj-daemon publishes on.
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -80,6 +81,7 @@ use tonic::Request;
 use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::telemetry;
 
 /// What changed at one path, as reported by a snapshot (proto
 /// `ChangedEntry`).
@@ -618,16 +620,24 @@ fn proto_workspace(workspace: &WorkspaceRef) -> Option<v1alpha::WorkspaceRef> {
 enum PendingRequest {
     Snapshot {
         request_id: u64,
+        /// `ControlFromDaemon.trace_context`.
+        trace_context: HashMap<String, String>,
     },
     Checkout {
         request_id: u64,
         root: TreeId,
         keep: Option<u64>,
+        /// `ControlFromDaemon.trace_context`.
+        trace_context: HashMap<String, String>,
     },
     /// Answered with `ControlError(INTERNAL)` without calling the handler.
     Reject {
+        /// What was asked for, as its span names it.
+        kind: &'static str,
         request_id: u64,
         message: String,
+        /// `ControlFromDaemon.trace_context`.
+        trace_context: HashMap<String, String>,
     },
 }
 
@@ -689,39 +699,69 @@ fn spawn_request(
     let handler = handler.clone();
     tokio::task::spawn_blocking(move || match request {
         PendingRequest::Reject {
+            kind,
             request_id,
             message,
-        } => error_message(request_id, ControlFailure::Internal(message)),
-        PendingRequest::Snapshot { request_id } => {
-            match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
-                Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
-                Ok(Err(failure)) => error_message(request_id, failure),
-                Err(_) => error_message(
-                    request_id,
-                    ControlFailure::Internal("snapshot handler panicked".to_owned()),
-                ),
-            }
+            trace_context,
+        } => {
+            let span = telemetry::request_span(kind, request_id, &trace_context);
+            telemetry::record_failure(&span, "rejected");
+            error_message(request_id, ControlFailure::Internal(message))
+        }
+        PendingRequest::Snapshot {
+            request_id,
+            trace_context,
+        } => {
+            // In the trace of the jj command that asked, the uploads included.
+            let span = telemetry::request_span("snapshot", request_id, &trace_context);
+            span.in_scope(
+                || match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
+                    Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
+                    Ok(Err(failure)) => {
+                        telemetry::record_failure(&span, failure_kind(&failure));
+                        error_message(request_id, failure)
+                    }
+                    Err(_) => {
+                        telemetry::record_failure(&span, "panic");
+                        error_message(
+                            request_id,
+                            ControlFailure::Internal("snapshot handler panicked".to_owned()),
+                        )
+                    }
+                },
+            )
         }
         PendingRequest::Checkout {
             request_id,
             root,
             keep,
-        } => match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
-            Ok(Ok(())) => v1alpha::ControlFromJjfsd {
-                msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
-                    request_id,
-                })),
-            },
-            Ok(Err(failure)) => error_message(request_id, failure),
-            Err(_) => {
-                // It may have panicked halfway through retiring entries.
-                renew_instance_id();
-                error_message(
-                    request_id,
-                    ControlFailure::Internal("checkout handler panicked".to_owned()),
-                )
-            }
-        },
+            trace_context,
+        } => {
+            let span = telemetry::request_span("checkout", request_id, &trace_context);
+            span.in_scope(|| {
+                match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
+                    Ok(Ok(())) => v1alpha::ControlFromJjfsd {
+                        msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+                            request_id,
+                        })),
+                    },
+                    Ok(Err(failure)) => {
+                        telemetry::record_failure(&span, failure_kind(&failure));
+                        error_message(request_id, failure)
+                    }
+                    Err(_) => {
+                        // It may have panicked halfway through retiring
+                        // entries.
+                        renew_instance_id();
+                        telemetry::record_failure(&span, "panic");
+                        error_message(
+                            request_id,
+                            ControlFailure::Internal("checkout handler panicked".to_owned()),
+                        )
+                    }
+                }
+            })
+        }
     })
 }
 
@@ -759,6 +799,14 @@ fn draw_instance_id() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("the OS random source");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The failure's kind, for the request's span.
+fn failure_kind(failure: &ControlFailure) -> &'static str {
+    match failure {
+        ControlFailure::Dirty(_) => "dirty",
+        ControlFailure::Internal(_) => "internal",
+    }
 }
 
 /// One `Control` stream, from attach to its end.
@@ -932,10 +980,13 @@ async fn run_session(
                         queue.push_back(match check_workspace(workspace, &request.workspace) {
                             Ok(()) => PendingRequest::Snapshot {
                                 request_id: request.request_id,
+                                trace_context: message.trace_context,
                             },
-                            Err(message) => PendingRequest::Reject {
+                            Err(error) => PendingRequest::Reject {
+                                kind: "snapshot",
                                 request_id: request.request_id,
-                                message,
+                                message: error,
+                                trace_context: message.trace_context,
                             },
                         });
                     }
@@ -948,10 +999,13 @@ async fn run_session(
                                 request_id: request.request_id,
                                 root: TreeId::new(request.root_tree_id),
                                 keep: request.keep_entries_after_gen,
+                                trace_context: message.trace_context,
                             },
-                            Err(message) => PendingRequest::Reject {
+                            Err(error) => PendingRequest::Reject {
+                                kind: "checkout",
                                 request_id: request.request_id,
-                                message,
+                                message: error,
+                                trace_context: message.trace_context,
                             },
                         });
                     }

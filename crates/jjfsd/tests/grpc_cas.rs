@@ -607,6 +607,65 @@ async fn write_file_streams_several_chunks_and_reads_back() {
     assert_eq!(again, id);
 }
 
+/// Calls made in a traced span carry its trace context, uploads (which run
+/// in a task of their own) too, so that jj-daemon's spans for them join the
+/// trace; calls outside a trace carry none.
+#[tokio::test]
+async fn calls_carry_the_current_trace_context() {
+    use opentelemetry::trace::TraceContextExt as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing::Instrument as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let daemon = Daemon::start();
+    let client = connect(&daemon).await;
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink))
+            .with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("test"))
+                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                        metadata.name() == "control request"
+                    })),
+            ),
+    );
+    let data = pattern(CHUNK + 1);
+    let write = |path| {
+        let client = &client;
+        let data = &data;
+        async move {
+            client
+                .write_file(&ws(), path, Some(data.len() as u64), &mut data.as_slice())
+                .await
+                .unwrap()
+        }
+    };
+    write("untraced").await;
+    let span = tracing::info_span!("control request");
+    let context = span.context().span().span_context().clone();
+    async {
+        let id = write("traced").await;
+        client.stat_file(&ws(), "traced", &id).await.unwrap();
+    }
+    // A span that only the log sees must not hide the trace.
+    .instrument(tracing::info_span!("walk"))
+    .instrument(span)
+    .await;
+
+    let traceparent = format!("00-{}-{}-01", context.trace_id(), context.span_id());
+    assert_eq!(
+        *daemon.fake.traceparents.lock().unwrap(),
+        [
+            format!("write_file {traceparent}"),
+            format!("stat_file {traceparent}"),
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_file_of_empty_content_sends_only_the_header() {
     let daemon = Daemon::start();

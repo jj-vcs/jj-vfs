@@ -250,6 +250,14 @@ fn spawn_jjfsd_with(socket: &Path, mount: &Path, state: &Path, extra: &[&str]) -
         .unwrap()
 }
 
+/// A `--shutdown-wait` far longer than any exit takes, so that a test can tell
+/// "unmounts at once" from "waited" with a bound a busy machine still meets.
+const LONG_WAIT: &str = "60";
+
+/// What "at once" allows on a loaded machine: unmounting and exiting can take
+/// seconds there, but stays far below [`LONG_WAIT`].
+const AT_ONCE: Duration = Duration::from_secs(20);
+
 /// jjfsd's exit status when it stops with changes no snapshot has seen.
 const EXIT_CHANGES_LEFT: i32 = 3;
 
@@ -746,10 +754,10 @@ fn a_signal_without_jj_daemon_exits_at_once_and_warns() {
 
     let signalled = Instant::now();
     send_signal(&child, libc::SIGTERM);
-    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
     assert_left_changes(status, &mut child);
     assert!(
-        signalled.elapsed() < Duration::from_secs(2),
+        signalled.elapsed() < AT_ONCE,
         "took {:?}",
         signalled.elapsed()
     );
@@ -778,7 +786,13 @@ fn a_second_signal_cuts_the_wait_short() {
     let mount = dir.path().join("mnt");
     fs::create_dir(&mount).unwrap();
     let state = dir.path().join("state");
-    let mut child = spawn_jjfsd_for_outage(&daemon.socket, &mount, &state);
+    let mut child = spawn_jjfsd_with(
+        &daemon.socket,
+        &mount,
+        &state,
+        &["--shutdown-wait", LONG_WAIT],
+    );
+    let mut stderr = StderrLines::of(&mut child);
     wait_until_served(&mut child, &mount);
     let mut session = runtime.block_on(daemon.next_session());
     expect_attach(&runtime, &mut session, b"root");
@@ -788,30 +802,25 @@ fn a_second_signal_cuts_the_wait_short() {
         other => panic!("expected workspace_dirty, got {other:?}"),
     }
 
-    // This fake jj-daemon never snapshots: jjfsd waits for it.
+    // This fake jj-daemon never snapshots: jjfsd waits for it. The wait is
+    // announced without RUST_LOG: a user who pressed Ctrl-C sees why jjfsd has
+    // not exited yet, and how to stop it at once.
     send_signal(&child, libc::SIGTERM);
-    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        stderr.wait_for("signal again to unmount at once", Duration::from_secs(10)),
+        "jjfsd did not announce the wait"
+    );
     assert_still_running(&mut child, "before the wait was over");
     assert!(is_mounted(&mount));
 
     let second = Instant::now();
     send_signal(&child, libc::SIGINT);
-    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let status = wait_for_exit(&mut child, Duration::from_secs(30));
     assert_left_changes(status, &mut child);
-    assert!(
-        second.elapsed() < Duration::from_secs(2),
-        "took {:?}",
-        second.elapsed()
-    );
+    assert!(second.elapsed() < AT_ONCE, "took {:?}", second.elapsed());
     assert!(!is_mounted(&mount));
-    let stderr = stderr_of(&mut child);
+    let stderr = stderr.rest();
     assert!(stderr.contains("lost-"), "{stderr}");
-    // The wait is announced without RUST_LOG: a user who pressed Ctrl-C sees
-    // why jjfsd has not exited yet, and how to stop it at once.
-    assert!(
-        stderr.contains("signal again to unmount at once"),
-        "{stderr}"
-    );
 }
 
 /// Runs jjfsd with stderr captured and its own info logs on.
@@ -823,6 +832,7 @@ fn spawn_jjfsd_logging(socket: &Path, mount: &Path, state: &Path) -> Child {
         .arg(mount)
         .arg("--state-dir")
         .arg(state)
+        .args(["--shutdown-wait", LONG_WAIT])
         .env("RUST_LOG", "jjfsd=info")
         .stdin(Stdio::null())
         .stderr(Stdio::piped())

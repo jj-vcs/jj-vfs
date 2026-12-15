@@ -35,6 +35,12 @@
 //!   exactly what the walk saw and a write never waits for an upload.
 //! * Staging files are opened for each call, never kept open, so retiring or
 //!   discarding a file can delete its staging file at once.
+//! * `fsync` and `fdatasync` sync a dirty file's staging file, then the staging
+//!   directory, so that the file's bytes and its entry there survive a crash of
+//!   jjfsd or of the machine. The next start moves them to `lost-*`, under the
+//!   staging file's name: which workspace path they belong to is only in
+//!   memory, until a write-ahead log records it. A clean file's content is
+//!   jj-daemon's already.
 
 use std::fs;
 use std::fs::OpenOptions;
@@ -302,7 +308,12 @@ impl JjFile {
             return Ok(());
         }
         let copy = overlay.new_staging_path();
-        let copied = fs::copy(&staging, &copy).and_then(|_| fs::rename(&copy, &staging));
+        // The copy's data is synced before it replaces the staging file: an
+        // fsync may already have made the old content durable, and a crash
+        // after the rename must not leave an unsynced copy in its place.
+        let copied = fs::copy(&staging, &copy)
+            .and_then(|_| fs::File::open(&copy)?.sync_data())
+            .and_then(|()| fs::rename(&copy, &staging));
         if let Err(error) = copied {
             remove_if_present(&copy);
             return Err(self.staging_error(error));
@@ -323,6 +334,26 @@ impl JjFile {
             self.local.mtime = Some(now);
             self.local.uploaded = None;
         }
+    }
+
+    /// Makes a dirty file's content durable (see the module docs). `datasync`
+    /// syncs only the bytes and the size.
+    pub(super) fn sync_local(&self, context: &FsContext<'_>, datasync: bool) -> VfsResult<()> {
+        if !self.is_dirty() || self.local.unwritten {
+            // A clean file has nothing local; a file created and never
+            // written has no bytes, and its name is only in memory.
+            return Ok(());
+        }
+        let file =
+            fs::File::open(self.staging_path()?).map_err(|error| self.staging_error(error))?;
+        let synced = if datasync {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        };
+        synced.map_err(|error| self.staging_error(error))?;
+        // An fsync error (EIO, ENOSPC) goes back to the application as is.
+        Ok(overlay(context)?.sync_staging_dir()?)
     }
 
     pub(super) fn write_local(

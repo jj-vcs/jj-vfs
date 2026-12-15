@@ -181,7 +181,7 @@ fn has_content(path: &Path) -> io::Result<bool> {
 
 /// Moves every non-empty directory or file of `paths` into a new
 /// `<state_dir>/lost-<unix seconds>/`, keeping its name.
-fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
+fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<PathBuf>> {
     let mut lost: Option<PathBuf> = None;
     for dir in paths {
         if !has_content(dir)? {
@@ -207,7 +207,7 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
         let name = dir.file_name().unwrap_or_default();
         fs::rename(dir, target.join(name))?;
     }
-    if let Some(lost) = lost {
+    if let Some(lost) = &lost {
         tracing::warn!(
             "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` \
              name the path of each staging file",
@@ -216,7 +216,7 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
             manifest::ORIGINS,
         );
     }
-    Ok(())
+    Ok(lost)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -238,7 +238,7 @@ impl Overlay {
         let pins_dir = state_dir.join("pins");
         let manifest_path = state_dir.join(manifest::MANIFEST);
         let origins_path = state_dir.join(manifest::ORIGINS);
-        move_leftovers_aside(
+        let lost = move_leftovers_aside(
             state_dir,
             &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
         )?;
@@ -248,6 +248,17 @@ impl Overlay {
         // Empty ones were not moved aside; they describe nothing.
         for file in [&manifest_path, &origins_path] {
             remove_if_present(file)?;
+        }
+        // Syncing `staging/` (on fsync) makes its entries durable, not its
+        // own entry, made fresh here: sync the state directory (and its
+        // parent, on the first start), and the `lost-*` directory the old
+        // files moved to, so that a synced staging file has a name after a
+        // crash of the machine.
+        let mut dirs = vec![state_dir.to_owned()];
+        dirs.extend(state_dir.parent().map(Path::to_owned));
+        dirs.extend(lost);
+        for dir in dirs {
+            fs::File::open(&dir)?.sync_all()?;
         }
         Ok(Self {
             state: Mutex::new(OverlayState {
@@ -443,6 +454,12 @@ impl Overlay {
     /// A fresh path for a staging file. Nothing is created.
     pub fn new_staging_path(&self) -> PathBuf {
         self.staging_dir.join(self.next_file_name())
+    }
+
+    /// Syncs the staging directory, so that the staging files created or
+    /// renamed in it so far are there after a crash of the machine.
+    pub fn sync_staging_dir(&self) -> io::Result<()> {
+        fs::File::open(&self.staging_dir)?.sync_all()
     }
 
     /// A fresh path for a pinned copy of a staging file, made by the

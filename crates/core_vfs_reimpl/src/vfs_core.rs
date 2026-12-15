@@ -1010,6 +1010,22 @@ impl Filesystem for VfsCore {
         Ok(written)
     }
 
+    fn fsync(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+    ) -> VfsResult<()> {
+        let fd = self.file_descriptor(fh)?;
+        let context = self.create_context(user);
+        let mut locked = lock_inode(&self.store, ino)?;
+        match &mut locked.get_mut(ino)?.kind {
+            InodeKind::File { backend, .. } => backend.fsync(&context, fd, datasync),
+            kind => Err(not_a_file(kind)),
+        }
+    }
+
     fn release(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()> {
         let fd = self.file_handles.remove(fh).ok_or_else(|| bad_handle(fh))?;
         let context = self.create_context(user);

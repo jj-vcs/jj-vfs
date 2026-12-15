@@ -108,7 +108,15 @@ Writes go to local staging files and an in-memory dirty set. jj-daemon asks
 for a snapshot over the `Control` stream, writes the commit, and then sends a
 checkout that retires what the snapshot saw (see "Snapshot semantics" in the
 proto). There is no write-ahead log yet, so a jjfsd crash before a snapshot
-loses unsnapshotted writes.
+loses unsnapshotted writes from the workspace: their bytes end up in `lost-*`
+(see above), under the staging file's name, as the path they belong to was
+only in memory.
+
+`fsync` and `fdatasync` on a changed file sync its staging file and the
+staging directory, so that the bytes survive a crash of the machine too (in
+`lost-*`). On a file unchanged since the last checkout they do nothing: its
+content is jj-daemon's. `fsync` on a directory does nothing yet: names,
+renames and deletions are only in memory until a snapshot.
 
 * A snapshot carries every changed path: v1alpha has no ignore filtering, so
   build outputs are committed too and never dropped by a checkout.

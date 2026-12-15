@@ -23,6 +23,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use core_vfs_reimpl::backends::FileBackend;
+use core_vfs_reimpl::backends::FileDescriptor;
 use core_vfs_reimpl::backends::SymlinkBackend;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsErrorKind;
@@ -660,6 +661,71 @@ fn a_written_file_whose_staging_file_vanished_fails_with_eio() {
     assert!(!staging(&file).exists(), "never recreated");
     let pins = std::fs::read_dir(env.state_dir.path().join("pins")).unwrap();
     assert_eq!(pins.count(), 0);
+}
+
+/// `fsync` and `fdatasync` on a dirty file sync its staging file: they
+/// succeed while it is there, and fail with `EIO` once it is gone, instead
+/// of reporting writes durable that no longer exist anywhere.
+#[test]
+fn fsync_syncs_the_staging_file() {
+    let env = env();
+    let mut file = clean_file(&env, b"one");
+    file.write(&env.context(), None, 0, b"two").unwrap();
+    for datasync in [false, true] {
+        file.fsync(&env.context(), FileDescriptor::Stateless, datasync)
+            .unwrap();
+    }
+    assert_eq!(std::fs::read(staging(&file)).unwrap(), b"two");
+
+    std::fs::remove_file(staging(&file)).unwrap();
+    for datasync in [false, true] {
+        let error = file
+            .fsync(&env.context(), FileDescriptor::Stateless, datasync)
+            .unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "datasync {datasync}: {error}");
+    }
+}
+
+/// A write while an upload holds the pin replaces the fsynced staging file
+/// with a copy (synced before the rename), which keeps the fsynced bytes
+/// and gets the new ones; the pin keeps what the walk saw.
+#[test]
+fn a_write_after_fsync_and_pin_replaces_the_staging_file_with_a_copy() {
+    use std::os::unix::fs::MetadataExt as _;
+    let env = env();
+    let mut file = clean_file(&env, b"one");
+    file.write(&env.context(), None, 0, b"two").unwrap();
+    file.fsync(&env.context(), FileDescriptor::Stateless, true)
+        .unwrap();
+    let inode = |file: &JjFile| std::fs::metadata(staging(file)).unwrap().ino();
+    let before = inode(&file);
+    let pin = file.pin_for_upload(&env.overlay).unwrap().unwrap();
+    file.write(&env.context(), None, 3, b"!").unwrap();
+    assert_ne!(inode(&file), before, "the staging file is a new copy");
+    assert_eq!(std::fs::read(staging(&file)).unwrap(), b"two!");
+    assert_eq!(std::fs::read(&pin).unwrap(), b"two");
+    file.fsync(&env.context(), FileDescriptor::Stateless, false)
+        .unwrap();
+}
+
+/// A clean file has nothing local to sync, and a new file never written
+/// has no staging file yet: `fsync` succeeds and fetches nothing.
+#[test]
+fn fsync_of_a_clean_or_unwritten_file_does_nothing() {
+    let env = env();
+    let mut file = clean_file(&env, b"one");
+    let before = env.cas.calls();
+    file.fsync(&env.context(), FileDescriptor::Stateless, false)
+        .unwrap();
+    assert_eq!(env.cas.calls(), before);
+    assert!(!file.is_dirty());
+
+    let path = env.overlay.new_staging_path();
+    let mut empty = JjFile::new_empty(path.clone(), 1, false);
+    empty
+        .fsync(&env.context(), FileDescriptor::Stateless, true)
+        .unwrap();
+    assert!(!path.exists());
 }
 
 #[test]

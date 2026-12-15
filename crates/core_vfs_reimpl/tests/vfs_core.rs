@@ -877,11 +877,12 @@ fn mutations_do_not_notify() {
 // Backends with behaviour the in-memory ones lack
 // ---------------------------------------------------------------------------
 
-/// A file that returns at most `CHUNK` bytes per read and counts its
-/// `release` calls.
+/// A file that returns at most `CHUNK` bytes per read, counts its
+/// `release` calls and records the `datasync` of its `fsync` calls.
 struct ChunkyFile {
     data: Vec<u8>,
     releases: Arc<AtomicUsize>,
+    fsyncs: Arc<std::sync::Mutex<Vec<bool>>>,
 }
 
 const CHUNK: usize = 3;
@@ -934,11 +935,25 @@ impl FileBackend for ChunkyFile {
         self.releases.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    fn fsync(&mut self, _: &FsContext<'_>, _: FileDescriptor, datasync: bool) -> VfsResult<()> {
+        self.fsyncs.lock().unwrap().push(datasync);
+        Ok(())
+    }
 }
 
 /// A root holding one `ChunkyFile` named "chunky".
 fn chunky_fixture(data: &[u8]) -> (Fixture, Arc<AtomicUsize>) {
+    let (f, releases, _) = chunky_fixture_with_fsyncs(data);
+    (f, releases)
+}
+
+/// [`chunky_fixture`], and the `datasync` of each `fsync` the file got.
+fn chunky_fixture_with_fsyncs(
+    data: &[u8],
+) -> (Fixture, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<bool>>>) {
     let releases = Arc::new(AtomicUsize::new(0));
+    let fsyncs = Arc::new(std::sync::Mutex::new(vec![]));
     let mut root = memory_root();
     root.insert_new_child(
         "chunky".into(),
@@ -947,10 +962,11 @@ fn chunky_fixture(data: &[u8]) -> (Fixture, Arc<AtomicUsize>) {
         NewChild::File(Box::new(ChunkyFile {
             data: data.to_vec(),
             releases: releases.clone(),
+            fsyncs: fsyncs.clone(),
         })),
     )
     .unwrap();
-    (fixture_with_root(Box::new(root)), releases)
+    (fixture_with_root(Box::new(root)), releases, fsyncs)
 }
 
 #[test]
@@ -968,6 +984,24 @@ fn read_retries_short_backend_reads_until_the_buffer_is_full() {
     );
     assert_eq!(f.fs.read(user(), ino, opened.fh, 10, 4).unwrap(), b"");
     f.fs.release(user(), ino, opened.fh).unwrap();
+}
+
+/// `fsync` and `fdatasync` reach the file's backend, with `datasync`, for
+/// an open handle only.
+#[test]
+fn fsync_reaches_the_backend() {
+    let (f, _, fsyncs) = chunky_fixture_with_fsyncs(b"x");
+    let ino = f.lookup(ROOT, "chunky").unwrap().ino;
+    let opened = f.fs.open(user(), ino, OpenFlags::new(0)).unwrap();
+    f.fs.fsync(user(), ino, opened.fh, false).unwrap();
+    f.fs.fsync(user(), ino, opened.fh, true).unwrap();
+    assert_eq!(*fsyncs.lock().unwrap(), [false, true]);
+    f.fs.release(user(), ino, opened.fh).unwrap();
+    assert_eq!(
+        errno(f.fs.fsync(user(), ino, opened.fh, false)),
+        libc::EBADF
+    );
+    assert_eq!(fsyncs.lock().unwrap().len(), 2);
 }
 
 #[test]

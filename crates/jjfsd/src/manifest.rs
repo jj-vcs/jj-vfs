@@ -30,9 +30,10 @@
 //!   for a created file, whose directory a backend doesn't know. It names the
 //!   files the last walk didn't see. One `write` before the reply to the FUSE
 //!   call that made the staging file: it outlives a killed or crashed jjfsd at
-//!   once, and a crash of the kernel once the next walk syncs it
-//!   (`Overlay::sync_paths`). Lines are not synced one by one, which would add
-//!   a disk wait to the first write of every file.
+//!   once, and a crash of the kernel once the next walk (`Overlay::sync_paths`)
+//!   or `fsync` of a changed file (`Overlay::sync_new_origins`) syncs it. Lines
+//!   are not synced one by one, which would add a disk wait to the first write
+//!   of every file.
 //! * Both describe the staging directory's content, so a checkout or a walk
 //!   after which nothing is dirty deletes them (`Overlay::forget_paths`), and
 //!   the next start moves them to `lost-*` with the staging files.

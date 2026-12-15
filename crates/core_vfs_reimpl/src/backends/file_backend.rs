@@ -109,6 +109,20 @@ pub trait FileBackend: Send {
         Ok(())
     }
 
+    /// Puts the bytes written so far on stable storage (`fsync`).
+    /// `datasync` asks only for the content and the size (`fdatasync`), not
+    /// the other attributes. Runs under the store lock (see `locking`). The
+    /// default does nothing: right for a backend with nothing of its own to
+    /// persist (content held elsewhere, or in-memory test nodes).
+    fn fsync(
+        &mut self,
+        _context: &FsContext<'_>,
+        _fh: FileDescriptor,
+        _datasync: bool,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Manipulates allocated disk space for the range `[offset, offset +
     /// length)`.
     fn fallocate(

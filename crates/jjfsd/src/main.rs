@@ -77,6 +77,7 @@ use jjfsd::control::run_control_with;
 use jjfsd::marker::MarkerConfig;
 use jjfsd::overlay::CheckoutPhase;
 use jjfsd::overlay::Overlay;
+use jjfsd::overlay::create_state_dir;
 use tokio::signal::unix::Signal;
 use tokio::signal::unix::SignalKind;
 
@@ -360,21 +361,16 @@ fn validate_workspace(workspace: &WorkspaceRef) -> VfsResult<()> {
     Ok(())
 }
 
-/// Creates `dir` and its missing parents with mode 0700. An existing `dir`
-/// must be ours, and is tightened to 0700.
+/// Creates `dir` and its missing parents with mode 0700 (`create_state_dir`).
+/// An existing `dir` must be ours, and is tightened to 0700.
 fn create_private_dir(dir: &Path) -> VfsResult<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     let failed = |what: &str, error: std::io::Error| {
         VfsError::internal(format!("{what} {}", dir.display())).with_source(error)
     };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|error| failed("cannot create", error))?;
+    create_state_dir(dir).map_err(|error| failed("cannot create", error))?;
     let metadata = std::fs::metadata(dir).map_err(|error| failed("cannot stat", error))?;
     // SAFETY: getuid has no preconditions and cannot fail.
     if metadata.uid() != unsafe { libc::getuid() } {

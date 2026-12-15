@@ -73,7 +73,8 @@ use crate::overlay_index::PersistKind;
 /// What a file records about local changes besides its content.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LocalAttrs {
-    /// Permission bits from the last chmod, if any.
+    /// Permission bits from the last chmod, or the mode the file was created
+    /// with. Held in memory only: a jjfsd restart forgets them.
     perm: Option<u16>,
     atime: Option<SystemTime>,
     mtime: Option<SystemTime>,
@@ -730,8 +731,11 @@ impl JjFile {
             }
         } else if as_uploaded {
             // The same times as while it was dirty, so none goes backwards;
-            // the ctime at least as late as the mtime, as a dirty file's.
+            // the ctime at least as late as the mtime, as a dirty file's. The
+            // mode stays too, as on a disk where jj records only the
+            // executable bit (a `chmod 600` key must stay 600).
             LocalAttrs {
+                perm: self.local.perm.filter(|_| same_bit),
                 atime: self.local.atime,
                 mtime: self.local.mtime,
                 ctime: self.local.ctime.max(self.local.mtime),
@@ -743,9 +747,11 @@ impl JjFile {
     }
 
     /// A new, empty file whose staging file `staging` its first write creates,
-    /// so a creation that core rolls back leaves nothing on disk.
-    pub fn new_empty(staging: PathBuf, generation: u64, executable: bool) -> Self {
-        let mut file = Self::dirty(staging, generation, executable);
+    /// so a creation that core rolls back leaves nothing on disk. It shows
+    /// `perm`, the mode it was created with (the umask applied).
+    pub fn new_empty(staging: PathBuf, generation: u64, perm: u16) -> Self {
+        let mut file = Self::dirty(staging, generation, perm & 0o111 != 0);
+        file.local.perm = Some(perm & 0o7777);
         file.local.unwritten = true;
         file
     }

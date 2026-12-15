@@ -524,19 +524,30 @@ fn an_unlinked_overlay_entry_is_forgotten_and_its_bytes_deleted() {
 #[test]
 fn promoting_a_big_overlay_directory_is_fast() {
     // Sixteen thousand files: a scan of every overlay entry per promoted entry
-    // takes seconds, a walk of the subtree takes milliseconds.
+    // takes seconds, a walk of the subtree takes milliseconds. Measured in
+    // CPU time, which a loaded machine does not stretch as it does the wall
+    // clock (from 25 ms to 400 ms).
     let m = mount_with_rules("target/\n");
     m.mkdir("target");
     for i in 0..16000 {
         m.write(&format!("target/f{i}.o"), b"o");
     }
-    let started = std::time::Instant::now();
+    let started = thread_cpu_time();
     m.rename("target", "out");
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(1000),
-        "{:?}",
-        started.elapsed()
-    );
+    let used = thread_cpu_time() - started;
+    assert!(used < std::time::Duration::from_millis(1000), "{used:?}");
+}
+
+/// The CPU time the calling thread has used so far.
+fn thread_cpu_time() -> std::time::Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid `timespec` for the call to fill in.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 #[test]

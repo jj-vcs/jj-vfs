@@ -44,10 +44,16 @@
 //! go of the mount are settled the same way after it.
 //!
 //! Startup order: connect and `Hello`; `ListWorkspaces` for the root tree;
-//! build the root (a `JjDirectory` plus the `.jj` marker), `VfsCore` and the
-//! mount; then run the `Control` stream with jjfsd's snapshot and checkout
-//! handler (package A6), whose overlay keeps the dirty state under
-//! `--state-dir`.
+//! build the root (a `JjDirectory` plus the `.jj` marker) and `VfsCore`; run
+//! the `Control` stream with jjfsd's snapshot and checkout handler (package
+//! A6), whose overlay keeps the dirty state under `--state-dir`; and only
+//! when jj-daemon's `Settings`, the reply to the attach, have arrived and
+//! passed (`jj-lib` version), mount. Until then nothing is served, and a
+//! failed attach (jj-daemon unreachable, no `Settings` within the timeout, a
+//! wrong first message, another jj-lib version) exits with an error and
+//! mounts nothing: there is no write yet to keep a mount for. A signal
+//! meanwhile stops the start. The settings are kept in memory only; each
+//! attach, also after the mount is up, replaces them.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -78,6 +84,8 @@ use jjfsd::marker::MarkerConfig;
 use jjfsd::overlay::CheckoutPhase;
 use jjfsd::overlay::Overlay;
 use jjfsd::overlay::create_state_dir;
+use jjfsd::read_only::GatedFilesystem;
+use jjfsd::settings::SettingsHandle;
 use tokio::signal::unix::Signal;
 use tokio::signal::unix::SignalKind;
 
@@ -250,22 +258,59 @@ fn run(args: Args) -> VfsResult<Stopped> {
             VfsError::internal("cannot install signal handlers").with_source(error)
         })?
     };
-    let session = FuserAdapter::new(core.clone(), AdapterConfig::default()).mount(&mount)?;
-    tracing::info!(workspace = %args.workspace, mount = %mount.display(), "mounted");
-
     let handler = Arc::new(JjControlHandler::new(
-        core,
+        core.clone(),
         Arc::clone(&overlay),
         Arc::clone(&cas),
         args.workspace.clone(),
     ));
+    let settings = SettingsHandle::new();
     let mut control = handle.spawn(run_control_with(
         channel,
         args.workspace.clone(),
         handler.clone(),
         dirty_receiver,
-        ControlOptions::default(),
+        ControlOptions {
+            settings: settings.clone(),
+            give_up_before_settings: true,
+            ..ControlOptions::default()
+        },
     ));
+    // No mount before the settings: the mount would serve a tree that
+    // jj-daemon, and the ignore rules, may not yet agree with.
+    match handle.block_on(wait_for_first_settings(
+        &settings,
+        &mut control,
+        &mut signals,
+    )) {
+        Started::Settings => {}
+        Started::Signal => {
+            tracing::info!("stopped before the settings arrived; nothing was mounted");
+            control.abort();
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            return Ok(Stopped::Clean);
+        }
+        Started::Failed(error) => {
+            control.abort();
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            return Err(error);
+        }
+    }
+    // Every change goes through the gate, so that the Control task can make the
+    // mount read-only without a write slipping past it.
+    let gated = Arc::new(GatedFilesystem::new(core, handler.write_gate()));
+    let session = match FuserAdapter::new(gated, AdapterConfig::default()).mount(&mount) {
+        Ok(session) => session,
+        Err(error) => {
+            // The Control task is attached: stop it before returning, so that
+            // jj-daemon sees the stream end now and no task outlives the
+            // failed start.
+            control.abort();
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            return Err(error);
+        }
+    };
+    tracing::info!(workspace = %args.workspace, mount = %mount.display(), "mounted");
 
     let exit = handle.block_on(wait_for_exit(&mount, &mut control, &mut signals));
     let settle_because = |signals: &mut Signals, detached: &'static str| {
@@ -304,10 +349,13 @@ fn run(args: Args) -> VfsResult<Stopped> {
         Exit::ControlEnded(error) => {
             tracing::error!(%error, "the Control stream ended; shutting down");
             let result = session.unmount();
-            // Nothing can snapshot from here on, but the store may hold writes:
-            // one that landed after a refusal found the workspace clean, or any
-            // the task held when it died. Settling without a stream counts them
-            // and says where they go, as after a signal.
+            // Nothing can snapshot from here on. When the stream ended on a
+            // jj-lib mismatch, the Control task made the mount read-only before
+            // it found the workspace clean, so no write was acknowledged after
+            // that and the store holds none; a refusal that does not do this
+            // (an unknown workspace) can still leave one that landed after the
+            // check, and so can a task that died. Settling without a stream
+            // counts them and says where they go, as after a signal.
             settled = settle_because(&mut signals, CONTROL_ENDED);
             result.and(Err(error))
         }
@@ -426,6 +474,36 @@ impl Signals {
             _ = self.hangup.recv() => {}
             _ = self.quit.recv() => {}
         }
+    }
+}
+
+/// How the wait for the first `Settings` ended.
+enum Started {
+    Settings,
+    Signal,
+    Failed(VfsError),
+}
+
+/// Waits until the `Control` stream has stored its first `Settings`, a
+/// termination signal, or the end of the `Control` task, which at startup is
+/// the error of a failed attach.
+async fn wait_for_first_settings(
+    settings: &SettingsHandle,
+    control: &mut tokio::task::JoinHandle<VfsResult<()>>,
+    signals: &mut Signals,
+) -> Started {
+    let mut changes = settings.subscribe();
+    tokio::select! {
+        () = signals.recv() => Started::Signal,
+        arrived = changes.wait_for(Option::is_some) => match arrived {
+            Ok(_) => Started::Settings,
+            Err(_) => Started::Failed(VfsError::internal("the settings handle closed")),
+        },
+        ended = &mut *control => Started::Failed(match ended {
+            Ok(Err(error)) => error,
+            Ok(Ok(())) => VfsError::unavailable("the Control stream ended before the settings"),
+            Err(error) => VfsError::internal("the Control task died").with_source(error),
+        }),
     }
 }
 

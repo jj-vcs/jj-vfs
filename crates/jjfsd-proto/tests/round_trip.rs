@@ -26,6 +26,7 @@ use jjfsd_proto::v1alpha::ControlFromJjfsd;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::HelloRequest;
 use jjfsd_proto::v1alpha::HelloResponse;
+use jjfsd_proto::v1alpha::IgnoreFile;
 use jjfsd_proto::v1alpha::ListWorkspacesResponse;
 use jjfsd_proto::v1alpha::ProtocolVersion;
 use jjfsd_proto::v1alpha::ReadFileRequest;
@@ -34,6 +35,7 @@ use jjfsd_proto::v1alpha::ReadSymlinkRequest;
 use jjfsd_proto::v1alpha::ReadSymlinkResponse;
 use jjfsd_proto::v1alpha::ReadTreeRequest;
 use jjfsd_proto::v1alpha::ReadTreeResponse;
+use jjfsd_proto::v1alpha::Settings;
 use jjfsd_proto::v1alpha::SnapshotRequest;
 use jjfsd_proto::v1alpha::SnapshotResult;
 use jjfsd_proto::v1alpha::StatFileRequest;
@@ -310,6 +312,34 @@ fn control_request_trace_context_round_trips() {
         ]
         .into(),
     });
+}
+
+#[test]
+fn settings_round_trips_with_binary_excludes() {
+    round_trip(&ControlFromDaemon {
+        msg: Some(control_from_daemon::Msg::Settings(Settings {
+            excludes: vec![
+                IgnoreFile {
+                    origin: "/home/u/.config/git/ignore".to_owned(),
+                    content: b".idea/\n\xff\x00binary\n".to_vec(),
+                },
+                IgnoreFile {
+                    origin: "/repo/.git/info/exclude".to_owned(),
+                    content: Vec::new(),
+                },
+            ],
+            jj_lib_version: "0.48.0".to_owned(),
+        })),
+        ..Default::default()
+    });
+    // An empty Settings is a message, not an absent one: it replaces the
+    // previous settings with "no excludes".
+    let empty = ControlFromDaemon {
+        msg: Some(control_from_daemon::Msg::Settings(Settings::default())),
+        ..Default::default()
+    };
+    round_trip(&empty);
+    assert_ne!(empty.encode_to_vec().len(), 0);
 }
 
 #[test]

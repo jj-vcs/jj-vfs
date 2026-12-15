@@ -120,6 +120,18 @@ loses unsnapshotted writes.
 * Reads name the origin path of an object (where it is in the committed
   tree), even after a local rename.
 
+## Tracing
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` set to an OTLP/HTTP collector, such as
+`http://localhost:4318`, jjfsd exports an OpenTelemetry span for each snapshot
+and checkout that jj-daemon asks for, in the trace of the jj command behind
+it. Only `http://` is supported.
+
+Set `OTEL_TRACES_SAMPLER=parentbased_always_off` too. jjfsd then only continues
+the trace of a jj command, and starts none for background snapshots.
+
+`src/telemetry.rs` says what a span carries. Paths are never in it.
+
 ## Test Data
 
 Until jj-daemon loads workspaces from jj-server, tests use a local backing

@@ -29,6 +29,11 @@
 //! rather than failing quietly: the collector is meant to run on the same
 //! machine. `OTEL_RESOURCE_ATTRIBUTES` is added to the exported resource.
 //!
+//! Run jjfsd with `OTEL_TRACES_SAMPLER=parentbased_always_off`: it then only
+//! continues the trace of a jj command. Without it, a request that names no
+//! trace, such as that of a background snapshot when jj-daemon doesn't trace
+//! it, starts a trace of its own.
+//!
 //! An exported span carries its name, the request's kind and id, how the
 //! request failed (a kind, never the message, which may hold a path), and how
 //! long it was busy and idle.
@@ -88,10 +93,10 @@ where
     if !configured {
         return None;
     }
-    if let Some(endpoint) = https_endpoint(|name| std::env::var(name).ok()) {
+    if let Some(variable) = https_endpoint(|name| std::env::var(name).ok()) {
         // Before the subscriber is set up, so not through `tracing`.
         eprintln!(
-            "jjfsd: not exporting spans: {endpoint} is an https:// endpoint, and only http:// is \
+            "jjfsd: not exporting spans: {variable} is an https:// endpoint, and only http:// is \
              supported; run a collector on this machine and point OTEL_EXPORTER_OTLP_ENDPOINT at \
              it"
         );
@@ -102,9 +107,14 @@ where
         .build()
     {
         Ok(exporter) => exporter,
-        Err(error) => {
+        Err(_) => {
             // Before the subscriber is set up, so not through `tracing`.
-            eprintln!("jjfsd: not exporting spans: {error}");
+            // Without the error's text: it quotes an endpoint it can't parse,
+            // which may hold a credential.
+            eprintln!(
+                "jjfsd: not exporting spans: can't set up the exporter; check the \
+                 OTEL_EXPORTER_OTLP_* variables"
+            );
             return None;
         }
     };
@@ -125,22 +135,23 @@ where
     Some((layer, TracerGuard(provider)))
 }
 
-/// The OTLP endpoint, if it is configured with `https://`, which the exporter
-/// cannot reach (it is built without TLS). `var` reads the environment.
-fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    [
+/// The variable that sets the OTLP endpoint, if it is an `https://` one, which
+/// the exporter cannot reach (it is built without TLS). The name and not the
+/// value, which may hold a credential, for the warning. `var` reads the
+/// environment.
+fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let (name, value) = [
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
     ]
-    .iter()
-    .filter_map(|name| var(name))
-    .find(|value| !value.is_empty())
-    .filter(|value| {
-        value
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("https://")
-    })
+    .into_iter()
+    .filter_map(|name| Some((name, var(name)?)))
+    .find(|(_, value)| !value.is_empty())?;
+    value
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+        .then_some(name)
 }
 
 /// Whether spans and events of this kind may leave the process: only this
@@ -375,7 +386,7 @@ mod tests {
         );
         assert_eq!(
             https_endpoint(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector")])),
-            Some("https://collector".to_owned())
+            Some("OTEL_EXPORTER_OTLP_ENDPOINT")
         );
         assert_eq!(
             https_endpoint(env(&[

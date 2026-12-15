@@ -58,8 +58,9 @@
 //!     `origins` and the state directory). It can take long for a large file on
 //!     a slow disk, and the kernel sends one after each write to an `O_SYNC` or
 //!     `O_DSYNC` file; acceptable with one request thread. Moving it out of the
-//!     lock needs the file opened under the lock, and a staging file replaced
-//!     (`unpin`) only by a synced copy, which it is.
+//!     lock needs the file opened under the lock, and the copy that replaces a
+//!     staging file (`unpin`) synced whenever an `fsync` may be running, not
+//!     only after one succeeded.
 //!   - Never under the lock: the `Control` stream, snapshot uploads
 //!     (`WriteFile`) and kernel invalidations (`InvalidationNotifier`). The
 //!     snapshot holds [`lock_all`] only for its walk.

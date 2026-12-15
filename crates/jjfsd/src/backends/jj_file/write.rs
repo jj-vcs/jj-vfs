@@ -79,6 +79,10 @@ pub(super) struct LocalAttrs {
     uploaded: Option<FileId>,
     /// Created empty and not written yet: the staging file may not exist.
     unwritten: bool,
+    /// An `fsync` succeeded since the file turned dirty, so bytes in the
+    /// staging file were reported durable. A later write doesn't clear it:
+    /// the bytes before that write still are. Only retiring the file does.
+    fsynced: bool,
 }
 
 impl LocalAttrs {
@@ -308,14 +312,20 @@ impl JjFile {
             return Ok(());
         }
         let copy = overlay.new_staging_path();
-        // The copy's data is synced before it replaces the staging file: an
-        // fsync may already have made the old content durable, and a crash
-        // after the rename must not leave an unsynced copy in its place.
+        // If an fsync made the old content durable, the copy's data is synced
+        // before it replaces the staging file: a crash after the rename must
+        // not leave an unsynced copy in its place. Without an fsync nothing
+        // was promised, and the write doesn't wait for the disk.
+        let fsynced = self.local.fsynced;
         let copied = fs::copy(&staging, &copy)
             .map_err(|error| self.staging_error(error))
             .and_then(|_| {
-                fs::File::open(&copy)
-                    .and_then(|file| file.sync_data())
+                let synced = if fsynced {
+                    fs::File::open(&copy).and_then(|file| file.sync_data())
+                } else {
+                    Ok(())
+                };
+                synced
                     .and_then(|()| fs::rename(&copy, &staging))
                     .map_err(|error| match error.kind() {
                         // The staging file was there to copy: only its copy,
@@ -351,7 +361,7 @@ impl JjFile {
 
     /// Makes a dirty file's content durable (see the module docs). `datasync`
     /// syncs only the bytes and the size.
-    pub(super) fn sync_local(&self, context: &FsContext<'_>, datasync: bool) -> VfsResult<()> {
+    pub(super) fn sync_local(&mut self, context: &FsContext<'_>, datasync: bool) -> VfsResult<()> {
         if !self.is_dirty() || self.local.unwritten {
             // A clean file has nothing local. A file created and never
             // written has no bytes (at most an empty staging file, which a
@@ -370,6 +380,7 @@ impl JjFile {
         let overlay = overlay(context)?;
         overlay.sync_staging_dir()?;
         overlay.sync_new_origins();
+        self.local.fsynced = true;
         Ok(())
     }
 

@@ -686,6 +686,27 @@ fn fsync_syncs_the_staging_file() {
     }
 }
 
+/// `fsync` also syncs the staging directory, which holds the staging file's
+/// entry, and its failure reaches the application: here the directory can't
+/// be opened, as it isn't readable.
+#[test]
+fn fsync_syncs_the_staging_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = env();
+    let mut file = clean_file(&env, b"one");
+    file.write(&env.context(), None, 0, b"two").unwrap();
+    let staging_dir = staging(&file).parent().unwrap().to_owned();
+    let chmod = |mode| {
+        std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o300);
+    let result = file.fsync(&env.context(), FileDescriptor::Stateless, false);
+    chmod(0o700);
+    assert_eq!(result.unwrap_err().errno(), libc::EACCES);
+    file.fsync(&env.context(), FileDescriptor::Stateless, false)
+        .unwrap();
+}
+
 /// A write while an upload holds the pin replaces the fsynced staging file
 /// with a copy (synced before the rename), which keeps the fsynced bytes
 /// and gets the new ones; the pin keeps what the walk saw.

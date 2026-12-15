@@ -131,7 +131,7 @@ where
         .with_location(false)
         .with_threads(false)
         .with_target(false)
-        .with_filter(tracing_subscriber::filter::filter_fn(exported));
+        .with_filter(export_filter());
     Some((layer, TracerGuard(provider)))
 }
 
@@ -152,6 +152,14 @@ fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> 
         .to_ascii_lowercase()
         .starts_with("https://")
         .then_some(name)
+}
+
+/// Lets through what [`exported`] does. The level hint is for records of the
+/// `log` crate: `init()` takes `log`'s maximum level from it, and without one,
+/// fuser's `log::debug!` for each FUSE request would go through the subscriber
+/// once spans are exported.
+fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    tracing_subscriber::filter::filter_fn(exported).with_max_level_hint(tracing::Level::INFO)
 }
 
 /// Whether spans and events of this kind may leave the process: only this
@@ -260,7 +268,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(
             tracing_opentelemetry::layer()
                 .with_tracer(provider.tracer("test"))
-                .with_filter(tracing_subscriber::filter::filter_fn(exported)),
+                .with_filter(export_filter()),
         );
         let sent = tracing::subscriber::with_default(subscriber, || {
             request_span("snapshot", 7, &carrier(TRACEPARENT)).in_scope(|| {
@@ -316,7 +324,7 @@ mod tests {
             .with(
                 tracing_opentelemetry::layer()
                     .with_tracer(provider.tracer("test"))
-                    .with_filter(tracing_subscriber::filter::filter_fn(exported)),
+                    .with_filter(export_filter()),
             );
         let sent = tracing::subscriber::with_default(subscriber, || {
             request_span("snapshot", 7, &carrier(TRACEPARENT)).in_scope(|| {
@@ -331,6 +339,28 @@ mod tests {
                 .unwrap()
                 .starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
             "{traceparent:?}"
+        );
+    }
+
+    /// Exporting spans doesn't turn on the levels that `RUST_LOG` leaves off.
+    #[test]
+    fn exporting_keeps_debug_and_trace_off() {
+        use tracing::Subscriber as _;
+
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_filter(tracing_subscriber::EnvFilter::new("error")),
+            )
+            .with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("test"))
+                    .with_filter(export_filter()),
+            );
+        assert_eq!(
+            subscriber.max_level_hint(),
+            Some(tracing::level_filters::LevelFilter::INFO)
         );
     }
 

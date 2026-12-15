@@ -166,6 +166,11 @@ impl ControlHandler for JjControlHandler {
         self.overlay.root_tree_id()
     }
 
+    fn apply_settings(&self, settings: &crate::settings::Settings) -> Result<(), ControlFailure> {
+        self.overlay.apply_settings(settings);
+        Ok(())
+    }
+
     fn has_dirty_entries(&self) -> bool {
         if self.overlay.is_known_clean() {
             return false;

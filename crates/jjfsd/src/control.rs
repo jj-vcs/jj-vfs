@@ -22,6 +22,24 @@
 //!   that failed halfway. If jjfsd holds dirty entries
 //!   ([`ControlHandler::has_dirty_entries`]), it sends `WorkspaceDirty` right
 //!   after attaching, whatever the overlay's `dirty_announced` flag says.
+//! * Waits for `Settings`, the first message jj-daemon sends, the reply to the
+//!   attach, for [`ControlOptions::settings_timeout`]. Until it has arrived and
+//!   passed (its jj-lib version equals jjfsd's) the stream is not attached and
+//!   no request is served. A wrong or missing first message, or a stream that
+//!   closes first, ends the attempt like a broken stream (retried, at most 2 s
+//!   apart); another jj-lib version ends it like `FAILED_PRECONDITION` (final,
+//!   unless writes are unsnapshotted, then retried every 30 s). Good `Settings`
+//!   replace the stored ones, also when sent again later on the stream; bad
+//!   ones are never stored. The handler applies them
+//!   ([`ControlHandler::apply_settings`]): those of an attach before they are
+//!   stored and before the stream counts as attached, those sent again in turn
+//!   with the requests, so a request queued behind them runs with them. One
+//!   that cannot be applied ends the stream, and the next attach applies the
+//!   settings again; so do queued ones a broken stream drops (the handle and
+//!   the classifier converge then). With
+//!   [`ControlOptions::give_up_before_settings`], a failure before the first
+//!   `Settings` ends [`run_control_with`] with its error: at startup nothing is
+//!   mounted yet.
 //! * Serves requests one at a time, in the order they arrive (jj-daemon sends
 //!   at most one at a time). Each `SnapshotRequest` and `CheckoutRequest` is
 //!   answered exactly once, with the same request id: the handler's result, or
@@ -80,6 +98,9 @@ use tonic::Request;
 use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::settings::JJ_LIB_VERSION;
+use crate::settings::Settings;
+use crate::settings::SettingsHandle;
 
 /// What changed at one path, as reported by a snapshot (proto
 /// `ChangedEntry`).
@@ -154,6 +175,15 @@ pub trait ControlHandler: Send + Sync + 'static {
 
     /// Whether any dirty entry exists, to re-announce after attaching.
     fn has_dirty_entries(&self) -> bool;
+
+    /// Applies the `Settings` of an attach, or ones jj-daemon sent again.
+    /// Called on a blocking thread, in order with the requests: one that
+    /// arrived before a request has been applied when the request starts.
+    /// An error (or a panic) ends the stream like a failed request, so that
+    /// the next attach applies the settings again. Does nothing by default.
+    fn apply_settings(&self, _settings: &Settings) -> Result<(), ControlFailure> {
+        Ok(())
+    }
 }
 
 /// Raised by the overlay to send `WorkspaceDirty`. Cheap, non-blocking and
@@ -330,6 +360,9 @@ fn is_answer(message: &v1alpha::ControlFromJjfsd) -> bool {
     )
 }
 
+/// How long jjfsd waits for `Settings` after the stream is open.
+pub const SETTINGS_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Timing of [`run_control`]'s reconnects and deadlines. The defaults are what
 /// the binary uses; tests shorten them.
 #[derive(Clone, Debug)]
@@ -363,6 +396,19 @@ pub struct ControlOptions {
     /// a repository load), which can take longer than `Hello`, and an attempt
     /// given up too early would only queue another reconcile.
     pub attach_timeout: Duration,
+    /// How long to wait for `Settings`, the first message jj-daemon sends as
+    /// the reply to the attach, once the stream is open. A stream that sends
+    /// nothing in that time, or another message first, or `Settings` of
+    /// another jj-lib version, is a failed attach.
+    pub settings_timeout: Duration,
+    /// Where the `Settings` of each attach are stored.
+    pub settings: SettingsHandle,
+    /// The jj-lib version `Settings` must name.
+    pub jj_lib_version: String,
+    /// Ends [`run_control_with`] with the error of a failed attach while no
+    /// `Settings` has ever arrived, instead of retrying: nothing is mounted
+    /// before them, so there is no write to keep a mount for. For startup.
+    pub give_up_before_settings: bool,
 }
 
 impl Default for ControlOptions {
@@ -375,6 +421,10 @@ impl Default for ControlOptions {
             error_backoff_max: Duration::from_secs(30),
             open_timeout: Duration::from_secs(10),
             attach_timeout: Duration::from_secs(120),
+            settings_timeout: SETTINGS_TIMEOUT,
+            settings: SettingsHandle::new(),
+            jj_lib_version: JJ_LIB_VERSION.to_owned(),
+            give_up_before_settings: false,
         }
     }
 }
@@ -454,6 +504,16 @@ pub async fn run_control_with(
     let mut backoff = options.backoff_initial;
     loop {
         let end = run_session(&channel, &workspace, &handler, &mut carried, &options).await;
+        // Before the first Settings nothing is mounted, so nothing is lost by
+        // giving up: the caller wants the error, not a retry.
+        if options.give_up_before_settings && options.settings.current().is_none() {
+            match end {
+                SessionEnd::Final(Err(error)) | SessionEnd::Broken { error, .. } => {
+                    return Err(error);
+                }
+                SessionEnd::Final(Ok(())) => return Ok(()),
+            }
+        }
         let (error, attached_at, broke_at, slow) = match end {
             SessionEnd::Final(Ok(())) => return Ok(()),
             SessionEnd::Final(Err(error)) => {
@@ -554,7 +614,7 @@ struct Carried {
     dirty: DirtyReceiver,
     dirty_open: bool,
     /// A request that outlived its stream.
-    lingering: Option<JoinHandle<v1alpha::ControlFromJjfsd>>,
+    lingering: Option<JoinHandle<Completed>>,
     /// The outage in progress, if the last stream did not last.
     outage: Option<Outage>,
 }
@@ -629,6 +689,10 @@ enum PendingRequest {
         request_id: u64,
         message: String,
     },
+    /// `Settings` jj-daemon sent again on the stream: applied through the
+    /// handler in turn, so every request queued behind it sees them. Has no
+    /// answer.
+    Settings(Settings),
 }
 
 fn error_message(request_id: u64, failure: ControlFailure) -> v1alpha::ControlFromJjfsd {
@@ -685,44 +749,65 @@ fn outcome_to_proto(request_id: u64, outcome: SnapshotOutcome) -> v1alpha::Contr
 fn spawn_request(
     handler: &Arc<dyn ControlHandler>,
     request: PendingRequest,
-) -> JoinHandle<v1alpha::ControlFromJjfsd> {
+) -> JoinHandle<Completed> {
     let handler = handler.clone();
-    tokio::task::spawn_blocking(move || match request {
-        PendingRequest::Reject {
-            request_id,
-            message,
-        } => error_message(request_id, ControlFailure::Internal(message)),
-        PendingRequest::Snapshot { request_id } => {
-            match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
-                Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
+    if let PendingRequest::Settings(settings) = request {
+        return tokio::task::spawn_blocking(move || apply(&*handler, &settings).map(|()| None));
+    }
+    tokio::task::spawn_blocking(move || {
+        Ok(Some(match request {
+            PendingRequest::Reject {
+                request_id,
+                message,
+            } => error_message(request_id, ControlFailure::Internal(message)),
+            PendingRequest::Settings(_) => unreachable!("handled above"),
+            PendingRequest::Snapshot { request_id } => {
+                match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
+                    Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
+                    Ok(Err(failure)) => error_message(request_id, failure),
+                    Err(_) => error_message(
+                        request_id,
+                        ControlFailure::Internal("snapshot handler panicked".to_owned()),
+                    ),
+                }
+            }
+            PendingRequest::Checkout {
+                request_id,
+                root,
+                keep,
+            } => match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
+                Ok(Ok(())) => v1alpha::ControlFromJjfsd {
+                    msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+                        request_id,
+                    })),
+                },
                 Ok(Err(failure)) => error_message(request_id, failure),
-                Err(_) => error_message(
-                    request_id,
-                    ControlFailure::Internal("snapshot handler panicked".to_owned()),
-                ),
-            }
-        }
-        PendingRequest::Checkout {
-            request_id,
-            root,
-            keep,
-        } => match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
-            Ok(Ok(())) => v1alpha::ControlFromJjfsd {
-                msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
-                    request_id,
-                })),
+                Err(_) => {
+                    // It may have panicked halfway through retiring entries.
+                    renew_instance_id();
+                    error_message(
+                        request_id,
+                        ControlFailure::Internal("checkout handler panicked".to_owned()),
+                    )
+                }
             },
-            Ok(Err(failure)) => error_message(request_id, failure),
-            Err(_) => {
-                // It may have panicked halfway through retiring entries.
-                renew_instance_id();
-                error_message(
-                    request_id,
-                    ControlFailure::Internal("checkout handler panicked".to_owned()),
-                )
-            }
-        },
+        }))
     })
+}
+
+/// What a queued item completes with: an answer to send, nothing to send, or
+/// the reason the stream must end.
+type Completed = Result<Option<v1alpha::ControlFromJjfsd>, String>;
+
+/// Applies `settings` through the handler; a failure or a panic is an error.
+fn apply(handler: &dyn ControlHandler, settings: &Settings) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(|| handler.apply_settings(settings))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(failure)) => Err(format!(
+            "the handler failed to apply the settings: {failure:?}"
+        )),
+        Err(_) => Err("the handler panicked while applying the settings".to_owned()),
+    }
 }
 
 /// The instance id sent in every `ControlAttach`: 32 lowercase hex digits,
@@ -872,6 +957,65 @@ async fn run_session(
         }
     };
 
+    // The first message is the reply to the attach: Settings, before any
+    // request. Until it has arrived and passed, nothing is served from this
+    // stream and it does not count as attached.
+    let first = match tokio::time::timeout(options.settings_timeout, inbound.message()).await {
+        Ok(Ok(Some(message))) => message,
+        Ok(Ok(None)) => {
+            return broken(
+                VfsError::unavailable(
+                    "the Control stream closed before jj-daemon sent Settings, the reply to the \
+                     attach",
+                ),
+                None,
+            );
+        }
+        Ok(Err(status)) => return end_for_status(&status, None),
+        Err(_) => {
+            return broken(
+                VfsError::deadline_exceeded(format!(
+                    "jj-daemon sent no Settings message, the reply to the attach, within {:?}",
+                    options.settings_timeout
+                )),
+                None,
+            );
+        }
+    };
+    match first.msg {
+        Some(FromDaemon::Settings(message)) => {
+            match Settings::from_proto(message, &options.jj_lib_version) {
+                Ok(settings) => {
+                    // Applied before the handle shows them: startup mounts as
+                    // soon as it does, and the mount must classify with them.
+                    let applied = {
+                        let handler = handler.clone();
+                        let settings = settings.clone();
+                        tokio::task::spawn_blocking(move || apply(&*handler, &settings)).await
+                    };
+                    if let Err(reason) = applied
+                        .map_err(|error| format!("the settings task failed: {error}"))
+                        .and_then(|result| result)
+                    {
+                        return failed(VfsError::internal(reason), None);
+                    }
+                    options.settings.replace(settings);
+                }
+                Err(error) => return SessionEnd::Final(Err(error)),
+            }
+        }
+        other => {
+            return broken(
+                VfsError::internal(format!(
+                    "protocol error: the first message on the Control stream must be Settings, \
+                     the reply to the attach, but jj-daemon sent {}",
+                    describe(other.as_ref())
+                )),
+                None,
+            );
+        }
+    }
+
     let attached_at = tokio::time::Instant::now();
     let attached = AttachedGuard::new(&dirty.stream, &session);
     if let Some(outage) = carried.outage.as_mut()
@@ -901,7 +1045,7 @@ async fn run_session(
     }
 
     let mut queue: VecDeque<PendingRequest> = VecDeque::new();
-    let mut running: Option<JoinHandle<v1alpha::ControlFromJjfsd>> = None;
+    let mut running: Option<JoinHandle<Completed>> = None;
     let end = loop {
         if running.is_none()
             && let Some(request) = queue.pop_front()
@@ -912,10 +1056,17 @@ async fn run_session(
             joined = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
                 running = None;
                 match joined {
-                    Ok(answer) => {
+                    Ok(Ok(Some(answer))) => {
                         if sender.send(answer).await.is_err() {
                             break broken(VfsError::unavailable("Control stream closed"), Some(attached_at));
                         }
+                    }
+                    Ok(Ok(None)) => {}
+                    // Settings that could not be applied: the handle holds
+                    // them but the classifier does not, so end the stream and
+                    // let the next attach apply them again.
+                    Ok(Err(reason)) => {
+                        break failed(VfsError::internal(reason), Some(attached_at));
                     }
                     Err(error) => {
                         break failed(
@@ -955,6 +1106,21 @@ async fn run_session(
                             },
                         });
                     }
+                    Some(FromDaemon::Settings(message)) => {
+                        // jj-daemon sends them again when a setting changes, and
+                        // queues them before the request that depends on them.
+                        // One that cannot be used is never stored: the old ones
+                        // stay until a new attach brings good ones. A good one
+                        // is applied in turn with the requests, so the one
+                        // behind it runs with it; the handle shows it at once.
+                        match Settings::from_proto(message, &options.jj_lib_version) {
+                            Ok(settings) => {
+                                options.settings.replace(settings.clone());
+                                queue.push_back(PendingRequest::Settings(settings));
+                            }
+                            Err(error) => break SessionEnd::Final(Err(error)),
+                        }
+                    }
                     None => tracing::warn!("ignoring a Control message of unknown kind"),
                 },
                 Ok(None) => {
@@ -986,6 +1152,16 @@ async fn run_session(
         *lingering = Some(running);
     }
     end
+}
+
+/// Names a message kind for the protocol error of a wrong first message.
+fn describe(message: Option<&FromDaemon>) -> &'static str {
+    match message {
+        Some(FromDaemon::SnapshotRequest(_)) => "a SnapshotRequest",
+        Some(FromDaemon::CheckoutRequest(_)) => "a CheckoutRequest",
+        Some(FromDaemon::Settings(_)) => "Settings",
+        None => "a message of unknown kind",
+    }
 }
 
 fn dirty_message(workspace: &WorkspaceRef, stream: &StreamState) -> v1alpha::ControlFromJjfsd {

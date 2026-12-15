@@ -3,9 +3,10 @@
 jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
 content through jj-daemon over the `jjfsd.v1alpha` protocol
 ([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
-links `jj_lib` only for its `.gitignore` matcher. jj-daemon owns the repository,
-the operation log and the commits; jjfsd owns the mount, the inodes and the
-writes not yet snapshotted.
+opens no repository: it links `jj_lib` only for the `.gitignore` matcher, and
+reports its version in errors. jj-daemon owns the repository, the operation log
+and the commits; jjfsd owns the mount, the inodes and the writes not yet
+snapshotted.
 
 Status: proposal for demo 3. Everything here may still change.
 
@@ -57,6 +58,28 @@ next to them, `manifest` lists every change the last snapshot walk (or the
 count at a stop) saw, with the staging file of each written file, and
 `origins` names the path each staging file was made for, including those made
 after that walk. Both are plain text, one tab-separated line per entry. Each walk syncs both, so they survive a crash of the machine as of the last walk; lines added to `origins` since then survive only a crash of jjfsd.
+
+jj-daemon's settings (the global and repository excludes files, and the jj-lib
+version it is built with) arrive as the first message of every `Control` stream,
+the reply to the attach. jjfsd mounts nothing until the first ones have arrived,
+and exits with an error, mounting nothing, when they cannot: jj-daemon is not
+reachable, sends nothing within 3 s, sends another message first, or is built
+with another jj-lib version (the error names both versions). On a later attach
+the new settings replace the old; if that attach fails to bring good ones while
+writes are unsnapshotted, the mount stays and jjfsd tries again like after any
+other failed attach. Settings are never written to disk.
+
+The excludes are the lowest-precedence rules of the ignored-files classifier:
+under every `.gitignore` on disk, chained as stock jj chains them, so a
+`.gitignore` negation overrides an excludes rule and never the other way. They
+are in force before the mount serves anything. Settings that arrive again, on
+the same stream or a new attach, are applied in order with the requests, so the
+snapshot jj-daemon asks for right behind them walks with the new rules. When
+the bytes of the excludes differ, the next snapshot re-evaluates every ignored
+file from the root: one that no rule ignores any more becomes a normal change
+and is uploaded. A dirty file that the new rules ignore moves into the overlay
+only if no snapshot reported it since the last checkout (as for any dirty
+file); a reported one stays a change. Equal bytes change nothing.
 
 ## Registration With jj-daemon
 

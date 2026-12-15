@@ -324,19 +324,62 @@ pub struct ControlFromDaemon {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
-    #[prost(oneof = "control_from_daemon::Msg", tags = "1, 2")]
+    #[prost(oneof = "control_from_daemon::Msg", tags = "1, 2, 4")]
     pub msg: ::core::option::Option<control_from_daemon::Msg>,
 }
 /// Nested message and enum types in `ControlFromDaemon`.
 pub mod control_from_daemon {
     #[allow(clippy::all)]
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Msg {
         #[prost(message, tag = "1")]
         SnapshotRequest(super::SnapshotRequest),
         #[prost(message, tag = "2")]
         CheckoutRequest(super::CheckoutRequest),
+        #[prost(message, tag = "4")]
+        Settings(super::Settings),
     }
+}
+/// The settings jjfsd needs from jj-daemon's configuration and repository.
+/// It is the FIRST message jj-daemon sends on a Control stream, as the reply
+/// to ControlAttach and before any request, and jj-daemon sends it again,
+/// later on the same stream, whenever any value in it changes. Every Settings
+/// replaces the previous one as a whole: a field that is absent or empty means
+/// "none", never "unchanged". jjfsd keeps it in memory only and never
+/// persists it: each attach brings it again. A Settings whose jj_lib_version
+/// differs from jjfsd's own fails the attach (see the Control rpc).
+/// Contract note: later versions add the size limit for new files
+/// (`snapshot.max-new-file-size`) here as a new field; it is not part of this
+/// version.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Settings {
+    /// The excludes files that stock jj reads as the lowest-precedence base of
+    /// its ignore rules, in this order, lowest precedence first: the global
+    /// excludes file (`core.excludesFile`, else `$XDG_CONFIG_HOME/git/ignore`,
+    /// else `$HOME/.config/git/ignore`), then the backing repository's
+    /// `.git/info/exclude`. A file that does not exist is absent, not empty.
+    /// `.gitignore` files in the tree are not included: jjfsd reads those from
+    /// the mount itself. Empty when jj-daemon found no such file.
+    #[prost(message, repeated, tag = "1")]
+    pub excludes: ::prost::alloc::vec::Vec<IgnoreFile>,
+    /// The version of jj-lib that jj-daemon is built with, as resolved in its
+    /// Cargo.lock, for example "0.48.0". jjfsd and jj-daemon must match it
+    /// exactly, because both link the same gitignore matcher.
+    #[prost(string, tag = "2")]
+    pub jj_lib_version: ::prost::alloc::string::String,
+}
+/// One excludes file, in git's gitignore syntax, relative to the repository
+/// root: its patterns apply to the whole tree.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IgnoreFile {
+    /// Where jj-daemon read the file, for messages only. jjfsd never opens it.
+    #[prost(string, tag = "1")]
+    pub origin: ::prost::alloc::string::String,
+    /// The file's bytes as read, not parsed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub content: ::prost::alloc::vec::Vec<u8>,
 }
 /// The first message on a Control stream: binds the stream to one workspace.
 /// Contract note: the plan opens one stream per workspace but names no
@@ -1507,6 +1550,14 @@ pub mod vfs_control_client {
         /// the root tree jjfsd serves, so jj-daemon can tell whether a checkout it
         /// sent was applied. After attaching, jjfsd sends WorkspaceDirty again if it
         /// holds any dirty entry, whatever its `dirty_announced` flag says.
+        ///
+        /// A stream whose Settings does not arrive in time (jjfsd waits 3 s, counted
+        /// from when the stream opens), or whose first message is not Settings, or whose
+        /// Settings names another jj-lib version, counts as a failed attach: at
+        /// startup jjfsd exits with an error and mounts nothing; with a mount that
+        /// holds writes not yet snapshotted, it keeps the mount and attaches again,
+        /// as after any other failure. The Settings of the last good attach stay in
+        /// use meanwhile.
         pub async fn control(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::ControlFromJjfsd>,
@@ -1571,6 +1622,14 @@ pub mod vfs_control_server {
         /// the root tree jjfsd serves, so jj-daemon can tell whether a checkout it
         /// sent was applied. After attaching, jjfsd sends WorkspaceDirty again if it
         /// holds any dirty entry, whatever its `dirty_announced` flag says.
+        ///
+        /// A stream whose Settings does not arrive in time (jjfsd waits 3 s, counted
+        /// from when the stream opens), or whose first message is not Settings, or whose
+        /// Settings names another jj-lib version, counts as a failed attach: at
+        /// startup jjfsd exits with an error and mounts nothing; with a mount that
+        /// holds writes not yet snapshotted, it keeps the mount and attaches again,
+        /// as after any other failure. The Settings of the last good attach stay in
+        /// use meanwhile.
         async fn control(
             &self,
             request: tonic::Request<tonic::Streaming<super::ControlFromJjfsd>>,

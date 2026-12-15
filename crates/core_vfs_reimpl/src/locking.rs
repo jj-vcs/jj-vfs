@@ -54,8 +54,9 @@
 //!     (into memory or a staging file), not one call per `read`.
 //!   - Also allowed under the lock: a disk `fsync` for an application's `fsync`
 //!     or `fdatasync` (`FileBackend::fsync`; jjfsd syncs a dirty file's staging
-//!     file and the staging directory). It can take long for a large file on a
-//!     slow disk, and the kernel sends one after each write to an `O_SYNC` or
+//!     file, the staging directory and, after the file's first change,
+//!     `origins` and the state directory). It can take long for a large file on
+//!     a slow disk, and the kernel sends one after each write to an `O_SYNC` or
 //!     `O_DSYNC` file; acceptable with one request thread. Moving it out of the
 //!     lock needs the file opened under the lock, and a staging file replaced
 //!     (`unpin`) only by a synced copy, which it is.

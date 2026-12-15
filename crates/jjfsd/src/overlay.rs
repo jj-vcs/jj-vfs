@@ -57,6 +57,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -129,12 +131,65 @@ pub struct Overlay {
     pins_dir: PathBuf,
     manifest_path: PathBuf,
     origins_path: PathBuf,
-    /// `origins`, opened for appending; `None` until the first staging file
-    /// after a start or a [`Overlay::forget_paths`].
-    origins: Mutex<Option<fs::File>>,
+    /// `None` until the first staging file after a start or a
+    /// [`Overlay::forget_paths`].
+    origins: Mutex<Option<Origins>>,
     next_file: AtomicU64,
     /// Holds the `flock` on the state directory.
     _lock: fs::File,
+}
+
+/// The open `origins` file (see `manifest`).
+struct Origins {
+    /// Opened for appending.
+    file: fs::File,
+    /// Whether it has lines, or a directory entry, not synced yet.
+    unsynced: bool,
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// Creates `dir` and its missing parents with mode 0700, and syncs the
+/// directory each new one is in, so that they are there after a crash of the
+/// machine. A failed sync is only logged: creating a directory needs no read
+/// permission on its parent, but syncing the parent does.
+pub fn create_state_dir(dir: &Path) -> io::Result<()> {
+    // Absolute, as the parent of a relative `dir` can be the empty path.
+    let dir = std::path::absolute(dir)?;
+    let new_dirs: Vec<&Path> = dir.ancestors().take_while(|dir| !dir.exists()).collect();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    for parent in new_dirs.iter().filter_map(|dir| dir.parent()) {
+        if let Err(error) = sync_dir(parent) {
+            tracing::warn!(
+                "cannot sync {}, so a crash of the machine may lose the new state directory {}: \
+                 {error}",
+                parent.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Syncs every `lost-*` directory in `state_dir`, not only a new one: an
+/// earlier start may have stopped between moving files there and syncing it.
+/// A failure is only logged, as the user may have changed an old one.
+fn sync_lost_dirs(state_dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(state_dir)? {
+        let entry = entry?;
+        if !entry.file_name().as_bytes().starts_with(b"lost-") {
+            continue;
+        }
+        if let Err(error) = sync_dir(&entry.path()) {
+            tracing::warn!("cannot sync {}: {error}", entry.path().display());
+        }
+    }
+    Ok(())
 }
 
 /// Takes an exclusive, non-blocking `flock` on `<state_dir>/lock`.
@@ -181,7 +236,7 @@ fn has_content(path: &Path) -> io::Result<bool> {
 
 /// Moves every non-empty directory or file of `paths` into a new
 /// `<state_dir>/lost-<unix seconds>/`, keeping its name.
-fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<PathBuf>> {
+fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
     let mut lost: Option<PathBuf> = None;
     for dir in paths {
         if !has_content(dir)? {
@@ -207,7 +262,7 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<
         let name = dir.file_name().unwrap_or_default();
         fs::rename(dir, target.join(name))?;
     }
-    if let Some(lost) = &lost {
+    if let Some(lost) = lost {
         tracing::warn!(
             "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` \
              name the path of each staging file",
@@ -216,7 +271,7 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<
             manifest::ORIGINS,
         );
     }
-    Ok(lost)
+    Ok(())
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -232,13 +287,13 @@ impl Overlay {
     /// state directory. Files left by an earlier run are moved aside to a
     /// `lost-<unix seconds>` directory, never deleted.
     pub fn new(state_dir: &Path, root_tree_id: TreeId, signal: DirtySignal) -> io::Result<Self> {
-        fs::create_dir_all(state_dir)?;
+        create_state_dir(state_dir)?;
         let lock = lock_state_dir(state_dir)?;
         let staging_dir = state_dir.join("staging");
         let pins_dir = state_dir.join("pins");
         let manifest_path = state_dir.join(manifest::MANIFEST);
         let origins_path = state_dir.join(manifest::ORIGINS);
-        let lost = move_leftovers_aside(
+        move_leftovers_aside(
             state_dir,
             &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
         )?;
@@ -250,16 +305,12 @@ impl Overlay {
             remove_if_present(file)?;
         }
         // Syncing `staging/` (on fsync) makes its entries durable, not its
-        // own entry, made fresh here: sync the state directory (and its
-        // parent, on the first start), and the `lost-*` directory the old
-        // files moved to, so that a synced staging file has a name after a
-        // crash of the machine.
-        let mut dirs = vec![state_dir.to_owned()];
-        dirs.extend(state_dir.parent().map(Path::to_owned));
-        dirs.extend(lost);
-        for dir in dirs {
-            fs::File::open(&dir)?.sync_all()?;
-        }
+        // own entry, made fresh here: sync the state directory too, so that a
+        // synced staging file has a name after a crash of the machine. The
+        // `lost-*` directories go first: what moved there is then durable in
+        // its new place before it is gone from the old one.
+        sync_lost_dirs(state_dir)?;
+        sync_dir(state_dir)?;
         Ok(Self {
             state: Mutex::new(OverlayState {
                 generation: 0,
@@ -459,7 +510,7 @@ impl Overlay {
     /// Syncs the staging directory, so that the staging files created or
     /// renamed in it so far are there after a crash of the machine.
     pub fn sync_staging_dir(&self) -> io::Result<()> {
-        fs::File::open(&self.staging_dir)?.sync_all()
+        sync_dir(&self.staging_dir)
     }
 
     /// A fresh path for a pinned copy of a staging file, made by the
@@ -478,15 +529,20 @@ impl Overlay {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = (|| {
             if origins.is_none() {
-                *origins = Some(
-                    fs::OpenOptions::new()
+                *origins = Some(Origins {
+                    file: fs::OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&self.origins_path)?,
-                );
+                    unsynced: true,
+                });
             }
-            let file = origins.as_mut().expect("opened above");
-            io::Write::write_all(file, manifest::origin_line(staging, origin).as_bytes())
+            let origins = origins.as_mut().expect("opened above");
+            origins.unsynced = true;
+            io::Write::write_all(
+                &mut origins.file,
+                manifest::origin_line(staging, origin).as_bytes(),
+            )
         })();
         if let Err(error) = result {
             tracing::warn!(
@@ -521,19 +577,44 @@ impl Overlay {
     /// machine. Lines are not synced one by one: that would add a disk wait
     /// to the first write of every file.
     pub fn sync_paths(&self) -> io::Result<()> {
-        let origins = self
+        let mut origins = self
             .origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(file) = origins.as_ref() {
-            file.sync_data()?;
+        self.sync_paths_locked(origins.as_mut())
+    }
+
+    /// Like [`Self::sync_paths`], for an application's `fsync`: does nothing
+    /// if every line of `origins` is synced already, and only logs a failure,
+    /// like [`Self::note_staging_origin`].
+    pub fn sync_new_origins(&self) {
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !origins.as_ref().is_some_and(|origins| origins.unsynced) {
+            return;
         }
-        drop(origins);
+        if let Err(error) = self.sync_paths_locked(origins.as_mut()) {
+            tracing::warn!("cannot sync {}: {error}", self.origins_path.display());
+        }
+    }
+
+    /// The caller holds the `origins` mutex until the state directory is
+    /// synced too, so `unsynced` is never false too early.
+    fn sync_paths_locked(&self, mut origins: Option<&mut Origins>) -> io::Result<()> {
+        if let Some(origins) = &origins {
+            origins.file.sync_data()?;
+        }
         let state_dir = self
             .manifest_path
             .parent()
             .ok_or_else(|| io::Error::other("the manifest has no directory"))?;
-        fs::File::open(state_dir)?.sync_all()
+        sync_dir(state_dir)?;
+        if let Some(origins) = &mut origins {
+            origins.unsynced = false;
+        }
+        Ok(())
     }
 
     /// Deletes the manifest and `origins` once nothing is dirty: they

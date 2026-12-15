@@ -55,7 +55,10 @@ where they can be copied back by hand. Staging files have numbers, not names:
 next to them, `manifest` lists every change the last snapshot walk (or the
 count at a stop) saw, with the staging file of each written file, and
 `origins` names the path each staging file was made for, including those made
-after that walk. Both are plain text, one tab-separated line per entry. Each walk syncs both, so they survive a crash of the machine as of the last walk; lines added to `origins` since then survive only a crash of jjfsd.
+after that walk. Both are plain text, one tab-separated line per entry. Each
+walk syncs both, and an `fsync` of a changed file syncs `origins`, so they
+survive a crash of the machine as of then; lines added to `origins` since
+survive only a crash of jjfsd.
 
 ## Registration With jj-daemon
 
@@ -109,13 +112,15 @@ for a snapshot over the `Control` stream, writes the commit, and then sends a
 checkout that retires what the snapshot saw (see "Snapshot semantics" in the
 proto). There is no write-ahead log yet, so a jjfsd crash before a snapshot
 loses unsnapshotted writes from the workspace: their bytes end up in `lost-*`
-(see above), under the staging file's name, as the path they belong to was
-only in memory.
+(see above), under the staging file's name, with the path it was made for in
+`origins`.
 
-`fsync` and `fdatasync` on a changed file sync its staging file and the
-staging directory, so that the bytes survive a crash of the machine too (in
-`lost-*`). On a file unchanged since the last checkout they do nothing: its
-content is jj-daemon's. `fsync` on a directory does nothing yet: names,
+`fsync` and `fdatasync` on a changed file sync its staging file, the staging
+directory and `origins`, so that the bytes survive a crash of the machine too
+(in `lost-*`). That holds until a checkout retires the file and deletes its
+staging file: from then on its content is only jj-daemon's, as durable as
+jj-daemon's store makes it. On a file unchanged since the last checkout they
+do nothing. `fsync` on a directory does nothing yet: names,
 renames and deletions are only in memory until a snapshot.
 
 * A snapshot carries every changed path: v1alpha has no ignore filtering, so

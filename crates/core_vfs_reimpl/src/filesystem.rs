@@ -35,7 +35,8 @@
 //! # Differences from the README list
 //!
 //! * Added: `forget` (no-op for now), `create` (mknod followed by open),
-//!   `flush` and `fsync` (no-ops for now), and `set_notifier`.
+//!   `flush` (no-op for now), `fsync` (routed to the file's backend), and
+//!   `set_notifier`.
 //! * `link` always fails with `EPERM`: jj trees have no hard links.
 //! * `open` takes no `ReplyOpen`: passthrough is off, so there is no backing
 //!   file to register. Contract note: it comes back with passthrough.

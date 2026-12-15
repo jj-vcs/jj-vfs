@@ -37,10 +37,10 @@
 //!   discarding a file can delete its staging file at once.
 //! * `fsync` and `fdatasync` sync a dirty file's staging file, then the staging
 //!   directory, so that the file's bytes and its entry there survive a crash of
-//!   jjfsd or of the machine. The next start moves them to `lost-*`, under the
-//!   staging file's name: which workspace path they belong to is only in
-//!   memory, until a write-ahead log records it. A clean file's content is
-//!   jj-daemon's already.
+//!   jjfsd or of the machine, and then `origins`, which names the path the
+//!   staging file was made for. The next start moves them to `lost-*`. This
+//!   holds until a checkout retires the file and deletes its staging file: from
+//!   then on, as for any clean file, the content is jj-daemon's.
 
 use std::fs;
 use std::fs::OpenOptions;
@@ -312,11 +312,24 @@ impl JjFile {
         // fsync may already have made the old content durable, and a crash
         // after the rename must not leave an unsynced copy in its place.
         let copied = fs::copy(&staging, &copy)
-            .and_then(|_| fs::File::open(&copy)?.sync_data())
-            .and_then(|()| fs::rename(&copy, &staging));
+            .map_err(|error| self.staging_error(error))
+            .and_then(|_| {
+                fs::File::open(&copy)
+                    .and_then(|file| file.sync_data())
+                    .and_then(|()| fs::rename(&copy, &staging))
+                    .map_err(|error| match error.kind() {
+                        // The staging file was there to copy: only its copy,
+                        // or the directory, can be missing.
+                        io::ErrorKind::NotFound => VfsError::eio(format!(
+                            "{}, the copy of a staging file that is being uploaded, is gone",
+                            copy.display()
+                        )),
+                        _ => error.into(),
+                    })
+            });
         if let Err(error) = copied {
             remove_if_present(&copy);
-            return Err(self.staging_error(error));
+            return Err(error);
         }
         self.local.pinned = false;
         Ok(())
@@ -340,8 +353,9 @@ impl JjFile {
     /// syncs only the bytes and the size.
     pub(super) fn sync_local(&self, context: &FsContext<'_>, datasync: bool) -> VfsResult<()> {
         if !self.is_dirty() || self.local.unwritten {
-            // A clean file has nothing local; a file created and never
-            // written has no bytes, and its name is only in memory.
+            // A clean file has nothing local. A file created and never
+            // written has no bytes (at most an empty staging file, which a
+            // snapshot walk made to pin it), and its name is only in memory.
             return Ok(());
         }
         let file =
@@ -353,7 +367,10 @@ impl JjFile {
         };
         synced.map_err(|error| self.staging_error(error))?;
         // An fsync error (EIO, ENOSPC) goes back to the application as is.
-        Ok(overlay(context)?.sync_staging_dir()?)
+        let overlay = overlay(context)?;
+        overlay.sync_staging_dir()?;
+        overlay.sync_new_origins();
+        Ok(())
     }
 
     pub(super) fn write_local(

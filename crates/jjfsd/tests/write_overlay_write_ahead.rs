@@ -457,6 +457,134 @@ fn a_rename_of_an_ignored_directory_with_ignored_files_to_a_visible_name_is_refu
     assert_eq!(m.read("out1/f.o"), b"inside");
 }
 
+fn link(m: &Mount, from: &str, to: &str) -> core_vfs_reimpl::error::VfsResult<()> {
+    m.link(from, to).map(|_| ())
+}
+
+fn link_lines(m: &Mount) -> usize {
+    index(m)
+        .lines()
+        .filter(|line| line.starts_with("link\t"))
+        .count()
+}
+
+#[test]
+fn a_link_whose_index_line_cannot_be_written_fails_with_enospc() {
+    let (m, root) = mount();
+    m.write("a.o", b"object");
+    full(&m);
+    assert_enospc(link(&m, "a.o", "b.o"));
+    assert!(m.try_ino("b.o").is_err(), "no second name was made");
+    assert_eq!(m.attr("a.o").nlink, 1);
+    assert_eq!(link_lines(&m), 0, "{}", index(&m));
+    not_full(&m);
+    // Once the disk has room the same link works, and a restart keeps it.
+    link(&m, "a.o", "b.o").unwrap();
+    let m = m.restart(root);
+    assert_eq!(m.attr("a.o").ino, m.attr("b.o").ino);
+    assert_eq!(m.attr("a.o").nlink, 2);
+}
+
+#[test]
+fn a_refused_link_leaves_no_second_name_after_a_restart() {
+    let (m, root) = mount();
+    m.write("a.o", b"object");
+    full(&m);
+    assert_enospc(link(&m, "a.o", "b.o"));
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"object");
+    assert!(m.try_ino("b.o").is_err());
+    assert_eq!(m.attr("a.o").nlink, 1);
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+#[test]
+fn a_link_of_a_symlink_whose_index_line_cannot_be_written_fails_with_enospc() {
+    let (m, _) = mount();
+    m.symlink("l.o", "a.txt");
+    full(&m);
+    assert_enospc(link(&m, "l.o", "k.o"));
+    assert!(m.try_ino("k.o").is_err());
+}
+
+#[test]
+fn a_link_does_not_use_the_index_reserve() {
+    let (m, root) = mount();
+    m.write("a.o", &vec![b'a'; 4096]);
+    let index = index_path(&m);
+    assert!(jjfsd::overlay_index::reserve_held(&index));
+    m.env.overlay.fill_disk_until_reserve_released();
+    assert_enospc(link(&m, "a.o", "b.o"));
+    assert!(
+        jjfsd::overlay_index::reserve_held(&index),
+        "a link must leave the reserve for removals"
+    );
+    m.unlink("a.o");
+    assert_eq!(data_files(&m), 0);
+    let m = m.restart(root);
+    assert!(m.try_ino("b.o").is_err());
+}
+
+/// The line is written before the name is made; if making it fails after
+/// that, the line is taken back, so a restart does not bring back a name
+/// whose `link` call failed.
+#[test]
+fn a_link_that_fails_after_its_line_was_written_takes_the_line_back() {
+    let (m, root) = mount();
+    m.write("a.o", b"object");
+    jjfsd::backends::jj_directory::fail_add_child(true);
+    let result = link(&m, "a.o", "b.o");
+    jjfsd::backends::jj_directory::fail_add_child(false);
+    assert!(result.is_err());
+    assert!(m.try_ino("b.o").is_err());
+    let records = jjfsd::overlay_index::load(&index_path(&m)).unwrap();
+    assert!(!records.contains_key("b.o"), "{records:?}");
+    let m = m.restart(root);
+    assert!(m.try_ino("b.o").is_err(), "{:?}", m.list(""));
+    assert_eq!(m.attr("a.o").nlink, 1);
+    assert_eq!(m.read("a.o"), b"object");
+}
+
+/// A rule change shows `b.o`, which the next snapshot splits off its link.
+/// The split writes no new line (the name leaves the index with a removal,
+/// which is queued and retried like any removal), so a full disk neither
+/// refuses it nor loses a write: the name is reported, and a restart finds
+/// both files.
+#[test]
+fn a_split_on_a_full_disk_is_reported_and_loses_nothing() {
+    let (m, root) = mount();
+    m.write("a.o", b"object");
+    link(&m, "a.o", "b.o").unwrap();
+    m.write(".gitignore", b"a.o\n");
+    full(&m);
+    assert!(snapshot_paths(&m).contains(&"b.o".to_owned()));
+    assert_eq!(m.read("b.o"), b"object");
+    assert_eq!(m.read("a.o"), b"object");
+    not_full(&m);
+    snapshot_paths(&m);
+    let tree = m.env.overlay.root_tree_id();
+    let m = m.crash(tree);
+    assert_eq!(m.read("a.o"), b"object");
+    drop(root);
+}
+
+/// Unlinking one name of a linked file is a removal: it is acknowledged on a
+/// full disk, its line is retried, and the other name keeps the bytes.
+#[test]
+fn an_unlink_of_one_name_on_a_full_disk_keeps_the_other_name() {
+    let (m, root) = mount();
+    m.write("a.o", b"object");
+    link(&m, "a.o", "b.o").unwrap();
+    full(&m);
+    m.unlink("b.o");
+    assert_eq!(m.read("a.o"), b"object");
+    not_full(&m);
+    snapshot_paths(&m);
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"object");
+    assert!(m.try_ino("b.o").is_err());
+}
+
 fn exchange(m: &Mount, a: &str, b: &str) -> core_vfs_reimpl::error::VfsResult<()> {
     let root = core_vfs_reimpl::types::INodeNo::ROOT;
     m.fs.rename(

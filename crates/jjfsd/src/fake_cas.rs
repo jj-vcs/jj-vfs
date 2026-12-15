@@ -150,6 +150,8 @@ struct State {
     calls: CallCounts,
     log: Vec<CallRecord>,
     errors: HashMap<Rpc, VfsError>,
+    /// Errors injected for calls at one repo path only.
+    path_errors: HashMap<(Rpc, String), VfsError>,
     /// The most bytes one `ReadFile` returns, to fake a short reply.
     read_file_cap: Option<u64>,
     /// Bytes added to every `ReadFile` reply, past what was asked for, to
@@ -179,6 +181,7 @@ impl FakeCas {
                 calls: CallCounts::default(),
                 log: Vec::new(),
                 errors: HashMap::new(),
+                path_errors: HashMap::new(),
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
             }),
@@ -251,9 +254,18 @@ impl FakeCas {
         self.state().errors.insert(rpc, error);
     }
 
-    /// Stops failing `rpc`.
+    /// Stops failing `rpc`, at every path.
     pub fn clear_error(&self, rpc: Rpc) {
-        self.state().errors.remove(&rpc);
+        let mut state = self.state();
+        state.errors.remove(&rpc);
+        state.path_errors.retain(|(failing, _), _| *failing != rpc);
+    }
+
+    /// Like [`Self::inject_error`], for the calls at `repo_path` only.
+    pub fn inject_error_at(&self, rpc: Rpc, repo_path: &str, error: VfsError) {
+        self.state()
+            .path_errors
+            .insert((rpc, repo_path.to_owned()), error);
     }
 
     /// Counts and logs a call, then fails it if an error is injected.
@@ -280,7 +292,8 @@ impl FakeCas {
             workspace: workspace.cloned(),
             repo_path: repo_path.map(str::to_owned),
         });
-        match state.errors.get(&rpc) {
+        let at_path = repo_path.and_then(|path| state.path_errors.get(&(rpc, path.to_owned())));
+        match state.errors.get(&rpc).or(at_path) {
             Some(error) => Err(error.clone()),
             None => Ok(state),
         }

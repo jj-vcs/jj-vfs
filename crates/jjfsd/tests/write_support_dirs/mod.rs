@@ -147,6 +147,30 @@ impl Mount {
         Self::with_env(env, cas, root_tree_id)
     }
 
+    /// A crash and a new start: a new jjfsd on `root_tree_id` over a copy of
+    /// the state directory as it is now, without the shutdown that writes
+    /// queued index lines.
+    pub fn crash(self, root_tree_id: TreeId) -> Self {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        copy(self.env.state_dir.path(), dir.path());
+        let cas = self.env.cas.clone();
+        std::mem::forget(self);
+        let env = Env::new_in(cas.clone(), root_tree_id.clone(), dir);
+        Self::with_env(env, cas, root_tree_id)
+    }
+
     fn with_env(env: Env, cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
         use jjfsd::backends::jj_directory::JjDirectory;
         use jjfsd::backends::jj_directory::JjHydrator;
@@ -167,6 +191,8 @@ impl Mount {
             Arc::new(RealClock),
             env.rt.handle().clone(),
         ));
+        // As jjfsd's start does, before anything is served.
+        jjfsd::snapshot::restore_hard_links(&fs).unwrap();
         Self { env, fs }
     }
 
@@ -304,6 +330,25 @@ impl Mount {
                 core_vfs_reimpl::types::RenameFlags::new(0),
             )
             .unwrap();
+    }
+
+    /// `link(from, to)`: a hard link.
+    pub fn link(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr> {
+        use core_vfs_reimpl::filesystem::Filesystem as _;
+        let ino = self.ino(from);
+        let (to_parent, to_name) = Self::split(to);
+        let to_parent = self.ino(to_parent);
+        self.fs.link(owner(), ino, to_parent, to_name.as_ref())
+    }
+
+    /// The attributes of `path`.
+    pub fn attr(&self, path: &str) -> core_vfs_reimpl::filesystem::FileAttr {
+        use core_vfs_reimpl::filesystem::Filesystem as _;
+        self.fs.getattr(owner(), self.ino(path), None).unwrap()
     }
 
     /// Sorted names of the directory at `path`.

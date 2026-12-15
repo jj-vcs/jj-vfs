@@ -19,7 +19,9 @@
 //!
 //! * rename by [`LockedRenameTopology`] through `lock_for_rename`, with
 //!   `RENAME_NOREPLACE` and `RENAME_EXCHANGE`; unlink and rmdir through
-//!   `lock_for_remove_entry`; `link` fails with `EPERM`;
+//!   `lock_for_remove_entry`; `link` through `lock_for_link`, where the new
+//!   parent's backend decides (`DirectoryBackend::link_child`, `EPERM` by
+//!   default) and vfs_core adds the parent link, so `nlink` counts names;
 //! * parent links (`Inode::add_remove_parent`) kept consistent with the
 //!   directories' entries, which the backends do not do themselves;
 //! * errnos that `VfsErrorKind` maps lossily (`ENOTDIR`, `EISDIR`, `ENOTEMPTY`)
@@ -72,6 +74,7 @@ use crate::filesystem::InvalidationNotifier;
 use crate::filesystem::Opened;
 use crate::filesystem::SetAttrRequest;
 use crate::filesystem::StatFs;
+use crate::filesystem::link_not_permitted;
 use crate::fs_context::FsContext;
 use crate::inode::Inode;
 use crate::inode::InodeKind;
@@ -80,6 +83,7 @@ use crate::locking::LockedInodes;
 use crate::locking::LockedRemoveEntry;
 use crate::locking::LockedRename;
 use crate::locking::LockedRenameTopology;
+use crate::locking::lock_for_link;
 use crate::locking::lock_for_lookup;
 use crate::locking::lock_for_remove_entry;
 use crate::locking::lock_for_rename;
@@ -938,6 +942,32 @@ impl Filesystem for VfsCore {
         }
         check_move_in(&context, &mut locked, (tgt_parent, new_name), src_child)?;
         rename_overwrite(&context, &mut locked, src, tgt)
+    }
+
+    /// A further name `new_parent/new_name` for the file or symlink `ino`,
+    /// if the new parent's backend accepts it (`link_child`); a directory is
+    /// refused with `EPERM`, as on Linux. The reply hands the kernel the
+    /// inode again, so it counts one lookup.
+    fn link(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+    ) -> VfsResult<FileAttr> {
+        check_name(new_name)?;
+        let context = self.create_context(user);
+        let mut locked = lock_for_link(&self.store, ino, new_parent)?;
+        if is_directory(locked.get(ino)?) {
+            return Err(link_not_permitted());
+        }
+        let kind = entry_kind(&context, locked.get_mut(ino)?)?;
+        directory(&mut locked, new_parent)?.link_child(&context, new_name, ino, kind)?;
+        // Adding a parent link alone cannot fail.
+        locked
+            .get_mut(ino)?
+            .add_remove_parent(Some(new_parent), None)?;
+        self.reply_entry(&context, &mut locked, ino)
     }
 
     fn open(&self, user: UserContext, ino: INodeNo, flags: OpenFlags) -> VfsResult<Opened> {

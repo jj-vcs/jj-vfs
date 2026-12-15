@@ -44,6 +44,16 @@
 //!   `.gitignore` is. A dirty entry renamed to an ignored path stays dirty
 //!   until the next snapshot, which moves it into the overlay if nothing tracks
 //!   it (see `snapshot`).
+//! * Hard links (`link_child`): only an overlay file or symlink, to a name the
+//!   classifier ignores here; anything else is `EPERM`. A name of a linked file
+//!   moves by rename only to another ignored name (not `.gitignore`), and a
+//!   directory holding linked names only where each stays ignored (by the rules
+//!   above the destination, the rule files that move with the directory and the
+//!   tree; `check_move_in`): anything else fails with `EXDEV` before vfs_core
+//!   removes anything. So a rename never puts a hard link on a tracked or
+//!   visible path; only a rule change can show one, and the next snapshot
+//!   splits it off. A rollback is never refused, whatever the rules say by
+//!   then.
 //! * Names must be UTF-8 (the protocol's paths are), else `EINVAL`. `.jj` at
 //!   the root is the marker's: no change may name it (`EPERM`).
 //! * A failed read of the tree is cached by core's hydrating backend, unless it
@@ -103,6 +113,7 @@ use crate::classify::index_error;
 use crate::classify::with_next_class;
 use crate::classify::with_next_ignored_path;
 use crate::marker::MARKER_NAME;
+use crate::overlay::ClaimedWaiting;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
@@ -112,6 +123,14 @@ use crate::overlay_index::PersistKind;
 pub const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 type TreeBackend = HydratingDirectoryBackend<JjNotHydrated, VirtualDirectory, JjHydrator>;
+
+/// What `record_ahead` did for a create: whether it
+/// wrote an index line, and the waiting names that gave way to it.
+#[derive(Default)]
+struct RecordedAhead {
+    written: bool,
+    claimed: Vec<ClaimedWaiting>,
+}
 
 /// One changed name of a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,13 +369,15 @@ impl JjDirectory {
     }
 
     /// Sets a new base and the changes relative to it, after checkout merged
-    /// the entries. `base_kinds` lists the new base's entries.
+    /// the entries. `base_kinds` lists the new base's entries. Returns the
+    /// names of overlay entries that gave way to the tree's entry, each with
+    /// the inode it named: the kernel still knows the name as that inode.
     pub fn rebase(
         &mut self,
         base: Option<JjNotHydrated>,
         base_kinds: BTreeMap<OsString, FileType>,
         changes: BTreeMap<OsString, EntryChange>,
-    ) {
+    ) -> Vec<(OsString, INodeNo)> {
         self.base = base;
         self.base_kinds = Some(base_kinds);
         // A checkout keeps an overlay entry with a generation no counter
@@ -367,7 +388,7 @@ impl JjDirectory {
             .into_iter()
             .filter(|(_, change)| change.generation != OVERLAY_GENERATION)
             .collect();
-        self.untrack_collisions();
+        let taken = self.untrack_collisions();
         // The merge may have replaced the `.gitignore` entry: point the
         // classifier at the new one now (its rules are unknown until its
         // node reports them), and have the overlay entries re-evaluated.
@@ -382,6 +403,7 @@ impl JjDirectory {
             }
             classifier.set_dir_gitignore(ino, slot);
         }
+        taken
     }
 
     /// What `getattr` returns while the tree is unread. Never hydrates.
@@ -611,6 +633,116 @@ impl JjDirectory {
         }
     }
 
+    /// Adds `name` as a further name of the overlay file `ino` (a hard link
+    /// restored after a restart), recording nothing: the index holds it.
+    /// Fails with `AlreadyExists` if the name is taken.
+    pub(crate) fn link_restored(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        let entries = self.ensure_hydrated(context)?;
+        if entries.entry(name).is_some() {
+            return Err(VfsError::already_exists(format!(
+                "{} exists",
+                name.to_string_lossy()
+            )));
+        }
+        DirectoryBackend::add_child(entries, context, name, ino, kind)
+    }
+
+    /// Makes the overlay file `name` from its record alone, as a hydration
+    /// does (a further name of a linked file whose other names did not come
+    /// back). Returns its new inode; fails with `AlreadyExists` if the name is
+    /// taken.
+    pub(crate) fn restore_file(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        entry: &Persist,
+    ) -> VfsResult<INodeNo> {
+        let (Some(parent), Some(overlay), Some(allocator)) = (
+            self.own_ino(),
+            self.overlay.clone(),
+            context
+                .extensions
+                .get::<core_vfs_reimpl::inode_store::InodeAllocator>(),
+        ) else {
+            return Err(VfsError::internal("the directory is not bound"));
+        };
+        let PersistKind::File { executable } = entry.kind else {
+            return Err(VfsError::invalid_argument("not a file record"));
+        };
+        let entries = self.ensure_hydrated(context)?;
+        if entries.entry(name).is_some() {
+            return Err(VfsError::already_exists(format!(
+                "{} exists",
+                name.to_string_lossy()
+            )));
+        }
+        let ino = allocator.next_for_workspace(None);
+        let mut file = JjFile::restored_overlay(
+            overlay.restored_data_path(entry),
+            executable,
+            entry.perm,
+            ino,
+        );
+        file.own_bytes_by(overlay.classifier_handle());
+        entries.insert_new_child(
+            name.to_owned(),
+            ino,
+            FileType::RegularFile,
+            NewChild::File(Box::new(file)),
+        )?;
+        overlay
+            .classifier()
+            .restore_ignored(ino, parent, name.to_owned(), entry.clone());
+        overlay.set_link_inode(entry, ino);
+        Ok(ino)
+    }
+
+    /// Replaces the entry `name -> old` (a name of a linked overlay entry)
+    /// with the new node `new` of its own, made by a snapshot's split, and
+    /// records the change with `generation`. Fails if the entry changed.
+    pub(crate) fn replace_split(
+        &mut self,
+        name: &OsStr,
+        old: INodeNo,
+        new: INodeNo,
+        child: NewChild,
+        generation: u64,
+    ) -> VfsResult<()> {
+        let base_kind = match self.changes.get(name) {
+            Some(change) => change.base_kind,
+            None => self
+                .base_kinds
+                .as_ref()
+                .and_then(|kinds| kinds.get(name).copied()),
+        };
+        let Some(entries) = self.hydrated_mut() else {
+            return Err(VfsError::internal("a split in an unread directory"));
+        };
+        let Some((found, kind)) = entries.entry(name) else {
+            return Err(VfsError::not_found_with_message("the split name is gone"));
+        };
+        if found != old {
+            return Err(VfsError::internal("the split name changed"));
+        }
+        entries.forget_entry(name);
+        // The name was just freed, so the insert cannot find it taken.
+        entries.insert_new_child(name.to_owned(), new, kind, child)?;
+        self.changes.insert(
+            name.to_owned(),
+            EntryChange {
+                generation,
+                base_kind,
+            },
+        );
+        Ok(())
+    }
+
     /// Adds the tree's entries that an overlay entry of another kind
     /// displaced at a checkout, now that a call has a context to read them.
     fn fill_missing(&mut self, context: &FsContext<'_>) {
@@ -801,10 +933,13 @@ impl JjDirectory {
     /// overlay index holds below a directory the tree lacks bring it back as an
     /// ordinary directory (the next call does), as stock jj keeps a directory
     /// that holds ignored files.
-    fn untrack_collisions(&mut self) {
+    ///
+    /// Returns the names that gave way, each with the inode it named, so the
+    /// caller can have the kernel look them up again.
+    fn untrack_collisions(&mut self) -> Vec<(OsString, INodeNo)> {
         let (Some(classifier), Some(overlay)) = (self.classifier.clone(), self.overlay.clone())
         else {
-            return;
+            return Vec::new();
         };
         // Entries the index holds below directories the tree lacks now are
         // brought back (as directories of their own) by the next call.
@@ -812,7 +947,7 @@ impl JjDirectory {
             self.restored_injected = false;
         }
         if !classifier.has_ignored() {
-            return;
+            return Vec::new();
         }
         if let (Some(ino), Some(hydrated)) = (self.own_ino(), self.hydrated()) {
             let present = hydrated
@@ -823,7 +958,7 @@ impl JjDirectory {
             overlay.lose_taken(&classifier.drop_gone_kids(ino, &present));
         }
         let (Some(hydrated), Some(kinds)) = (self.hydrated(), &self.base_kinds) else {
-            return;
+            return Vec::new();
         };
         let mut found = false;
         let mut clashes = Vec::new();
@@ -835,14 +970,38 @@ impl JjDirectory {
                 continue;
             }
             found = true;
-            if *base_kind != kind {
-                clashes.push((name, ino));
+            // A name of a file with hard links gives way to the tree's entry,
+            // whatever its kind: the other names keep the bytes.
+            // A file whose bytes another record names (a name of it waits to
+            // be linked again) is no file of this name alone either: the
+            // tree's entry must not share its bytes with that name.
+            let shared = classifier
+                .entry_of(ino)
+                .is_some_and(|entry| overlay.bytes_shared(&entry));
+            if *base_kind != kind || classifier.name_count(ino) > 1 || shared {
+                clashes.push((name, ino, *base_kind != kind));
             } else {
                 classifier.unmark(ino);
             }
         }
-        for (name, ino) in clashes {
-            overlay.lose_taken(&classifier.take_subtree(ino));
+        let mut gave_way = Vec::new();
+        for (name, ino, other_kind) in clashes {
+            // Names taken earlier in this loop may have left this one the
+            // last name of its file: it is then a file of one name, which
+            // keeps its bytes (they may be open) like the one-name case above.
+            let shared = classifier
+                .entry_of(ino)
+                .is_some_and(|entry| overlay.bytes_shared(&entry));
+            if !other_kind && classifier.name_count(ino) <= 1 && !shared {
+                classifier.unmark(ino);
+                continue;
+            }
+            gave_way.push((name.clone(), ino));
+            let taken = match self.own_ino() {
+                Some(parent) => classifier.take_name(ino, parent, &name),
+                None => classifier.take_subtree(ino),
+            };
+            overlay.lose_taken(&taken);
             overlay.add_orphan(ino);
             if let Some(hydrated) = self.hydrated_mut() {
                 hydrated.forget_entry(&name);
@@ -859,6 +1018,7 @@ impl JjDirectory {
         if found {
             classifier.mark_rules_changed();
         }
+        gave_way
     }
 
     /// Tells a directory that this one hands to vfs_core, or creates, who it
@@ -903,6 +1063,20 @@ impl JjDirectory {
         }
     }
 
+    /// A new entry took `name` here: a further name of a linked file that
+    /// waits for it gives way (see `Overlay::claim_waiting`).
+    /// Returns what gave way, for [`Overlay::restore_waiting`] when the
+    /// operation that claimed the name fails after all.
+    fn claim_waiting(&self, overlay: &Overlay, name: &OsStr) -> Vec<ClaimedWaiting> {
+        let (Some(dir), Some(name)) = (self.own_ino(), name.to_str()) else {
+            return Vec::new();
+        };
+        match overlay.classifier().dir_path(dir) {
+            Some(path) => overlay.claim_waiting(&path, name),
+            None => Vec::new(),
+        }
+    }
+
     /// Records an ignored entry: it is an overlay entry, and the directory
     /// records no change and takes no generation.
     fn record_ignored(&self, name: &OsStr, ino: INodeNo, entry: Persist) {
@@ -912,25 +1086,152 @@ impl JjDirectory {
     }
 
     /// Writes the index line of the ignored entry `entry` about to be made
-    /// at `name`, before it is made; an error means the create is refused.
-    /// `Ok(true)` when a line was written, for [`Self::unrecord_ahead`].
-    fn record_ahead(&self, name: &OsStr, entry: &Persist) -> VfsResult<bool> {
+    /// at `name`, before it is made; an error means the create is refused,
+    /// with the names it claimed given back. The result is for
+    /// [`Self::unrecord_ahead`].
+    fn record_ahead(&self, name: &OsStr, entry: &Persist) -> VfsResult<RecordedAhead> {
         let (Some(parent), Some(classifier)) = (self.own_ino(), &self.classifier) else {
-            return Ok(false);
+            return Ok(RecordedAhead::default());
         };
-        classifier
-            .record_new(parent, &name.to_owned(), entry)
-            .map_err(|error| index_error(&error))?;
-        Ok(true)
+        // A further name of a linked file that waits for `name` gives way
+        // first: its bytes are set aside before its record is replaced.
+        let claimed = match &self.overlay {
+            Some(overlay) => self.claim_waiting(overlay, name),
+            None => Vec::new(),
+        };
+        if let Err(error) = classifier.record_new(parent, &name.to_owned(), entry) {
+            if let Some(overlay) = &self.overlay {
+                overlay.restore_waiting(claimed);
+            }
+            return Err(index_error(&error));
+        }
+        Ok(RecordedAhead {
+            written: true,
+            claimed,
+        })
     }
 
     /// The create whose line [`Self::record_ahead`] wrote failed: the line is
-    /// taken back, or stays stale if that fails too.
-    fn unrecord_ahead(&self, name: &OsStr, recorded: bool) {
-        if let (true, Some(parent), Some(classifier)) = (recorded, self.own_ino(), &self.classifier)
+    /// taken back, or stays stale if that fails too, and the waiting names
+    /// the create claimed come back.
+    fn unrecord_ahead(&self, name: &OsStr, recorded: RecordedAhead) {
+        if let (true, Some(parent), Some(classifier)) =
+            (recorded.written, self.own_ino(), &self.classifier)
         {
             classifier.unrecord_new(parent, &name.to_owned());
         }
+        if let Some(overlay) = &self.overlay {
+            overlay.restore_waiting(recorded.claimed);
+        }
+    }
+
+    /// Before a rename removes anything: an entry that needs index lines at
+    /// `name` (an overlay entry that stays hidden there, or a tree directory
+    /// that holds records) is refused here if the disk has no room for a
+    /// line, so the refusal changes nothing, not even the target the rename
+    /// replaces.
+    fn check_index_room(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        let (_, base_kind) = self.before_change(context, name)?;
+        let Some(classifier) = self.classifier.clone() else {
+            return Ok(());
+        };
+        let is_dir = kind == FileType::Directory;
+        let needs_lines = if classifier.is_ignored_node(ino) {
+            self.classify_new(context, name, is_dir, base_kind)
+                || (is_dir && classifier.keeps_kids(ino))
+        } else {
+            is_dir
+                && classifier
+                    .dir_path(ino)
+                    .is_some_and(|old| classifier.holds_records_at_or_below(&old))
+        };
+        if needs_lines {
+            classifier
+                .check_index_room()
+                .map_err(|error| index_error(&error))?;
+        }
+        Ok(())
+    }
+
+    /// A name of a linked overlay file moves only where it stays ignored, and
+    /// never onto `.gitignore`; so does a directory holding such names, each
+    /// at its new path (judged by the rules above the destination, the rule
+    /// files inside the moved directory, which move with it, and the tree).
+    /// A name counts as linked while another name of its file waits to be
+    /// linked again, too. Anything else fails with `EXDEV`, before the
+    /// rename removes anything, and `mv` copies instead. So a rename never
+    /// puts a hard link on a tracked path or a visible one.
+    fn check_links_move_in(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        let Some(overlay) = context.extensions.get::<Arc<Overlay>>().cloned() else {
+            return Ok(());
+        };
+        let refused = || {
+            VfsError::invalid_argument(
+                "a hard-linked ignored file moves only to another ignored name",
+            )
+            .with_errno(libc::EXDEV)
+        };
+        if kind != FileType::Directory {
+            // Linked: another name of it lives, or waits to be linked again
+            // (a restart that could not read its directory).
+            let waiting = overlay
+                .classifier()
+                .entry_of(ino)
+                .is_some_and(|entry| overlay.bytes_shared(&entry));
+            if overlay.classifier().name_count(ino) < 2 && !waiting {
+                return Ok(());
+            }
+            let (_, base_kind) = self.before_change(context, name)?;
+            if name == GITIGNORE_NAME || !self.classify_new(context, name, false, base_kind) {
+                return Err(refused());
+            }
+            return Ok(());
+        }
+        let below = overlay.classifier().linked_names_below(ino);
+        if below.is_empty() {
+            return Ok(());
+        }
+        let (_, base_kind) = self.before_change(context, name)?;
+        // Everything below an ignored directory is ignored.
+        if self.classify_new(context, name, true, base_kind) {
+            return Ok(());
+        }
+        let (Some(dir), Some(name)) = (self.own_ino(), name.to_str()) else {
+            return Err(refused());
+        };
+        let Some(dir_path) = overlay.classifier().dir_path(dir) else {
+            return Err(refused());
+        };
+        let reader = clean_reader(context);
+        for linked in below {
+            let moved = format!("{name}/{}", linked.rel);
+            let full = crate::snapshot::join_path(&dir_path, &moved);
+            if base_tracks(context, &overlay, &full, false) != Some(false) {
+                return Err(refused());
+            }
+            // Under the rules above the destination and the rule files that
+            // move with the directory.
+            if overlay
+                .classifier()
+                .verdict_after_move(dir, name, &linked, &reader)
+                != crate::classify::Verdict::Ignored
+            {
+                return Err(refused());
+            }
+        }
+        Ok(())
     }
 
     /// Fails with `EEXIST` if `name` is taken. An ignored create asks this
@@ -1058,7 +1359,9 @@ impl JjDirectory {
         // could report, unless the base had an entry there, whose removal
         // must stay reported.
         let ignored = overlay.classifier().is_ignored_node(ino);
-        overlay.classifier().removed(ino, moving);
+        overlay
+            .classifier()
+            .removed(ino, self.own_ino(), name, moving);
         // An ignored entry shows times at its path too, and `record` below
         // runs only for a change a snapshot could report.
         if moving && base_kind.is_some() {
@@ -1214,40 +1517,6 @@ impl DirectoryBackend for JjDirectory {
         self.add_child_at(context, name, ino, kind, true)
     }
 
-    /// Before a rename removes anything: an entry that needs index lines at
-    /// `name` (an overlay entry that stays hidden there, or a tree directory
-    /// that holds records) is refused here if the disk has no room for a
-    /// line, so the refusal changes nothing, not even the target the rename
-    /// replaces.
-    fn check_move_in(
-        &mut self,
-        context: &FsContext<'_>,
-        name: &OsStr,
-        ino: INodeNo,
-        kind: FileType,
-    ) -> VfsResult<()> {
-        let (_, base_kind) = self.before_change(context, name)?;
-        let Some(classifier) = self.classifier.clone() else {
-            return Ok(());
-        };
-        let is_dir = kind == FileType::Directory;
-        let needs_lines = if classifier.is_ignored_node(ino) {
-            self.classify_new(context, name, is_dir, base_kind)
-                || (is_dir && classifier.keeps_kids(ino))
-        } else {
-            is_dir
-                && classifier
-                    .dir_path(ino)
-                    .is_some_and(|old| classifier.holds_records_at_or_below(&old))
-        };
-        if needs_lines {
-            classifier
-                .check_index_room()
-                .map_err(|error| index_error(&error))?;
-        }
-        Ok(())
-    }
-
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
         self.remove_entry(context, name, false)
     }
@@ -1264,6 +1533,110 @@ impl DirectoryBackend for JjDirectory {
             );
         }
         self.remove_entry(context, name, true)
+    }
+
+    fn check_move_in(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.check_links_move_in(context, name, ino, kind)?;
+        self.check_index_room(context, name, ino, kind)
+    }
+
+    /// A hard link: only between ignored names. The source must be an
+    /// overlay file or symlink, and the new name one the classifier ignores
+    /// here; then both names are the one overlay entry, with one bytes file,
+    /// and the index records the new name before this returns. Anything else
+    /// (a tracked or dirty source, a name that would be visible) fails with
+    /// `EPERM`, as before hard links were supported, so no hard link ever
+    /// spans the tracked and the ignored files.
+    fn link_child(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        let refused = |why: &str| {
+            VfsError::permission_denied(format!(
+                "hard links are supported between ignored files only: {why}"
+            ))
+            .with_errno(libc::EPERM)
+        };
+        let (overlay, base_kind) = self.before_change(context, name)?;
+        if self
+            .hydrated()
+            .is_some_and(|entries| entries.entry(name).is_some())
+        {
+            return Err(VfsError::already_exists(format!(
+                "{} exists",
+                name.to_string_lossy()
+            )));
+        }
+        // An open file whose last name is gone (`link(2)`: `ENOENT`, not a
+        // refusal of links: a caller such as cargo copies on `EPERM`).
+        if matches!(kind, FileType::RegularFile | FileType::Symlink)
+            && overlay.classifier().is_ignored_node(ino)
+            && overlay.classifier().name_count(ino) == 0
+        {
+            return Err(
+                VfsError::not_found_with_message("the file has no name left")
+                    .with_errno(libc::ENOENT),
+            );
+        }
+        if !matches!(kind, FileType::RegularFile | FileType::Symlink)
+            || !overlay.classifier().can_link(ino)
+        {
+            return Err(refused("the source is not an ignored file"));
+        }
+        // A rule file decides what is ignored; it is never a hard link, and
+        // never linked from: its directory's rules are bound to its inode,
+        // which a split would leave with the other name.
+        if name == GITIGNORE_NAME
+            || overlay
+                .classifier()
+                .has_name(ino, OsStr::new(GITIGNORE_NAME))
+        {
+            return Err(refused("a .gitignore is never linked"));
+        }
+        let Some(parent) = self.own_ino() else {
+            return Err(refused("the directory's place is not known yet"));
+        };
+        if !self.classify_new(context, name, false, base_kind) {
+            return Err(refused("the new name would not be ignored"));
+        }
+        // A further name of a linked file that waits for `name` gives way
+        // first, before the link's line replaces its record; a link that
+        // fails gives it back.
+        let claimed = self.claim_waiting(&overlay, name);
+        // The line first: a link that cannot be recorded is refused, and one
+        // that fails after its line takes the line back.
+        if let Err(error) = overlay
+            .classifier()
+            .record_link(ino, parent, &name.to_owned())
+        {
+            overlay.restore_waiting(claimed);
+            return Err(index_error(&error));
+        }
+        let linked = (|| {
+            #[cfg(feature = "test-hooks")]
+            if FAIL_ADD_CHILD.with(std::cell::Cell::get) {
+                return Err(VfsError::internal("link fails (test hook)").with_errno(libc::EIO));
+            }
+            self.with_backend(context, |backend| {
+                backend.add_child(context, name, ino, kind)
+            })
+        })();
+        if let Err(error) = linked {
+            overlay.classifier().unrecord_new(parent, &name.to_owned());
+            overlay.restore_waiting(claimed);
+            return Err(error);
+        }
+        overlay.classifier().add_link(ino, parent, name.to_owned());
+        Ok(())
     }
 
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
@@ -1313,6 +1686,7 @@ impl DirectoryBackend for JjDirectory {
                 backend.mknod(context, name, ino, kind, perm, rdev)
             })?
         };
+        self.claim_waiting(&overlay, name);
         if ignored {
             let entry = persist_of_file(&mut file, perm);
             self.forget_times(&overlay, name);
@@ -1349,7 +1723,7 @@ impl DirectoryBackend for JjDirectory {
         let recorded = if ignored {
             self.record_ahead(name, &dir)?
         } else {
-            false
+            RecordedAhead::default()
         };
         let mut directory =
             match self.with_backend(context, |backend| backend.mkdir(context, name, ino, perm)) {
@@ -1359,6 +1733,7 @@ impl DirectoryBackend for JjDirectory {
                     return Err(error);
                 }
             };
+        self.claim_waiting(&overlay, name);
         self.adopt_directory(name, ino, &mut directory);
         if ignored {
             self.forget_times(&overlay, name);
@@ -1395,7 +1770,7 @@ impl DirectoryBackend for JjDirectory {
         let recorded = if ignored {
             self.record_ahead(name, &link)?
         } else {
-            false
+            RecordedAhead::default()
         };
         let created = with_next_class(class, || {
             self.with_backend(context, |backend| {
@@ -1409,6 +1784,7 @@ impl DirectoryBackend for JjDirectory {
                 return Err(error);
             }
         };
+        self.claim_waiting(&overlay, name);
         if ignored {
             self.forget_times(&overlay, name);
             self.record_ignored(name, ino, link);
@@ -1507,8 +1883,16 @@ fn restore_overlay(
             format!("{dir_path}/{name}")
         };
         let reserved = at_root && name == MARKER_NAME;
+        // A name of a file with hard links (another record names its bytes):
+        // where the tree has an entry, the tree wins and the other names keep
+        // the bytes.
+        let shared = overlay.bytes_shared(&entry);
         match in_tree.get(&name) {
             Some(true) if entry.kind == PersistKind::Dir => continue,
+            Some(_) if shared => {
+                overlay.classifier().forget_record(&path, &entry);
+                continue;
+            }
             Some(false) if matches!(entry.kind, PersistKind::File { .. }) => {
                 modified.push((name, entry));
                 continue;
@@ -1523,7 +1907,16 @@ fn restore_overlay(
             }
             None => {}
         }
+        if shared && overlay.link_inode(&entry).is_some() {
+            // The file has an inode already, under another name: this name
+            // joins it, under the store lock (`snapshot::restore_links`).
+            overlay.defer_link(dir_path, name, entry);
+            continue;
+        }
         let ino = allocator.next_for_workspace(None);
+        if shared {
+            overlay.set_link_inode(&entry, ino);
+        }
         let (kind, child) = match &entry.kind {
             PersistKind::File { executable } => {
                 let file = JjFile::restored_overlay(
@@ -1667,33 +2060,66 @@ impl JjDirectory {
         self.forget_times(&overlay, name);
         let was_overlay = overlay.classifier().is_ignored_node(ino);
         let is_dir = kind == FileType::Directory;
+        // Whether an overlay entry stays hidden here: only if its new path
+        // is ignored too.
+        let stays_hidden = was_overlay && self.classify_new(context, name, is_dir, base_kind);
+        // `check_move_in` refused every move of a linked name to where it
+        // would not stay ignored before anything was removed; this is a
+        // backstop for the rename's source only (its first half took the
+        // name, so an overlay entry with a name left is a linked one). A
+        // rollback (back to where its records are, or a target the same
+        // rename removed) is never refused, whatever the rules say by now.
+        let returning = self
+            .own_ino()
+            .is_some_and(|dir| overlay.classifier().returns_to_its_records(ino, dir, name));
+        if was_overlay
+            && !returning
+            && overlay.classifier().is_moving(ino)
+            && overlay.classifier().name_count(ino) > 0
+            && (!stays_hidden || name == GITIGNORE_NAME)
+        {
+            return Err(VfsError::invalid_argument(
+                "a hard-linked ignored file moves only to another ignored name",
+            )
+            .with_errno(libc::EXDEV));
+        }
         // The index lines of the move are written first: a rename whose
         // lines cannot be written is refused, and nothing has moved. An
         // overlay entry that goes to a visible name leaves the index instead
         // (a removal), so it needs no room, unless it is a directory that
         // keeps overlay entries below it.
+        // A further name of a linked file that waits for `name` gives way
+        // first, as for a new entry: the move's lines replace its record, so
+        // they must find it gone (and its file's bytes set aside, if it was
+        // the file's last name) rather than count it as a name of the moved
+        // file. A rename that fails after all gives it back.
+        let claimed = self.claim_waiting(&overlay, name);
         let mut prepared = false;
         if let (Some(parent), Some(classifier)) = (self.own_ino(), self.classifier.clone()) {
-            let stays_ignored = was_overlay && self.classify_new(context, name, is_dir, base_kind);
             // A directory that keeps overlay entries below it moves out of
             // the index's way too: its record stays, at the new path.
             let keeps_kids = was_overlay && is_dir && classifier.keeps_kids(ino);
             // A rollback is never refused: the target a refused rename took
             // away gets its name back, and its line is queued like any line
             // that frees or restores what was there (`move_ignored`).
-            if (stays_ignored || keeps_kids) && !classifier.was_removed_for_good(ino) {
-                classifier
-                    .record_move(ino, parent, &name.to_owned(), rollback)
-                    .map_err(|error| index_error(&error))?;
+            if (stays_hidden || keeps_kids) && !classifier.was_removed_for_good(ino) {
+                if let Err(error) = classifier.record_move(ino, parent, &name.to_owned(), rollback)
+                {
+                    overlay.restore_waiting(claimed);
+                    return Err(index_error(&error));
+                }
                 prepared = true;
             } else if is_dir
                 && !was_overlay
                 && let Some(old) = classifier.peek_moving_dir(ino)
                 && classifier.holds_records_at_or_below(&old)
             {
-                classifier
-                    .record_dir_move(&old, ino, parent, &name.to_owned(), rollback)
-                    .map_err(|error| index_error(&error))?;
+                if let Err(error) =
+                    classifier.record_dir_move(&old, ino, parent, &name.to_owned(), rollback)
+                {
+                    overlay.restore_waiting(claimed);
+                    return Err(index_error(&error));
+                }
                 prepared = true;
             }
         }
@@ -1703,6 +2129,7 @@ impl JjDirectory {
             if prepared {
                 overlay.classifier().abandon_move(ino);
             }
+            overlay.restore_waiting(claimed);
             return Err(error);
         }
         let mut old_path = None;
@@ -1725,6 +2152,13 @@ impl JjDirectory {
                 overlay.note_ignored_moved(ino, parent, name.to_owned(), !hidden);
             }
             if hidden {
+                return Ok(());
+            }
+            if overlay.classifier().name_count(ino) > 1 {
+                // A linked name put back by a rollback while the rules no
+                // longer ignore it: hidden, as it was, until the next
+                // snapshot splits it off.
+                overlay.classifier().mark_rules_changed();
                 return Ok(());
             }
             overlay.classifier().unmark(ino);

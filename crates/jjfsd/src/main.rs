@@ -251,6 +251,10 @@ fn run(args: Args) -> VfsResult<Stopped> {
         Arc::new(RealClock),
         handle.clone(),
     ));
+    // Hard links between ignored files come back before anyone looks.
+    if let Err(error) = jjfsd::snapshot::restore_hard_links(&core) {
+        tracing::warn!("cannot restore the hard links of ignored files yet: {error}");
+    }
     // Before mounting, so a failure leaves nothing to unmount.
     let mut signals = {
         let _guard = runtime.enter();

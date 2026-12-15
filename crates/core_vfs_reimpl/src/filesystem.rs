@@ -37,7 +37,10 @@
 //! * Added: `forget` (no-op for now), `create` (mknod followed by open),
 //!   `flush` (no-op for now), `fsync` (routed to the file's backend), and
 //!   `set_notifier`.
-//! * `link` always fails with `EPERM`: jj trees have no hard links.
+//! * `link` fails with `EPERM` unless the new parent's backend accepts the name
+//!   (`DirectoryBackend::link_child`): jj trees have no hard links, so a
+//!   product allows them only where no tree sees them (jjfsd: between ignored
+//!   files).
 //! * `open` takes no `ReplyOpen`: passthrough is off, so there is no backing
 //!   file to register. Contract note: it comes back with passthrough.
 //! * `readdirplus` comes later.
@@ -131,7 +134,7 @@ pub trait InvalidationNotifier: Send + Sync {
     fn inval_inode(&self, ino: INodeNo, offset: i64, len: i64) -> VfsResult<()>;
 }
 
-/// The error `link` returns: hard links are not supported, with `EPERM`
+/// The error `link` returns where hard links are not supported, with `EPERM`
 /// (C-C). `PermissionDenied` alone would map to `EACCES`.
 pub fn link_not_permitted() -> VfsError {
     VfsError::permission_denied("hard links are not supported").with_errno(libc::EPERM)
@@ -211,7 +214,8 @@ pub trait Filesystem: Send + Sync {
         flags: RenameFlags,
     ) -> VfsResult<()>;
 
-    /// Hard links are not supported: fails with `EPERM`.
+    /// A hard link: the new entry `new_parent/new_name` for `ino`. The
+    /// default fails with `EPERM`, as a filesystem without hard links does.
     fn link(
         &self,
         _user: UserContext,

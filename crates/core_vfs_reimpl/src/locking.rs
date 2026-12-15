@@ -484,8 +484,8 @@ pub fn lock_for_rename<'a>(
     })
 }
 
-/// Locks `ino` and `new_parent` for a hard link (README). Unused while
-/// `link` fails with `EPERM`; kept for the README's surface.
+/// Locks `ino` and `new_parent` for a hard link (README). Fails with
+/// `NotFound` if either does not exist.
 pub fn lock_for_link(
     store: &InodeStore,
     ino: INodeNo,

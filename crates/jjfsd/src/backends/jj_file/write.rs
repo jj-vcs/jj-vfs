@@ -125,6 +125,11 @@ fn remove_if_present(path: &Path) {
 }
 
 impl JjFile {
+    /// Created and never written: its staging file may not exist yet.
+    pub fn is_unwritten(&self) -> bool {
+        self.local.unwritten
+    }
+
     /// Turns an I/O error on the staging file into a `VfsError`. A staging
     /// file missing after the first write was lost outside jjfsd: that is
     /// `EIO`, never an empty file to recreate or upload.
@@ -851,6 +856,22 @@ impl JjFile {
         }
     }
 
+    /// A dirty file split off a linked overlay file: `staging` holds a copy
+    /// of its bytes (or does not exist yet, for `unwritten`, a file never
+    /// written), with the permission bits the overlay file had.
+    pub fn split_copy(
+        staging: PathBuf,
+        generation: u64,
+        executable: bool,
+        perm: Option<u16>,
+        unwritten: bool,
+    ) -> Self {
+        let mut file = Self::dirty(staging, generation, executable);
+        file.local.unwritten = unwritten;
+        file.local.perm = perm;
+        file
+    }
+
     /// Makes this dirty file an overlay file (an ignored entry): its bytes
     /// move to `path` under the overlay directory, it takes no generation any
     /// more, and its times move with it. Returns how the index records it;
@@ -899,6 +920,11 @@ impl JjFile {
     /// Hands the deletion of this overlay file's bytes to `classifier` (see
     /// `discard_staging`).
     pub fn own_bytes_by(&mut self, classifier: Arc<crate::classify::Classifier>) {
+        if self.bytes_owner.is_none()
+            && let JjFileState::Dirty { staging, .. } = &self.state
+        {
+            classifier.add_bytes_user(staging.clone());
+        }
         self.bytes_owner = Some(classifier);
     }
 
@@ -1047,10 +1073,15 @@ impl JjFile {
     pub fn discard_staging(&mut self) {
         if let JjFileState::Dirty { staging, .. } = &self.state {
             match &self.bytes_owner {
+                // Handed over once already: by now another inode may use it.
+                Some(_) if self.handed_over.as_ref() == Some(staging) => {}
                 // An overlay file's record may still be on disk (its removal
                 // queued after a failed append): its bytes go after it, or a
                 // crash would bring the record back as an empty file.
-                Some(classifier) => classifier.discard_bytes(staging.clone()),
+                Some(classifier) => {
+                    classifier.discard_bytes(staging.clone());
+                    self.handed_over = Some(staging.clone());
+                }
                 None => remove_if_present(staging),
             }
             if let Some(cell) = &self.rules {

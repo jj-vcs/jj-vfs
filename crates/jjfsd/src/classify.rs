@@ -43,6 +43,15 @@
 //!   moves is registered at its records' path for that rename only (at most one
 //!   per path); a rename onto the path of the other entry it moves (an
 //!   exchange) sets that one's records aside ([`ASIDE_PREFIX`]) first.
+//! * Hard links: an overlay file or symlink can get further ignored names
+//!   (`link`), each with a record of its own, naming one bytes file; the bytes
+//!   go only once no name, no handle and no record is left. Never promoted
+//!   whole: a name a rule change makes visible is split off by the next
+//!   snapshot ([`Classifier::take_splits`]), with a copy of the bytes (a handle
+//!   opened on the file before keeps writing to the other names), and a name
+//!   that gives way to a tree entry leaves alone ([`Classifier::take_name`]). A
+//!   rename never moves a linked name, alone or inside a directory, to where it
+//!   would not stay ignored (`EXDEV`, see `jj_directory`).
 //! * Lock order: store lock, then this mutex, then a cell's. Index lines are
 //!   written under this mutex; rule bytes are read outside it.
 
@@ -50,6 +59,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -269,12 +279,57 @@ struct DirInfo {
 }
 
 struct IgnoredNode {
-    parent: INodeNo,
-    name: OsString,
+    /// Every name of the entry, as `(parent, name)`: one, or more for a file
+    /// or symlink with hard links, each with a record of its own in the
+    /// index. Empty once the entry lost its last name (unlinked, or between
+    /// the halves of a rename): it has no path, so nothing may write a record
+    /// for it.
+    names: Vec<(INodeNo, OsString)>,
     entry: Persist,
-    /// `false` once the entry lost its name (unlinked, or between the halves
-    /// of a rename): it has no path, so nothing may write a record for it.
-    attached: bool,
+}
+
+impl IgnoredNode {
+    fn new(parent: INodeNo, name: OsString, entry: Persist) -> Self {
+        Self {
+            names: vec![(parent, name)],
+            entry,
+        }
+    }
+
+    fn attached(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    fn has_name_in(&self, dir: INodeNo) -> bool {
+        self.names.iter().any(|(parent, _)| *parent == dir)
+    }
+
+    /// The name of the entry in `dir`, if it has one there.
+    fn name_in(&self, dir: INodeNo) -> Option<&OsString> {
+        self.names
+            .iter()
+            .find(|(parent, _)| *parent == dir)
+            .map(|(_, name)| name)
+    }
+}
+
+/// A linked name below a directory that may move: its path relative to the
+/// directory, and the `.gitignore` slot of each directory from the moved one
+/// down to the one holding the name, as `(relative path, slot)`.
+#[derive(Clone)]
+pub struct LinkedBelow {
+    pub rel: String,
+    pub rules: Vec<(String, GitignoreSlot)>,
+}
+
+/// A name of a linked overlay file that no longer is ignored where it is: it
+/// leaves the shared inode as a file of its own (see
+/// [`Classifier::take_splits`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Split {
+    pub ino: INodeNo,
+    pub parent: INodeNo,
+    pub name: OsString,
 }
 
 /// The prefix of the index paths that hold the record of an entry set aside
@@ -334,6 +389,9 @@ struct State {
     /// Bytes files of overlay files gone for good, waiting for the index on
     /// disk to drop their records (lines queued after a failed append).
     discards: Vec<PathBuf>,
+    /// How many live inodes use each bytes file (see
+    /// [`Classifier::add_bytes_user`]).
+    bytes_users: HashMap<PathBuf, usize>,
     /// Bytes files a set-aside into `lost-` failed to move: kept in place.
     keep: HashSet<PathBuf>,
     /// Records that stay in the index for a file that stopped being an
@@ -363,6 +421,12 @@ struct State {
     /// Entries that stopped being overlay entries and still carry
     /// [`OVERLAY_GENERATION`]: a snapshot gives them real ones before its walk.
     promoted: Vec<(INodeNo, INodeNo, OsString)>,
+    /// Names of linked overlay files that are no longer ignored, for the
+    /// snapshot to split off (see [`Classifier::take_splits`]).
+    splits: Vec<Split>,
+    /// `(inode, directory)` parent links the store still has for names the
+    /// classifier dropped behind its back; the next snapshot removes them.
+    detached: Vec<(INodeNo, INodeNo)>,
     /// Where the overlay index is appended; `None` without one (tests).
     journal: Option<Journal>,
     /// The next compaction fails to open the index it wrote, for tests.
@@ -436,6 +500,7 @@ impl Classifier {
                 reclassify: false,
                 reported: BTreeMap::new(),
                 discards: Vec::new(),
+                bytes_users: HashMap::new(),
                 keep: HashSet::new(),
                 retained: BTreeMap::new(),
                 orphans: HashSet::new(),
@@ -446,6 +511,8 @@ impl Classifier {
                 compact_slack: 64,
                 index_path: None,
                 promoted: Vec::new(),
+                splits: Vec::new(),
+                detached: Vec::new(),
                 journal: None,
                 #[cfg(feature = "test-hooks")]
                 fail_compaction_reopen: false,
@@ -588,6 +655,19 @@ impl Classifier {
     /// lines are written. Keeps a file a set-aside failed to move.
     pub fn discard_bytes(&self, path: PathBuf) {
         let mut state = self.state();
+        // Another inode still uses the same bytes file (a name restored after
+        // a restart got an inode of its own while the old one, unlinked, is
+        // held open): the last one to be retired deletes it.
+        match state.bytes_users.get_mut(&path) {
+            Some(users) if *users > 1 => {
+                *users -= 1;
+                return;
+            }
+            Some(_) => {
+                state.bytes_users.remove(&path);
+            }
+            None => {}
+        }
         // The file is retired: its record, kept until now, goes first.
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             Self::release_retained(&mut state, name, None);
@@ -596,13 +676,21 @@ impl Classifier {
         Self::settle_discards(&mut state);
     }
 
+    /// Notes that one more inode uses the bytes file `path`, so that
+    /// [`Self::discard_bytes`] deletes it only when the last of them is
+    /// retired.
+    pub fn add_bytes_user(&self, path: PathBuf) {
+        *self.state().bytes_users.entry(path).or_insert(0) += 1;
+    }
+
     /// Ends the retention of the record of the bytes file `data`: the record
     /// leaves the index, unless it is at `keep` (the entry is recorded there
     /// again) or names other bytes by now.
     fn release_retained(state: &mut State, data: &str, keep: Option<&str>) {
-        let Some((path, _)) = state.retained.remove(data) else {
+        let Some((stored, _)) = state.retained.remove(data) else {
             return;
         };
+        let path = Self::retained_path(state, data, &stored);
         if keep == Some(path.as_str()) {
             return;
         }
@@ -614,6 +702,26 @@ impl Classifier {
         if names_it {
             Self::journal_rm(state, Some(path));
         }
+    }
+
+    /// Where the index holds the record of the retained bytes file `data`:
+    /// `stored`, or where a rename of a directory above it moved the record
+    /// to (`retained` keeps the path it had when the file was retained).
+    fn retained_path(state: &State, data: &str, stored: &str) -> String {
+        let Some(journal) = state.journal.as_ref() else {
+            return stored.to_owned();
+        };
+        if journal.get(stored).is_some_and(|entry| entry.data == data) {
+            return stored.to_owned();
+        }
+        // The record the file has is the one that names its bytes, when no
+        // other record does.
+        if journal.bytes_file_refs(data) == 1
+            && let Some(path) = journal.path_of_bytes_file(data)
+        {
+            return path.to_owned();
+        }
+        stored.to_owned()
     }
 
     /// The record `entry` at `path`, which the index holds, stays in it while
@@ -638,6 +746,21 @@ impl Classifier {
             return;
         }
         for path in std::mem::take(&mut state.discards) {
+            // A record still names it (a further name of the file restored
+            // after a restart, not linked yet): its bytes are that name's.
+            let named = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    state
+                        .journal
+                        .as_ref()
+                        .is_some_and(|journal| journal.names_bytes_file(name))
+                });
+            if named {
+                tracing::debug!("keeping {}: a record still names it", path.display());
+                continue;
+            }
             if state.keep.contains(&path) {
                 tracing::warn!(
                     "keeping {}: it could not be set aside into lost-",
@@ -762,7 +885,13 @@ impl Classifier {
             tracing::warn!("cannot write the overlay index yet: {error}");
         }
         Self::settle_discards(&mut state);
-        let live = state.ignored.len() + pending.len();
+        // One line per name: a file with hard links has several.
+        let live = state
+            .ignored
+            .values()
+            .map(|node| node.names.len().max(1))
+            .sum::<usize>()
+            + pending.len();
         // Bytes wait for lines that still do not fit (a full disk): the
         // rewrite is the way out, whatever the dead lines count.
         let stuck = !state.discards.is_empty()
@@ -775,13 +904,16 @@ impl Classifier {
         };
         let mut entries = pending;
         // The records of files that only stopped being overlay entries.
-        for (retained_path, entry) in state.retained.values() {
-            entries.insert(retained_path.clone(), entry.clone());
+        for (data, (stored, entry)) in &state.retained {
+            entries.insert(Self::retained_path(&state, data, stored), entry.clone());
         }
-        // An entry that lost its name has no record to keep.
-        for node in state.ignored.values().filter(|node| node.attached) {
-            if let Some(entry_path) = Self::child_path(&state, node.parent, &node.name) {
-                entries.insert(entry_path, node.entry.clone());
+        // An entry that lost its name has no record to keep; one with hard
+        // links has one per name.
+        for node in state.ignored.values() {
+            for (parent, name) in &node.names {
+                if let Some(entry_path) = Self::child_path(&state, *parent, name) {
+                    entries.insert(entry_path, node.entry.clone());
+                }
             }
         }
         #[cfg(feature = "test-hooks")]
@@ -991,7 +1123,7 @@ impl Classifier {
         }
         state.index_lines += 1;
         if let Some(journal) = &mut state.journal
-            && let Err(error) = journal.set(&path, entry)
+            && let Err(error) = journal.record(&path, entry)
         {
             tracing::warn!("cannot record {path} in the overlay index: {error}");
         }
@@ -1131,16 +1263,323 @@ impl Classifier {
         let mut state = self.state();
         let path = Self::child_path(&state, parent, &name);
         Self::journal_set(&mut state, path, &entry);
-        state.ignored.insert(
-            ino,
-            IgnoredNode {
-                parent,
-                name,
-                entry,
-                attached: true,
-            },
-        );
+        state
+            .ignored
+            .insert(ino, IgnoredNode::new(parent, name, entry));
         state.kids.entry(parent).or_default().insert(ino);
+    }
+
+    /// Whether the overlay entry `ino` can get a further name (a hard link):
+    /// a file or symlink that has a name.
+    pub fn can_link(&self, ino: INodeNo) -> bool {
+        self.state().ignored.get(&ino).is_some_and(|node| {
+            node.attached()
+                && matches!(
+                    node.entry.kind,
+                    PersistKind::File { .. } | PersistKind::Symlink
+                )
+        })
+    }
+
+    /// Writes the index line of a further name `name` in `parent` of the
+    /// overlay entry `ino` before the name is made, as [`Self::record_new`]
+    /// does for a new entry: the caller refuses the link when the line cannot
+    /// be written (`ENOSPC` on a full disk), and takes the line back with
+    /// [`Self::unrecord_new`] if the link fails after it. [`Self::add_link`]
+    /// then registers the name without writing the line again.
+    pub fn record_link(&self, ino: INodeNo, parent: INodeNo, name: &OsString) -> io::Result<()> {
+        let mut state = self.state();
+        let Some(path) = Self::child_path(&state, parent, name) else {
+            tracing::warn!("a linked name has no known path; it will not survive a restart");
+            return Ok(());
+        };
+        let Some(entry) = state.ignored.get(&ino).map(|node| node.entry.clone()) else {
+            return Ok(());
+        };
+        if let Some(journal) = &mut state.journal {
+            journal.set_ahead(&path, &entry)?;
+            state.index_lines += 1;
+        }
+        Self::settle_discards(&mut state);
+        Ok(())
+    }
+
+    /// The overlay entry `ino` got the further name `name` in `parent` (a
+    /// hard link): recorded in the index before the link returns.
+    pub fn add_link(&self, ino: INodeNo, parent: INodeNo, name: OsString) {
+        let mut state = self.state();
+        let path = Self::child_path(&state, parent, &name);
+        let Some(node) = state.ignored.get_mut(&ino) else {
+            return;
+        };
+        node.names.push((parent, name));
+        let entry = node.entry.clone();
+        state.kids.entry(parent).or_default().insert(ino);
+        Self::journal_set(&mut state, path, &entry);
+    }
+
+    /// Like [`Self::add_link`] for a name the index already records (a
+    /// restart linking the names of one file again). The rules may no longer
+    /// ignore it, so the next snapshot re-evaluates.
+    pub fn restore_link(&self, ino: INodeNo, parent: INodeNo, name: OsString) {
+        let mut state = self.state();
+        state.reclassify = true;
+        let Some(node) = state.ignored.get_mut(&ino) else {
+            return;
+        };
+        node.names.push((parent, name));
+        state.kids.entry(parent).or_default().insert(ino);
+    }
+
+    /// How many names the overlay entry `ino` has (0 if it is none).
+    pub fn name_count(&self, ino: INodeNo) -> usize {
+        self.state()
+            .ignored
+            .get(&ino)
+            .map_or(0, |node| node.names.len())
+    }
+
+    /// Whether the overlay entry `ino` has a name `name` in some directory.
+    pub fn has_name(&self, ino: INodeNo, name: &OsStr) -> bool {
+        self.state()
+            .ignored
+            .get(&ino)
+            .is_some_and(|node| node.names.iter().any(|(_, own)| own == name))
+    }
+
+    /// The first name of the overlay entry `ino`.
+    pub fn first_name(&self, ino: INodeNo) -> Option<(INodeNo, OsString)> {
+        self.state()
+            .ignored
+            .get(&ino)
+            .and_then(|node| node.names.first().cloned())
+    }
+
+    /// How many records of the index name the bytes file `name`.
+    pub fn bytes_file_refs(&self, name: &str) -> usize {
+        self.state()
+            .journal
+            .as_ref()
+            .map_or(0, |journal| journal.bytes_file_refs(name))
+    }
+
+    /// The record of the overlay entry `ino`.
+    pub fn entry_of(&self, ino: INodeNo) -> Option<Persist> {
+        self.state()
+            .ignored
+            .get(&ino)
+            .map(|node| node.entry.clone())
+    }
+
+    /// Removes the record at `path` only if it still is `entry` (a name of a
+    /// linked file waiting to be linked again): a record another entry wrote
+    /// there since stays.
+    pub fn forget_record(&self, path: &str, entry: &Persist) {
+        let mut state = self.state();
+        let same = state
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.record_at(path))
+            .is_some_and(|record| record == entry);
+        if same {
+            Self::journal_rm(&mut state, Some(path.to_owned()));
+            Self::settle_discards(&mut state);
+        }
+    }
+
+    /// Writes the record `entry` at `path` again: the waiting name it was of
+    /// gets its place back (see `Overlay::restore_waiting`).
+    pub fn restore_record(&self, path: &str, entry: &Persist) {
+        let mut state = self.state();
+        Self::journal_set(&mut state, Some(path.to_owned()), entry);
+    }
+
+    /// Whether the record at `path` is `entry` and the only one that names
+    /// its bytes file.
+    pub fn is_last_record(&self, path: &str, entry: &Persist) -> bool {
+        let state = self.state();
+        state.journal.as_ref().is_some_and(|journal| {
+            journal.record_at(path) == Some(entry) && journal.bytes_file_refs(&entry.data) == 1
+        })
+    }
+
+    /// Whether `ino` is halfway through a rename (its first half took a name
+    /// that had records).
+    pub fn is_moving(&self, ino: INodeNo) -> bool {
+        self.state().moving_paths.contains_key(&ino)
+    }
+
+    /// The names of linked overlay files at or below the directory `dir`,
+    /// with the rule files on the way to each. A file is linked while another
+    /// record names its bytes too, though that name waits to be linked again.
+    pub fn linked_names_below(&self, dir: INodeNo) -> Vec<LinkedBelow> {
+        let state = self.state();
+        let Some(top) = Self::chain_to_root(&state, dir).and_then(|chain| chain.last().cloned())
+        else {
+            return Vec::new();
+        };
+        let top = top.0;
+        let mut found = Vec::new();
+        let linked = |node: &IgnoredNode| {
+            node.names.len() > 1
+                || (matches!(node.entry.kind, PersistKind::File { .. })
+                    && state
+                        .journal
+                        .as_ref()
+                        .is_some_and(|journal| journal.bytes_file_refs(&node.entry.data) > 1))
+        };
+        for node in state.ignored.values().filter(|node| linked(node)) {
+            for (parent, name) in &node.names {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(chain) = Self::chain_to_root(&state, *parent) else {
+                    continue;
+                };
+                let Some(at) = chain.last().map(|(path, _)| path.clone()) else {
+                    continue;
+                };
+                let inside = at == top || at.starts_with(&format!("{top}/"));
+                if !inside {
+                    continue;
+                }
+                let rest = at.strip_prefix(&top).unwrap_or("").trim_start_matches('/');
+                let rel = if rest.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{rest}/{name}")
+                };
+                // The directories from `dir` down to the one holding the
+                // name, as paths relative to `dir`.
+                let rules = chain
+                    .into_iter()
+                    .filter_map(|(path, slot)| {
+                        let below = path.strip_prefix(&top)?;
+                        (below.is_empty() || below.starts_with('/'))
+                            .then(|| (below.trim_start_matches('/').to_owned(), slot))
+                    })
+                    .collect();
+                found.push(LinkedBelow { rel, rules });
+            }
+        }
+        found
+    }
+
+    /// Whether the linked name `linked` of a directory that moved to `name`
+    /// in `dest` is ignored at its new path. As [`Self::verdict`], with the
+    /// rule files inside the moved directory counted: they move with it, so
+    /// they ignore (or re-include) the names below as before, under the
+    /// rules above the destination.
+    pub fn verdict_after_move(
+        &self,
+        dest: INodeNo,
+        name: &str,
+        linked: &LinkedBelow,
+        reader: CleanReader<'_>,
+    ) -> Verdict {
+        let (base, base_version, known, mut path) = {
+            let state = self.state();
+            let Some(path) = Self::chain_to_root(&state, dest) else {
+                return Verdict::Doubt;
+            };
+            (
+                Arc::clone(&state.base.matcher),
+                state.base_version,
+                state.base.known,
+                path,
+            )
+        };
+        let dest_path = path.last().map_or("", |(path, _)| path.as_str()).to_owned();
+        let top = crate::snapshot::join_path(&dest_path, name);
+        let below = |rel: &str| {
+            if rel.is_empty() {
+                top.clone()
+            } else {
+                crate::snapshot::join_path(&top, rel)
+            }
+        };
+        for (rel, slot) in &linked.rules {
+            path.push((below(rel), *slot));
+        }
+        let (rel_dir, entry) = linked.rel.rsplit_once('/').unwrap_or(("", &linked.rel));
+        let dir_path = below(rel_dir);
+        let dirs: Vec<&str> = dir_path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        let entered = enter(&base, &dirs, &mut |at| {
+            let Some((_, slot)) = path.iter().find(|(path, _)| path == at) else {
+                return RuleSource::Unknown;
+            };
+            let file = match slot {
+                GitignoreSlot::Unknown => return RuleSource::Unknown,
+                GitignoreSlot::Absent => return RuleSource::Absent,
+                GitignoreSlot::File(file) => file,
+            };
+            let cell = self.state().cells.get(file).cloned();
+            cell.map_or(RuleSource::Unknown, |cell| cell.read(reader))
+        });
+        let verdict = match entered {
+            Entered::Ignored => Verdict::Ignored,
+            Entered::Doubt => Verdict::Doubt,
+            Entered::Chain(chain) => Self::answer(&chain, &dir_path, entry, false),
+        };
+        // As in [`Self::verdict`]: an "ignored" that rests on excludes that
+        // changed meanwhile, or a "not ignored" under excludes that could not
+        // be parsed, is a doubt.
+        if verdict == Verdict::Ignored && self.state().base_version != base_version {
+            return Verdict::Doubt;
+        }
+        Self::trusted(verdict, known)
+    }
+
+    /// Whether `ino`, halfway through a rename, comes back to the path its
+    /// records are at, `name` in `dir` (a rename's rollback, or a rename
+    /// onto the same name).
+    pub fn returns_to_its_records(&self, ino: INodeNo, dir: INodeNo, name: &OsStr) -> bool {
+        let state = self.state();
+        let Some(moving) = state.moving_paths.get(&ino) else {
+            return false;
+        };
+        let name = name.to_os_string();
+        Self::child_path(&state, dir, &name).is_some_and(|path| path == *moving)
+    }
+
+    /// Takes the parent links the store must drop (see `detached`).
+    pub fn take_detached(&self) -> Vec<(INodeNo, INodeNo)> {
+        std::mem::take(&mut self.state().detached)
+    }
+
+    /// Takes the names of linked overlay files that the rules (or a rename)
+    /// made visible: each must leave its inode as a file of its own, with a
+    /// copy of the bytes, before the walk reports it (see `snapshot`).
+    /// [`Self::finish_split`] then drops the name here and from the index.
+    pub fn take_splits(&self) -> Vec<Split> {
+        std::mem::take(&mut self.state().splits)
+    }
+
+    /// A split of `name` in `parent` off the overlay file `ino` is done: the
+    /// directory names a file of its own there now. The name leaves the entry
+    /// and the index; the bytes stay with the other names.
+    pub fn finish_split(&self, ino: INodeNo, parent: INodeNo, name: &OsString) {
+        let mut state = self.state();
+        let Some(node) = state.ignored.get_mut(&ino) else {
+            return;
+        };
+        let Some(index) = node
+            .names
+            .iter()
+            .position(|(p, n)| *p == parent && n == name)
+        else {
+            return;
+        };
+        node.names.remove(index);
+        let still_there = node.has_name_in(parent);
+        if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
+            kids.remove(&ino);
+        }
+        let path = Self::child_path(&state, parent, name);
+        Self::journal_del(&mut state, path);
     }
 
     /// Marks `ino`, made from the index by a hydration of `parent`, as the
@@ -1153,26 +1592,22 @@ impl Classifier {
             state.dirs.entry(ino).or_default().link = Some((parent, name.clone()));
             state.chains.clear();
         }
-        state.ignored.insert(
-            ino,
-            IgnoredNode {
-                parent,
-                name,
-                entry,
-                attached: true,
-            },
-        );
+        state
+            .ignored
+            .insert(ino, IgnoredNode::new(parent, name, entry));
         state.kids.entry(parent).or_default().insert(ino);
     }
 
-    /// The entry `ino` lost its name. `moving`: the first half of a rename,
-    /// whose second half (or rollback) gives it a name again with
-    /// [`Self::move_ignored`] or `dir_moved`; it is registered at the path its
-    /// records are at, if it has any, until then. Otherwise it is gone for
-    /// good (unlinked, removed, replaced): its records leave the index at
-    /// once, so neither a crash nor a restart brings it back, and nothing
-    /// answers for its path any more.
-    pub fn removed(&self, ino: INodeNo, moving: bool) {
+    /// The entry `ino` lost its name `name` in `parent` (its only name, or
+    /// one of a file's hard links; `None` when the directory does not know
+    /// its inode: then its first name). `moving`: the first half of a
+    /// rename, whose second half (or rollback) gives it a name again with
+    /// [`Self::move_ignored`] or `dir_moved`; it is registered at the path
+    /// its records are at, if it has any, until then. Otherwise that name is
+    /// gone for good (unlinked, removed, replaced): its records leave the
+    /// index at once, so neither a crash nor a restart brings it back, and
+    /// nothing answers for its path any more.
+    pub fn removed(&self, ino: INodeNo, parent: Option<INodeNo>, name: &OsStr, moving: bool) {
         let mut state = self.state();
         let Some(node) = state.ignored.get(&ino) else {
             // A directory that is not an overlay entry may have records at
@@ -1192,17 +1627,21 @@ impl Classifier {
             }
             return;
         };
-        if !node.attached {
+        let index = node
+            .names
+            .iter()
+            .position(|(p, n)| Some(*p) == parent && n == name)
+            .or_else(|| (parent.is_none() && node.attached()).then_some(0));
+        let Some(index) = index else {
             return;
-        }
-        let (parent, path) = (
-            node.parent,
-            Self::child_path(&state, node.parent, &node.name),
-        );
-        if let Some(node) = state.ignored.get_mut(&ino) {
-            node.attached = false;
-        }
-        if let Some(kids) = state.kids.get_mut(&parent) {
+        };
+        let Some(node) = state.ignored.get_mut(&ino) else {
+            return;
+        };
+        let (parent, name) = node.names.remove(index);
+        let still_there = node.has_name_in(parent);
+        let path = Self::child_path(&state, parent, &name);
+        if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
             kids.remove(&ino);
         }
         match path {
@@ -1224,6 +1663,30 @@ impl Classifier {
         }
     }
 
+    /// The name `name` in `dir` of the overlay entry `ino` gives way to a
+    /// tree entry. A file with other names only loses this one (its record
+    /// goes, the bytes stay with the others) and nothing is returned;
+    /// otherwise as [`Self::take_subtree`].
+    pub fn take_name(&self, ino: INodeNo, dir: INodeNo, name: &OsStr) -> Vec<(String, Persist)> {
+        {
+            let mut state = self.state();
+            if let Some(node) = state.ignored.get_mut(&ino)
+                && node.names.len() > 1
+                && let Some(index) = node.names.iter().position(|(p, n)| *p == dir && n == name)
+            {
+                let (parent, name) = node.names.remove(index);
+                let still_there = node.has_name_in(parent);
+                if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
+                    kids.remove(&ino);
+                }
+                let path = Self::child_path(&state, parent, &name);
+                Self::journal_del(&mut state, path);
+                return Vec::new();
+            }
+        }
+        self.take_subtree(ino)
+    }
+
     /// Takes `ino` and everything below it out of the overlay for good, with
     /// their paths and index entries, and removes them from the index: the
     /// tree has an entry of another kind there, so the tree wins.
@@ -1232,32 +1695,83 @@ impl Classifier {
         let top = state
             .ignored
             .get(&ino)
-            .and_then(|node| Self::child_path(&state, node.parent, &node.name));
-        let mut found = Vec::new();
+            .and_then(|node| node.names.first())
+            .and_then(|(parent, name)| Self::child_path(&state, *parent, name));
+        // Every entry below, once, with the path of its first name below.
+        let mut found: Vec<(INodeNo, Option<String>, Persist)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut dirs = HashSet::new();
         let mut stack = vec![(ino, top.clone())];
         while let Some((at, path)) = stack.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
             let Some(node) = state.ignored.get(&at) else {
                 continue;
             };
             let entry = node.entry.clone();
+            if entry.kind == PersistKind::Dir {
+                dirs.insert(at);
+            }
             if let Some(kids) = state.kids.get(&at) {
                 for kid in kids {
-                    let name = state.ignored.get(kid).and_then(|n| n.name.to_str());
+                    let name = state
+                        .ignored
+                        .get(kid)
+                        .and_then(|n| n.name_in(at))
+                        .and_then(|n| n.to_str());
                     let path = path.as_ref().zip(name).map(|(p, n)| format!("{p}/{n}"));
                     stack.push((*kid, path));
                 }
             }
             found.push((at, path, entry));
         }
-        Self::journal_del(&mut state, top);
-        found
-            .into_iter()
-            .map(|(at, path, entry)| {
-                Self::unmark_locked(&mut state, at);
-                state.kids.remove(&at);
-                (path.unwrap_or_default(), entry)
+        // Every name of the entry itself goes (a file may have several in
+        // one directory), and with the first, what is below it.
+        let others: Vec<Option<String>> = state
+            .ignored
+            .get(&ino)
+            .map(|node| {
+                node.names
+                    .iter()
+                    .skip(1)
+                    .map(|(parent, name)| Self::child_path(&state, *parent, name))
+                    .collect()
             })
-            .collect()
+            .unwrap_or_default();
+        Self::journal_del(&mut state, top);
+        for path in others {
+            Self::journal_del(&mut state, path);
+        }
+        let mut taken = Vec::new();
+        for (at, path, entry) in found {
+            // A file with a hard link outside the subtree stays there: only
+            // its names inside go (their records went with the subtree's).
+            let outside = at != ino
+                && state
+                    .ignored
+                    .get(&at)
+                    .is_some_and(|node| node.names.iter().any(|(p, _)| !dirs.contains(p)));
+            if outside {
+                if let Some(node) = state.ignored.get_mut(&at) {
+                    let inside: Vec<INodeNo> = node
+                        .names
+                        .iter()
+                        .filter(|(p, _)| dirs.contains(p))
+                        .map(|(p, _)| *p)
+                        .collect();
+                    node.names.retain(|(p, _)| !dirs.contains(p));
+                    for parent in inside {
+                        state.detached.push((at, parent));
+                    }
+                }
+                continue;
+            }
+            Self::unmark_locked(&mut state, at);
+            state.kids.remove(&at);
+            taken.push((path.unwrap_or_default(), entry));
+        }
+        taken
     }
 
     /// A checkout removed entries from the directory `dir` behind the
@@ -1278,9 +1792,34 @@ impl Classifier {
             .filter(|kid| !present.contains(kid))
             .copied()
             .collect();
-        gone.into_iter()
-            .flat_map(|kid| self.take_subtree(kid))
-            .collect()
+        let mut taken = Vec::new();
+        for kid in gone {
+            // A file with hard links elsewhere only loses its names here.
+            let mut state = self.state();
+            if let Some(node) = state.ignored.get_mut(&kid)
+                && node.names.iter().any(|(parent, _)| *parent != dir)
+            {
+                let here: Vec<OsString> = node
+                    .names
+                    .iter()
+                    .filter(|(parent, _)| *parent == dir)
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                node.names.retain(|(parent, _)| *parent != dir);
+                if let Some(kids) = state.kids.get_mut(&dir) {
+                    kids.remove(&kid);
+                }
+                for name in here {
+                    let path = Self::child_path(&state, dir, &name);
+                    Self::journal_del(&mut state, path);
+                    state.detached.push((kid, dir));
+                }
+                continue;
+            }
+            drop(state);
+            taken.extend(self.take_subtree(kid));
+        }
+        taken
     }
 
     /// The permission bits of the overlay file or directory `ino` changed (a
@@ -1300,16 +1839,14 @@ impl Classifier {
             return;
         }
         node.entry.perm = Some(perm);
-        if !node.attached {
-            // Unlinked but open: no record to update.
-            return;
-        }
+        // Unlinked but open: no record to update; with hard links, one per
+        // name.
         let entry = node.entry.clone();
-        let path = state
-            .ignored
-            .get(&ino)
-            .and_then(|node| Self::child_path(&state, node.parent, &node.name));
-        Self::journal_set(&mut state, path, &entry);
+        let names = node.names.clone();
+        for (parent, name) in names {
+            let path = Self::child_path(&state, parent, &name);
+            Self::journal_set(&mut state, path, &entry);
+        }
     }
 
     /// Writes the index line of an overlay entry about to be made, at `name`
@@ -1343,25 +1880,28 @@ impl Classifier {
         Self::journal_rm(&mut state, path);
     }
 
-    /// The entry [`Self::set_perm`] would record for `perm`, and where; `None`
-    /// when nothing changes in the index.
-    fn perm_entry(state: &State, ino: INodeNo, perm: u16) -> Option<(String, Persist)> {
-        let node = state.ignored.get(&ino)?;
-        if !node.attached {
-            return None;
-        }
+    /// The entries [`Self::set_perm`] would record for `perm`, one per name,
+    /// with their paths; none when nothing changes in the index.
+    fn perm_entries(state: &State, ino: INodeNo, perm: u16) -> Vec<(String, Persist)> {
+        let Some(node) = state.ignored.get(&ino) else {
+            return Vec::new();
+        };
         let mut entry = node.entry.clone();
         match &mut entry.kind {
             PersistKind::File { executable } => *executable = perm & 0o111 != 0,
             PersistKind::Dir => {}
-            PersistKind::Symlink => return None,
+            PersistKind::Symlink => return Vec::new(),
         }
         if entry.perm == Some(perm) {
-            return None;
+            return Vec::new();
         }
         entry.perm = Some(perm);
-        let path = Self::child_path(state, node.parent, &node.name)?;
-        Some((path, entry))
+        node.names
+            .iter()
+            .filter_map(|(parent, name)| {
+                Some((Self::child_path(state, *parent, name)?, entry.clone()))
+            })
+            .collect()
     }
 
     /// Writes the line of a chmod of the overlay entry `ino` before the mode
@@ -1369,36 +1909,43 @@ impl Classifier {
     /// what jjfsd knows, and [`Self::unrecord_perm`] takes the line back.
     pub fn record_perm(&self, ino: INodeNo, perm: u16) -> io::Result<()> {
         let mut state = self.state();
-        let Some((path, entry)) = Self::perm_entry(&state, ino, perm) else {
-            return Ok(());
-        };
-        if let Some(journal) = &mut state.journal {
-            journal.set_ahead(&path, &entry)?;
+        let entries = Self::perm_entries(&state, ino, perm);
+        for (written, (path, entry)) in entries.iter().enumerate() {
+            let Some(journal) = &mut state.journal else {
+                return Ok(());
+            };
+            if let Err(error) = journal.set_ahead(path, entry) {
+                // Names already written go back to the mode they had.
+                drop(state);
+                if written > 0 {
+                    self.unrecord_perm(ino);
+                }
+                return Err(error);
+            }
             state.index_lines += 1;
         }
         Ok(())
     }
 
     /// Takes back what [`Self::record_perm`] wrote: the entry as jjfsd still
-    /// knows it is written again.
+    /// knows it is written again, at each of its names.
     pub fn unrecord_perm(&self, ino: INodeNo) {
         let mut state = self.state();
         let Some(node) = state.ignored.get(&ino) else {
             return;
         };
-        if !node.attached {
-            return;
-        }
         let entry = node.entry.clone();
-        let path = Self::child_path(&state, node.parent, &node.name);
-        let Some(path) = path else {
-            return;
-        };
-        state.index_lines += 1;
-        if let Some(journal) = &mut state.journal
-            && let Err(error) = journal.set(&path, &entry)
-        {
-            tracing::warn!("cannot take back the mode of {path} in the overlay index: {error}");
+        let names = node.names.clone();
+        for (parent, name) in names {
+            let Some(path) = Self::child_path(&state, parent, &name) else {
+                continue;
+            };
+            state.index_lines += 1;
+            if let Some(journal) = &mut state.journal
+                && let Err(error) = journal.set(&path, &entry)
+            {
+                tracing::warn!("cannot take back the mode of {path} in the overlay index: {error}");
+            }
         }
     }
 
@@ -1539,7 +2086,7 @@ impl Classifier {
         state
             .ignored
             .get(&ino)
-            .is_some_and(|node| !node.attached && !state.moving_paths.contains_key(&ino))
+            .is_some_and(|node| !node.attached() && !state.moving_paths.contains_key(&ino))
     }
 
     /// The path the records of the tree directory `ino`, halfway through a
@@ -1623,13 +2170,10 @@ impl Classifier {
         let Some(node) = state.ignored.get_mut(&ino) else {
             return Vec::new();
         };
-        node.attached = true;
-        node.name.clone_from(&name);
-        let old = std::mem::replace(&mut node.parent, parent);
+        // The rename's first half took the name it had (`removed`); a file
+        // with hard links keeps its other names.
+        node.names.push((parent, name.clone()));
         let old_path = Self::take_moving(&mut state, ino);
-        if let Some(kids) = state.kids.get_mut(&old) {
-            kids.remove(&ino);
-        }
         state.kids.entry(parent).or_default().insert(ino);
         let Some(path) = Self::child_path(&state, parent, &name) else {
             tracing::warn!("an ignored entry has no known path; it will not survive a restart");
@@ -1689,10 +2233,12 @@ impl Classifier {
     }
 
     fn unmark_locked(state: &mut State, ino: INodeNo) {
-        if let Some(node) = state.ignored.remove(&ino)
-            && let Some(kids) = state.kids.get_mut(&node.parent)
-        {
-            kids.remove(&ino);
+        if let Some(node) = state.ignored.remove(&ino) {
+            for (parent, _) in node.names {
+                if let Some(kids) = state.kids.get_mut(&parent) {
+                    kids.remove(&ino);
+                }
+            }
         }
     }
 
@@ -1705,7 +2251,17 @@ impl Classifier {
         let Some(node) = state.ignored.get(&ino) else {
             return;
         };
-        let (parent, name) = (node.parent, node.name.clone());
+        // A file with hard links never becomes a normal entry whole: its
+        // visible names split off first (see `reclassify`), so nothing is
+        // promoted while another name is ignored.
+        if node.names.len() > 1 {
+            state.reclassify = true;
+            return;
+        }
+        let Some((parent, name)) = node.names.first().cloned() else {
+            Self::unmark_locked(&mut state, ino);
+            return;
+        };
         let keeps_kids = node.entry.kind == PersistKind::Dir
             && state.kids.get(&ino).is_some_and(|kids| !kids.is_empty());
         if !keeps_kids {
@@ -1926,6 +2482,66 @@ impl Classifier {
         Some(chain)
     }
 
+    /// [`Self::reclassify`] for a file or symlink with hard links: each name
+    /// is evaluated on its own, and a name no longer ignored is split off
+    /// (see [`Self::take_splits`]). When none stays ignored, the first stays
+    /// on the inode, which is promoted once it is alone. `Some(true)` when a
+    /// split was queued, `None` in doubt.
+    fn reclassify_links(
+        &self,
+        ino: INodeNo,
+        reader: CleanReader<'_>,
+        tracked: &dyn Fn(&str) -> Option<bool>,
+    ) -> Option<bool> {
+        let names = self
+            .state()
+            .ignored
+            .get(&ino)
+            .map(|node| node.names.clone())
+            .unwrap_or_default();
+        let mut ignored = false;
+        let mut doubt = false;
+        let mut visible = Vec::new();
+        for (parent, name) in names {
+            if self.state().ignored.contains_key(&parent) {
+                ignored = true;
+                continue;
+            }
+            let Some(text) = name.to_str() else {
+                doubt = true;
+                continue;
+            };
+            let path = Self::child_path(&self.state(), parent, &name);
+            let verdict = match path.as_deref().map(tracked) {
+                Some(Some(true)) => Verdict::NotIgnored,
+                Some(Some(false)) => self.verdict(parent, text, false, reader),
+                _ => Verdict::Doubt,
+            };
+            match verdict {
+                Verdict::Ignored => ignored = true,
+                Verdict::Doubt => doubt = true,
+                Verdict::NotIgnored => visible.push((parent, name)),
+            }
+        }
+        let mut state = self.state();
+        if !ignored && !doubt && !visible.is_empty() {
+            visible.remove(0);
+        }
+        let mut queued = false;
+        for (parent, name) in visible {
+            let split = Split { ino, parent, name };
+            if !state.splits.contains(&split) {
+                state.splits.push(split);
+                queued = true;
+            }
+        }
+        if queued {
+            // The split runs in the snapshot; until it did, this asks again.
+            state.reclassify = true;
+        }
+        (!doubt).then_some(queued)
+    }
+
     /// Re-evaluates the overlay entries against the rules as they are now,
     /// top-down: an entry that no longer matches becomes a normal entry and
     /// what is below it is evaluated on its own (as stock jj does for every
@@ -1943,7 +2559,11 @@ impl Classifier {
             state
                 .ignored
                 .iter()
-                .filter(|(_, node)| node.attached && !state.ignored.contains_key(&node.parent))
+                .filter(|(_, node)| {
+                    node.names
+                        .iter()
+                        .any(|(parent, _)| !state.ignored.contains_key(parent))
+                })
                 .map(|(ino, _)| *ino)
                 .collect()
         };
@@ -1952,21 +2572,34 @@ impl Classifier {
         let mut kept_records: Vec<(INodeNo, INodeNo, OsString)> = Vec::new();
         let mut emptied: Vec<INodeNo> = Vec::new();
         while let Some(ino) = work.pop() {
+            if self.name_count(ino) > 1 {
+                match self.reclassify_links(ino, reader, tracked) {
+                    Some(split) => changed |= split,
+                    None => doubt = true,
+                }
+                continue;
+            }
             let node = {
                 let state = self.state();
-                state
-                    .ignored
-                    .get(&ino)
-                    .filter(|node| node.attached)
-                    .map(|node| {
-                        (
-                            node.parent,
-                            node.name.to_str().map(str::to_owned),
-                            node.entry.kind == PersistKind::Dir,
-                        )
-                    })
+                state.ignored.get(&ino).and_then(|node| {
+                    let (parent, name) = node.names.first()?;
+                    // Records the index holds for further names of this file
+                    // that no restart has linked yet: it is not promoted
+                    // while they wait, or their bytes would go with it.
+                    let waiting = matches!(node.entry.kind, PersistKind::File { .. })
+                        && state
+                            .journal
+                            .as_ref()
+                            .is_some_and(|journal| journal.bytes_file_refs(&node.entry.data) > 1);
+                    Some((
+                        *parent,
+                        name.to_str().map(str::to_owned),
+                        node.entry.kind == PersistKind::Dir,
+                        waiting,
+                    ))
+                })
             };
-            let Some((parent, name, is_dir)) = node else {
+            let Some((parent, name, is_dir, waiting)) = node else {
                 continue;
             };
             let Some(name) = name else {
@@ -1991,6 +2624,7 @@ impl Classifier {
             match verdict {
                 Verdict::Ignored => {}
                 Verdict::Doubt => doubt = true,
+                Verdict::NotIgnored if waiting => doubt = true,
                 Verdict::NotIgnored => {
                     let kids: Vec<INodeNo> = self
                         .state()
@@ -2129,4 +2763,82 @@ pub fn tree_tracks(
         at.push_str(part);
     }
     Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(data: &str) -> Persist {
+        Persist {
+            kind: PersistKind::File { executable: false },
+            data: data.to_owned(),
+            perm: Some(0o644),
+        }
+    }
+
+    /// A classifier whose journal is at `<dir>/index`, with the directory
+    /// `d` (inode 2) at the root.
+    fn classifier(dir: &std::path::Path) -> Classifier {
+        let classifier = Classifier::new();
+        let path = dir.join("index");
+        classifier.set_journal(Journal::open(&path, BTreeMap::new()).unwrap());
+        classifier.set_index_path(path);
+        classifier.link_dir(INodeNo::new(2), INodeNo::ROOT, "d".into());
+        classifier
+    }
+
+    #[test]
+    fn taking_a_file_with_two_names_in_one_directory_drops_both_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        let (d, x) = (INodeNo::new(2), INodeNo::new(3));
+        classifier.mark_ignored(x, d, "a".into(), file("1"));
+        classifier.add_link(x, d, "b".into());
+        assert_eq!(classifier.name_count(x), 2);
+        // Both names leave the directory behind the classifier's back.
+        let taken = classifier.drop_gone_kids(d, &HashSet::new());
+        assert_eq!(taken.len(), 1);
+        let records = crate::overlay_index::load(&dir.path().join("index")).unwrap();
+        assert!(records.is_empty(), "{records:?}");
+    }
+
+    #[test]
+    fn a_name_taken_by_the_tree_leaves_the_others_and_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        let (d, x) = (INodeNo::new(2), INodeNo::new(3));
+        classifier.mark_ignored(x, d, "a".into(), file("1"));
+        classifier.add_link(x, INodeNo::ROOT, "b".into());
+        assert!(classifier.take_name(x, d, OsStr::new("a")).is_empty());
+        assert_eq!(classifier.first_name(x), Some((INodeNo::ROOT, "b".into())));
+        let records = crate::overlay_index::load(&dir.path().join("index")).unwrap();
+        assert_eq!(records.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(classifier.bytes_file_refs("1"), 1);
+    }
+
+    #[test]
+    fn a_file_linked_from_outside_a_taken_directory_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        let (d, x) = (INodeNo::new(2), INodeNo::new(3));
+        classifier.restore_ignored(
+            d,
+            INodeNo::ROOT,
+            "d".into(),
+            Persist {
+                kind: PersistKind::Dir,
+                data: String::new(),
+                perm: None,
+            },
+        );
+        classifier.mark_ignored(x, d, "a".into(), file("1"));
+        classifier.add_link(x, INodeNo::ROOT, "b".into());
+        let taken = classifier.take_subtree(d);
+        assert_eq!(taken.len(), 1, "only the directory: {taken:?}");
+        assert!(classifier.is_ignored_node(x));
+        assert_eq!(classifier.take_detached(), [(x, d)]);
+        let records = crate::overlay_index::load(&dir.path().join("index")).unwrap();
+        assert_eq!(records.keys().collect::<Vec<_>>(), ["b"]);
+    }
 }

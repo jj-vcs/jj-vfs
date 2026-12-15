@@ -16,21 +16,25 @@
 //!
 //! * One file, `<state dir>/overlay/index`, of tab-separated lines appended as
 //!   entries change. [`rewrite`] starts it with `version <n>`; an index without
-//!   that line is version 1, and [`load`] refuses an index of a newer version.
-//!   `set <path> <kind> <data>` records an overlay entry (`kind` is `f`, `x`
-//!   for an executable file, `d` or `l`; `data` is the name of the bytes file
-//!   under `overlay/data`, or the target of a symlink; a file's line may end
-//!   with its permission bits in octal), `del <path>` removes the path and
-//!   everything below it. Fields escape `\`, tab, newline and carriage return,
-//!   and lines end at a newline only. `rm <path>` removes the path alone; with
-//!   the empty path it changes nothing, and is what a rename writes to find out
-//!   that the disk has room, before it removes anything. A line is written
-//!   before the create that it records returns to the kernel, but is not
-//!   fsynced, except when an application fsyncs an ignored file (that syncs the
-//!   index and the `overlay/data` directory, so the file keeps its name and its
-//!   record): a crash of jjfsd loses nothing, and a power loss can cost the
-//!   tail, whose bytes files then lack a record and are moved to a `lost-`
-//!   directory at the next start, never deleted.
+//!   that line is version 1, and [`load`] refuses an index of a newer version
+//!   than [`VERSION`], instead of dropping lines it does not know (version 2
+//!   added `link`). `set <path> <kind> <data>` records an overlay entry (`kind`
+//!   is `f`, `x` for an executable file, `d` or `l`; `data` is the name of the
+//!   bytes file under `overlay/data`, or the target of a symlink; a file's line
+//!   may end with its permission bits in octal), `link` records one in the same
+//!   fields, for a further name (hard link) of a file another record already
+//!   names the bytes file of, `rm <path>` removes the path alone, `mv <old>
+//!   <new>` moves it and what is below it, and `del <path>` removes the path
+//!   and everything below it. Files whose records name one bytes file are one
+//!   inode. Fields escape `\`, tab, newline and carriage return, and lines end
+//!   at a newline only. `rm` with the empty path changes nothing, and is what a
+//!   rename writes to find out that the disk has room, before it removes
+//!   anything. A line is written before the create that it records returns to
+//!   the kernel, but is not fsynced, except when an application fsyncs an
+//!   ignored file (that syncs the index and the `overlay/data` directory, so
+//!   the file keeps its name and its record): a crash of jjfsd loses nothing,
+//!   and a power loss can cost the tail, whose bytes files then lack a record
+//!   and are moved to a `lost-` directory at the next start, never deleted.
 //! * [`load`] replays the lines in order. A line that does not parse is
 //!   dropped, so is a last line without its newline (a short write). A `set`
 //!   whose bytes file is missing is kept by [`load`], and dropped by the
@@ -43,16 +47,18 @@
 //!   restart has no renamed tree directories, so they equal tree paths.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
 
 /// The format version of the index, written as its first line by [`rewrite`].
-/// An index without the line is version 1 (the first lines had none). A line
-/// type added later raises the version, and an older jjfsd refuses an index
-/// of a newer one instead of dropping the lines it does not know.
-const VERSION: u32 = 1;
+/// An index without the line is version 1 (the first lines had none); version
+/// 2 added the `link` line. A line type added later raises the version, and an
+/// older jjfsd refuses an index of a newer one instead of dropping the lines
+/// it does not know.
+const VERSION: u32 = 2;
 
 /// How much disk the index keeps for itself (see [`fill_reserve`]).
 const RESERVE_BYTES: u64 = 64 * 1024;
@@ -169,17 +175,29 @@ fn kind_code(kind: &PersistKind) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn set_line(path: &str, entry: &Persist) -> String {
+    record_line("set", path, entry)
+}
+
+/// A `set` or `link` line.
+fn record_line(verb: &str, path: &str, entry: &Persist) -> String {
     let perm = entry
         .perm
         .map(|perm| format!("\t{perm:o}"))
         .unwrap_or_default();
     format!(
-        "set\t{}\t{}\t{}{perm}\n",
+        "{verb}\t{}\t{}\t{}{perm}\n",
         escape(path),
         kind_code(&entry.kind),
         escape(&entry.data)
     )
+}
+
+/// The bytes file a record names, for a file; symlinks and directories have
+/// none.
+fn bytes_file(entry: &Persist) -> Option<&str> {
+    matches!(entry.kind, PersistKind::File { .. }).then_some(entry.data.as_str())
 }
 
 /// The paths below `path` (not `path` itself) in `entries`.
@@ -192,37 +210,50 @@ fn below(entries: &BTreeMap<String, Persist>, path: &str) -> Vec<String> {
         .collect()
 }
 
-/// What a `rm` line does to the entries.
-fn apply_rm(entries: &mut BTreeMap<String, Persist>, path: &str) {
-    entries.remove(path);
+/// What a `rm` line does to the entries; returns what it removed.
+fn apply_rm(entries: &mut BTreeMap<String, Persist>, path: &str) -> Vec<Persist> {
+    entries.remove(path).into_iter().collect()
 }
 
-/// What a `del` line does to the entries.
-fn apply_del(entries: &mut BTreeMap<String, Persist>, path: &str) {
-    entries.remove(path);
+/// What a `del` line does to the entries; returns what it removed.
+fn apply_del(entries: &mut BTreeMap<String, Persist>, path: &str) -> Vec<Persist> {
+    let mut removed: Vec<Persist> = entries.remove(path).into_iter().collect();
     for name in below(entries, path) {
-        entries.remove(&name);
+        removed.extend(entries.remove(&name));
     }
+    removed
 }
 
-/// What a `mv` line does to the entries.
-fn apply_mv(entries: &mut BTreeMap<String, Persist>, old: &str, new: &str) {
+/// What a `mv` line does to the entries; returns what it replaced.
+fn apply_mv(entries: &mut BTreeMap<String, Persist>, old: &str, new: &str) -> Vec<Persist> {
     let mut moved: Vec<String> = below(entries, old);
     if entries.contains_key(old) {
         moved.push(old.to_owned());
     }
     if moved.is_empty() {
-        return;
+        return Vec::new();
     }
     let moved: Vec<(String, Persist)> = moved
         .into_iter()
         .filter_map(|name| entries.remove(&name).map(|entry| (name, entry)))
         .collect();
     // A rename over an existing path replaces it.
-    apply_del(entries, new);
+    let replaced = apply_del(entries, new);
     for (name, entry) in moved {
         entries.insert(format!("{new}{}", &name[old.len()..]), entry);
     }
+    replaced
+}
+
+/// How many records name each bytes file.
+fn count_refs(entries: &BTreeMap<String, Persist>) -> HashMap<String, usize> {
+    let mut refs = HashMap::new();
+    for entry in entries.values() {
+        if let Some(file) = bytes_file(entry) {
+            *refs.entry(file.to_owned()).or_insert(0) += 1;
+        }
+    }
+    refs
 }
 
 /// Appends lines to the index, and keeps what they amount to in memory.
@@ -241,10 +272,15 @@ pub struct Journal {
     file: fs::File,
     path: std::path::PathBuf,
     entries: BTreeMap<String, Persist>,
+    /// How many of `entries` name each bytes file.
+    refs: HashMap<String, usize>,
     /// Lines not written yet, in order.
     queued: std::collections::VecDeque<String>,
     /// The file may not hold a prefix of the lines; see above.
     broken: bool,
+    /// The file starts with the `version` line, which every `link` line needs
+    /// before it (an older jjfsd drops a line it does not know).
+    versioned: bool,
     /// How many appends fail, for tests, and whether each writes half its
     /// line first (a short write).
     #[cfg(feature = "test-hooks")]
@@ -274,9 +310,24 @@ impl Journal {
             .append(true)
             .open(path)?;
         fill_reserve(path);
+        // Only a header of version 2 or more lets `link` lines follow: a
+        // `version\t1` header, which the jjfsd before hard links writes, is
+        // read by it as an index that drops them.
+        let versioned = fs::read(path).is_ok_and(|bytes| {
+            let first = bytes
+                .split(|byte| *byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            String::from_utf8_lossy(first)
+                .strip_prefix("version\t")
+                .and_then(|version| version.trim().parse::<u32>().ok())
+                .is_some_and(|version| version >= 2)
+        });
         Ok(Self {
             file,
+            versioned,
             path: path.to_owned(),
+            refs: count_refs(&entries),
             entries,
             queued: std::collections::VecDeque::new(),
             broken: false,
@@ -427,6 +478,25 @@ impl Journal {
         self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
         self.queued.clear();
         self.broken = false;
+        self.versioned = true;
+        Ok(())
+    }
+
+    /// Before a `link` line is written (`line` holds it): puts the `version`
+    /// header at the start of the index, by one rewrite of what the index
+    /// holds. An older jjfsd reads a `link` line without it as a line it does
+    /// not know, and drops it. Call it before the change the line records is
+    /// made, so that the rewrite does not hold it.
+    fn ensure_version_for(&mut self, line: &str) -> io::Result<()> {
+        if self.versioned || !line.split_inclusive('\n').any(|l| l.starts_with("link\t")) {
+            return Ok(());
+        }
+        // Lines queued earlier are in memory too: the rewrite holds them.
+        rewrite(&self.path, &self.entries)?;
+        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        self.queued.clear();
+        self.broken = false;
+        self.versioned = true;
         Ok(())
     }
 
@@ -459,6 +529,7 @@ impl Journal {
     /// Never uses the reserve (see [`fill_reserve`]): only removal lines may.
     fn append_ahead(&mut self, line: &str, apply: impl FnOnce(&mut Self)) -> io::Result<()> {
         self.repair()?;
+        self.ensure_version_for(line)?;
         let length = self.file.metadata().map(|metadata| metadata.len());
         if let Err(error) = self.write_line(line) {
             // Cut off what part of the line reached the file.
@@ -484,8 +555,20 @@ impl Journal {
     /// Records `entry` at `path` before the entry exists; see
     /// [`Self::append_ahead`].
     pub fn set_ahead(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
-        self.append_ahead(&set_line(path, entry), |journal| {
-            journal.entries.insert(path.to_owned(), entry.clone());
+        // A name of a file some record names already is written as a `link`.
+        let verb = if bytes_file(entry).is_some_and(|file| {
+            let own = self
+                .entries
+                .get(path)
+                .is_some_and(|old| bytes_file(old) == Some(file));
+            self.bytes_file_refs(file) > usize::from(own)
+        }) {
+            "link"
+        } else {
+            "set"
+        };
+        self.append_ahead(&record_line(verb, path, entry), |journal| {
+            journal.insert(path, entry);
         })
     }
 
@@ -495,7 +578,8 @@ impl Journal {
         self.append_ahead(
             &format!("mv\t{}\t{}\n", escape(old), escape(new)),
             |journal| {
-                apply_mv(&mut journal.entries, old, new);
+                let replaced = apply_mv(&mut journal.entries, old, new);
+                journal.unref(replaced);
             },
         )
     }
@@ -504,10 +588,10 @@ impl Journal {
     /// leaves none of them, a crash cannot keep part of them; see
     /// [`Self::append_ahead`].
     pub fn changes_ahead(&mut self, changes: &[Change]) -> io::Result<()> {
-        let line: String = changes.iter().map(Change::line).collect();
+        let line = self.lines_of(changes);
         self.append_ahead(&line, |journal| {
             for change in changes {
-                change.apply(&mut journal.entries);
+                journal.apply_change(change);
             }
         })
     }
@@ -515,10 +599,45 @@ impl Journal {
     /// Records `changes` as one line group that is queued when the disk has
     /// no room (like [`Self::mv`]): for a rollback, which is never refused.
     pub fn changes_queued(&mut self, changes: &[Change]) -> io::Result<()> {
-        for change in changes {
-            change.apply(&mut self.entries);
+        let line = self.lines_of(changes);
+        if self.ensure_version_for(&line).is_err() {
+            self.broken = true;
         }
-        self.append(&changes.iter().map(Change::line).collect::<String>())
+        for change in changes {
+            self.apply_change(change);
+        }
+        self.append(&line)
+    }
+
+    /// The lines of `changes`; a record of a file some other record names is a
+    /// `link` line, as in [`Self::record`].
+    fn lines_of(&self, changes: &[Change]) -> String {
+        changes
+            .iter()
+            .map(|change| match change {
+                Change::Set(path, entry) => {
+                    let linked = bytes_file(entry).is_some_and(|file| {
+                        let own = self
+                            .entries
+                            .get(path)
+                            .is_some_and(|old| bytes_file(old) == Some(file));
+                        self.bytes_file_refs(file) > usize::from(own)
+                    });
+                    record_line(if linked { "link" } else { "set" }, path, entry)
+                }
+                Change::Mv(old, new) => format!("mv\t{}\t{}\n", escape(old), escape(new)),
+            })
+            .collect()
+    }
+
+    fn apply_change(&mut self, change: &Change) {
+        match change {
+            Change::Set(path, entry) => self.insert(path, entry),
+            Change::Mv(old, new) => {
+                let replaced = apply_mv(&mut self.entries, old, new);
+                self.unref(replaced);
+            }
+        }
     }
 
     /// The record at exactly `path`.
@@ -526,24 +645,93 @@ impl Journal {
         self.entries.get(path)
     }
 
+    /// The record at exactly `path`, if any.
+    pub fn record_at(&self, path: &str) -> Option<&Persist> {
+        self.entries.get(path)
+    }
+
+    /// The path of a record that names the bytes file `name`.
+    pub fn path_of_bytes_file(&self, name: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(_, entry)| bytes_file(entry) == Some(name))
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// Whether some record names the bytes file `name`.
+    pub fn names_bytes_file(&self, name: &str) -> bool {
+        self.refs.get(name).is_some_and(|count| *count > 0)
+    }
+
+    /// How many records name the bytes file `name`.
+    pub fn bytes_file_refs(&self, name: &str) -> usize {
+        self.refs.get(name).copied().unwrap_or(0)
+    }
+
+    fn unref(&mut self, removed: Vec<Persist>) {
+        for entry in removed {
+            if let Some(file) = bytes_file(&entry)
+                && let Some(count) = self.refs.get_mut(file)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    self.refs.remove(file);
+                }
+            }
+        }
+    }
+
     pub fn set(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
-        self.entries.insert(path.to_owned(), entry.clone());
-        self.append(&set_line(path, entry))
+        self.insert(path, entry);
+        self.append(&record_line("set", path, entry))
+    }
+
+    /// Records `entry` at `path`, as [`Self::set`] does, with a `link` line
+    /// when another record names its bytes file already (a further name of
+    /// one file; see the module documentation).
+    pub fn record(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
+        let linked = bytes_file(entry).is_some_and(|file| {
+            let own = self
+                .entries
+                .get(path)
+                .is_some_and(|old| bytes_file(old) == Some(file));
+            self.bytes_file_refs(file) > usize::from(own)
+        });
+        let verb = if linked { "link" } else { "set" };
+        let line = record_line(verb, path, entry);
+        if self.ensure_version_for(&line).is_err() {
+            // The next change rewrites the index from memory, which holds
+            // this one and the header.
+            self.broken = true;
+        }
+        self.insert(path, entry);
+        self.append(&line)
+    }
+
+    fn insert(&mut self, path: &str, entry: &Persist) {
+        let old = self.entries.insert(path.to_owned(), entry.clone());
+        self.unref(old.into_iter().collect());
+        if let Some(file) = bytes_file(entry) {
+            *self.refs.entry(file.to_owned()).or_insert(0) += 1;
+        }
     }
 
     pub fn mv(&mut self, old: &str, new: &str) -> io::Result<()> {
-        apply_mv(&mut self.entries, old, new);
+        let replaced = apply_mv(&mut self.entries, old, new);
+        self.unref(replaced);
         self.append(&format!("mv\t{}\t{}\n", escape(old), escape(new)))
     }
 
     /// Removes the path alone, not what is below it.
     pub fn rm(&mut self, path: &str) -> io::Result<()> {
-        apply_rm(&mut self.entries, path);
+        let removed = apply_rm(&mut self.entries, path);
+        self.unref(removed);
         self.append(&format!("rm\t{}\n", escape(path)))
     }
 
     pub fn del(&mut self, path: &str) -> io::Result<()> {
-        apply_del(&mut self.entries, path);
+        let removed = apply_del(&mut self.entries, path);
+        self.unref(removed);
         self.append(&format!("del\t{}\n", escape(path)))
     }
 }
@@ -552,24 +740,6 @@ impl Journal {
 pub enum Change {
     Set(String, Persist),
     Mv(String, String),
-}
-
-impl Change {
-    fn line(&self) -> String {
-        match self {
-            Self::Set(path, entry) => set_line(path, entry),
-            Self::Mv(old, new) => format!("mv\t{}\t{}\n", escape(old), escape(new)),
-        }
-    }
-
-    fn apply(&self, entries: &mut BTreeMap<String, Persist>) {
-        match self {
-            Self::Set(path, entry) => {
-                entries.insert(path.clone(), entry.clone());
-            }
-            Self::Mv(old, new) => apply_mv(entries, old, new),
-        }
-    }
 }
 
 /// What replaying the index gave.
@@ -636,7 +806,7 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
         }
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
-            ["set", path, kind, data] | ["set", path, kind, data, _] => {
+            ["set" | "link", path, kind, data] | ["set" | "link", path, kind, data, _] => {
                 let perm = match fields.get(4) {
                     Some(perm) => match u16::from_str_radix(perm, 8) {
                         Ok(perm) if perm <= 0o7777 => Some(perm),
@@ -678,9 +848,15 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
                     ));
                 }
             },
-            ["rm", path] => apply_rm(&mut entries, &unescape(path)),
-            ["del", path] => apply_del(&mut entries, &unescape(path)),
-            ["mv", old, new] => apply_mv(&mut entries, &unescape(old), &unescape(new)),
+            ["rm", path] => {
+                apply_rm(&mut entries, &unescape(path));
+            }
+            ["del", path] => {
+                apply_del(&mut entries, &unescape(path));
+            }
+            ["mv", old, new] => {
+                apply_mv(&mut entries, &unescape(old), &unescape(new));
+            }
             _ => {
                 intact = false;
                 continue;
@@ -737,8 +913,15 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<(), N
     }
     let temporary = path.with_extension("tmp");
     let mut text = format!("version\t{VERSION}\n");
+    let mut seen = std::collections::HashSet::new();
     for (name, entry) in entries {
-        text.push_str(&set_line(name, entry));
+        // The first record of a bytes file is a `set`, the further names
+        // `link` (see the module documentation).
+        let verb = match bytes_file(entry) {
+            Some(file) if !seen.insert(file) => "link",
+            _ => "set",
+        };
+        text.push_str(&record_line(verb, name, entry));
     }
     let written = (|| {
         let mut file = fs::File::create(&temporary)?;
@@ -786,7 +969,7 @@ mod tests {
         let entries = BTreeMap::from([("a".to_owned(), file("1"))]);
         rewrite(&path, &entries).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert_eq!(text.lines().next(), Some("version\t1"), "{text:?}");
+        assert_eq!(text.lines().next(), Some("version\t2"), "{text:?}");
         assert_eq!(load(&path).unwrap(), entries);
     }
 

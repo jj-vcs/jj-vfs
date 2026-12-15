@@ -9,7 +9,7 @@ Includes persistence hooks that can be treated as optional.
 ### DirectoryBackend
 
 Defines all operations on a single directory node:
-- **Membership & lookup**: `is_empty`, `lookup`, `find_name_by_inode`, `get_children_count` (excluding `.` and `..`), `add_child`, `remove_child`, `remove_child_to_move`, which a rename calls instead of `remove_child` for an entry it gives a name again (by default the same as `remove_child`), and `check_move_in`, which `rename` calls on the destination directory (on both, for an exchange) before it removes anything, so a backend can refuse a move without a rollback (by default every move is allowed). Note that `add_child` and `remove_child` do not update the child's `parents` list; callers (such as vfs_core) own parent-link consistency.
+- **Membership & lookup**: `is_empty`, `lookup`, `find_name_by_inode`, `get_children_count` (excluding `.` and `..`), `add_child`, `remove_child`, `remove_child_to_move`, which a rename calls instead of `remove_child` for an entry it gives a name again (by default the same as `remove_child`), `link_child`, which `link` calls to add a further name (a hard link) of an existing file or symlink (by default refused with `EPERM`, as a filesystem without hard links does), and `check_move_in`, which `rename` calls on the destination directory (on both, for an exchange) before it removes anything, so a backend can refuse a move without a rollback (by default every move is allowed). Note that `add_child`, `link_child` and `remove_child` do not update the child's `parents` list; callers (such as vfs_core) own parent-link consistency.
 - **Directory enumeration**: `opendir` (returns `OpendirResult` with `directory_handle` and `can_cache`), `readdir` (invokes `ReaddirCallback` with `(INodeNo, offset, FileType, &OsStr)`), and `releasedir`.
 - **Entry creation**: `mknod`, `mkdir`, `symlink`, and `register_file` (defaulting to `ENOTSUP`/unimplemented; used for pre-registering CAS-backed files with digest, size, and pull urgency).
 - **Attributes, digests & persistence**: `getattr`, `setattr`, `get_digest` (SHA-256 of entries), `to_persisted_backend`, and `get_persisted_metadata`.
@@ -191,7 +191,7 @@ Internal `Send + Sync` filesystem trait decoupled from `fuser::Request` and `Rep
 The concrete Filesystem implementation that wires together the lower VFS layers:
 - **Core VFS mechanics**:
   - Owns `InodeStore`, `LogicalFileHandles`, `next_directory_handle_id`, `passthrough_enabled`, `dir_path_to_ino_cache`, and `notifier`.
-  - Dispatches `rename` across `LockedRenameTopology` cases via `lock_for_rename` (with `RENAME_EXCHANGE` and `RENAME_NOREPLACE` support), `link` via `lock_for_link`, and `unlink`/`rmdir` via `lock_for_remove_entry`.
+  - Dispatches `rename` across `LockedRenameTopology` cases via `lock_for_rename` (with `RENAME_EXCHANGE` and `RENAME_NOREPLACE` support), `link` via `lock_for_link` (a directory is refused with `EPERM`; otherwise the new parent's `link_child` decides, and vfs_core then adds the parent link and counts the reply's lookup), and `unlink`/`rmdir` via `lock_for_remove_entry`.
   - Manages `FUSE_PASSTHROUGH` (`reply.open_backing`, `PassthroughData`, `open_count`, and `LogicalFileHandles` multiplexing).
 
 ### Known Gaps

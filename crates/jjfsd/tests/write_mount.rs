@@ -337,6 +337,15 @@ impl Mounted {
     }
 
     fn fixture_with(config: AdapterConfig) -> Option<Self> {
+        let (cas, root) = write_support_dirs::fixture();
+        Self::on_tree(config, cas, root)
+    }
+
+    fn on_tree(
+        config: AdapterConfig,
+        cas: Arc<jjfsd::fake_cas::FakeCas>,
+        root: jjfsd::cas::TreeId,
+    ) -> Option<Self> {
         if !can_mount() {
             return None;
         }
@@ -345,7 +354,6 @@ impl Mounted {
             .enable_all()
             .build()
             .unwrap();
-        let (cas, root) = write_support_dirs::fixture();
         let state_dir = tempfile::tempdir().unwrap();
         let (signal, receiver) = DirtySignal::new();
         let overlay = Arc::new(Overlay::new(state_dir.path(), root.clone(), signal).unwrap());
@@ -465,6 +473,46 @@ fn a_checkout_leaves_no_stale_kernel_cache() {
     assert_eq!(m.mode("src/main.rs") & 0o111, 0o111);
     assert!(!m.path("src/lib.rs").exists());
     assert_eq!(cat(&m.path("b.txt")), b"bee");
+}
+
+/// A checkout whose tree has an entry of another kind at the name of an
+/// ignored one replaces it. The kernel must not keep serving the old entry
+/// (the directory that is a file now, the file that is a directory, the
+/// symlink that is a file), and what is written there afterwards must go to
+/// the new entry.
+#[test]
+fn a_checkout_replacing_an_ignored_entry_with_another_kind_leaves_no_stale_entry() {
+    let (cas, root) = write_support_dirs::fixture_with_rules("out\ngen\nln\n");
+    let Some(m) = Mounted::on_tree(AdapterConfig::default(), cas, root) else {
+        return;
+    };
+    fs::create_dir(m.path("out")).unwrap();
+    fs::write(m.path("out/f"), b"build output").unwrap();
+    fs::write(m.path("gen"), b"generated").unwrap();
+    std::os::unix::fs::symlink("a.txt", m.path("ln")).unwrap();
+    // Fill the kernel's entry and attribute caches.
+    assert!(m.path("out").is_dir());
+    assert_eq!(cat(&m.path("out/f")), b"build output");
+    assert_eq!(cat(&m.path("gen")), b"generated");
+    assert_eq!(cat(&m.path("ln")), b"alpha");
+
+    let cas = &m.cas;
+    let tracked = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(b"out\ngen\nln\n")),
+        file("a.txt", cas.insert_file(b"alpha")),
+        file("out", cas.insert_file(b"tracked file")),
+        tree(
+            "gen",
+            cas.insert_tree(vec![file("a", cas.insert_file(b"in gen"))]),
+        ),
+        file("ln", cas.insert_file(b"tracked in place of the link")),
+    ]);
+    m.handler.checkout(&tracked, None).unwrap();
+
+    assert_eq!(cat(&m.path("out")), b"tracked file");
+    assert_eq!(cat(&m.path("gen/a")), b"in gen");
+    assert!(m.path("gen").is_dir());
+    assert_eq!(cat(&m.path("ln")), b"tracked in place of the link");
 }
 
 /// A snapshot's checkout retires what was written through the mount: files

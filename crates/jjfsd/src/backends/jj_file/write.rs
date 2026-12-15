@@ -58,11 +58,17 @@ use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
 
 use super::JjFile;
 use super::JjFileState;
 use crate::cas::FileId;
+use crate::classify::OVERLAY_GENERATION;
+use crate::classify::RuleBytes;
+use crate::classify::RuleCell;
 use crate::overlay::Overlay;
+use crate::overlay_index::Persist;
+use crate::overlay_index::PersistKind;
 
 /// What a file records about local changes besides its content.
 #[derive(Clone, Debug, Default)]
@@ -216,6 +222,7 @@ impl JjFile {
         };
         self.size = None;
         self.local.pinned = false;
+        self.publish_rules();
         Ok(())
     }
 
@@ -347,15 +354,70 @@ impl JjFile {
 
     /// Records one mutation of a dirty file.
     fn record(&mut self, context: &FsContext<'_>, overlay: &Overlay, content_changed: bool) {
-        let next = overlay.record_mutation();
+        // An overlay file is not dirty state: no generation, no dirty signal.
+        // One that a rename or a rule change made a normal entry takes a real
+        // generation with its next change.
+        let next = if self.is_overlay(overlay) {
+            OVERLAY_GENERATION
+        } else {
+            overlay.record_mutation()
+        };
+        if let Some(cell) = &self.rules {
+            cell.touch();
+            overlay.classifier().mark_rules_changed();
+        }
         if let JjFileState::Dirty { generation, .. } = &mut self.state {
             *generation = next;
+        }
+        if content_changed {
+            self.local.uploaded = None;
+        }
+        if self.overlay_ino.is_some() {
+            // A file made as an overlay file takes its times from its bytes
+            // file, which keeps them across a restart (see `dirty_attr`).
+            self.local.ctime = None;
+            if content_changed {
+                self.local.mtime = None;
+            }
+            return;
         }
         let now = context.clock.now();
         self.local.ctime = Some(now);
         if content_changed {
             self.local.mtime = Some(now);
-            self.local.uploaded = None;
+        }
+    }
+
+    /// Gives the bytes file of a file made as an overlay file the times set
+    /// on it, so they survive a restart. A times-only setattr of a file never
+    /// written creates its (empty) bytes file for that. Best effort: the
+    /// times shown until then are the ones set.
+    fn store_times(&mut self, atime: Option<SystemTime>, mtime: Option<SystemTime>) {
+        if self.overlay_ino.is_none() || (atime.is_none() && mtime.is_none()) {
+            return;
+        }
+        let Ok(path) = self.staging_path() else {
+            return;
+        };
+        let mut times = fs::FileTimes::new();
+        if let Some(atime) = atime {
+            times = times.set_accessed(atime);
+        }
+        if let Some(mtime) = mtime {
+            times = times.set_modified(mtime);
+        }
+        let stored = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .and_then(|file| file.set_times(times));
+        match stored {
+            Ok(()) => self.local.unwritten = false,
+            Err(error) => tracing::warn!(
+                "cannot keep the times of ignored file {} for a restart: {error}",
+                path.display()
+            ),
         }
     }
 
@@ -379,6 +441,13 @@ impl JjFile {
         // An fsync error (EIO, ENOSPC) goes back to the application as is.
         let overlay = overlay(context)?;
         overlay.sync_staging_dir()?;
+        if self.is_overlay(&overlay) {
+            // An ignored file's name is in `overlay/data` and its record in
+            // the index, not in `staging/`.
+            overlay
+                .sync_overlay_files()
+                .map_err(|error| self.staging_error(error))?;
+        }
         overlay.sync_new_origins();
         self.local.fsynced = true;
         Ok(())
@@ -406,6 +475,38 @@ impl JjFile {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn setattr_local(
+        &mut self,
+        context: &FsContext<'_>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        // An overlay file's mode is kept in the index for a restart: the line
+        // is written first, and a chmod whose line cannot be written is
+        // refused, changing nothing.
+        let recorded = match (perm, self.overlay_ino, overlay(context)) {
+            (Some(perm), Some(ino), Ok(overlay)) if self.is_overlay(&overlay) => {
+                overlay
+                    .classifier()
+                    .record_perm(ino, perm & 0o7777)
+                    .map_err(|error| crate::classify::index_error(&error))?;
+                Some((ino, overlay))
+            }
+            _ => None,
+        };
+        let result = self.setattr_apply(context, size, atime, mtime, ctime, perm);
+        if result.is_err()
+            && let Some((ino, overlay)) = recorded
+        {
+            overlay.classifier().unrecord_perm(ino);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setattr_apply(
         &mut self,
         context: &FsContext<'_>,
         size: Option<u64>,
@@ -449,7 +550,16 @@ impl JjFile {
         }
         if let Some(perm) = perm {
             self.local.perm = Some(perm & 0o7777);
+            // An overlay file's permission bits are kept in the index, for a
+            // restart: an ignored secret stays readable by its owner alone.
+            if let Ok(overlay) = overlay(context)
+                && self.is_overlay(&overlay)
+                && let Some(ino) = self.overlay_ino
+            {
+                overlay.classifier().set_perm(ino, perm & 0o7777);
+            }
         }
+        self.store_times(atime, mtime);
         if let Some(atime) = atime {
             self.local.atime = Some(atime);
         }
@@ -486,11 +596,40 @@ impl JjFile {
     }
 
     pub(super) fn dirty_attr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
-        let size = match fs::metadata(self.staging_path()?) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => 0,
+        let metadata = match fs::metadata(self.staging_path()?) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => None,
             Err(error) => return Err(self.staging_error(error)),
         };
+        let size = metadata.as_ref().map_or(0, fs::Metadata::len);
+        // A file made as an overlay file shows the times of its bytes file,
+        // which a restart keeps; any other shows the times jjfsd recorded.
+        let from_file = metadata
+            .as_ref()
+            .filter(|_| self.overlay_ino.is_some())
+            .and_then(|metadata| {
+                let ctime = u32::try_from(metadata.ctime_nsec()).ok().and_then(|nanos| {
+                    let seconds = u64::try_from(metadata.ctime()).ok()?;
+                    Some(SystemTime::UNIX_EPOCH + std::time::Duration::new(seconds, nanos))
+                });
+                Some((metadata.accessed().ok()?, metadata.modified().ok()?, ctime))
+            });
+        if let Some((atime, mtime, ctime)) = from_file {
+            let mtime = self.local.mtime.unwrap_or(mtime);
+            let perm = self
+                .local
+                .perm
+                .unwrap_or(if self.executable { 0o755 } else { 0o644 });
+            return Ok(BackendAttr {
+                size,
+                blksize: 4096,
+                atime: self.local.atime.unwrap_or(atime),
+                mtime,
+                ctime: self.local.ctime.or(ctime).unwrap_or(mtime),
+                perm,
+                kind: FileType::RegularFile,
+            });
+        }
         let fallback = *self.time.get_or_insert_with(|| context.clock.now());
         let mtime = self.local.mtime.unwrap_or(fallback);
         let perm = self
@@ -576,6 +715,7 @@ impl JjFile {
             file_id,
             origin_path,
         };
+        self.publish_rules();
         self.size = size;
         self.content = None;
         let same_bit = self.executable == executable;
@@ -610,6 +750,174 @@ impl JjFile {
         file
     }
 
+    /// A new, empty overlay file (an ignored entry): its bytes go to `path`
+    /// under the overlay directory, and it takes no generation.
+    pub fn new_overlay(path: PathBuf, perm: u16, ino: INodeNo) -> Self {
+        let mut file = Self::new_empty(path, OVERLAY_GENERATION, perm & 0o111 != 0);
+        file.overlay_ino = Some(ino);
+        // Recorded with its index entry, so it comes back after a restart.
+        file.local.perm = Some(perm & 0o7777);
+        file
+    }
+
+    /// An overlay file made from the index: its bytes are already in `path`,
+    /// and its times are that file's. `perm` is the permission bits recorded.
+    pub fn restored_overlay(
+        path: PathBuf,
+        executable: bool,
+        perm: Option<u16>,
+        ino: INodeNo,
+    ) -> Self {
+        // A file created and never written has no bytes file; this one may be
+        // that, so it is read as empty until the first write creates it.
+        let mut file = Self::new_empty(path, OVERLAY_GENERATION, executable);
+        file.overlay_ino = Some(ino);
+        file.local.perm = perm;
+        file
+    }
+
+    /// How the index records this file once its bytes are at `target` (see
+    /// [`Self::demote_to_overlay`]), for the line written before the move.
+    pub fn overlay_entry(&self, target: &Path) -> Persist {
+        let perm = self
+            .local
+            .perm
+            .unwrap_or(if self.executable { 0o755 } else { 0o644 });
+        Persist {
+            kind: PersistKind::File {
+                executable: self.executable,
+            },
+            data: target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            perm: Some(perm),
+        }
+    }
+
+    /// Makes this clean file an overlay file: its content, fetched now, is
+    /// the bytes of the overlay file at `path`, and the committed tree keeps
+    /// its own copy. As [`Self::demote_to_overlay`] otherwise. `None` for a
+    /// file that is not clean. When the content cannot be fetched the file
+    /// stays clean.
+    pub fn demote_clean_to_overlay(
+        &mut self,
+        context: &FsContext<'_>,
+        overlay: &Overlay,
+        path: PathBuf,
+        ino: INodeNo,
+    ) -> VfsResult<Option<Persist>> {
+        if self.is_dirty() {
+            return Ok(None);
+        }
+        self.make_dirty(context, overlay, None)?;
+        match self.demote_to_overlay(path, ino) {
+            Ok(entry) => Ok(entry),
+            Err(error) => {
+                // Dirty with the committed bytes: a change like any other,
+                // announced as one.
+                self.record(context, overlay, false);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Makes this dirty file an overlay file (an ignored entry): its bytes
+    /// move to `path` under the overlay directory, it takes no generation any
+    /// more, and its times move with it. Returns how the index records it;
+    /// `None` for a clean file, which has no bytes of its own to move.
+    pub fn demote_to_overlay(
+        &mut self,
+        path: PathBuf,
+        ino: INodeNo,
+    ) -> io::Result<Option<Persist>> {
+        let JjFileState::Dirty { staging, .. } = &self.state else {
+            return Ok(None);
+        };
+        match fs::rename(staging, &path) {
+            Ok(()) => {}
+            // Never written: the bytes file of an overlay file always exists,
+            // empty here, as a record without one names nothing.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => {
+                fs::File::create_new(&path)?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.state = JjFileState::Dirty {
+            staging: path.clone(),
+            generation: OVERLAY_GENERATION,
+        };
+        self.overlay_ino = Some(ino);
+        let perm = self
+            .local
+            .perm
+            .unwrap_or(if self.executable { 0o755 } else { 0o644 });
+        self.local.perm = Some(perm);
+        self.store_times(self.local.atime, self.local.mtime);
+        self.publish_rules();
+        Ok(Some(Persist {
+            kind: PersistKind::File {
+                executable: self.executable,
+            },
+            data: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            perm: Some(perm),
+        }))
+    }
+
+    /// Hands the deletion of this overlay file's bytes to `classifier` (see
+    /// `discard_staging`).
+    pub fn own_bytes_by(&mut self, classifier: Arc<crate::classify::Classifier>) {
+        self.bytes_owner = Some(classifier);
+    }
+
+    /// Whether this file is an overlay file now: made as one, and not made a
+    /// normal entry since.
+    pub fn is_overlay(&self, overlay: &Overlay) -> bool {
+        self.generation() == Some(OVERLAY_GENERATION)
+            && self
+                .overlay_ino
+                .is_some_and(|ino| overlay.classifier().is_ignored_node(ino))
+    }
+
+    /// Gives a file that stopped being an overlay file the real generation
+    /// `generation`, so checkout can retire it like any dirty file. Does
+    /// nothing for any other file.
+    pub fn heal_generation(&mut self, generation: u64) {
+        if let JjFileState::Dirty {
+            generation: own, ..
+        } = &mut self.state
+            && *own == OVERLAY_GENERATION
+        {
+            *own = generation;
+        }
+    }
+
+    /// Makes this file the source of a `.gitignore`'s rules: `cell` always
+    /// says where its bytes are.
+    pub fn attach_rules(&mut self, cell: Arc<RuleCell>) {
+        self.rules = Some(cell);
+        self.publish_rules();
+    }
+
+    fn publish_rules(&self) {
+        let Some(cell) = &self.rules else {
+            return;
+        };
+        cell.set(match &self.state {
+            JjFileState::Clean {
+                file_id,
+                origin_path,
+            } => RuleBytes::Clean {
+                file_id: file_id.clone(),
+                origin_path: origin_path.clone(),
+            },
+            JjFileState::Dirty { staging, .. } => RuleBytes::Staging(staging.clone()),
+        });
+    }
+
     /// Records the id the snapshot's upload returned for the current content.
     /// A later change of the content forgets it.
     pub fn note_upload(&mut self, file_id: FileId) {
@@ -625,7 +933,16 @@ impl JjFile {
     /// staging files either.
     pub fn discard_staging(&mut self) {
         if let JjFileState::Dirty { staging, .. } = &self.state {
-            remove_if_present(staging);
+            match &self.bytes_owner {
+                // An overlay file's record may still be on disk (its removal
+                // queued after a failed append): its bytes go after it, or a
+                // crash would bring the record back as an empty file.
+                Some(classifier) => classifier.discard_bytes(staging.clone()),
+                None => remove_if_present(staging),
+            }
+            if let Some(cell) = &self.rules {
+                cell.set(RuleBytes::Gone);
+            }
         }
         self.local.pinned = false;
     }

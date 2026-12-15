@@ -254,8 +254,28 @@ where
             .add_child(context, name, ino, kind)
     }
 
+    fn restore_child(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.ensure_hydrated(context)?
+            .restore_child(context, name, ino, kind)
+    }
+
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
         self.ensure_hydrated(context)?.remove_child(context, name)
+    }
+
+    fn remove_child_to_move(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+    ) -> VfsResult<INodeNo> {
+        self.ensure_hydrated(context)?
+            .remove_child_to_move(context, name)
     }
 
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {

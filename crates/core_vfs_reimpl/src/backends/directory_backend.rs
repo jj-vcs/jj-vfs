@@ -134,6 +134,47 @@ pub trait DirectoryBackend: Send {
     /// `NotFound`. Does not update the child's `parents` (README).
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo>;
 
+    /// Like [`Self::remove_child`], for an entry that a rename moves: the same
+    /// rename gives the inode a name again with [`Self::add_child`] (also when
+    /// it rolls back). `remove_child` alone means the entry is gone. The
+    /// default does what `remove_child` does.
+    fn remove_child_to_move(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+    ) -> VfsResult<INodeNo> {
+        self.remove_child(context, name)
+    }
+
+    /// Like [`Self::add_child`], for the rollback of a rename that failed
+    /// after [`Self::remove_child_to_move`] took the entry out: it gives the
+    /// inode its name back. A backend that keeps lines on disk for a move
+    /// must not refuse it for lack of room. The default does what
+    /// `add_child` does.
+    fn restore_child(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.add_child(context, name, ino, kind)
+    }
+
+    /// Whether `rename` may give the existing inode `ino` (of `kind`) the
+    /// name `name` here. vfs_core asks the destination directory (each one,
+    /// for an exchange) before the rename removes anything, so a refusal
+    /// changes nothing. The default allows every move.
+    fn check_move_in(
+        &mut self,
+        _context: &FsContext<'_>,
+        _name: &OsStr,
+        _ino: INodeNo,
+        _kind: FileType,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Opens a listing stream.
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult>;
 

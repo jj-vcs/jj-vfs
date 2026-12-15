@@ -1,0 +1,541 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Every overlay operation that adds a line to the index writes that line
+//! first. A line that cannot be written (a full disk) fails the operation
+//! with `ENOSPC`, or `EIO` for any other error, and the operation is not
+//! performed, so nothing was acknowledged that a restart could lose. The
+//! index's reserve is for removal lines only.
+
+mod write_support;
+mod write_support_control;
+mod write_support_dirs;
+
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::filesystem::SetAttrRequest;
+use core_vfs_reimpl::types::OpenFlags;
+use core_vfs_reimpl::types::RenameFlags;
+use jjfsd::control::ControlHandler as _;
+use write_support::owner;
+use write_support_dirs::Mount;
+
+const RULES: &str = "*.o\nout*/\n";
+
+fn mount() -> (Mount, jjfsd::cas::TreeId) {
+    let (cas, root) = write_support_dirs::fixture_with_rules(RULES);
+    (Mount::new(cas, root.clone()), root)
+}
+
+fn index_path(m: &Mount) -> std::path::PathBuf {
+    m.env.state_dir.path().join("overlay/index")
+}
+
+fn index(m: &Mount) -> String {
+    std::fs::read_to_string(index_path(m)).unwrap_or_default()
+}
+
+fn data_files(m: &Mount) -> usize {
+    std::fs::read_dir(m.env.state_dir.path().join("overlay/data")).map_or(0, Iterator::count)
+}
+
+fn lost(m: &Mount) -> Vec<String> {
+    std::fs::read_dir(m.env.state_dir.path())
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            name.starts_with("lost-").then_some(name)
+        })
+        .collect()
+}
+
+fn snapshot_paths(m: &Mount) -> Vec<String> {
+    m.handler()
+        .snapshot()
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.repo_path)
+        .collect()
+}
+
+fn create(m: &Mount, name: &str) -> core_vfs_reimpl::error::VfsResult<()> {
+    let flags = OpenFlags::new(libc::O_RDWR);
+    let (_, opened) = m.fs.create(
+        owner(),
+        core_vfs_reimpl::types::INodeNo::ROOT,
+        name.as_ref(),
+        0o100644,
+        0o022,
+        flags,
+    )?;
+    let ino = m.try_ino(name)?;
+    m.fs.release(owner(), ino, opened.fh)
+}
+
+fn rename(m: &Mount, from: &str, to: &str) -> core_vfs_reimpl::error::VfsResult<()> {
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    m.fs.rename(
+        owner(),
+        root,
+        from.as_ref(),
+        root,
+        to.as_ref(),
+        RenameFlags::new(0),
+    )
+}
+
+fn assert_enospc<T: std::fmt::Debug>(result: core_vfs_reimpl::error::VfsResult<T>) {
+    let error = result.expect_err("the operation must fail on a full disk");
+    assert_eq!(error.errno(), libc::ENOSPC, "{error}");
+}
+
+/// The disk is full for the index until the test ends the failure.
+fn full(m: &Mount) {
+    m.env.overlay.fail_index_appends(1000);
+}
+
+fn not_full(m: &Mount) {
+    m.env.overlay.fail_index_appends(0);
+}
+
+#[test]
+fn a_create_whose_index_line_cannot_be_written_fails_with_enospc() {
+    let (m, root) = mount();
+    full(&m);
+    assert_enospc(create(&m, "x.o"));
+    assert!(m.try_ino("x.o").is_err(), "nothing was created");
+    assert_eq!(data_files(&m), 0, "no bytes were left behind");
+    not_full(&m);
+    create(&m, "x.o").unwrap();
+    m.write("x.o", b"bytes");
+    let m = m.restart(root);
+    assert_eq!(m.read("x.o"), b"bytes");
+}
+
+#[test]
+fn a_create_leaves_no_acknowledged_file_missing_after_a_restart() {
+    let (m, root) = mount();
+    m.write("one.o", b"1");
+    full(&m);
+    assert_enospc(create(&m, "two.o"));
+    not_full(&m);
+    m.write("three.o", b"3");
+    let m = m.restart(root);
+    assert_eq!(m.read("one.o"), b"1");
+    assert!(m.try_ino("two.o").is_err());
+    assert_eq!(m.read("three.o"), b"3");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+#[test]
+fn a_mkdir_whose_index_line_cannot_be_written_fails_with_enospc() {
+    let (m, root) = mount();
+    full(&m);
+    let root_ino = core_vfs_reimpl::types::INodeNo::ROOT;
+    assert_enospc(m.fs.mkdir(owner(), root_ino, "out1".as_ref(), 0o40700, 0o022));
+    assert!(m.try_ino("out1").is_err());
+    not_full(&m);
+    m.mkdir("out1");
+    let m = m.restart(root);
+    assert!(m.list("").contains(&"out1".to_owned()));
+}
+
+#[test]
+fn a_symlink_whose_index_line_cannot_be_written_fails_with_enospc() {
+    let (m, root) = mount();
+    full(&m);
+    let root_ino = core_vfs_reimpl::types::INodeNo::ROOT;
+    assert_enospc(m.fs.symlink(owner(), root_ino, "l.o".as_ref(), "a.txt".as_ref()));
+    assert!(m.try_ino("l.o").is_err());
+    not_full(&m);
+    m.symlink("l.o", "a.txt");
+    let m = m.restart(root);
+    assert!(m.list("").contains(&"l.o".to_owned()));
+}
+
+#[test]
+fn a_rename_within_the_overlay_whose_line_cannot_be_written_fails_and_changes_nothing() {
+    let (m, root) = mount();
+    m.write("a.o", b"alpha-o");
+    full(&m);
+    assert_enospc(rename(&m, "a.o", "b.o"));
+    assert_eq!(m.read("a.o"), b"alpha-o", "the file is where it was");
+    assert!(m.try_ino("b.o").is_err());
+    not_full(&m);
+    // Once the disk has room the same rename works.
+    rename(&m, "a.o", "b.o").unwrap();
+    let m = m.restart(root);
+    assert_eq!(m.read("b.o"), b"alpha-o");
+    assert!(m.try_ino("a.o").is_err());
+}
+
+#[test]
+fn a_failed_rename_leaves_the_file_where_a_restart_finds_it() {
+    let (m, root) = mount();
+    m.write("a.o", b"alpha-o");
+    full(&m);
+    assert_enospc(rename(&m, "a.o", "b.o"));
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"alpha-o");
+    assert!(m.try_ino("b.o").is_err());
+}
+
+#[test]
+fn a_rename_of_an_ignored_directory_whose_line_cannot_be_written_fails() {
+    let (m, root) = mount();
+    m.mkdir("out1");
+    m.write("out1/f.bin", b"inside");
+    full(&m);
+    assert_enospc(rename(&m, "out1", "out2"));
+    assert_eq!(m.read("out1/f.bin"), b"inside");
+    let m = m.restart(root);
+    assert_eq!(m.read("out1/f.bin"), b"inside");
+    assert!(m.try_ino("out2").is_err());
+}
+
+#[test]
+fn a_chmod_whose_index_line_cannot_be_written_fails_and_keeps_the_mode() {
+    let (m, root) = mount();
+    m.write("x.o", b"x");
+    let ino = m.ino("x.o");
+    let before = m.fs.getattr(owner(), ino, None).unwrap().perm;
+    full(&m);
+    let result = m.fs.setattr(
+        owner(),
+        ino,
+        None,
+        SetAttrRequest {
+            perm: Some(0o600),
+            ..Default::default()
+        },
+    );
+    assert_enospc(result);
+    assert_eq!(m.fs.getattr(owner(), ino, None).unwrap().perm, before);
+    not_full(&m);
+    let m = m.restart(root);
+    let ino = m.ino("x.o");
+    assert_eq!(m.fs.getattr(owner(), ino, None).unwrap().perm, before);
+}
+
+#[test]
+fn a_chmod_of_an_ignored_directory_whose_line_cannot_be_written_fails() {
+    let (m, root) = mount();
+    m.mkdir("out1");
+    let ino = m.ino("out1");
+    let before = m.fs.getattr(owner(), ino, None).unwrap().perm;
+    full(&m);
+    let result = m.fs.setattr(
+        owner(),
+        ino,
+        None,
+        SetAttrRequest {
+            perm: Some(0o700),
+            ..Default::default()
+        },
+    );
+    assert_enospc(result);
+    let m = m.restart(root);
+    let ino = m.ino("out1");
+    assert_eq!(m.fs.getattr(owner(), ino, None).unwrap().perm, before);
+}
+
+/// A new file renamed to an ignored name is moved into the overlay by the
+/// next snapshot. If its line cannot be written then, the file stays a change
+/// of the snapshot (visible, never hidden), and the bytes stay where they
+/// are.
+#[test]
+fn a_snapshot_that_cannot_record_a_moved_file_leaves_it_dirty() {
+    let (m, root) = mount();
+    m.write("n.txt", b"new bytes");
+    rename(&m, "n.txt", "n.o").unwrap();
+    full(&m);
+    assert!(snapshot_paths(&m).contains(&"n.o".to_owned()));
+    assert_eq!(m.read("n.o"), b"new bytes");
+    not_full(&m);
+    drop(root);
+}
+
+/// The reserve is for removal lines: a refused create leaves it held, and the
+/// removal of ignored files then still frees their bytes.
+#[test]
+fn a_create_does_not_use_the_index_reserve() {
+    let (m, root) = mount();
+    m.write("old.o", &vec![b'a'; 4096]);
+    let index = index_path(&m);
+    assert!(jjfsd::overlay_index::reserve_held(&index));
+    m.env.overlay.fill_disk_until_reserve_released();
+    assert_enospc(create(&m, "new.o"));
+    assert!(
+        jjfsd::overlay_index::reserve_held(&index),
+        "a create must leave the reserve for removals"
+    );
+    m.unlink("old.o");
+    assert_eq!(data_files(&m), 0);
+    let m = m.restart(root);
+    assert!(m.try_ino("old.o").is_err());
+    assert!(m.try_ino("new.o").is_err());
+}
+
+/// A line that names a file whose bytes are not there (the operation failed
+/// after the line was written, and the undo line failed too) loads as
+/// nothing: no file, and nothing set aside.
+#[test]
+fn a_stale_line_for_a_missing_file_loads_as_absent() {
+    let (m, root) = mount();
+    m.write("real.o", b"real");
+    let stale = format!("{}set\tghost.o\tf\t999-0\t644\n", index(&m));
+    let path = index_path(&m);
+    let m = m.restart(root.clone());
+    std::fs::write(&path, stale).unwrap();
+    let m = m.restart(root);
+    assert!(m.try_ino("ghost.o").is_err(), "{:?}", m.list(""));
+    assert_eq!(m.read("real.o"), b"real");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+    assert!(!index(&m).contains("ghost.o"), "{}", index(&m));
+}
+
+/// A refused rename changes nothing: the file it would have replaced is still
+/// there, in the mount and after a restart, and no bytes are set aside.
+#[test]
+fn a_refused_rename_over_an_ignored_file_keeps_the_target() {
+    let (m, root) = mount();
+    m.write("a.o", b"source");
+    m.write("b.o", b"target");
+    full(&m);
+    assert_enospc(rename(&m, "a.o", "b.o"));
+    not_full(&m);
+    assert_eq!(m.read("a.o"), b"source");
+    assert_eq!(m.read("b.o"), b"target");
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"source");
+    assert_eq!(m.read("b.o"), b"target");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+/// The same for an empty ignored directory as the target.
+#[test]
+fn a_refused_rename_over_an_ignored_directory_keeps_the_target() {
+    let (m, root) = mount();
+    m.mkdir("out1");
+    m.mkdir("out2");
+    full(&m);
+    assert_enospc(rename(&m, "out1", "out2"));
+    not_full(&m);
+    assert!(m.try_ino("out1").is_ok());
+    assert!(m.try_ino("out2").is_ok());
+    let m = m.restart(root);
+    assert!(m.try_ino("out1").is_ok());
+    assert!(m.try_ino("out2").is_ok());
+}
+
+/// The lines before the rename's own are written, and it is the rename's
+/// that is refused, after the target was taken away: the rollback that gives
+/// the target its name back is never refused (its line is queued), so the
+/// target is where it was, and a snapshot writes the line.
+#[test]
+fn a_rename_refused_after_removing_its_target_puts_the_target_back() {
+    let (m, root) = mount();
+    m.write("a.o", b"source");
+    m.write("b.o", b"target");
+    // The room check and the target's removal fit; the rename's line does not.
+    m.env.overlay.fail_index_appends_after(2, 1000);
+    assert_enospc(rename(&m, "a.o", "b.o"));
+    not_full(&m);
+    assert_eq!(m.read("a.o"), b"source");
+    assert_eq!(m.read("b.o"), b"target");
+    snapshot_paths(&m);
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"source");
+    assert_eq!(m.read("b.o"), b"target");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+fn mknod_error(m: &Mount, name: &str) -> i32 {
+    m.fs.mknod(
+        owner(),
+        core_vfs_reimpl::types::INodeNo::ROOT,
+        name.as_ref(),
+        0o100644,
+        0o022,
+        0,
+    )
+    .expect_err("the name exists")
+    .errno()
+}
+
+#[test]
+fn a_mknod_at_an_existing_ignored_name_keeps_that_entrys_record() {
+    let (m, root) = mount();
+    m.write("x.o", b"bytes");
+    assert_eq!(mknod_error(&m, "x.o"), libc::EEXIST);
+    let m = m.restart(root);
+    assert_eq!(m.read("x.o"), b"bytes");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+#[test]
+fn a_mkdir_at_an_existing_ignored_name_keeps_that_entrys_record() {
+    let (m, root) = mount();
+    let root_ino = core_vfs_reimpl::types::INodeNo::ROOT;
+    m.fs.mkdir(owner(), root_ino, "out1".as_ref(), 0o40700, 0o022)
+        .unwrap();
+    let error =
+        m.fs.mkdir(owner(), root_ino, "out1".as_ref(), 0o40755, 0o022)
+            .expect_err("the name exists");
+    assert_eq!(error.errno(), libc::EEXIST);
+    let m = m.restart(root);
+    let ino = m.ino("out1");
+    assert_eq!(m.fs.getattr(owner(), ino, None).unwrap().perm, 0o700);
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+#[test]
+fn a_symlink_at_an_existing_ignored_name_keeps_that_entrys_record() {
+    let (m, root) = mount();
+    m.write("x.o", b"bytes");
+    let error =
+        m.fs.symlink(
+            owner(),
+            core_vfs_reimpl::types::INodeNo::ROOT,
+            "x.o".as_ref(),
+            "a.txt".as_ref(),
+        )
+        .expect_err("the name exists");
+    assert_eq!(error.errno(), libc::EEXIST);
+    let m = m.restart(root);
+    assert_eq!(m.read("x.o"), b"bytes");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+/// An overlay file renamed to a visible name leaves the index by a removal
+/// line, which the reserve is for. No other line is written after the rename,
+/// so none waits at the head of the queue and keeps the removals behind it
+/// from freeing space.
+#[test]
+fn a_rename_of_an_ignored_file_to_a_visible_name_writes_only_a_removal_on_a_full_disk() {
+    let (m, root) = mount();
+    m.write("x.o", b"moves out");
+    m.write("y.o", &vec![b'y'; 4096]);
+    let before = data_files(&m);
+    m.env.overlay.fill_disk_until_reserve_released();
+    rename(&m, "x.o", "x.txt").unwrap();
+    m.unlink("y.o");
+    assert_eq!(
+        data_files(&m),
+        before - 1,
+        "the bytes of the removed file are freed"
+    );
+    let m = m.restart(root);
+    assert!(m.try_ino("y.o").is_err());
+}
+
+/// A directory that keeps ignored entries below it moves out of the overlay
+/// with a line written first, and is refused when the line cannot be.
+#[test]
+fn a_rename_of_an_ignored_directory_with_ignored_files_to_a_visible_name_is_refused_on_a_full_disk()
+{
+    let (m, root) = mount();
+    m.mkdir("out1");
+    m.write("out1/f.o", b"inside");
+    full(&m);
+    assert_enospc(rename(&m, "out1", "kept"));
+    not_full(&m);
+    assert_eq!(m.read("out1/f.o"), b"inside");
+    assert!(m.try_ino("kept").is_err());
+    let m = m.restart(root);
+    assert_eq!(m.read("out1/f.o"), b"inside");
+}
+
+fn exchange(m: &Mount, a: &str, b: &str) -> core_vfs_reimpl::error::VfsResult<()> {
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    m.fs.rename(
+        owner(),
+        root,
+        a.as_ref(),
+        root,
+        b.as_ref(),
+        RenameFlags::EXCHANGE,
+    )
+}
+
+/// The records of an exchange's first move (the other entry set aside, and the
+/// entry moved to its name) are one append, so a refusal or a crash cannot
+/// leave the other entry set aside without the move that follows. The
+/// exchange's appends: a room check for each of the two names, then one line
+/// group for each of the two moves.
+#[test]
+fn an_exchange_writes_each_set_aside_and_its_move_as_one_append() {
+    let (m, _root) = mount();
+    m.write("a.o", b"A");
+    m.write("b.o", b"B");
+    let before = m.env.overlay.index_appends_made();
+    exchange(&m, "a.o", "b.o").unwrap();
+    assert_eq!(m.env.overlay.index_appends_made() - before, 4);
+}
+
+/// The disk fills at every point of an exchange of two ignored files: it is
+/// either made, or refused with both names where they were. The lines that
+/// undo a refused exchange are queued, never refused, so no name is lost, and
+/// after a restart each file has its own bytes and nothing was set aside.
+#[test]
+fn an_exchange_refused_on_a_full_disk_puts_both_names_back() {
+    let mut refused = 0;
+    for pass in 0..8 {
+        let (m, root) = mount();
+        m.write("a.o", b"A");
+        m.write("b.o", b"B");
+        m.env.overlay.fail_index_appends_after(pass, 1000);
+        let result = exchange(&m, "a.o", "b.o");
+        not_full(&m);
+        let (a, b): (&[u8], &[u8]) = match result {
+            Ok(()) => (b"B", b"A"),
+            Err(error) => {
+                assert_eq!(error.errno(), libc::ENOSPC, "{error}");
+                refused += 1;
+                (b"A", b"B")
+            }
+        };
+        assert_eq!(m.read("a.o"), a, "pass {pass}");
+        assert_eq!(m.read("b.o"), b, "pass {pass}");
+        snapshot_paths(&m);
+        let m = m.restart(root);
+        assert_eq!(m.read("a.o"), a, "pass {pass}, after a restart");
+        assert_eq!(m.read("b.o"), b, "pass {pass}, after a restart");
+        assert!(lost(&m).is_empty(), "pass {pass}: {:?}", lost(&m));
+    }
+    assert_eq!(
+        refused, 4,
+        "the seam must refuse the exchange at four passes"
+    );
+}
+
+/// `fsync` of an ignored file makes its name and its record durable too: the
+/// bytes file's entry lives in `overlay/data` and its record in the index, so
+/// both are synced, and the index first has its queued lines written. A
+/// tracked or new visible file needs neither.
+#[test]
+fn fsync_of_an_ignored_file_syncs_the_overlay_data_directory_and_the_index() {
+    let (m, _root) = mount();
+    let fsync = |name: &str| {
+        let (ino, fh) = m.open_write(name);
+        m.fs.write(owner(), ino, fh, 0, b"bytes").unwrap();
+        let before = m.env.overlay.overlay_syncs();
+        m.fs.fsync(owner(), ino, fh, false).unwrap();
+        m.fs.release(owner(), ino, fh).unwrap();
+        let after = m.env.overlay.overlay_syncs();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    assert_eq!(fsync("x.o"), (1, 1), "an ignored file");
+    assert_eq!(fsync("visible.txt"), (0, 0), "a visible file");
+}

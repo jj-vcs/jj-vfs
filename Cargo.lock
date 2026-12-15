@@ -2281,6 +2281,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hyper-util",
  "jj-lib",
+ "jjfsd",
  "jjfsd-proto",
  "libc",
  "opentelemetry",

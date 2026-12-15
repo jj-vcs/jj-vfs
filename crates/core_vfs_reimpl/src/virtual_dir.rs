@@ -144,6 +144,21 @@ impl VirtualDirectory {
             .collect()
     }
 
+    /// The entry `name` as `(ino, kind)`, including a child not yet handed
+    /// over to vfs_core. Never calls a backend.
+    pub fn entry(&self, name: &OsStr) -> Option<(INodeNo, FileType)> {
+        self.by_name.get(name).map(|e| (e.ino, e.kind))
+    }
+
+    /// Drops the entry `name` without touching the directory's times, for a
+    /// product's own merge that has no context. Returns its inode, if any.
+    pub fn forget_entry(&mut self, name: &OsStr) -> Option<INodeNo> {
+        let entry = self.by_name.remove(name)?;
+        self.by_offset.remove(&entry.offset);
+        self.pending.remove(name);
+        Some(entry.ino)
+    }
+
     /// Adds an entry whose inode vfs_core has not seen yet; `lookup` hands
     /// `child` over once. Fails with `AlreadyExists` if `name` is taken.
     pub fn insert_new_child(

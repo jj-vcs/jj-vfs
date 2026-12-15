@@ -180,13 +180,6 @@ impl Inode {
         ctime: Option<SystemTime>,
         perm: Option<u16>,
     ) -> VfsResult<FileAttr> {
-        if let Some(uid) = uid {
-            self.uid = uid;
-        }
-        if let Some(gid) = gid {
-            self.gid = gid;
-        }
-
         let backend_attr = match &mut self.inode_kind {
             InodeKind::Directory { backend } => {
                 backend.setattr(context, size, atime, mtime, ctime, perm)?
@@ -198,6 +191,13 @@ impl Inode {
                 backend.setattr(context, size, atime, mtime, ctime, perm)?
             }
         };
+
+        if let Some(uid) = uid {
+            self.uid = uid;
+        }
+        if let Some(gid) = gid {
+            self.gid = gid;
+        }
 
         Ok(self.backend_attr_to_attr(backend_attr))
     }

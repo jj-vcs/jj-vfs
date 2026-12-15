@@ -259,6 +259,7 @@ struct ObservedCreated {
     name: String,
     child_ino: InodeId,
     child_kind: FileType,
+    symlink_target: Option<OsString>,
 }
 
 struct InspectingCreatedObserver {
@@ -271,6 +272,7 @@ impl FsObserver for InspectingCreatedObserver {
             parent,
             name,
             child,
+            symlink_target,
         } = &event.kind
         else {
             return Ok(());
@@ -281,6 +283,7 @@ impl FsObserver for InspectingCreatedObserver {
             name: name.to_string_lossy().into_owned(),
             child_ino: child.ino(),
             child_kind: child.kind(),
+            symlink_target: symlink_target.map(OsStr::to_os_string),
         });
         Ok(())
     }
@@ -356,6 +359,7 @@ fn default_needs_paths_returns_false() {
     let op = PendingOp {
         caller: &caller,
         kind: OpKind::Mknod,
+        fh: None,
     };
     assert!(!DefaultNeedsPathsObserver.needs_paths(&op));
 }
@@ -366,6 +370,7 @@ fn empty_observers_needs_paths_returns_false() {
     let op = PendingOp {
         caller: &caller,
         kind: OpKind::Mknod,
+        fh: None,
     };
     assert!(!FsObservers::empty().needs_paths(&op));
 }
@@ -388,6 +393,7 @@ fn empty_observers_notify_returns_ok() {
             parent: &parent,
             name: OsStr::new("file.txt"),
             child: LockedInode::new(&mut inode, &context, None),
+            symlink_target: None,
         },
     };
     assert!(FsObservers::empty().notify(&mut event).is_ok());
@@ -414,6 +420,7 @@ fn needs_paths_returns_true_when_any_observer_requests_paths() {
     let op = PendingOp {
         caller: &caller,
         kind: OpKind::Mknod,
+        fh: None,
     };
     assert!(observers.needs_paths(&op));
 }
@@ -439,6 +446,7 @@ fn needs_paths_returns_false_when_no_observer_requests_paths() {
     let op = PendingOp {
         caller: &caller,
         kind: OpKind::Mknod,
+        fh: None,
     };
     assert!(!observers.needs_paths(&op));
 }
@@ -476,6 +484,7 @@ fn notify_invokes_observers_in_registration_order() {
             parent: &parent,
             name: OsStr::new("file.txt"),
             child: LockedInode::new(&mut inode, &context, None),
+            symlink_target: None,
         },
     };
 
@@ -523,6 +532,7 @@ fn notify_continues_after_error_and_returns_first_error() {
             parent: &parent,
             name: OsStr::new("file.txt"),
             child: LockedInode::new(&mut inode, &context, None),
+            symlink_target: None,
         },
     };
 
@@ -557,6 +567,7 @@ fn created_event_exposes_parent_snapshot_and_child_locked_inode() {
             parent: &parent,
             name: OsStr::new("main.rs"),
             child: LockedInode::new(&mut inode, &context, None),
+            symlink_target: None,
         },
     };
 
@@ -570,6 +581,7 @@ fn created_event_exposes_parent_snapshot_and_child_locked_inode() {
             name: "main.rs".to_string(),
             child_ino: InodeId::new(42),
             child_kind: FileType::RegularFile,
+            symlink_target: None,
         })
     );
 }
@@ -785,4 +797,281 @@ fn locked_inode_new_exposes_path_and_context_across_backend_borrow() {
     assert!(matches!(locked.backend(), BackendMut::File(_)));
     assert_eq!(path, Path::new("/src/lib.rs"));
     assert_eq!(ctx.user_context.uid, 1000);
+}
+
+#[test]
+fn open_count_file_inode_returns_open_handle_count() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let inode_store = InodeStore::new(SequentialInodeIdAllocator::new());
+    let clock = RealClock;
+    let extensions = Extensions::empty();
+    let context = make_context(&inode_store, &clock, &extensions, rt.handle());
+    let mut inode = Inode::new(
+        &UserContext::new(0, 0),
+        InodeId::new(46),
+        vec![InodeId::ROOT],
+        InodeKind::File {
+            backend: Box::new(StubFileBackend),
+            open_count: 3,
+        },
+        FileType::RegularFile,
+    );
+
+    let locked = LockedInode::new(&mut inode, &context, None);
+
+    assert_eq!(locked.open_count(), 3);
+}
+
+#[test]
+fn open_count_directory_inode_returns_zero() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let inode_store = InodeStore::new(SequentialInodeIdAllocator::new());
+    let clock = RealClock;
+    let extensions = Extensions::empty();
+    let context = make_context(&inode_store, &clock, &extensions, rt.handle());
+    let mut inode = Inode::new(
+        &UserContext::new(0, 0),
+        InodeId::new(47),
+        vec![InodeId::ROOT],
+        InodeKind::Directory {
+            backend: Box::new(StubDirectoryBackend),
+        },
+        FileType::Directory,
+    );
+
+    let locked = LockedInode::new(&mut inode, &context, None);
+
+    assert_eq!(locked.open_count(), 0);
+}
+
+#[test]
+fn created_symlink_event_exposes_target_and_symlink_inode() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let inode_store = InodeStore::new(SequentialInodeIdAllocator::new());
+    let clock = RealClock;
+    let extensions = Extensions::empty();
+    let context = make_context(&inode_store, &clock, &extensions, rt.handle());
+    let seen = Arc::new(Mutex::new(None));
+    let observers = FsObservers::new(vec![Arc::new(InspectingCreatedObserver {
+        seen: Arc::clone(&seen),
+    })]);
+    let caller = UserContext::new(1000, 1000);
+    let parent = make_parent_snapshot(Some(Path::new("/ws/src")));
+    let mut inode = Inode::new(
+        &caller,
+        InodeId::new(49),
+        vec![InodeId::ROOT],
+        InodeKind::Symlink {
+            backend: Box::new(StubSymlinkBackend {
+                target: OsString::from("../target"),
+            }),
+        },
+        FileType::Symlink,
+    );
+    let mut event = FsEvent {
+        caller: &caller,
+        kind: FsEventKind::Created {
+            parent: &parent,
+            name: OsStr::new("sym"),
+            child: LockedInode::new(&mut inode, &context, None),
+            symlink_target: Some(OsStr::new("../target")),
+        },
+    };
+
+    observers.notify(&mut event).unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(ObservedCreated {
+            parent_ino: InodeId::ROOT,
+            parent_path: Some("/ws/src".to_string()),
+            name: "sym".to_string(),
+            child_ino: InodeId::new(49),
+            child_kind: FileType::Symlink,
+            symlink_target: Some(OsString::from("../target")),
+        })
+    );
+}
+
+struct SymlinkNeedsPathsObserver;
+
+impl FsObserver for SymlinkNeedsPathsObserver {
+    fn needs_paths(&self, op: &PendingOp<'_>) -> bool {
+        op.kind == OpKind::Symlink
+    }
+
+    fn on_event(&self, _event: &mut FsEvent<'_>) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn needs_paths_passes_symlink_op_kind() {
+    let observers = FsObservers::new(vec![Arc::new(SymlinkNeedsPathsObserver)]);
+    let caller = UserContext::new(0, 0);
+
+    assert!(observers.needs_paths(&PendingOp {
+        caller: &caller,
+        kind: OpKind::Symlink,
+        fh: None,
+    }));
+    assert!(!observers.needs_paths(&PendingOp {
+        caller: &caller,
+        kind: OpKind::Mknod,
+        fh: None,
+    }));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ObservedLinked {
+    parent_ino: InodeId,
+    parent_path: Option<String>,
+    name: String,
+    child_ino: InodeId,
+}
+
+struct InspectingLinkedObserver {
+    seen: Arc<Mutex<Option<ObservedLinked>>>,
+}
+
+impl FsObserver for InspectingLinkedObserver {
+    fn on_event(&self, event: &mut FsEvent<'_>) -> VfsResult<()> {
+        if let FsEventKind::Linked {
+            parent,
+            name,
+            inode,
+        } = &mut event.kind
+        {
+            *self.seen.lock().unwrap() = Some(ObservedLinked {
+                parent_ino: parent.ino,
+                parent_path: parent.path.map(|p| p.to_string_lossy().into_owned()),
+                name: name.to_string_lossy().into_owned(),
+                child_ino: inode.ino(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn linked_event_exposes_parent_and_locked_child() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let inode_store = InodeStore::new(SequentialInodeIdAllocator::new());
+    let clock = RealClock;
+    let extensions = Extensions::empty();
+    let context = make_context(&inode_store, &clock, &extensions, rt.handle());
+    let seen = Arc::new(Mutex::new(None));
+    let observers = FsObservers::new(vec![Arc::new(InspectingLinkedObserver {
+        seen: Arc::clone(&seen),
+    })]);
+    let caller = UserContext::new(1000, 1000);
+    let parent = make_parent_snapshot(Some(Path::new("/ws/dir")));
+    let mut inode = Inode::new(
+        &caller,
+        InodeId::new(51),
+        vec![InodeId::ROOT],
+        InodeKind::File {
+            backend: Box::new(StubFileBackend),
+            open_count: 0,
+        },
+        FileType::RegularFile,
+    );
+    let mut event = FsEvent {
+        caller: &caller,
+        kind: FsEventKind::Linked {
+            parent: &parent,
+            name: OsStr::new("hardlink"),
+            inode: LockedInode::new(&mut inode, &context, None),
+        },
+    };
+
+    observers.notify(&mut event).unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(ObservedLinked {
+            parent_ino: InodeId::ROOT,
+            parent_path: Some("/ws/dir".to_string()),
+            name: "hardlink".to_string(),
+            child_ino: InodeId::new(51),
+        })
+    );
+}
+
+struct InspectingFsyncObserver {
+    seen: Arc<Mutex<Vec<(InodeId, bool)>>>,
+}
+
+impl FsObserver for InspectingFsyncObserver {
+    fn on_event(&self, event: &mut FsEvent<'_>) -> VfsResult<()> {
+        if let FsEventKind::Fsync { inode, datasync } = event.kind {
+            self.seen.lock().unwrap().push((inode, datasync));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn fsync_event_exposes_inode_and_datasync() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observers = FsObservers::new(vec![Arc::new(InspectingFsyncObserver {
+        seen: Arc::clone(&seen),
+    })]);
+    let caller = UserContext::new(1000, 1000);
+    let mut event = FsEvent {
+        caller: &caller,
+        kind: FsEventKind::Fsync {
+            inode: InodeId::new(52),
+            datasync: true,
+        },
+    };
+
+    observers.notify(&mut event).unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), vec![(InodeId::new(52), true)]);
+}
+
+struct RecordingNeedsPathsObserver {
+    kinds: Arc<Mutex<Vec<OpKind>>>,
+}
+
+impl FsObserver for RecordingNeedsPathsObserver {
+    fn needs_paths(&self, op: &PendingOp<'_>) -> bool {
+        self.kinds.lock().unwrap().push(op.kind);
+        false
+    }
+
+    fn on_event(&self, _event: &mut FsEvent<'_>) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn needs_paths_passes_link_and_fsync_op_kinds() {
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let observers = FsObservers::new(vec![Arc::new(RecordingNeedsPathsObserver {
+        kinds: Arc::clone(&kinds),
+    })]);
+    let caller = UserContext::new(0, 0);
+
+    assert!(!observers.needs_paths(&PendingOp {
+        caller: &caller,
+        kind: OpKind::Link,
+        fh: None,
+    }));
+    assert!(!observers.needs_paths(&PendingOp {
+        caller: &caller,
+        kind: OpKind::Fsync,
+        fh: None,
+    }));
+
+    assert_eq!(*kinds.lock().unwrap(), vec![OpKind::Link, OpKind::Fsync]);
 }

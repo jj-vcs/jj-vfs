@@ -1052,3 +1052,367 @@ fn an_untracked_file_edited_and_reverted_does_not_show_its_first_time_after_a_re
         "after {after:?} <= edited {edited:?} (first {first:?})"
     );
 }
+
+/// The fixture's root with `src/new.rs` added, and `src/deep/y` too when
+/// `in_deep` is set.
+fn root_with_new_entries(m: &Mount, in_deep: bool) -> TreeId {
+    let cas = &m.env.cas;
+    let mut deep_entries = vec![file("x", cas.insert_file(b"x"))];
+    if in_deep {
+        deep_entries.push(file("y", cas.insert_file(b"y")));
+    }
+    let deep = cas.insert_tree(deep_entries);
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"main")),
+        file("new.rs", cas.insert_file(b"new")),
+        tree("deep", deep),
+    ]);
+    cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"alpha")),
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+#[test]
+fn a_clean_tracked_directory_keeps_its_mtime_across_a_restart() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas, root.clone());
+    // `src` is read (its children are looked up), `src/deep` is only stat'ed.
+    let src = mtime(&m, "src");
+    let lib = mtime(&m, "src/lib.rs");
+    let deep = mtime(&m, "src/deep");
+    pause();
+    let m = m.restart(root.clone());
+    assert_eq!(mtime(&m, "src"), src);
+    assert_eq!(mtime(&m, "src/deep"), deep);
+    assert_eq!(mtime(&m, "src/lib.rs"), lib);
+    let m = m.restart(root);
+    assert_eq!(mtime(&m, "src"), src, "stable across many restarts");
+}
+
+#[test]
+fn adding_an_entry_to_a_directory_moves_its_mtime_forward_and_the_new_time_survives_a_restart() {
+    let m = Mount::fixture();
+    let before = mtime(&m, "src");
+    pause();
+    m.write("src/new.rs", b"new");
+    let after = mtime(&m, "src");
+    assert!(after > before, "after {after:?} <= before {before:?}");
+    // The snapshot commits the new file; the checkout that follows it
+    // changes nothing in the directory's listing.
+    let outcome = m.handler().snapshot().unwrap();
+    let new_root = root_with_new_entries(&m, false);
+    m.handler()
+        .checkout(&new_root, Some(outcome.snapshot_gen))
+        .unwrap();
+    assert_eq!(mtime(&m, "src"), after, "the commit leaves it alone");
+    pause();
+    let m = m.restart(new_root);
+    assert_eq!(mtime(&m, "src"), after, "stable once changed");
+}
+
+#[test]
+fn a_checkout_that_changes_a_directorys_entries_gives_it_a_later_mtime() {
+    let m = Mount::fixture();
+    // `src` is hydrated, `src/deep` is not.
+    let src = mtime(&m, "src");
+    mtime(&m, "src/lib.rs");
+    let deep = mtime(&m, "src/deep");
+    let a = mtime(&m, "a.txt");
+    pause();
+    let other = root_with_new_entries(&m, true);
+    m.handler().checkout(&other, None).unwrap();
+    let src_after = mtime(&m, "src");
+    let deep_after = mtime(&m, "src/deep");
+    assert!(src_after > src, "src {src_after:?} <= {src:?}");
+    assert!(deep_after > deep, "deep {deep_after:?} <= {deep:?}");
+    assert_eq!(mtime(&m, "a.txt"), a);
+    pause();
+    let m = m.restart(other);
+    assert_eq!(mtime(&m, "src"), src_after, "stable once changed");
+    assert_eq!(mtime(&m, "src/deep"), deep_after, "stable once changed");
+}
+
+#[test]
+fn a_directory_changed_while_jjfsd_was_down_does_not_get_its_old_time_back() {
+    let m = Mount::fixture();
+    let src = mtime(&m, "src");
+    let deep = mtime(&m, "src/deep");
+    pause();
+    // The workspace moved to a tree that adds a file to `src` only, while no
+    // jjfsd ran.
+    let other = root_with_new_entries(&m, false);
+    let m = m.restart(other);
+    assert!(mtime(&m, "src") > src, "an old time came back");
+    // `src/deep` has the same tree, so it keeps its time.
+    assert_eq!(mtime(&m, "src/deep"), deep);
+}
+
+#[test]
+fn a_directory_a_checkout_removed_does_not_get_its_old_time_back_when_it_returns() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let before = mtime(&m, "src");
+    mtime(&m, "src/lib.rs");
+    pause();
+    let without = cas.insert_tree(vec![file("a.txt", cas.insert_file(b"alpha"))]);
+    m.handler().checkout(&without, None).unwrap();
+    pause();
+    // The tree with `src` comes back while no jjfsd runs.
+    let m = m.restart(root);
+    assert!(mtime(&m, "src") > before, "an old time came back");
+}
+
+/// The fixture's root with `src/deep` gone.
+fn root_without_deep(cas: &FakeCas) -> TreeId {
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"main")),
+    ]);
+    cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"alpha")),
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+/// The fixture's root with `src/lib.rs` gone.
+fn root_without_lib(cas: &FakeCas) -> TreeId {
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let src = cas.insert_tree(vec![
+        file("main.rs", cas.insert_file(b"main")),
+        tree("deep", deep),
+    ]);
+    cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"alpha")),
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+/// The fixture's root with `a.txt` gone.
+fn root_without_a(cas: &FakeCas) -> TreeId {
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"main")),
+        tree("deep", deep),
+    ]);
+    cas.insert_tree(vec![
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+/// The fixture's root with `src/main.rs` changed.
+fn root_with_changed_main(cas: &FakeCas) -> TreeId {
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"changed main")),
+        tree("deep", deep),
+    ]);
+    cas.insert_tree(vec![
+        file("a.txt", cas.insert_file(b"alpha")),
+        tree("src", src),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ])
+}
+
+// `src` is read after the first checkout: that is what makes the removal of
+// `src/deep` visible to a program. (Before that nothing can have seen the
+// directory missing, and its old time is the time of the same content.)
+#[test]
+fn records_below_an_unread_directory_do_not_outlive_a_checkout() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let deep = mtime(&m, "src/deep");
+    pause();
+    let m = m.restart(root.clone());
+    mtime(&m, "src"); // src is stat'ed only; src/deep is unread
+    let without = root_without_deep(&cas);
+    m.handler().checkout(&without, None).unwrap();
+    // A program lists `src` and sees `deep` missing.
+    assert_eq!(m.list("src"), ["lib.rs", "main.rs"]);
+    pause();
+    m.handler().checkout(&root, None).unwrap();
+    assert!(
+        mtime(&m, "src/deep") > deep,
+        "src/deep got its old time back"
+    );
+}
+
+#[test]
+fn a_directory_seen_missing_before_a_restart_does_not_get_its_old_time_back_after_a_checkout() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let deep = mtime(&m, "src/deep");
+    let x = mtime(&m, "src/deep/x");
+    pause();
+    let m = m.restart(root.clone());
+    mtime(&m, "src");
+    let without = root_without_deep(&cas);
+    m.handler().checkout(&without, None).unwrap();
+    assert_eq!(m.list("src"), ["lib.rs", "main.rs"]);
+    pause();
+    // Another restart: `src` is unread again when the checkout brings
+    // `deep` back.
+    let m = m.restart(without);
+    mtime(&m, "src");
+    m.handler().checkout(&root, None).unwrap();
+    assert!(
+        mtime(&m, "src/deep") > deep,
+        "src/deep got its old time back"
+    );
+    assert!(
+        mtime(&m, "src/deep/x") > x,
+        "src/deep/x got its old time back"
+    );
+}
+
+#[test]
+fn a_directory_and_its_files_removed_and_returned_while_jjfsd_was_down_get_later_times() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let deep = mtime(&m, "src/deep");
+    let x = mtime(&m, "src/deep/x");
+    pause();
+    let m = m.restart(root_without_deep(&cas));
+    // A program sees `deep` missing, with no checkout involved.
+    assert_eq!(m.list("src"), ["lib.rs", "main.rs"]);
+    pause();
+    let m = m.restart(root);
+    assert!(
+        mtime(&m, "src/deep") > deep,
+        "src/deep got its old time back"
+    );
+    assert!(
+        mtime(&m, "src/deep/x") > x,
+        "src/deep/x got its old time back"
+    );
+}
+
+#[test]
+fn a_file_removed_and_returned_while_jjfsd_was_down_gets_a_later_mtime() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let lib = mtime(&m, "src/lib.rs");
+    let main = mtime(&m, "src/main.rs");
+    pause();
+    let m = m.restart(root_without_lib(&cas));
+    assert_eq!(m.list("src"), ["deep", "main.rs"]);
+    pause();
+    let m = m.restart(root);
+    assert!(
+        mtime(&m, "src/lib.rs") > lib,
+        "src/lib.rs got its old time back"
+    );
+    assert_eq!(mtime(&m, "src/main.rs"), main, "an unchanged file keeps it");
+}
+
+#[test]
+fn a_root_file_removed_and_returned_while_jjfsd_was_down_gets_a_later_mtime() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let a = mtime(&m, "a.txt");
+    let src = mtime(&m, "src");
+    pause();
+    let m = m.restart(root_without_a(&cas));
+    assert_eq!(m.list(""), ["link", "src"]);
+    pause();
+    let m = m.restart(root);
+    assert!(mtime(&m, "a.txt") > a, "a.txt got its old time back");
+    assert_eq!(mtime(&m, "src"), src, "an unchanged directory keeps it");
+}
+
+#[test]
+fn unchanged_entries_below_an_unread_changed_directory_keep_their_times() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let lib = mtime(&m, "src/lib.rs");
+    let x = mtime(&m, "src/deep/x");
+    let deep = mtime(&m, "src/deep");
+    pause();
+    let m = m.restart(root);
+    mtime(&m, "src");
+    m.handler()
+        .checkout(&root_with_changed_main(&cas), None)
+        .unwrap();
+    assert_eq!(mtime(&m, "src/lib.rs"), lib, "lib.rs lost its time");
+    assert_eq!(mtime(&m, "src/deep/x"), x, "deep/x lost its time");
+    assert_eq!(mtime(&m, "src/deep"), deep, "deep lost its time");
+}
+
+#[test]
+fn a_restored_ignored_directory_mtime_does_not_go_back() {
+    let (cas, root) = write_support_dirs::fixture_with_rules("build/\n");
+    let m = Mount::new(cas, root.clone());
+    m.mkdir("src/build");
+    pause();
+    m.write("src/build/out", b"o");
+    let build = mtime(&m, "src/build");
+    pause();
+    let m = m.restart(root);
+    mtime(&m, "src");
+    assert!(
+        mtime(&m, "src/build") >= build,
+        "src/build's mtime went backwards"
+    );
+}
+
+#[test]
+fn a_restored_ignored_root_directory_tree_does_not_go_back() {
+    let (cas, root) = write_support_dirs::fixture_with_rules("target/\n");
+    let m = Mount::new(cas, root.clone());
+    m.mkdir("target");
+    pause();
+    m.mkdir("target/debug");
+    pause();
+    m.write("target/debug/out", b"o");
+    let target = mtime(&m, "target");
+    let debug = mtime(&m, "target/debug");
+    pause();
+    let m = m.restart(root);
+    let target_after = mtime(&m, "target");
+    let debug_after = mtime(&m, "target/debug");
+    assert!(
+        target_after >= target,
+        "target went back: {target_after:?} < {target:?}"
+    );
+    assert!(
+        debug_after >= debug,
+        "target/debug went back: {debug_after:?} < {debug:?}"
+    );
+}
+
+#[test]
+fn a_restart_that_discards_a_new_file_does_not_keep_the_directory_time() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas, root.clone());
+    mtime(&m, "src");
+    pause();
+    m.write("src/new.rs", b"new");
+    let shown = mtime(&m, "src");
+    pause();
+    // The restart sets the uncommitted file aside: the listing is the
+    // tree's again, so the directory must show a different, later time.
+    let m = m.restart(root);
+    assert_eq!(m.list("src"), ["deep", "lib.rs", "main.rs"]);
+    assert!(mtime(&m, "src") > shown, "the mtime of a reverted listing");
+}
+
+#[test]
+fn a_restart_that_discards_a_removal_does_not_keep_the_directory_time() {
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas, root.clone());
+    mtime(&m, "src");
+    pause();
+    m.unlink("src/lib.rs");
+    let shown = mtime(&m, "src");
+    pause();
+    let m = m.restart(root);
+    assert_eq!(m.list("src"), ["deep", "lib.rs", "main.rs"]);
+    assert!(mtime(&m, "src") > shown, "the mtime of a reverted listing");
+}

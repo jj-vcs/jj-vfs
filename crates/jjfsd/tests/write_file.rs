@@ -692,6 +692,11 @@ fn fsync_syncs_the_staging_file() {
 #[test]
 fn fsync_syncs_the_staging_directory() {
     use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root opens the directory whatever its mode.
+        return;
+    }
     let env = env();
     let mut file = clean_file(&env, b"one");
     file.write(&env.context(), None, 0, b"two").unwrap();

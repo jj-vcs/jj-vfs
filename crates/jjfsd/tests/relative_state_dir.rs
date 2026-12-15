@@ -42,7 +42,8 @@ fn an_overlay_opens_with_a_relative_or_unlistable_parent() {
     open("several/new/levels");
 
     // Creating a directory needs write and search permission on its parent,
-    // not read permission, which opening the parent to sync it needs.
+    // not read permission, which opening the parent to sync it needs. (Root
+    // can list it anyway: this then tests nothing more, but still passes.)
     std::fs::create_dir("unlistable").unwrap();
     let chmod = |mode| {
         std::fs::set_permissions("unlistable", std::fs::Permissions::from_mode(mode)).unwrap();

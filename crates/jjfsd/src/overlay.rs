@@ -319,8 +319,7 @@ impl Overlay {
         // Syncing `staging/` (on fsync) makes its entries durable, not its
         // own entry, made fresh here: sync the state directory too, so that a
         // synced staging file has a name after a crash of the machine. The
-        // `lost-*` directories go first: what moved there is then durable in
-        // its new place before it is gone from the old one.
+        // `lost-*` directories hold what was moved out of it: sync them too.
         sync_lost_dirs(state_dir)?;
         sync_dir(state_dir)?;
         Ok(Self {

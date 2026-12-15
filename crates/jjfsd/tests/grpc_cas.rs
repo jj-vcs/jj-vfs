@@ -616,6 +616,7 @@ async fn calls_carry_the_current_trace_context() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing::Instrument as _;
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let daemon = Daemon::start();
@@ -623,7 +624,14 @@ async fn calls_carry_the_current_trace_context() {
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
     let _subscriber = tracing::subscriber::set_default(
         tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink))
+            .with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("test"))
+                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                        metadata.name() == "control request"
+                    })),
+            ),
     );
     let data = pattern(CHUNK + 1);
     let write = |path| {
@@ -643,6 +651,8 @@ async fn calls_carry_the_current_trace_context() {
         let id = write("traced").await;
         client.stat_file(&ws(), "traced", &id).await.unwrap();
     }
+    // A span that only the log sees must not hide the trace.
+    .instrument(tracing::info_span!("walk"))
     .instrument(span)
     .await;
 

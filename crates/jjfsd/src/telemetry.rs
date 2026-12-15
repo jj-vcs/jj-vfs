@@ -16,9 +16,9 @@
 //!
 //! jj-daemon sends each `SnapshotRequest` and `CheckoutRequest` with the trace
 //! context of the jj command it serves (`ControlFromDaemon.trace_context`).
-//! jjfsd answers the request in a span of that trace ([`request_span`]) and
+//! jjfsd answers the request in a span of that trace (`request_span`) and
 //! sends its `VfsObjects` calls with that span's `traceparent`
-//! ([`with_trace_context`]), so jj-daemon's spans for them join the trace
+//! (`with_trace_context`), so jj-daemon's spans for them join the trace
 //! too.
 //!
 //! Spans leave the process only when `OTEL_EXPORTER_OTLP_ENDPOINT` (or
@@ -29,10 +29,21 @@
 //! rather than failing quietly: the collector is meant to run on the same
 //! machine. `OTEL_RESOURCE_ATTRIBUTES` is added to the exported resource.
 //!
-//! A call takes the context of the *current* span. A span of another module,
-//! which the exporter never sees, has none, so a call made in one carries
-//! no trace context: a span around jjfsd's calls to jj-daemon would cut
-//! them out of the trace, unless it is made here too.
+//! An exported span carries its name, the request's kind and id, how the
+//! request failed (a kind, never the message, which may hold a path), and how
+//! long it was busy and idle.
+//!
+//! A call takes the current *OpenTelemetry* context, not that of the current
+//! `tracing` span. The exporter's layer sets it while one of this module's
+//! spans is entered, and does not see other spans. Those normally exist only
+//! when `RUST_LOG` turns them on for the log, so with the `tracing` span's
+//! context a span around jjfsd's calls would cut them out of the trace only
+//! while someone debugs with `RUST_LOG`. A task that makes calls must take the
+//! context along: `opentelemetry::context::FutureExt::with_current_context`.
+//!
+//! At exit, a collector that accepts the connection and then stalls holds
+//! jjfsd up for the SDK's shutdown timeout, 5 s ([`TracerGuard`]). The mount is
+//! gone by then.
 
 use std::collections::HashMap;
 
@@ -50,7 +61,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
 /// Sends the spans that are left when dropped: drop it once the runtime is
-/// gone, as the exporter blocks.
+/// gone, as the exporter blocks, for up to 5 s if the collector stalls.
 pub struct TracerGuard(opentelemetry_sdk::trace::SdkTracerProvider);
 
 impl Drop for TracerGuard {
@@ -107,6 +118,9 @@ where
         .build();
     let layer = tracing_opentelemetry::layer()
         .with_tracer(provider.tracer("jjfsd"))
+        .with_location(false)
+        .with_threads(false)
+        .with_target(false)
         .with_filter(tracing_subscriber::filter::filter_fn(exported));
     Some((layer, TracerGuard(provider)))
 }
@@ -147,6 +161,7 @@ pub(crate) fn request_span(
         "control request",
         control.request = kind,
         control.request_id = request_id,
+        error.type = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     );
     let parent = TraceContextPropagator::new().extract(&CarrierExtractor(trace_context));
@@ -156,13 +171,15 @@ pub(crate) fn request_span(
     span
 }
 
-/// Marks `span` as failed.
-pub(crate) fn record_failure(span: &tracing::Span) {
+/// Marks `span` as failed. `kind` tells how, without the message, which may
+/// hold a path.
+pub(crate) fn record_failure(span: &tracing::Span, kind: &'static str) {
+    span.record("error.type", kind);
     span.record("otel.status_code", "ERROR");
 }
 
-/// A `tonic` interceptor that adds the current span's trace context to the
-/// request, if it has one.
+/// A `tonic` interceptor that adds the current trace context to the request,
+/// if there is one (see the module documentation).
 pub(crate) fn with_trace_context(
     mut request: tonic::Request<()>,
 ) -> Result<tonic::Request<()>, tonic::Status> {
@@ -175,7 +192,7 @@ pub(crate) type TraceContextInterceptor =
     fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
 
 fn inject_current_context(metadata: &mut MetadataMap) {
-    let context = tracing::Span::current().context();
+    let context = opentelemetry::Context::current();
     if !context.span().span_context().is_valid() {
         return;
     }
@@ -270,6 +287,39 @@ mod tests {
                 span.span_context.trace_id(),
                 span.span_context.span_id()
             )
+        );
+    }
+
+    /// With a span of another module around a call, which `RUST_LOG` can turn
+    /// on for the log, the call still carries the request span's context.
+    #[test]
+    fn a_span_that_only_the_log_sees_does_not_hide_the_trace() {
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        // The layers of `main`, with `RUST_LOG=trace`.
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::sink)
+                    .with_filter(tracing_subscriber::EnvFilter::new("trace")),
+            )
+            .with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("test"))
+                    .with_filter(tracing_subscriber::filter::filter_fn(exported)),
+            );
+        let sent = tracing::subscriber::with_default(subscriber, || {
+            request_span("snapshot", 7, &carrier(TRACEPARENT)).in_scope(|| {
+                tracing::info_span!(target: "jjfsd::snapshot", "walk")
+                    .in_scope(|| with_trace_context(tonic::Request::new(())).unwrap())
+            })
+        });
+        let traceparent = sent.metadata().get("traceparent").unwrap();
+        assert!(
+            traceparent
+                .to_str()
+                .unwrap()
+                .starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+            "{traceparent:?}"
         );
     }
 

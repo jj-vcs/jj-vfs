@@ -631,7 +631,14 @@ enum PendingRequest {
         trace_context: HashMap<String, String>,
     },
     /// Answered with `ControlError(INTERNAL)` without calling the handler.
-    Reject { request_id: u64, message: String },
+    Reject {
+        /// What was asked for, as its span names it.
+        kind: &'static str,
+        request_id: u64,
+        message: String,
+        /// `ControlFromDaemon.trace_context`.
+        trace_context: HashMap<String, String>,
+    },
 }
 
 fn error_message(request_id: u64, failure: ControlFailure) -> v1alpha::ControlFromJjfsd {
@@ -692,30 +699,37 @@ fn spawn_request(
     let handler = handler.clone();
     tokio::task::spawn_blocking(move || match request {
         PendingRequest::Reject {
+            kind,
             request_id,
             message,
-        } => error_message(request_id, ControlFailure::Internal(message)),
+            trace_context,
+        } => {
+            let span = telemetry::request_span(kind, request_id, &trace_context);
+            telemetry::record_failure(&span, "rejected");
+            error_message(request_id, ControlFailure::Internal(message))
+        }
         PendingRequest::Snapshot {
             request_id,
             trace_context,
         } => {
             // In the trace of the jj command that asked, the uploads included.
             let span = telemetry::request_span("snapshot", request_id, &trace_context);
-            let answer =
-                span.in_scope(
-                    || match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
-                        Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
-                        Ok(Err(failure)) => error_message(request_id, failure),
-                        Err(_) => error_message(
+            span.in_scope(
+                || match catch_unwind(AssertUnwindSafe(|| handler.snapshot())) {
+                    Ok(Ok(outcome)) => outcome_to_proto(request_id, outcome),
+                    Ok(Err(failure)) => {
+                        telemetry::record_failure(&span, failure_kind(&failure));
+                        error_message(request_id, failure)
+                    }
+                    Err(_) => {
+                        telemetry::record_failure(&span, "panic");
+                        error_message(
                             request_id,
                             ControlFailure::Internal("snapshot handler panicked".to_owned()),
-                        ),
-                    },
-                );
-            if is_error(&answer) {
-                telemetry::record_failure(&span);
-            }
-            answer
+                        )
+                    }
+                },
+            )
         }
         PendingRequest::Checkout {
             request_id,
@@ -724,29 +738,29 @@ fn spawn_request(
             trace_context,
         } => {
             let span = telemetry::request_span("checkout", request_id, &trace_context);
-            let answer = span.in_scope(|| {
+            span.in_scope(|| {
                 match catch_unwind(AssertUnwindSafe(|| handler.checkout(&root, keep))) {
                     Ok(Ok(())) => v1alpha::ControlFromJjfsd {
                         msg: Some(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
                             request_id,
                         })),
                     },
-                    Ok(Err(failure)) => error_message(request_id, failure),
+                    Ok(Err(failure)) => {
+                        telemetry::record_failure(&span, failure_kind(&failure));
+                        error_message(request_id, failure)
+                    }
                     Err(_) => {
                         // It may have panicked halfway through retiring
                         // entries.
                         renew_instance_id();
+                        telemetry::record_failure(&span, "panic");
                         error_message(
                             request_id,
                             ControlFailure::Internal("checkout handler panicked".to_owned()),
                         )
                     }
                 }
-            });
-            if is_error(&answer) {
-                telemetry::record_failure(&span);
-            }
-            answer
+            })
         }
     })
 }
@@ -787,9 +801,12 @@ fn draw_instance_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Whether `answer` is a `ControlError`.
-fn is_error(answer: &v1alpha::ControlFromJjfsd) -> bool {
-    matches!(answer.msg, Some(FromJjfsd::Error(_)))
+/// The failure's kind, for the request's span.
+fn failure_kind(failure: &ControlFailure) -> &'static str {
+    match failure {
+        ControlFailure::Dirty(_) => "dirty",
+        ControlFailure::Internal(_) => "internal",
+    }
 }
 
 /// One `Control` stream, from attach to its end.
@@ -965,9 +982,11 @@ async fn run_session(
                                 request_id: request.request_id,
                                 trace_context: message.trace_context,
                             },
-                            Err(message) => PendingRequest::Reject {
+                            Err(error) => PendingRequest::Reject {
+                                kind: "snapshot",
                                 request_id: request.request_id,
-                                message,
+                                message: error,
+                                trace_context: message.trace_context,
                             },
                         });
                     }
@@ -982,9 +1001,11 @@ async fn run_session(
                                 keep: request.keep_entries_after_gen,
                                 trace_context: message.trace_context,
                             },
-                            Err(message) => PendingRequest::Reject {
+                            Err(error) => PendingRequest::Reject {
+                                kind: "checkout",
                                 request_id: request.request_id,
-                                message,
+                                message: error,
+                                trace_context: message.trace_context,
                             },
                         });
                     }

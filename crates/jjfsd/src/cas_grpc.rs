@@ -67,6 +67,7 @@ use jjfsd_proto::MAX_MESSAGE_BYTES;
 use jjfsd_proto::PROTOCOL_VERSION;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
+use opentelemetry::context::FutureExt as _;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
@@ -248,8 +249,8 @@ impl GrpcCasClient {
         self.channel.clone()
     }
 
-    /// The `VfsObjects` client. Its calls carry the trace context of the
-    /// current span, such as the span of a `Control` request.
+    /// The `VfsObjects` client. Its calls carry the current trace context, such
+    /// as that of a `Control` request (see [`telemetry`]).
     fn objects(&self) -> VfsObjectsClient<InterceptedService<Channel, TraceContextInterceptor>> {
         VfsObjectsClient::with_interceptor(
             self.channel.clone(),
@@ -549,7 +550,8 @@ impl CasClient for GrpcCasClient {
         let mut client = self.objects();
         // Aborted when dropped, so a cancelled or failed call never leaves an
         // upload running that could end as a complete file. In the current
-        // span, whose trace context the call carries (see `objects`).
+        // span, and with the current trace context, which the call carries
+        // (see `objects`).
         let upload = AbortOnDropHandle::new(tokio::spawn(
             {
                 let ended = ended.clone();
@@ -559,7 +561,8 @@ impl CasClient for GrpcCasClient {
                     (result, ended.load(Ordering::SeqCst))
                 }
             }
-            .in_current_span(),
+            .in_current_span()
+            .with_current_context(),
         ));
         let header = v1alpha::WriteFileRequest {
             msg: Some(Msg::Header(v1alpha::WriteFileHeader {

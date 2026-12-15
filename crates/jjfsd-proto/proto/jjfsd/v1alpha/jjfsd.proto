@@ -358,6 +358,15 @@ message ControlFromDaemon {
     SnapshotRequest snapshot_request = 1;
     CheckoutRequest checkout_request = 2;
   }
+  // The trace context of the jj-daemon work that sent this request, as a
+  // W3C Trace Context carrier: the keys `traceparent` and, if any,
+  // `tracestate`, with their header values. Empty when jj-daemon isn't
+  // tracing. jjfsd makes the work it does to answer the request, the
+  // VfsObjects calls included, part of that trace: it sends those calls the
+  // same headers, naming its own span. A stream carries no other metadata
+  // per message, so this is the only way for the request's trace to reach
+  // jjfsd. A jjfsd that doesn't trace ignores it.
+  map<string, string> trace_context = 3;
 }
 
 // The first message on a Control stream: binds the stream to one workspace.

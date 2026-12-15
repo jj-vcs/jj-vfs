@@ -7,9 +7,11 @@
 # fails for every jj-vfs PR once GitHub collects it. The fork's branch
 # pashadia/jj-vfs-ci-pin exists for that: it points at the pinned commit, and
 # nothing else moves it or deletes it. The job warns when the two differ.
-# Today the pin is a commit on the fork's main: the one that merged
-# pashadia/jj#66 (the daemon's re-sync of a VFS workspace when a command's
-# publish fails after the checkout), which the conformance test expects.
+# Today the pin is a commit of the fork still in review: the head of
+# pashadia/jj#88, whose jj-daemon fills ControlFromDaemon.trace_context
+# (stacked on pashadia/jj#86 and #82, on the fork's main after pashadia/jj#66,
+# whose re-sync the conformance test expects); once that stack merges, pin a
+# commit on the fork's main.
 #
 # To bump it:
 #
@@ -26,4 +28,4 @@
 #
 # The pin moves the cache key too, so the first run after a bump builds the
 # fork from scratch.
-d2a506c017c7e80653c4a31ebf609f74eafd494b
+32b56f591b5f9621f4638d873906f504711e05d3

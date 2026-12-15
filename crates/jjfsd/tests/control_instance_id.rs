@@ -101,6 +101,7 @@ async fn a_panicked_checkout_changes_the_instance_id() {
             root_tree_id: b"root1".to_vec(),
             keep_entries_after_gen: Some(3),
         })),
+        ..Default::default()
     });
     match first.next().await.msg {
         Some(FromClient::Error(error)) => assert_eq!(error.request_id, 1),

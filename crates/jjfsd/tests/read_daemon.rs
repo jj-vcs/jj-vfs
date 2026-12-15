@@ -482,6 +482,7 @@ fn unsnapshotted_writes_survive_a_long_jj_daemon_outage() {
                 workspace_name: "ws".to_owned(),
             }),
         })),
+        ..Default::default()
     });
     let result = match runtime.block_on(session.next()).msg {
         Some(Msg::SnapshotResult(result)) => result,
@@ -651,6 +652,7 @@ fn a_signal_waits_for_jj_daemon_to_snapshot_a_fresh_write() {
             request_id: 1,
             workspace: ws_ref(),
         })),
+        ..Default::default()
     });
     let result = match next_answer(&runtime, &mut session) {
         Msg::SnapshotResult(result) => result,
@@ -694,6 +696,7 @@ fn a_signal_waits_for_jj_daemon_to_snapshot_a_fresh_write() {
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
         })),
+        ..Default::default()
     });
     // jj-daemon publishes the snapshot only once this answer arrives: jjfsd
     // must not unmount, and drop it, as soon as the checkout made it clean.
@@ -930,6 +933,7 @@ fn a_second_signal_is_not_held_up_by_a_running_checkout() {
             root_tree_id: b"slow".to_vec(),
             keep_entries_after_gen: Some(0),
         })),
+        ..Default::default()
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while tree_reads() == reads_before {
@@ -1035,6 +1039,7 @@ fn a_running_checkout_outlasts_the_wait() {
             request_id: 1,
             workspace: ws_ref(),
         })),
+        ..Default::default()
     });
     let result = match next_answer(&runtime, &mut session) {
         Msg::SnapshotResult(result) => result,
@@ -1069,6 +1074,7 @@ fn a_running_checkout_outlasts_the_wait() {
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
         })),
+        ..Default::default()
     });
 
     let status = wait_for_exit(&mut child, Duration::from_secs(30));
@@ -1155,6 +1161,7 @@ fn a_checkout_cut_short_leaves_the_writes_in_staging() {
             request_id: 1,
             workspace: ws_ref(),
         })),
+        ..Default::default()
     });
     let result = match next_answer(&runtime, &mut session) {
         Msg::SnapshotResult(result) => result,
@@ -1205,6 +1212,7 @@ fn a_checkout_cut_short_leaves_the_writes_in_staging() {
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
         })),
+        ..Default::default()
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while tree_reads() == reads_before {
@@ -1269,6 +1277,7 @@ fn a_snapshot_answered_after_the_deadline_waits_for_its_checkout() {
             request_id: 1,
             workspace: ws_ref(),
         })),
+        ..Default::default()
     });
     let result = match next_answer(&runtime, &mut session) {
         Msg::SnapshotResult(result) => result,
@@ -1300,6 +1309,7 @@ fn a_snapshot_answered_after_the_deadline_waits_for_its_checkout() {
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
         })),
+        ..Default::default()
     });
 
     let status = wait_for_exit(&mut child, Duration::from_secs(30));
@@ -1343,6 +1353,7 @@ fn a_checkout_answer_lost_with_its_stream_does_not_hold_up_a_stop() {
             request_id: 1,
             workspace: ws_ref(),
         })),
+        ..Default::default()
     });
     let result = match next_answer(&runtime, &mut session) {
         Msg::SnapshotResult(result) => result,
@@ -1375,6 +1386,7 @@ fn a_checkout_answer_lost_with_its_stream_does_not_hold_up_a_stop() {
             root_tree_id: b"committed".to_vec(),
             keep_entries_after_gen: Some(result.snapshot_gen),
         })),
+        ..Default::default()
     });
     std::thread::sleep(Duration::from_millis(300));
     session.break_stream();

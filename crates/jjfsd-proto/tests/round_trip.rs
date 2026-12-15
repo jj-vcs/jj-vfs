@@ -279,6 +279,7 @@ fn control_messages_from_daemon_round_trip() {
             request_id: 1,
             workspace: workspace(),
         })),
+        ..Default::default()
     });
     for keep in [None, Some(0), Some(42)] {
         round_trip(&ControlFromDaemon {
@@ -288,8 +289,27 @@ fn control_messages_from_daemon_round_trip() {
                 root_tree_id: vec![8, 8],
                 keep_entries_after_gen: keep,
             })),
+            ..Default::default()
         });
     }
+}
+
+#[test]
+fn control_request_trace_context_round_trips() {
+    round_trip(&ControlFromDaemon {
+        msg: Some(control_from_daemon::Msg::SnapshotRequest(SnapshotRequest {
+            request_id: 3,
+            workspace: workspace(),
+        })),
+        trace_context: [
+            (
+                "traceparent".to_owned(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
+            ),
+            ("tracestate".to_owned(), "vendor=value".to_owned()),
+        ]
+        .into(),
+    });
 }
 
 #[test]

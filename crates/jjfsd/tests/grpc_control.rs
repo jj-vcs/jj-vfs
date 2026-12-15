@@ -65,6 +65,7 @@ fn snapshot_request(request_id: u64) -> ControlFromDaemon {
             request_id,
             workspace: proto_ws(),
         })),
+        ..Default::default()
     }
 }
 
@@ -76,6 +77,7 @@ fn checkout_request(request_id: u64, root: &[u8], keep: Option<u64>) -> ControlF
             root_tree_id: root.to_vec(),
             keep_entries_after_gen: keep,
         })),
+        ..Default::default()
     }
 }
 
@@ -561,6 +563,7 @@ async fn a_request_for_another_workspace_is_answered_with_an_error() {
                 workspace_name: "other".to_owned(),
             }),
         })),
+        ..Default::default()
     });
     // A good request after it still works, and the answers keep their order.
     session.send(snapshot_request(13));
@@ -1064,6 +1067,7 @@ async fn a_checkout_answer_lost_with_its_stream_stays_unsent() {
                 workspace_name: "other".to_owned(),
             }),
         })),
+        ..Default::default()
     });
     match second.next().await.msg {
         Some(FromClient::Error(error)) => assert_eq!(error.request_id, 7),

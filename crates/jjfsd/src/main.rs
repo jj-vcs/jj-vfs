@@ -15,10 +15,10 @@
 //! Entry point of the `jjfsd` binary: serves one jj workspace from jj-daemon
 //! as a FUSE mount, in the foreground, until SIGINT, SIGTERM, SIGHUP or
 //! SIGQUIT, an unmount from outside, or the end of the `Control` stream
-//! (exit status 1), which only jj-daemon refusing the workspace ends, and only
-//! while no write is unsnapshotted, or the death of its task. After either,
-//! jjfsd checks the store once more and warns about any write left behind,
-//! as after a signal. While jj-daemon is away, however long, or
+//! (exit status 1). That stream ends only when jj-daemon refuses the
+//! workspace while no write is unsnapshotted, or when its task dies; either
+//! way jjfsd then checks the store once more and warns about any write left
+//! behind, as after a signal. While jj-daemon is away, however long, or
 //! refuses a workspace with such writes, the mount stays and the `Control`
 //! stream keeps reconnecting: unmounting would lose those writes.
 //!
@@ -255,16 +255,18 @@ fn run(args: Args) -> VfsResult<Stopped> {
     ));
 
     let exit = handle.block_on(wait_for_exit(&mount, &mut control, &mut signals));
-    let settle = |signals: &mut Signals| {
+    let settle_because = |signals: &mut Signals, detached: &'static str| {
         handle.block_on(settle_before_unmount(Settle {
             handler: &handler,
             overlay: &overlay,
             attach_state: &attach_state,
             state_dir: &state_dir,
             wait: args.shutdown_wait,
+            detached,
             signals,
         }))
     };
+    let settle = |signals: &mut Signals| settle_because(signals, NOT_ATTACHED);
     // Settled: every write snapshotted, and the checkout's answer gone.
     let settled_now = || is_settled(&overlay, &attach_state);
     // An unmount from outside (`fusermount -u`) is a stop like a signal: the
@@ -293,7 +295,7 @@ fn run(args: Args) -> VfsResult<Stopped> {
             // one that landed after a refusal found the workspace clean, or any
             // the task held when it died. Settling without a stream counts them
             // and says where they go, as after a signal.
-            settled = settle(&mut signals);
+            settled = settle_because(&mut signals, CONTROL_ENDED);
             result.and(Err(error))
         }
     };
@@ -453,8 +455,17 @@ struct Settle<'a> {
     attach_state: &'a DirtySignal,
     state_dir: &'a Path,
     wait: Duration,
+    /// Why there is no `Control` stream, if there is none, for the warning.
+    detached: &'static str,
     signals: &'a mut Signals,
 }
+
+/// The reason a settle gives when no `Control` stream is attached.
+const NOT_ATTACHED: &str = "jj-daemon is not attached";
+
+/// The reason after the `Control` stream ended for good (jj-daemon refused
+/// the workspace, or the stream's task died; the error is logged above).
+const CONTROL_ENDED: &str = "the Control stream ended";
 
 /// After a shutdown signal, gives jj-daemon a bounded chance to snapshot the
 /// writes no snapshot has seen, so they reach a commit instead of `lost-*`.
@@ -472,6 +483,7 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
         attach_state,
         state_dir,
         wait,
+        detached,
         signals,
     } = settle;
     // The checkout that retires a snapshot's entries makes the overlay clean
@@ -521,7 +533,7 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
         return true;
     }
     if !attach_state.is_attached() {
-        return give_up(known, "jj-daemon is not attached", signals).await;
+        return give_up(known, detached, signals).await;
     }
     // On stderr whatever the log filter: a user who stopped jjfsd sees why
     // it has not exited yet, and how to stop it at once.

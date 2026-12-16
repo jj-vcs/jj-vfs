@@ -572,8 +572,9 @@ impl JjDirectory {
                 continue;
             };
             let generation = overlay.record_mutation();
-            let mut file =
-                JjFile::new_empty(overlay.restored_data_path(&entry), generation, executable);
+            // The index records the mode, so a file at 600 keeps it here too.
+            let perm = entry.perm.unwrap_or(if executable { 0o755 } else { 0o644 });
+            let mut file = JjFile::new_empty(overlay.restored_data_path(&entry), generation, perm);
             // Its record stays in the index (below) until the checkout
             // retires the file: the classifier deletes the bytes then.
             file.own_bytes_by(overlay.classifier_handle());

@@ -759,7 +759,7 @@ impl JjFile {
     /// A new, empty overlay file (an ignored entry): its bytes go to `path`
     /// under the overlay directory, and it takes no generation.
     pub fn new_overlay(path: PathBuf, perm: u16, ino: INodeNo) -> Self {
-        let mut file = Self::new_empty(path, OVERLAY_GENERATION, perm & 0o111 != 0);
+        let mut file = Self::new_empty(path, OVERLAY_GENERATION, perm);
         file.overlay_ino = Some(ino);
         // Recorded with its index entry, so it comes back after a restart.
         file.local.perm = Some(perm & 0o7777);
@@ -776,7 +776,8 @@ impl JjFile {
     ) -> Self {
         // A file created and never written has no bytes file; this one may be
         // that, so it is read as empty until the first write creates it.
-        let mut file = Self::new_empty(path, OVERLAY_GENERATION, executable);
+        let mode = if executable { 0o755 } else { 0o644 };
+        let mut file = Self::new_empty(path, OVERLAY_GENERATION, mode);
         file.overlay_ino = Some(ino);
         file.local.perm = perm;
         file

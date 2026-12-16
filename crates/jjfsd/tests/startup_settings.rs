@@ -239,28 +239,29 @@ fn nothing_is_mounted_until_the_settings_have_arrived() {
     }
     let runtime = runtime();
     let mut daemon = start_daemon(&runtime);
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
     daemon
         .fake
         .settings_replies
         .lock()
         .unwrap()
-        .push_back(SettingsReply::Delayed(Duration::from_millis(2000)));
+        .push_back(SettingsReply::Held(release.clone()));
     let dir = tempfile::tempdir().unwrap();
     let mount = dir.path().join("mnt");
     fs::create_dir(&mount).unwrap();
-    let started = Instant::now();
     let mut child = spawn_jjfsd(&daemon.socket, &mount, &dir.path().join("state"));
-    // The attach is in, the settings are not: nothing is served yet.
+    // The attach is in, and the settings are held back until `release`, so
+    // nothing may be served yet, however slow the machine. 800 ms leaves
+    // jjfsd's 3 s wait for the settings well clear.
     let _session = runtime.block_on(daemon.next_session());
     std::thread::sleep(Duration::from_millis(800));
-    assert!(started.elapsed() < Duration::from_millis(1900));
     assert_still_running(&mut child, "while waiting for the settings");
     assert!(!is_mounted(&mount), "mounted before the settings arrived");
     assert!(is_empty_dir(&mount));
     // Once they arrive, it mounts and serves.
+    release.notify_one();
     wait_until_served(&mut child, &mount);
     assert!(is_mounted(&mount));
-    assert!(started.elapsed() >= Duration::from_millis(2000));
     // SAFETY: kill has no memory-safety preconditions.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert!(wait_for_exit(&mut child, Duration::from_secs(15)).success());

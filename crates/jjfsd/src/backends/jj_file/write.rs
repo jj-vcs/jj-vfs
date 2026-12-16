@@ -873,6 +873,90 @@ impl JjFile {
         self.bytes_owner = Some(classifier);
     }
 
+    /// Writes the file's current bytes to the new file `dest` (a clean file's
+    /// from jj-daemon, a dirty one's from its staging file), for
+    /// [`Self::become_overlay`]. Removes `dest` again on failure. Never
+    /// changes the file.
+    pub fn copy_for_overlay(&mut self, context: &FsContext<'_>, dest: &Path) -> VfsResult<()> {
+        let copied = match &self.state {
+            JjFileState::Clean { .. } => {
+                let bytes = match &self.content {
+                    Some(bytes) => bytes.clone(),
+                    None => self.fetch_checked(context, None)?,
+                };
+                fs::write(dest, &bytes).map_err(VfsError::from)
+            }
+            JjFileState::Dirty { staging, .. } => match fs::copy(staging, dest) {
+                Ok(_) => Ok(()),
+                // A file created and not written has no staging file yet.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => {
+                    fs::write(dest, b"").map_err(VfsError::from)
+                }
+                Err(error) => Err(self.staging_error(error)),
+            },
+        };
+        if copied.is_err() {
+            remove_if_present(dest);
+        }
+        copied
+    }
+
+    /// Makes this file the overlay file whose bytes are in `data` (made by
+    /// [`Self::copy_for_overlay`]): the same inode `ino`, no generation, and no
+    /// staging file of its own any more. An upload that still holds a pin of
+    /// the old staging file keeps its link. Returns the permission bits the
+    /// index records.
+    ///
+    /// The file keeps the times it shows now: the new bytes file is newer than
+    /// the file it stands for, and stock jj leaves an untracked file alone.
+    pub fn become_overlay(&mut self, context: &FsContext<'_>, data: PathBuf, ino: INodeNo) -> u16 {
+        self.keep_shown_times(context);
+        self.discard_staging();
+        self.state = JjFileState::Dirty {
+            staging: data,
+            generation: OVERLAY_GENERATION,
+        };
+        self.overlay_ino = Some(ino);
+        self.content = None;
+        self.size = None;
+        self.local.pinned = false;
+        self.local.uploaded = None;
+        self.local.unwritten = false;
+        let perm = self
+            .local
+            .perm
+            .unwrap_or(if self.executable { 0o755 } else { 0o644 });
+        self.local.perm = Some(perm);
+        // Times set locally move into the bytes file, as for any overlay file.
+        self.store_times(self.local.atime, self.local.mtime);
+        self.publish_rules();
+        perm
+    }
+
+    /// Records the times the file shows now as set locally, so that they
+    /// survive a change of the bytes file that serves it.
+    fn keep_shown_times(&mut self, context: &FsContext<'_>) {
+        let shown = match &self.state {
+            JjFileState::Clean { .. } => {
+                let time = *self.time.get_or_insert_with(|| context.clock.now());
+                Some((
+                    self.local.atime.unwrap_or(time),
+                    self.local.mtime.unwrap_or(time),
+                    self.local.ctime.unwrap_or(time),
+                ))
+            }
+            JjFileState::Dirty { .. } => self
+                .dirty_attr(context)
+                .ok()
+                .map(|attr| (attr.atime, attr.mtime, attr.ctime)),
+        };
+        if let Some((atime, mtime, ctime)) = shown {
+            self.local.atime.get_or_insert(atime);
+            self.local.mtime.get_or_insert(mtime);
+            self.local.ctime.get_or_insert(ctime);
+        }
+    }
+
     /// Whether this file is an overlay file now: made as one, and not made a
     /// normal entry since.
     pub fn is_overlay(&self, overlay: &Overlay) -> bool {

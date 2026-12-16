@@ -423,6 +423,19 @@ pub struct ControlAttach {
     /// must then treat the instance as unknown, neither the same nor another.
     #[prost(string, tag = "3")]
     pub instance_id: ::prost::alloc::string::String,
+    /// What this jjfsd can do beyond the first version of the protocol, as
+    /// names, so that jj-daemon never sends a request that an older jjfsd would
+    /// silently do something else with (an unknown field is ignored, not
+    /// refused). Empty from a jjfsd older than this field: it has none.
+    /// Known names:
+    ///
+    /// * "checkout.keep_paths": the jjfsd keeps the files named in
+    ///   CheckoutRequest.keep_paths on disk as overlay entries. jj-daemon sends
+    ///   a non-empty keep_paths (`jj file untrack`) only to a jjfsd that says so,
+    ///   and refuses the command otherwise, before changing anything.
+    ///   A name this receiver does not know is ignored.
+    #[prost(string, repeated, tag = "4")]
+    pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// The workspace has mutations that no snapshot has seen yet.
 #[allow(clippy::all)]
@@ -496,6 +509,23 @@ pub struct CheckoutRequest {
     /// two cases it describes are told apart.
     #[prost(uint64, optional, tag = "4")]
     pub keep_entries_after_gen: ::core::option::Option<u64>,
+    /// Set only by `jj file untrack`: the repo paths of files and symlinks the
+    /// new tree no longer tracks and that the user asked to keep on disk. For each
+    /// one that the new tree has nothing at, jjfsd keeps the entry as it is now
+    /// (its latest bytes, written after the snapshot included) as an overlay entry
+    /// instead of deleting it: it stays visible at the same path, is recorded in
+    /// the overlay index, survives a restart and is never uploaded. A path that
+    /// the new tree has an entry at is not kept (the tree wins, as in any
+    /// checkout), and neither is one with no entry on disk. A kept path that the
+    /// ignore rules do not match shows as an ordinary change at the next snapshot
+    /// instead (never deleted). Paths are exact, not prefixes.
+    /// Empty for every other checkout (`jj new`, fetch, a snapshot's checkout),
+    /// which delete such files as before. jj-daemon sets it explicitly and never
+    /// infers it from the tree change. An older jjfsd ignores the unknown field
+    /// and deletes the files; an older jj-daemon never sets it.
+    /// Idempotent: repeating the request keeps nothing twice.
+    #[prost(string, repeated, tag = "5")]
+    pub keep_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

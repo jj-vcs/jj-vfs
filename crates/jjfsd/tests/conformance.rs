@@ -1758,6 +1758,64 @@ fn jjfsd_mount_follows_jj_edit() {
     assert_same_nodes(&mount_nodes(&mount), &expected);
 }
 
+/// `jj file untrack` of an ignored file that the commit tracks, in a VFS
+/// workspace: jj-daemon asks jjfsd to keep the file, so it stays on the mount
+/// with its bytes and its mtime (stock jj never touches the file), the commit
+/// no longer has it (`jj status` shows it as removed), and it is still there
+/// after jjfsd restarts.
+#[test]
+fn jjfsd_mount_keeps_an_untracked_ignored_file_on_disk() {
+    let Some((daemon, mut jjfsd)) = mounted("jjfsd_mount_keeps_an_untracked_ignored_file_on_disk")
+    else {
+        return;
+    };
+    let mount = daemon.mount.clone();
+    let local = mount.join("local.env");
+    // Tracked first, ignored after: a tracked file that the rules ignore.
+    std::fs::write(&local, "SECRET=1\n").unwrap();
+    daemon.jj_ok(&["commit", "-m", "tracks local.env"]);
+    let tracked = || {
+        daemon
+            .jj_try(&["file", "show", "-r", "@", "local.env"])
+            .is_ok()
+    };
+    assert!(tracked(), "the file is tracked");
+    std::fs::write(mount.join(".gitignore"), "*.env\n").unwrap();
+    daemon.jj_ok(&["commit", "-m", "ignores *.env"]);
+    let mtime = std::fs::metadata(&local).unwrap().modified().unwrap();
+
+    daemon.jj_ok(&["file", "untrack", "local.env"]);
+
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        b"SECRET=1\n",
+        "kept on disk"
+    );
+    assert_eq!(
+        std::fs::metadata(&local).unwrap().modified().unwrap(),
+        mtime,
+        "the mtime is left alone"
+    );
+    assert!(!tracked(), "no longer tracked");
+    let status = daemon.jj_ok(&["status"]);
+    assert!(
+        status.lines().any(|line| line.trim() == "D local.env"),
+        "the commit lost the file: {status}"
+    );
+
+    // Kept across a restart of jjfsd, and still not tracked by any snapshot.
+    jjfsd.terminate();
+    let _jjfsd = Jjfsd::start(&daemon);
+    eventually("jj status after the restart", || daemon.jj_try(&["status"]));
+    assert_eq!(std::fs::read(&local).unwrap(), b"SECRET=1\n");
+    let status = daemon.jj_ok(&["status"]);
+    assert!(
+        status.lines().any(|line| line.trim() == "D local.env"),
+        "{status}"
+    );
+    assert!(!tracked());
+}
+
 /// jj-daemon snapshots on `WorkspaceDirty` at most once every 2 s, so 30
 /// saves in quick succession make a few snapshot operations, the last of
 /// which records the last save. A save that leaves the content as it was is

@@ -927,6 +927,14 @@ impl Classifier {
         Ok(true)
     }
 
+    /// Writes the index lines still queued, waiting for the classifier.
+    pub fn repair_index(&self) -> io::Result<()> {
+        match &mut self.state().journal {
+            Some(journal) => journal.repair(),
+            None => Ok(()),
+        }
+    }
+
     /// Starts recording overlay entries in `journal`.
     pub fn set_journal(&self, journal: Journal) {
         self.state().journal = Some(journal);
@@ -1110,6 +1118,12 @@ impl Classifier {
         Self::chain_to_root(&state, ino)?
             .last()
             .map(|(path, _)| path.clone())
+    }
+
+    /// Whether the classifier knows the mount path of the entry `name` of the
+    /// directory `dir`, which an index record needs.
+    pub fn child_path_known(&self, dir: INodeNo, name: &OsString) -> bool {
+        Self::child_path(&self.state(), dir, name).is_some()
     }
 
     /// Records a new overlay entry, and in the index.

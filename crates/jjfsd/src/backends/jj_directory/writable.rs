@@ -328,6 +328,27 @@ impl JjDirectory {
         self.overlay = overlay;
     }
 
+    /// Fixes which entries the base tree has, before checkout makes one of
+    /// them an overlay entry: a lazy capture would leave out an overlay
+    /// entry, as one the base never had, and a later removal of a tracked
+    /// file would then go unreported. Does nothing for a directory that
+    /// holds no entries in memory, or has captured them already.
+    pub fn capture_base_kinds(&mut self, classifier: &crate::classify::Classifier) {
+        if self.base_kinds.is_some() {
+            return;
+        }
+        let Some(directory) = self.hydrated() else {
+            return;
+        };
+        let kinds = directory
+            .entries()
+            .into_iter()
+            .filter(|(_, ino, _)| !classifier.is_ignored_node(*ino))
+            .map(|(name, _, kind)| (name, kind))
+            .collect();
+        self.base_kinds = Some(kinds);
+    }
+
     /// Sets a new base and the changes relative to it, after checkout merged
     /// the entries. `base_kinds` lists the new base's entries.
     pub fn rebase(

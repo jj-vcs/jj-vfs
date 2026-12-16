@@ -100,6 +100,7 @@ async fn a_panicked_checkout_changes_the_instance_id() {
             }),
             root_tree_id: b"root1".to_vec(),
             keep_entries_after_gen: Some(3),
+            keep_paths: vec![],
         })),
         ..Default::default()
     });

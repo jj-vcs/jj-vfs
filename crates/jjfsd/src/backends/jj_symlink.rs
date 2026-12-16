@@ -79,6 +79,26 @@ impl JjSymlink {
         }
     }
 
+    /// The target, read from jj-daemon if the tree did not inline it, for
+    /// [`Self::become_overlay`].
+    pub fn load_target(&mut self, context: &FsContext<'_>) -> VfsResult<String> {
+        self.getattr(context)?;
+        self.target()
+            .map(str::to_owned)
+            .ok_or_else(|| VfsError::internal("symlink target not loaded"))
+    }
+
+    /// Makes this symlink a local one with no generation: an overlay entry.
+    /// Needs the target loaded ([`Self::load_target`]).
+    pub fn become_overlay(&mut self) {
+        if let Some(target) = self.target().map(str::to_owned) {
+            self.state = JjSymlinkState::Local {
+                target,
+                generation: crate::classify::OVERLAY_GENERATION,
+            };
+        }
+    }
+
     /// Gives a symlink that stopped being an overlay entry the real
     /// generation `generation`. Does nothing for any other symlink.
     pub fn heal_generation(&mut self, generation: u64) {

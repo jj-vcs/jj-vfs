@@ -163,6 +163,9 @@ pub struct Overlay {
     /// `None` until the first staging file after a start or a
     /// [`Overlay::forget_paths`].
     origins: Mutex<Option<Origins>>,
+    /// Failures the tests make the `origins` file give.
+    #[cfg(feature = "test-hooks")]
+    origin_faults: Mutex<OriginFaults>,
     /// Start time of this run in nanoseconds, in the names of its ignored
     /// files.
     run_id: u128,
@@ -171,6 +174,9 @@ pub struct Overlay {
     /// How many times the data directory was synced (test hook).
     #[cfg(feature = "test-hooks")]
     data_dir_syncs: AtomicU64,
+    /// How many times `origins` was synced (test hook).
+    #[cfg(feature = "test-hooks")]
+    origin_syncs: AtomicU64,
     state_dir: PathBuf,
     /// Overlay entries the index holds that no hydration has made yet, by
     /// the path of their parent directory.
@@ -220,6 +226,27 @@ pub struct Overlay {
     link_inodes: Mutex<HashMap<String, INodeNo>>,
     /// Holds the `flock` on the state directory.
     _lock: fs::File,
+}
+
+/// Where the `origins` line of a symlink is, for [`Overlay::unnote_symlink`].
+#[derive(Debug, Clone, Copy)]
+pub struct NotedSymlink {
+    start: u64,
+    end: u64,
+}
+
+/// Failures of the `origins` file made on purpose, for tests.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct OriginFaults {
+    /// Appends that still fail, with the errno each gives.
+    appends: usize,
+    append_errno: i32,
+    /// Whether a failing append writes half its line first.
+    short: bool,
+    /// Syncs of a symlink line that still fail, with the errno each gives.
+    syncs: usize,
+    sync_errno: i32,
 }
 
 /// The open `origins` file (see `manifest`).
@@ -687,6 +714,27 @@ impl Overlay {
     #[cfg(feature = "test-hooks")]
     pub fn fail_index_appends_after(&self, pass: usize, count: usize) {
         self.classifier.fail_index_appends_after(pass, count);
+    }
+
+    /// Makes the next `count` appends to `origins` fail with `errno` (such as
+    /// `ENOSPC` for a full disk), after writing half their line if `short`.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_origin_appends(&self, count: usize, errno: i32, short: bool) {
+        let mut faults = self.origin_faults.lock().unwrap();
+        faults.appends = count;
+        faults.append_errno = errno;
+        faults.short = short;
+    }
+
+    /// Makes the next `count` syncs that make a symlink line durable fail
+    /// with `errno`.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_origin_syncs(&self, count: usize, errno: i32) {
+        let mut faults = self.origin_faults.lock().unwrap();
+        faults.syncs = count;
+        faults.sync_errno = errno;
     }
 
     /// How many appends to the overlay index were tried so far.
@@ -1374,6 +1422,8 @@ impl Overlay {
             manifest_path,
             origins_path,
             origins: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            origin_faults: Mutex::new(OriginFaults::default()),
             run_id: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos()),
@@ -1381,6 +1431,8 @@ impl Overlay {
             data_dir,
             #[cfg(feature = "test-hooks")]
             data_dir_syncs: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            origin_syncs: AtomicU64::new(0),
             state_dir: state_dir.to_owned(),
             restored: Mutex::new(restored),
             lost: Arc::new(Mutex::new(lost)),
@@ -1414,6 +1466,14 @@ impl Overlay {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The generation the next [`Self::record_mutation`] will assign. It is
+    /// the same while the inode store stays locked, which is how a symlink's
+    /// `origins` line can name the generation the symlink gets before it is
+    /// made.
+    pub fn next_generation(&self) -> u64 {
+        self.state().generation + 1
     }
 
     /// Assigns the next generation to a mutation and announces the workspace
@@ -1786,6 +1846,13 @@ impl Overlay {
         )
     }
 
+    /// How many times `origins` was synced so far.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn origin_syncs_made(&self) -> u64 {
+        self.origin_syncs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A fresh path for a pinned copy of a staging file, made by the
     /// snapshot walk for an upload outside the store lock.
     pub fn new_pin_path(&self) -> PathBuf {
@@ -1796,34 +1863,142 @@ impl Overlay {
     /// `manifest`). A failure is only logged: the change itself is made, and
     /// the note only helps a recovery by hand.
     pub fn note_staging_origin(&self, staging: &Path, origin: manifest::Origin<'_>) {
-        let mut origins = self
-            .origins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = (|| {
-            if origins.is_none() {
-                *origins = Some(Origins {
-                    file: fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&self.origins_path)?,
-                    unsynced: true,
-                });
-            }
-            let origins = origins.as_mut().expect("opened above");
-            origins.unsynced = true;
-            io::Write::write_all(
-                &mut origins.file,
-                manifest::origin_line(staging, origin).as_bytes(),
-            )
-        })();
-        if let Err(error) = result {
+        if let Err(error) = self.append_origin(&manifest::origin_line(staging, origin), true) {
             tracing::warn!(
                 "cannot note the path of {} in {}: {error}",
                 staging.display(),
                 self.origins_path.display()
             );
         }
+    }
+
+    /// Notes in `origins` the symlink `path` about to be made with `target`
+    /// at `generation` (see [`Self::next_generation`]), before the FUSE call
+    /// that makes it is answered: a symlink has no staging file, and until a
+    /// walk sees it only this line outlives a crash. `path` is the name alone
+    /// if `path_known` is false.
+    ///
+    /// The line is written, not synced (see [`Self::sync_origins`]): a killed
+    /// jjfsd keeps it, and the `fsyncdir` of the symlink's directory, an
+    /// `fsync` of a changed file or the next walk makes it durable, as for a
+    /// file's line. Syncing here would hold the inode store, and so every call
+    /// on the mount, for a disk wait per symlink.
+    ///
+    /// Call it before the symlink is made, like the index line of an ignored
+    /// entry: an error means the line is not there (a half one is cut) and the
+    /// symlink must be refused. If making it fails after all, give the result
+    /// to [`Self::unnote_symlink`].
+    pub fn note_symlink(
+        &self,
+        path: &str,
+        path_known: bool,
+        target: &str,
+        generation: u64,
+    ) -> io::Result<NotedSymlink> {
+        let line = manifest::symlink_line(path, path_known, target, generation);
+        let start = self.append_origin(&line, true)?;
+        Ok(NotedSymlink {
+            start,
+            end: start + line.len() as u64,
+        })
+    }
+
+    /// Syncs the lines of `origins` not synced yet, with the state directory,
+    /// for an `fsyncdir`: does nothing if all are synced. Unlike
+    /// [`Self::sync_new_origins`] it returns a failure, and the lines stay
+    /// unsynced, so the next call tries again.
+    pub fn sync_origins(&self) -> io::Result<()> {
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !origins.as_ref().is_some_and(|origins| origins.unsynced) {
+            return Ok(());
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            let mut faults = self.origin_faults.lock().unwrap();
+            if faults.syncs > 0 {
+                faults.syncs -= 1;
+                return Err(io::Error::from_raw_os_error(faults.sync_errno));
+            }
+        }
+        self.sync_paths_locked(origins.as_mut())
+    }
+
+    /// The symlink [`Self::note_symlink`] noted could not be made: its line
+    /// is taken back, or stays as a stale record (which `manifest` allows)
+    /// if that fails or another line came after it.
+    pub fn unnote_symlink(&self, noted: NotedSymlink) {
+        self.cut_origin(noted.start, noted.end);
+    }
+
+    /// Cuts `origins` back to `start`, if it ends at `end`.
+    fn cut_origin(&self, start: u64, end: u64) {
+        let origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(origins) = origins.as_ref() else {
+            return;
+        };
+        let result = origins.file.metadata().and_then(|meta| {
+            (meta.len() == end)
+                .then(|| origins.file.set_len(start))
+                .transpose()
+        });
+        if let Err(error) = result {
+            tracing::warn!("cannot cut {}: {error}", self.origins_path.display());
+        }
+    }
+
+    /// Appends `line` to `origins`; returns where it starts. If the write
+    /// fails and `cut` is set, the bytes it left are cut off, so that the next
+    /// line does not join a half one.
+    fn append_origin(&self, line: &str, cut: bool) -> io::Result<u64> {
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if origins.is_none() {
+            *origins = Some(Origins {
+                file: fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.origins_path)?,
+                unsynced: true,
+            });
+        }
+        let origins = origins.as_mut().expect("opened above");
+        origins.unsynced = true;
+        let start = origins.file.metadata()?.len();
+        let written = {
+            #[cfg(feature = "test-hooks")]
+            let fault = {
+                let mut faults = self.origin_faults.lock().unwrap();
+                (faults.appends > 0).then(|| {
+                    faults.appends -= 1;
+                    (faults.append_errno, faults.short)
+                })
+            };
+            #[cfg(feature = "test-hooks")]
+            if let Some((errno, short)) = fault {
+                let half = if short { line.len() / 2 } else { 0 };
+                io::Write::write_all(&mut origins.file, &line.as_bytes()[..half])
+                    .and_then(|()| Err(io::Error::from_raw_os_error(errno)))
+            } else {
+                io::Write::write_all(&mut origins.file, line.as_bytes())
+            }
+            #[cfg(not(feature = "test-hooks"))]
+            io::Write::write_all(&mut origins.file, line.as_bytes())
+        };
+        if let Err(error) = written {
+            if cut && let Err(cut_error) = origins.file.set_len(start) {
+                tracing::warn!("cannot cut {}: {cut_error}", self.origins_path.display());
+            }
+            return Err(error);
+        }
+        Ok(start)
     }
 
     /// Replaces the manifest with `text` (see `manifest`), and makes it and
@@ -1878,6 +2053,9 @@ impl Overlay {
     fn sync_paths_locked(&self, mut origins: Option<&mut Origins>) -> io::Result<()> {
         if let Some(origins) = &origins {
             origins.file.sync_data()?;
+            #[cfg(feature = "test-hooks")]
+            self.origin_syncs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let state_dir = self
             .manifest_path

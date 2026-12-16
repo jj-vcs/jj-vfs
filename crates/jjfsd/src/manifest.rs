@@ -34,6 +34,24 @@
 //!   or `fsync` of a changed file (`Overlay::sync_new_origins`) syncs it. Lines
 //!   are not synced one by one, which would add a disk wait to the first write
 //!   of every file.
+//! * A symlink has no staging file, so `origins` also gets one line per symlink
+//!   made: `symlink <path> <target> <generation>`, or `symlink-name <name>
+//!   <target> <generation>` when the directory's path is not known. Like the
+//!   lines above it is one `write` before the reply to the FUSE call
+//!   (`Overlay::note_symlink`), and synced by the `fsyncdir` of the symlink's
+//!   directory (`Overlay::sync_origins`: POSIX makes a new symlink durable only
+//!   then), an `fsync` of a changed file or the next walk, not per call. If the
+//!   line cannot be written, the `symlink` call fails (`ENOSPC` on a full disk,
+//!   `EIO` otherwise) and changes nothing, as a create whose overlay index line
+//!   cannot be written does; a name that is taken is `EEXIST` before any line
+//!   is written. A symlink that was removed or replaced since keeps its line,
+//!   so the lines of a run say what was made, not what is left. A line names
+//!   the path at creation, so `ln -s T tmp && mv tmp final` leaves only `tmp`
+//!   in `lost-*`, as for files; replaying the lines is out of scope. An ignored
+//!   symlink renamed to a tracked name gets its line at the rename, under the
+//!   same rule (a rename whose line cannot be written is refused); one a rule
+//!   change stops ignoring keeps its index record until a checkout retires it,
+//!   so a restart finds it.
 //! * Both describe the staging directory's content, so a checkout or a walk
 //!   after which nothing is dirty deletes them (`Overlay::forget_paths`), and
 //!   the next start moves them to `lost-*` with the staging files.
@@ -137,10 +155,34 @@ pub fn origin_line(staging: &Path, origin: Origin<'_>) -> String {
     )
 }
 
+/// The `origins` line for a symlink made at `path` (its name, if `path_known`
+/// is false) with `target` at `generation`.
+pub fn symlink_line(path: &str, path_known: bool, target: &str, generation: u64) -> String {
+    let kind = if path_known {
+        "symlink"
+    } else {
+        "symlink-name"
+    };
+    format!(
+        "{kind}\t{}\t{}\t{generation}\n",
+        escape(path),
+        escape(target)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cas::FileId;
+
+    #[test]
+    fn test_symlink_line_escapes_path_and_target() {
+        assert_eq!(
+            symlink_line("a/b\tc", true, "x\ny", 4),
+            "symlink\ta/b\\tc\tx\\ny\t4\n"
+        );
+        assert_eq!(symlink_line("n", false, "t", 1), "symlink-name\tn\tt\t1\n");
+    }
 
     #[test]
     fn test_render_names_staging_files_and_escapes_paths() {

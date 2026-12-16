@@ -1224,6 +1224,19 @@ impl Filesystem for VfsCore {
         directory(&mut locked, ino)?.releasedir(&context, directory_handle)
     }
 
+    fn fsyncdir(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+    ) -> VfsResult<()> {
+        let directory_handle = self.directory_handle(fh)?;
+        let context = self.create_context(user);
+        let mut locked = lock_inode(&self.store, ino)?;
+        directory(&mut locked, ino)?.fsyncdir(&context, directory_handle, datasync)
+    }
+
     fn readlink(&self, _user: UserContext, ino: INodeNo) -> VfsResult<OsString> {
         let locked = lock_inode(&self.store, ino)?;
         match &locked.get(ino)?.kind {

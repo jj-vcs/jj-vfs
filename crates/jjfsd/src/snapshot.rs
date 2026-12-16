@@ -858,6 +858,7 @@ pub(crate) fn prepare_classes(
                 {
                     symlink.heal_generation(generation);
                 }
+                classifier.note_promoted_link(parent, &name, generation);
             }
             InodeKind::Directory { .. } => {}
         }

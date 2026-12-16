@@ -408,6 +408,24 @@ struct State {
     /// record goes when the checkout retires the file (`discard_bytes`); a
     /// restart before that finds the file where it was.
     retained: BTreeMap<String, (String, Persist)>,
+    /// The same for a symlink, which has no bytes file to name it: by the
+    /// path of its record, with the generation the snapshot that promoted it
+    /// took (`None` until that snapshot names it, see
+    /// [`Classifier::note_promoted_link`]). The record goes when the checkout
+    /// that covers the promotion is applied (`checkout_applied`: the tree has
+    /// the link then, or has not and the checkout removed it), or when the
+    /// user removes the link, or when another record is written at its path.
+    /// A rename of a directory above it moves the key with the index record
+    /// (`dir_moved`). The inode is kept with the record: a rename of the link
+    /// itself leaves the key where it was (the link is no longer an overlay
+    /// entry, so nothing learns its new name), and the removal of the link
+    /// under its new name finds the record by the inode.
+    ///
+    /// A link a checkout unmarks (the new tree tracks its path as a link
+    /// too) keeps a record with no generation: that checkout cannot release
+    /// it, so it waits for the next snapshot and the checkout after it.
+    /// Nothing shows in the meantime.
+    retained_links: BTreeMap<String, (Persist, Option<u64>, INodeNo)>,
     /// An overlay entry lost its last name since the last cleanup.
     orphans: HashSet<INodeNo>,
     /// Entries halfway through a rename, by the path their records are at:
@@ -522,6 +540,7 @@ impl Classifier {
                 bytes_users: HashMap::new(),
                 keep: HashSet::new(),
                 retained: BTreeMap::new(),
+                retained_links: BTreeMap::new(),
                 orphans: HashSet::new(),
                 moving: HashMap::new(),
                 moving_paths: HashMap::new(),
@@ -841,9 +860,47 @@ impl Classifier {
     /// A checkout applied the tree of the snapshots up to `generation`: what
     /// they reported is the tree's now.
     pub fn checkout_applied(&self, generation: u64) {
-        self.state()
+        let mut state = self.state();
+        state
             .reported
             .retain(|_, (reported_at, _)| *reported_at > generation);
+        // The links this checkout covers are the tree's now, or it removed
+        // them: either way their kept records have done their job. A link
+        // whose snapshot has not named it yet (no generation) stays.
+        let covered: Vec<String> = state
+            .retained_links
+            .iter()
+            .filter(|(_, (_, promoted_at, _))| promoted_at.is_some_and(|at| at <= generation))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in covered {
+            let Some((entry, ..)) = state.retained_links.remove(&path) else {
+                continue;
+            };
+            // Only the record that was kept: not one another entry has at the
+            // path by now.
+            if state
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.get(&path) == Some(&entry))
+            {
+                Self::journal_rm(&mut state, Some(path));
+            }
+        }
+    }
+
+    /// The snapshot that is running took `generation` for the symlink `name`
+    /// of the directory `parent`, which was promoted from the overlay: its
+    /// kept record (see `retained_links`) goes with the checkout that applies
+    /// a snapshot of that generation or a later one.
+    pub fn note_promoted_link(&self, parent: INodeNo, name: &OsStr, generation: u64) {
+        let mut state = self.state();
+        let Some(path) = Self::child_path(&state, parent, &name.to_owned()) else {
+            return;
+        };
+        if let Some((_, promoted_at, _)) = state.retained_links.get_mut(&path) {
+            promoted_at.get_or_insert(generation);
+        }
     }
 
     /// Whether a snapshot reported `path` since the checkout that applied it
@@ -900,6 +957,11 @@ impl Classifier {
         !self.state().ignored.is_empty()
     }
 
+    /// Whether a promoted symlink's record is kept (see `retained_links`).
+    pub fn has_retained_links(&self) -> bool {
+        !self.state().retained_links.is_empty()
+    }
+
     /// Sets how many dead index lines beyond twice the live ones a compaction
     /// tolerates (64 by default); tests make it small.
     pub fn set_compaction_slack(&self, slack: usize) {
@@ -944,6 +1006,11 @@ impl Classifier {
         // The records of files that only stopped being overlay entries.
         for (data, (stored, entry)) in &state.retained {
             entries.insert(Self::retained_path(&state, data, stored), entry.clone());
+        }
+        for (link_path, (entry, ..)) in &state.retained_links {
+            entries
+                .entry(link_path.clone())
+                .or_insert_with(|| entry.clone());
         }
         // An entry that lost its name has no record to keep; one with hard
         // links has one per name.
@@ -1134,6 +1201,9 @@ impl Classifier {
 
     fn journal_set(state: &mut State, path: Option<String>, entry: &Persist) {
         let at = path.clone();
+        if let Some(path) = &at {
+            state.retained_links.remove(path);
+        }
         Self::journal_set_only(state, path, entry);
         Self::release_retained_for(state, at.as_deref(), entry);
     }
@@ -1209,7 +1279,13 @@ impl Classifier {
         };
         let new = chain.last().map_or(String::new(), |(path, _)| path.clone());
         if let Some(prepared) = state.prepared.remove(&ino) {
-            // The lines were written before the move.
+            // The lines were written before the move. What it set aside came
+            // from `new`: its kept records go aside first, or the ones that
+            // move into `new` would overwrite them.
+            if let Some((_, aside)) = &prepared.other {
+                Self::move_retained_links(&mut state, &new, aside);
+            }
+            Self::move_retained_links(&mut state, old, &new);
             return prepared
                 .other
                 .map(|(_, aside)| (new, aside))
@@ -1220,7 +1296,29 @@ impl Classifier {
         if old != new {
             Self::journal_mv(&mut state, old, &new);
         }
+        Self::move_retained_links(&mut state, old, &new);
         displaced
+    }
+
+    /// The records of the directory moved from `old` to `new` moved in the
+    /// index: the keys of the kept symlink records below it follow them.
+    fn move_retained_links(state: &mut State, old: &str, new: &str) {
+        if old == new || state.retained_links.is_empty() {
+            return;
+        }
+        let below = format!("{old}/");
+        let moved: Vec<String> = state
+            .retained_links
+            .keys()
+            .filter(|path| path.starts_with(&below))
+            .cloned()
+            .collect();
+        for path in moved {
+            if let Some(kept) = state.retained_links.remove(&path) {
+                let there = format!("{new}/{}", &path[below.len()..]);
+                state.retained_links.insert(there, kept);
+            }
+        }
     }
 
     /// Whether the index holds a record at `path` or below it.
@@ -1649,6 +1747,35 @@ impl Classifier {
         state.kids.entry(parent).or_default().insert(ino);
     }
 
+    /// Takes the kept record of the promoted symlink `ino` out of the map and
+    /// returns its key: the one at the path of `name` in `parent`, or, when
+    /// the link was renamed since (the key stayed where it was), the one kept
+    /// for the inode. `None` when there is none, or when the index holds a
+    /// different record at that key by now (another entry's).
+    fn take_retained_link(
+        state: &mut State,
+        ino: INodeNo,
+        parent: Option<INodeNo>,
+        name: &OsStr,
+    ) -> Option<String> {
+        let by_name = parent
+            .and_then(|parent| Self::child_path(state, parent, &name.to_owned()))
+            .filter(|path| state.retained_links.contains_key(path));
+        let path = by_name.or_else(|| {
+            state
+                .retained_links
+                .iter()
+                .find(|(_, (_, _, kept))| *kept == ino)
+                .map(|(path, _)| path.clone())
+        })?;
+        let (entry, ..) = state.retained_links.remove(&path)?;
+        let is_ours = state
+            .journal
+            .as_ref()
+            .is_none_or(|journal| journal.get(&path) == Some(&entry));
+        is_ours.then_some(path)
+    }
+
     /// The entry `ino` lost its name `name` in `parent` (its only name, or
     /// one of a file's hard links; `None` when the directory does not know
     /// its inode: then its first name). `moving`: the first half of a
@@ -1660,6 +1787,17 @@ impl Classifier {
     /// nothing answers for its path any more.
     pub fn removed(&self, ino: INodeNo, parent: Option<INodeNo>, name: &OsStr, moving: bool) {
         let mut state = self.state();
+        if !moving
+            && !state.retained_links.is_empty()
+            && !state.ignored.contains_key(&ino)
+            && let Some(path) = Self::take_retained_link(&mut state, ino, parent, name)
+        {
+            // A promoted symlink the user unlinked or replaced is gone for
+            // good: its kept record goes. (A checkout does not come through
+            // here; `checkout_applied` releases the records it covers.)
+            Self::journal_rm(&mut state, Some(path));
+            return;
+        }
         let Some(node) = state.ignored.get(&ino) else {
             // A directory that is not an overlay entry may have records at
             // or below its path: its own, kept while ignored entries were
@@ -2232,6 +2370,9 @@ impl Classifier {
         };
         if let Some(prepared) = state.prepared.remove(&ino) {
             // The lines were written before the move.
+            if let Some((_, aside)) = &prepared.other {
+                Self::move_retained_links(&mut state, &path, aside);
+            }
             return prepared
                 .other
                 .map(|(_, aside)| (path, aside))
@@ -2279,6 +2420,7 @@ impl Classifier {
         {
             tracing::warn!("cannot record the move of {path} in the overlay index: {error}");
         }
+        Self::move_retained_links(state, path, &aside);
         Self::register_moving(state, other, aside.clone());
         vec![(path.to_owned(), aside)]
     }
@@ -2340,6 +2482,10 @@ impl Classifier {
                         && !record.data.is_empty() =>
                 {
                     state.retained.insert(record.data.clone(), (path, record));
+                }
+                // A symlink's record stays the same way, by its path.
+                (Some(path), Some(record)) if record.kind == PersistKind::Symlink => {
+                    state.retained_links.insert(path, (record, None, ino));
                 }
                 (path, Some(_)) => Self::journal_rm(&mut state, path),
                 // Nothing to remove when the record left the index already (a

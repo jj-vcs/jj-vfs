@@ -577,6 +577,226 @@ fn a_promoted_ignored_file_survives_a_restart_before_its_checkout() {
     );
 }
 
+/// A symlink is promoted like a file, and keeps its record the same way: a
+/// restart before the checkout that retires it, onto a tree that lacks the
+/// link, still finds it where it was, with its target.
+#[test]
+fn a_promoted_ignored_symlink_survives_a_restart_before_its_checkout() {
+    use core_vfs_reimpl::filesystem::Filesystem as _;
+    let (m, root) = mount_on("*.link\n");
+    m.symlink("local.link", "elsewhere/target");
+    let m = m.restart(root);
+    m.write(".gitignore", b"out*/\n");
+    m.handler().snapshot().unwrap();
+    // The rule edit landed, the promoted link did not.
+    let landed = tree_with(&m.env.cas, "out*/\n", Some("src"), vec![]);
+    let m = m.restart(landed);
+    assert_eq!(
+        m.fs.readlink(write_support::owner(), m.ino("local.link"))
+            .unwrap(),
+        "elsewhere/target"
+    );
+}
+
+/// The record a promoted symlink keeps goes when the user removes the link:
+/// a restart does not bring it back.
+#[test]
+fn a_promoted_symlink_the_user_removed_does_not_come_back_after_a_restart() {
+    let (m, root) = mount_on("*.link\n");
+    m.symlink("local.link", "elsewhere/target");
+    m.write(".gitignore", b"out*/\n");
+    m.handler().snapshot().unwrap();
+    m.unlink("local.link");
+    assert!(!record_is_live(&m, "local.link"), "{:?}", index_text(&m));
+    let m = m.restart(root);
+    assert!(m.try_ino("local.link").is_err());
+}
+
+/// A tree with the committed rules, the symlinks `links` (all with the target
+/// `elsewhere/target`) and the root entries `extra`.
+fn tree_with_links(
+    m: &Mount,
+    links: &[&str],
+    extra: Vec<jjfsd::cas::TreeEntry>,
+) -> jjfsd::cas::TreeId {
+    let cas = &m.env.cas;
+    let mut entries: Vec<_> = links
+        .iter()
+        .map(|name| write_support_dirs::symlink(name, cas.insert_symlink("elsewhere/target")))
+        .collect();
+    entries.extend(extra);
+    tree_with(cas, "out*/\n", Some("src"), entries)
+}
+
+/// Promotes the link `path` (made while `*.link` was ignored) with a rule edit
+/// and snapshots it; returns the snapshot's generation.
+fn promote_link(m: &Mount, path: &str) -> u64 {
+    m.symlink(path, "elsewhere/target");
+    m.write(".gitignore", b"out*/\n");
+    m.handler().snapshot().unwrap().snapshot_gen
+}
+
+/// Once the checkout that covers the promotion lands, the kept record goes:
+/// the tree has the link, and a restart must not set it aside as a stray one.
+#[test]
+fn a_promoted_symlink_loses_its_record_when_the_checkout_lands() {
+    let (m, _root) = mount_on("*.link\n");
+    let generation = promote_link(&m, "local.link");
+    assert!(record_is_live(&m, "local.link"), "kept until then");
+    let landed = tree_with_links(&m, &["local.link"], vec![]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    assert!(!record_is_live(&m, "local.link"), "{:?}", index_text(&m));
+    let m = m.restart(landed);
+    assert!(lost_files(&m).is_empty(), "{:?}", lost_files(&m));
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// The same, then the workspace moves to a tree without the link while jjfsd
+/// is down: the link is gone, it does not come back from the index.
+#[test]
+fn a_promoted_symlink_does_not_come_back_on_a_tree_without_it_after_its_checkout() {
+    let (m, _root) = mount_on("*.link\n");
+    let generation = promote_link(&m, "local.link");
+    let landed = tree_with_links(&m, &["local.link"], vec![]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    let without = tree_with_links(&m, &[], vec![]);
+    let m = m.restart(without);
+    assert!(m.try_ino("local.link").is_err());
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// A checkout that covers the promotion but has no such link removes it: the
+/// kept record goes with it.
+#[test]
+fn a_promoted_symlink_a_checkout_removed_does_not_come_back() {
+    let (m, _root) = mount_on("*.link\n");
+    let generation = promote_link(&m, "local.link");
+    let without = tree_with_links(&m, &[], vec![]);
+    m.handler().checkout(&without, Some(generation)).unwrap();
+    assert!(m.try_ino("local.link").is_err(), "the checkout removes it");
+    assert!(!record_is_live(&m, "local.link"), "{:?}", index_text(&m));
+    let m = m.restart(without);
+    assert!(m.try_ino("local.link").is_err());
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// A checkout of an earlier snapshot does not cover the promotion: the record
+/// stays, so a restart still finds the link.
+#[test]
+fn a_checkout_that_does_not_cover_the_promotion_keeps_the_record() {
+    let (m, _root) = mount_on("*.link\n");
+    let generation = promote_link(&m, "local.link");
+    let earlier = tree_with_links(&m, &[], vec![]);
+    m.handler()
+        .checkout(&earlier, Some(generation.saturating_sub(1)))
+        .unwrap();
+    assert!(record_is_live(&m, "local.link"), "{:?}", index_text(&m));
+}
+
+/// The user renames a promoted link before its snapshot lands: after the
+/// checkout and a restart the old name does not come back.
+#[test]
+fn a_promoted_symlink_renamed_before_its_snapshot_does_not_come_back_at_its_old_name() {
+    let (m, _root) = mount_on("*.link\n");
+    m.symlink("local.link", "elsewhere/target");
+    m.write(".gitignore", b"out*/\n");
+    m.rename("local.link", "moved.link");
+    let generation = m.handler().snapshot().unwrap().snapshot_gen;
+    let landed = tree_with_links(&m, &["moved.link"], vec![]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    let m = m.restart(landed);
+    let names = m.list("");
+    assert!(!names.contains(&"local.link".to_owned()), "{names:?}");
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// A rename after the promotion's snapshot: the record at the old name goes
+/// with the checkout, and the old name does not come back.
+#[test]
+fn a_promoted_symlink_renamed_after_its_snapshot_does_not_come_back_at_its_old_name() {
+    let (m, _root) = mount_on("*.link\n");
+    promote_link(&m, "local.link");
+    m.rename("local.link", "moved.link");
+    let generation = m.handler().snapshot().unwrap().snapshot_gen;
+    let landed = tree_with_links(&m, &["moved.link"], vec![]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    let m = m.restart(landed);
+    let names = m.list("");
+    assert!(!names.contains(&"local.link".to_owned()), "{names:?}");
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// Ordinary order: the checkout lands right after the promotion's snapshot,
+/// and the link is renamed afterwards.
+#[test]
+fn a_promoted_symlink_renamed_after_its_checkout_does_not_come_back_at_its_old_name() {
+    let (m, _root) = mount_on("*.link\n");
+    let generation = promote_link(&m, "local.link");
+    let landed = tree_with_links(&m, &["local.link"], vec![]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    m.rename("local.link", "moved.link");
+    let generation = m.handler().snapshot().unwrap().snapshot_gen;
+    let renamed = tree_with_links(&m, &["moved.link"], vec![]);
+    m.handler().checkout(&renamed, Some(generation)).unwrap();
+    let m = m.restart(renamed);
+    let names = m.list("");
+    assert!(!names.contains(&"local.link".to_owned()), "{names:?}");
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// The directory of a promoted link is renamed and the link removed: the kept
+/// record moved with the directory, so the removal finds it, and the link does
+/// not come back.
+#[test]
+fn a_removed_promoted_symlink_in_a_renamed_directory_stays_removed() {
+    let (m, _root) = mount_on("*.link\n");
+    m.mkdir("d");
+    m.write("d/keep.txt", b"k");
+    promote_link(&m, "d/local.link");
+    m.rename("d", "e");
+    m.unlink("e/local.link");
+    let generation = m.handler().snapshot().unwrap().snapshot_gen;
+    let cas = &m.env.cas;
+    let e = cas.insert_tree(vec![write_support_dirs::file(
+        "keep.txt",
+        cas.insert_file(b"k"),
+    )]);
+    let landed = tree_with_links(&m, &[], vec![write_support_dirs::tree("e", e)]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    let m = m.restart(landed);
+    assert_eq!(m.list("e"), ["keep.txt"]);
+    assert!(snapshot_paths(&m).is_empty());
+}
+
+/// The same, with the link kept in the renamed directory: the checkout that
+/// lands the promotion finds the record at the new path, and releases it, so a
+/// later tree without the link does not get it back.
+#[test]
+fn a_promoted_symlink_in_a_renamed_directory_does_not_come_back_after_its_checkout() {
+    let (m, _root) = mount_on("*.link\n");
+    m.mkdir("d");
+    m.write("d/keep.txt", b"k");
+    promote_link(&m, "d/local.link");
+    m.rename("d", "e");
+    let generation = m.handler().snapshot().unwrap().snapshot_gen;
+    let cas = &m.env.cas;
+    let e = cas.insert_tree(vec![
+        write_support_dirs::file("keep.txt", cas.insert_file(b"k")),
+        write_support_dirs::symlink("local.link", cas.insert_symlink("elsewhere/target")),
+    ]);
+    let landed = tree_with_links(&m, &[], vec![write_support_dirs::tree("e", e)]);
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    // The workspace then moves to a tree without the link while jjfsd is down.
+    let bare_e = cas.insert_tree(vec![write_support_dirs::file(
+        "keep.txt",
+        cas.insert_file(b"k"),
+    )]);
+    let without = tree_with_links(&m, &[], vec![write_support_dirs::tree("e", bare_e)]);
+    let m = m.restart(without);
+    assert_eq!(m.list("e"), ["keep.txt"]);
+    assert!(snapshot_paths(&m).is_empty());
+}
+
 /// A promoted file that is renamed and edited before its checkout keeps its
 /// record at the path the snapshot promoted it at (model seeds 460, 1172,
 /// 1489 and others): a restart brings it back there, with its latest bytes.
@@ -1556,4 +1776,57 @@ fn a_promoted_file_removed_after_its_directory_was_renamed_stays_removed() {
     );
     let paths = snapshot_paths(&m);
     assert!(paths.is_empty(), "{paths:?}");
+}
+
+/// A promoted link that is renamed and then removed before its checkout stays
+/// removed: the kept record follows the link's inode, so the removal finds it
+/// under the new name.
+#[test]
+fn a_renamed_then_removed_promoted_link_stays_removed_before_checkout() {
+    let (m, root) = mount_on("*.link\n");
+    promote_link(&m, "local.link");
+    m.rename("local.link", "moved.link");
+    m.unlink("moved.link");
+    let index = index_text(&m);
+    let m = m.restart(root);
+    assert!(
+        m.try_ino("local.link").is_err(),
+        "local.link came back; index {index:?}"
+    );
+    assert!(m.try_ino("moved.link").is_err());
+}
+
+/// Two directories that each hold a promoted link are exchanged and both links
+/// removed: neither comes back after a restart.
+#[test]
+fn exchanged_promoted_links_stay_removed_before_checkout() {
+    use write_support_dirs::file;
+    use write_support_dirs::tree;
+    let cas = std::sync::Arc::new(jjfsd::fake_cas::FakeCas::new());
+    let p = cas.insert_tree(vec![file("one.rs", cas.insert_file(b"1"))]);
+    let q = cas.insert_tree(vec![file("two.rs", cas.insert_file(b"2"))]);
+    let root = tree_with(
+        &cas,
+        "*.link\n",
+        Some("src"),
+        vec![tree("p", p), tree("q", q)],
+    );
+    let m = Mount::new(cas, root.clone());
+    m.symlink("p/x.link", "one");
+    m.symlink("q/x.link", "two");
+    m.write(".gitignore", b"out*/\n");
+    m.handler().snapshot().unwrap();
+    exchange(&m, "p", "q");
+    m.unlink("p/x.link");
+    m.unlink("q/x.link");
+    let index = index_text(&m);
+    let m = m.restart(root);
+    assert!(
+        m.try_ino("p/x.link").is_err(),
+        "p/x.link came back; index {index:?}"
+    );
+    assert!(
+        m.try_ino("q/x.link").is_err(),
+        "q/x.link came back; index {index:?}"
+    );
 }

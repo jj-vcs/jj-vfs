@@ -242,9 +242,11 @@ impl Model {
             return;
         }
         let (bytes, class) = self.files[&from].clone();
-        let surely = class == Class::Overlay && self.surely_ignored(&to);
+        let surely =
+            class == Class::Overlay && self.surely_ignored(&to) && !self.reported_as_file(&to);
         let never = matches!(class, Class::Clean | Class::Dirty | Class::Kept)
-            || self.ignored(&to, false) == Some(false);
+            || self.ignored(&to, false) == Some(false)
+            || self.reported_as_file(&to);
         self.log.push(format!("link {from} {to}"));
         match self.mount().link(&from, &to) {
             Ok(attr) => {

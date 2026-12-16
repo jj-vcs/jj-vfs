@@ -116,8 +116,8 @@ pub enum SettingsReply {
     Settings(jjfsd_proto::v1alpha::Settings),
     /// Nothing: jj-daemon that never answers the attach.
     Never,
-    /// Good settings with no excludes, after this long.
-    Delayed(Duration),
+    /// Good settings with no excludes, once the test calls `notify_one`.
+    Held(Arc<tokio::sync::Notify>),
     /// A `SnapshotRequest` first, as a jj-daemon that breaks the protocol.
     SnapshotFirst,
 }
@@ -558,10 +558,10 @@ impl VfsControl for Control {
                             ..Default::default()
                         }),
                         SettingsReply::Never => None,
-                        SettingsReply::Delayed(delay) => {
+                        SettingsReply::Held(release) => {
                             let reply_tx = reply_tx.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(delay).await;
+                                release.notified().await;
                                 let SettingsReply::Settings(settings) = SettingsReply::good(&[])
                                 else {
                                     unreachable!()

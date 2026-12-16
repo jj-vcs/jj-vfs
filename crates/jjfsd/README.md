@@ -3,9 +3,9 @@
 jjfsd serves one jj workspace as a Linux FUSE mount. It reads and writes
 content through jj-daemon over the `jjfsd.v1alpha` protocol
 ([crates/jjfsd-proto](../jjfsd-proto/proto/jjfsd/v1alpha/jjfsd.proto)) and
-opens no repository (it links `jj_lib` only for its `.gitignore` matcher, and
-reports its version in errors). jj-daemon owns the repository, the operation
-log and the commits; jjfsd owns the mount, the inodes and the writes not yet
+opens no repository: it links `jj_lib` only for the `.gitignore` matcher, and
+reports its version in errors. jj-daemon owns the repository, the operation log
+and the commits; jjfsd owns the mount, the inodes and the writes not yet
 snapshotted.
 
 Status: proposal for demo 3. Everything here may still change.
@@ -102,6 +102,18 @@ so every mount gets the same global settings. A different `$HOME` or
 overrides, containers, a shell with a project-local config) is not supported yet.
 A later version can carry the client's config location in the attach, so that
 jj-daemon reads global settings per workspace.
+
+The excludes are the lowest-precedence rules of the ignored-files classifier:
+under every `.gitignore` on disk, chained as stock jj chains them, so a
+`.gitignore` negation overrides an excludes rule and never the other way. They
+are in force before the mount serves anything. Settings that arrive again, on
+the same stream or a new attach, are applied in order with the requests, so the
+snapshot jj-daemon asks for right behind them walks with the new rules. When
+the bytes of the excludes differ, the next snapshot re-evaluates every ignored
+file from the root: one that no rule ignores any more becomes a normal change
+and is uploaded. A dirty file that the new rules ignore moves into the overlay
+only if no snapshot reported it since the last checkout (as for any dirty
+file); a reported one stays a change. Equal bytes change nothing.
 
 ## Registration With jj-daemon
 

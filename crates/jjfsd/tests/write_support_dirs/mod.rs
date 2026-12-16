@@ -120,6 +120,16 @@ impl Mount {
         Self::with_env(env, cas, root_tree_id)
     }
 
+    /// A mount on which no `Settings` have been applied yet.
+    pub fn new_unset(cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
+        let env = Env::new_unset_in(
+            cas.clone(),
+            root_tree_id.clone(),
+            tempfile::tempdir().unwrap(),
+        );
+        Self::with_env(env, cas, root_tree_id)
+    }
+
     /// Stops the mount and starts a new one on `root_tree_id` over the same
     /// state directory, as a restart of jjfsd does.
     pub fn restart(self, root_tree_id: TreeId) -> Self {

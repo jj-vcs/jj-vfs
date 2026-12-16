@@ -63,11 +63,37 @@ pub struct Env {
 impl Env {
     /// An environment whose overlay sits on `root_tree_id`.
     pub fn new(cas: Arc<FakeCas>, root_tree_id: TreeId) -> Self {
-        Self::new_in(cas, root_tree_id, tempfile::tempdir().unwrap())
+        let env = Self::new_in(cas, root_tree_id, tempfile::tempdir().unwrap());
+        // A fresh state directory holds no overlay entry, so there is nothing
+        // to re-evaluate: a test that checks for a walk-free snapshot starts
+        // clean. A restart keeps the flag, for the entries of the index.
+        env.overlay
+            .classifier()
+            .reclassify(&|_, _| None, &|_| Some(false));
+        env
     }
 
     /// Like [`Self::new`], over an existing state directory: a restart.
+    ///
+    /// The overlay has the settings of an attach with no excludes: jjfsd
+    /// serves nothing before its first `Settings`, so a test that does not
+    /// care about them runs as after one. [`Self::new_unset_in`] leaves them
+    /// out.
     pub fn new_in(cas: Arc<FakeCas>, root_tree_id: TreeId, state_dir: tempfile::TempDir) -> Self {
+        let env = Self::new_unset_in(cas, root_tree_id, state_dir);
+        env.overlay.apply_settings(&jjfsd::settings::Settings {
+            excludes: vec![],
+            jj_lib_version: jjfsd::settings::JJ_LIB_VERSION.to_owned(),
+        });
+        env
+    }
+
+    /// Like [`Self::new_in`], before any `Settings` arrived.
+    pub fn new_unset_in(
+        cas: Arc<FakeCas>,
+        root_tree_id: TreeId,
+        state_dir: tempfile::TempDir,
+    ) -> Self {
         let (signal, receiver) = DirtySignal::new();
         let overlay = Arc::new(Overlay::new(state_dir.path(), root_tree_id, signal).unwrap());
         let extensions = extensions(&cas, &overlay).build();

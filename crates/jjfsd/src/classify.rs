@@ -26,6 +26,13 @@
 //! * Backends never learn their inode, so the classifier keeps a model: per
 //!   directory its parent, name and `.gitignore` inode, and per `.gitignore` a
 //!   [`RuleCell`] its node keeps current. Matchers are cached per directory.
+//! * The base rules are the excludes of jj-daemon's `Settings`, under every
+//!   `.gitignore` ([`Classifier::apply_excludes`]): different bytes drop every
+//!   cached matcher and make the next snapshot re-evaluate all overlay entries
+//!   from the root; equal bytes change nothing. Before the first `Settings`
+//!   there are none and nothing is promoted (jjfsd mounts only after them).
+//!   Excludes jj-lib cannot parse are a doubt: nothing is promoted or hidden on
+//!   them. An answer computed while they changed is not trusted either.
 //! * Doubt keeps data: unknown rules make a new entry dirty, never move one. A
 //!   rule change makes the next snapshot re-evaluate the overlay entries
 //!   ([`Classifier::reclassify`]); one that no longer matches becomes dirty.
@@ -54,6 +61,7 @@ use std::sync::MutexGuard;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::INodeNo;
+use jj_lib::gitignore::GitIgnoreError;
 use jj_lib::gitignore::GitIgnoreFile;
 
 use crate::cas::CasClient;
@@ -68,6 +76,8 @@ use crate::overlay_index::Change;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
+use crate::settings::IgnoreFile;
+use crate::settings::base_ignores;
 
 /// The generation of an overlay file or symlink. See the module
 /// documentation: above any checkout threshold, never handed out by the
@@ -294,8 +304,20 @@ struct CachedChain {
     chain: Arc<GitIgnoreFile>,
 }
 
+/// The excludes in force: the base rules under every `.gitignore`.
+struct BaseRules {
+    /// The bytes of each excludes file in order, which decide whether two
+    /// `Settings` are the same; `None` before any arrived.
+    key: Option<Vec<Vec<u8>>>,
+    matcher: Arc<GitIgnoreFile>,
+    /// `false` when no rules are known (none arrived yet, or jj-lib cannot
+    /// parse them): `matcher` then holds only what could be read, so a "not
+    /// ignored" answer is a doubt, never a reason to promote.
+    known: bool,
+}
+
 struct State {
-    base: Arc<GitIgnoreFile>,
+    base: BaseRules,
     base_version: u64,
     dirs: HashMap<INodeNo, DirInfo>,
     cells: HashMap<INodeNo, Arc<RuleCell>>,
@@ -396,7 +418,15 @@ impl Classifier {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State {
-                base: base_matcher(b""),
+                // No excludes until the first `Settings`, and "not ignored" is
+                // a doubt until then, so nothing is promoted on a guess.
+                // jjfsd mounts only after them, so a real start never runs
+                // in this state.
+                base: BaseRules {
+                    key: None,
+                    matcher: base_matcher(b""),
+                    known: false,
+                },
                 base_version: 1,
                 dirs: HashMap::new(),
                 cells: HashMap::new(),
@@ -431,15 +461,60 @@ impl Classifier {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Sets the rules that apply before every `.gitignore` (the global and
-    /// repository excludes, which arrive from jj-daemon). Defaults to none.
-    /// The next snapshot re-evaluates the overlay entries.
+    /// Sets the rules that apply before every `.gitignore` (the excludes of
+    /// the `Settings`, as raw bytes). See [`Self::apply_excludes`].
     pub fn set_base_rules(&self, rules: Vec<u8>) {
+        self.apply_excludes(&[IgnoreFile {
+            origin: "<excludes>".to_owned(),
+            content: rules,
+        }]);
+    }
+
+    /// Makes `excludes` (lowest precedence first) the base rules, chained as
+    /// stock jj chains them. Returns whether anything changed: equal bytes,
+    /// file by file, change nothing. Otherwise every cached matcher is dropped
+    /// and the next snapshot re-evaluates all overlay entries from the root.
+    /// A set that jj-lib cannot parse is a doubt: new entries are classified by
+    /// the `.gitignore` files alone and "not ignored" is never trusted, so
+    /// nothing is promoted or hidden on it until a good set arrives.
+    pub fn apply_excludes(&self, excludes: &[IgnoreFile]) -> bool {
+        let key: Vec<Vec<u8>> = excludes.iter().map(|file| file.content.clone()).collect();
+        if self.state().base.key.as_ref() == Some(&key) {
+            return false;
+        }
+        self.apply_base(key, base_ignores(excludes))
+    }
+
+    /// [`Self::apply_excludes`] with the key and the parse result given, so a
+    /// parse failure can be told apart from a change of bytes.
+    pub fn apply_base(
+        &self,
+        key: Vec<Vec<u8>>,
+        parsed: Result<Arc<GitIgnoreFile>, GitIgnoreError>,
+    ) -> bool {
+        let (matcher, known) = match parsed {
+            Ok(matcher) => (matcher, true),
+            Err(error) => {
+                tracing::warn!(
+                    "cannot parse the excludes ({error}): ignored files stay as they are until \
+                     good ones arrive"
+                );
+                (base_matcher(b""), false)
+            }
+        };
         let mut state = self.state();
-        state.base = base_matcher(&rules);
+        if state.base.key.as_ref() == Some(&key) {
+            return false;
+        }
+        state.base = BaseRules {
+            key: Some(key),
+            matcher,
+            known,
+        };
         state.base_version += 1;
         state.chains.clear();
         state.reclassify = true;
+        true
     }
 
     /// Records that the directory `ino` is the child `name` of `parent`.
@@ -1698,7 +1773,7 @@ impl Classifier {
         is_dir: bool,
         reader: CleanReader<'_>,
     ) -> Verdict {
-        let (base, base_version, path) = {
+        let (base, base_version, known, path) = {
             let state = self.state();
             if state.ignored.contains_key(&dir) {
                 return Verdict::Ignored;
@@ -1708,9 +1783,17 @@ impl Classifier {
             };
             if let Some(chain) = Self::cached(&state, dir, &path) {
                 let dir_path = path.last().map_or("", |(path, _)| path.as_str());
-                return Self::answer(&chain, dir_path, name, is_dir);
+                return Self::trusted(
+                    Self::answer(&chain, dir_path, name, is_dir),
+                    state.base.known,
+                );
             }
-            (Arc::clone(&state.base), state.base_version, path)
+            (
+                Arc::clone(&state.base.matcher),
+                state.base_version,
+                state.base.known,
+                path,
+            )
         };
         let versions = self.versions(&path);
         let dir_path = path.last().map_or("", |(path, _)| path.as_str()).to_owned();
@@ -1730,7 +1813,7 @@ impl Classifier {
             let cell = self.state().cells.get(file).cloned();
             cell.map_or(RuleSource::Unknown, |cell| cell.read(reader))
         });
-        match entered {
+        let verdict = match entered {
             Entered::Ignored => Verdict::Ignored,
             Entered::Doubt => Verdict::Doubt,
             Entered::Chain(chain) => {
@@ -1746,6 +1829,22 @@ impl Classifier {
                 }
                 Self::answer(&chain, &dir_path, name, is_dir)
             }
+        };
+        // The excludes may have changed while the rules were read: an
+        // "ignored" that rests on the old ones is not trusted, so the entry
+        // stays visible and is classified again by the next snapshot.
+        if verdict == Verdict::Ignored && self.state().base_version != base_version {
+            return Verdict::Doubt;
+        }
+        Self::trusted(verdict, known)
+    }
+
+    /// With excludes that could not be parsed, "not ignored" is a doubt; an
+    /// "ignored" stands, since the excludes sit under every `.gitignore`.
+    fn trusted(verdict: Verdict, known: bool) -> Verdict {
+        match verdict {
+            Verdict::NotIgnored if !known => Verdict::Doubt,
+            other => other,
         }
     }
 

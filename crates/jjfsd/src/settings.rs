@@ -29,6 +29,10 @@
 //!   excludes file means the same on both sides only if the jj-lib versions are
 //!   equal. [`JJ_LIB_VERSION`] is the version cargo resolved for this crate
 //!   (see `build.rs`), not a string kept by hand.
+//! * **Applied in order.** The handler applies each good `Settings` to the
+//!   classifier ([`crate::control::ControlHandler::apply_settings`]), before
+//!   the handle shows it for an attach, and in turn with the requests for one
+//!   sent again, so a snapshot queued behind it walks with it.
 //! * **Observers.** [`SettingsHandle::subscribe`] reports every change of the
 //!   stored value, so code that derives state from the settings (the ignore
 //!   matcher) can rebuild it. A `Settings` equal to the stored one is not a
@@ -99,12 +103,17 @@ impl Settings {
     /// the same chain stock jj builds, each file over the ones before it. A
     /// file whose bytes jj-lib cannot parse is an error naming its origin.
     pub fn base_ignores(&self) -> Result<Arc<GitIgnoreFile>, GitIgnoreError> {
-        self.excludes
-            .iter()
-            .try_fold(GitIgnoreFile::empty(), |chain, file| {
-                chain.chain(RepoPath::root(), Path::new(&file.origin), &file.content)
-            })
+        base_ignores(&self.excludes)
     }
+}
+
+/// [`Settings::base_ignores`] for a list of excludes files.
+pub fn base_ignores(excludes: &[IgnoreFile]) -> Result<Arc<GitIgnoreFile>, GitIgnoreError> {
+    excludes
+        .iter()
+        .try_fold(GitIgnoreFile::empty(), |chain, file| {
+            chain.chain(RepoPath::root(), Path::new(&file.origin), &file.content)
+        })
 }
 
 /// The current settings, shared between the `Control` stream, which stores

@@ -69,9 +69,23 @@ pub struct JjFile {
     size: Option<u64>,
     /// The whole content of a clean file, fetched by the first `read`.
     content: Option<Vec<u8>>,
-    /// Synthetic timestamp for every time field: the clock at the first
-    /// `getattr`, then fixed.
+    /// Synthetic timestamp for every time field: the one the overlay's
+    /// `CleanTimes` remembers for this path and content, else the clock at the
+    /// first `getattr`; then fixed.
     time: Option<SystemTime>,
+    /// The mtime last handed to `CleanTimes`, so a changed one (a `touch`, a
+    /// committed edit) is recorded once and a stat costs nothing more.
+    recorded: Option<SystemTime>,
+    /// Set when the content changed here (a dirty file committed, a checkout
+    /// with new content): the time is the clock, whatever `CleanTimes` holds.
+    fresh_time: bool,
+    /// A rename moved the clean file away from `origin_path`: its time is
+    /// not recorded for that path (a new file may stand there), until a
+    /// checkout retires it at its new path. `CleanTimes` also remembers the
+    /// moved-away paths, which covers symlinks and what is below a renamed
+    /// directory; but a checkout can drop a path from that set while this file
+    /// still stands elsewhere, so the flag is kept for this one file.
+    moved: bool,
     /// Local changes to attributes, and the upload pin (package A6).
     local: write::LocalAttrs,
     /// The inode, for an overlay file: whether it is still one is the
@@ -102,6 +116,9 @@ impl JjFile {
             size,
             content: None,
             time: None,
+            recorded: None,
+            fresh_time: false,
+            moved: false,
             local: write::LocalAttrs::default(),
             overlay_ino: None,
             bytes_owner: None,
@@ -121,10 +138,34 @@ impl JjFile {
             size: None,
             content: None,
             time: None,
+            recorded: None,
+            fresh_time: false,
+            moved: false,
             local: write::LocalAttrs::default(),
             overlay_ino: None,
             bytes_owner: None,
             rules: None,
+        }
+    }
+
+    /// After a checkout retired this file: stores the time it keeps, or
+    /// forgets the path if it will take the clock, so no older record for the
+    /// path outlives what was shown (see `clean_times`).
+    pub fn persist_time(&mut self, times: &crate::clean_times::CleanTimes) {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            return;
+        };
+        match self.time {
+            Some(time) => {
+                let mtime = self.local.mtime.unwrap_or(time);
+                times.put(origin_path, file_id, self.executable, mtime);
+                self.recorded = Some(mtime);
+            }
+            None => times.forget(origin_path),
         }
     }
 
@@ -233,8 +274,26 @@ impl FileBackend for JjFile {
                 size
             }
         };
-        let time = *self.time.get_or_insert_with(|| context.clock.now());
-        Ok(self.local.apply(BackendAttr {
+        let times = context
+            .extensions
+            .get::<Arc<crate::overlay::Overlay>>()
+            .map(|overlay| overlay.clean_times());
+        let time = match (self.time, times) {
+            (Some(time), _) => time,
+            (None, Some(times)) => {
+                let remembered = if self.fresh_time {
+                    None
+                } else {
+                    times.get(origin_path, file_id, self.executable)
+                };
+                self.recorded = remembered;
+                remembered.unwrap_or_else(|| context.clock.now())
+            }
+            (None, None) => context.clock.now(),
+        };
+        self.time = Some(time);
+        self.fresh_time = false;
+        let attr = self.local.apply(BackendAttr {
             size,
             blksize: 4096,
             atime: time,
@@ -242,7 +301,16 @@ impl FileBackend for JjFile {
             ctime: time,
             perm: if self.executable { 0o755 } else { 0o644 },
             kind: FileType::RegularFile,
-        }))
+        });
+        // What a restart must show again: the mtime, once per change.
+        if let Some(times) = times
+            && !self.moved
+            && self.recorded != Some(attr.mtime)
+        {
+            times.put(origin_path, file_id, self.executable, attr.mtime);
+            self.recorded = Some(attr.mtime);
+        }
+        Ok(attr)
     }
 
     fn setattr(
@@ -286,8 +354,19 @@ impl FileBackend for JjFile {
     /// ignored file's bytes under the overlay directory) are deleted now, not
     /// at the next snapshot's cleanup, so a restart in between finds no bytes
     /// without a record to set aside.
-    fn gone(&mut self, _context: &FsContext<'_>) {
+    fn gone(&mut self, context: &FsContext<'_>) {
+        // No older time may come back for a path whose file is gone.
+        if let (Some(path), Some(overlay)) = (
+            self.origin_path(),
+            context.extensions.get::<Arc<crate::overlay::Overlay>>(),
+        ) {
+            overlay.clean_times().forget(path);
+        }
         self.discard_staging();
+    }
+
+    fn moved(&mut self, _context: &FsContext<'_>) {
+        self.moved = true;
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

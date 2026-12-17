@@ -166,6 +166,12 @@ pub trait FileBackend: Send {
     /// at the last release after it. The default does nothing.
     fn gone(&mut self, _context: &FsContext<'_>) {}
 
+    /// A rename gave the file another name or parent (also when it replaces
+    /// a file, and for both entries of an exchange). Called by vfs_core after
+    /// the move succeeded, not for a move it rolls back. The default does
+    /// nothing.
+    fn moved(&mut self, _context: &FsContext<'_>) {}
+
     /// Returns true if this file has unpersisted/dirty modifications that need
     /// to be snapshotted to local CAS when closed.
     fn is_dirty(&self) -> bool {

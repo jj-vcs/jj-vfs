@@ -496,6 +496,16 @@ fn notify_if_gone(context: &FsContext<'_>, locked: &mut LockedInodes<'_>, ino: I
     }
 }
 
+/// Tells a file that a rename moved it
+/// ([`crate::backends::FileBackend::moved`]); does nothing for any other inode.
+fn notify_moved(context: &FsContext<'_>, locked: &mut LockedInodes<'_>, ino: INodeNo) {
+    if let Ok(inode) = locked.get_mut(ino)
+        && let InodeKind::File { backend, .. } = &mut inode.kind
+    {
+        backend.moved(context);
+    }
+}
+
 /// Asks the directory `parent` whether `child` may take the name `name`
 /// there (`DirectoryBackend::check_move_in`), before a rename removes
 /// anything.
@@ -530,6 +540,7 @@ fn rename_move(
             .get_mut(src_child)?
             .add_remove_parent(Some(tgt_parent), Some(src_parent))?;
     }
+    notify_moved(context, locked, src_child);
     Ok(())
 }
 
@@ -566,6 +577,7 @@ fn rename_overwrite(
             .add_remove_parent(Some(tgt_parent), Some(src_parent))?;
     }
     notify_if_gone(context, locked, tgt_child);
+    notify_moved(context, locked, src_child);
     Ok(())
 }
 
@@ -609,6 +621,8 @@ fn rename_exchange(
             .get_mut(tgt_child)?
             .add_remove_parent(Some(src_parent), Some(tgt_parent))?;
     }
+    notify_moved(context, locked, src_child);
+    notify_moved(context, locked, tgt_child);
     Ok(())
 }
 

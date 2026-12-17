@@ -56,6 +56,8 @@ pub struct JjSymlink {
     /// them, but the kernel may show them for the whole attribute timeout,
     /// so `getattr` must keep answering them.
     set_times: [Option<SystemTime>; 3],
+    /// The mtime last stored in `clean_times` for a clean symlink.
+    recorded: Option<SystemTime>,
 }
 
 impl JjSymlink {
@@ -68,6 +70,7 @@ impl JjSymlink {
             },
             time: None,
             set_times: [None; 3],
+            recorded: None,
         }
     }
 
@@ -76,6 +79,7 @@ impl JjSymlink {
             state: JjSymlinkState::Local { target, generation },
             time: None,
             set_times: [None; 3],
+            recorded: None,
         }
     }
 
@@ -204,13 +208,44 @@ impl SymlinkBackend for JjSymlink {
                 Some(context.block_on(cas.read_symlink(workspace, origin_path, symlink_id))?);
         }
         let size = self.target().map_or(0, |target| target.len() as u64);
-        let time = *self.time.get_or_insert_with(|| context.clock.now());
+        // A clean symlink shows the time it showed before a restart, while
+        // its path still has the same symlink id (see `clean_times`).
+        let times = context
+            .extensions
+            .get::<Arc<crate::overlay::Overlay>>()
+            .map(|overlay| overlay.clean_times());
+        let clean = match &self.state {
+            JjSymlinkState::Clean {
+                symlink_id,
+                origin_path,
+                ..
+            } => times.map(|times| (times, origin_path.as_str(), symlink_id)),
+            JjSymlinkState::Local { .. } => None,
+        };
+        let time = match (self.time, clean) {
+            (Some(time), _) => time,
+            (None, Some((times, path, id))) => {
+                let remembered = times.get_symlink(path, id);
+                self.recorded = remembered;
+                remembered.unwrap_or_else(|| context.clock.now())
+            }
+            (None, None) => context.clock.now(),
+        };
+        self.time = Some(time);
         let [atime, mtime, ctime] = self.set_times;
+        let mtime = mtime.unwrap_or(time);
+        // What a restart must show again: the mtime, once per change.
+        if let Some((times, path, id)) = clean
+            && self.recorded != Some(mtime)
+        {
+            times.put_symlink(path, id, mtime);
+            self.recorded = Some(mtime);
+        }
         Ok(BackendAttr {
             size,
             blksize: 4096,
             atime: atime.unwrap_or(time),
-            mtime: mtime.unwrap_or(time),
+            mtime,
             ctime: ctime.unwrap_or(time),
             perm: 0o777,
             kind: FileType::Symlink,

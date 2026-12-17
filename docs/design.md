@@ -44,6 +44,14 @@ Building on the
     and `TreeId` because each backend owns its canonical hashing, serialization,
     and integrity checks. This keeps jjfsd independent of hash formats and lets
     storage evolve internal digests without changing the VFS.
+*   **Stable Times of Clean Files:** A tracked file has no timestamps in the
+    tree, so jjfsd shows the clock of its first `stat` and records it in
+    `clean-times` in the state directory, keyed by path and valid only while the
+    file's `FileId` and executable bit are unchanged. After a restart an
+    unchanged file shows the same mtime, so build tools do not rebuild it; a
+    file whose content changed gets the clock again, so its mtime never goes
+    backwards. The record is derived metadata: losing it costs rebuilds, never
+    data.
 
 ## Design
 

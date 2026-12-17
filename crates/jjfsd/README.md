@@ -115,6 +115,14 @@ and is uploaded. A dirty file that the new rules ignore moves into the overlay
 only if no snapshot reported it since the last checkout (as for any dirty
 file); a reported one stays a change. Equal bytes change nothing.
 
+A tracked file has no timestamps in the tree, so jjfsd shows the clock of its
+first `stat`. It writes that time to `clean-times` in the state directory (a
+small append-only file, compacted at start and capped at a million paths), so
+after a restart a file whose content and executable bit are unchanged shows the
+same mtime and build tools do not rebuild it. A file whose content changed (a
+checkout, a revert, an edit) gets the clock again, never an older time. Losing
+this file costs only rebuilds, never data.
+
 ## Registration With jj-daemon
 
 jj-daemon today has `serve [--socket] [--registry]` and

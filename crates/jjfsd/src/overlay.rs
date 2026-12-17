@@ -180,6 +180,8 @@ pub struct Overlay {
     /// that directory: the next snapshot unlinks them in the store.
     detached: Mutex<Vec<(INodeNo, INodeNo)>>,
     next_file: AtomicU64,
+    /// The times clean files showed, kept across restarts.
+    clean_times: crate::clean_times::CleanTimes,
     /// Holds the `flock` on the state directory.
     _lock: fs::File,
 }
@@ -963,8 +965,14 @@ impl Overlay {
             busy: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
             next_file: AtomicU64::new(1),
+            clean_times: crate::clean_times::CleanTimes::open(state_dir),
             _lock: lock,
         })
+    }
+
+    /// The times clean files showed, which a restart must not forget.
+    pub fn clean_times(&self) -> &crate::clean_times::CleanTimes {
+        &self.clean_times
     }
 
     fn state(&self) -> MutexGuard<'_, OverlayState> {

@@ -52,6 +52,7 @@ pub mod cas;
 pub mod cas_grpc;
 pub mod checkout;
 pub mod classify;
+pub mod clean_times;
 pub mod cli;
 pub mod control;
 pub mod fake_cas;

@@ -77,7 +77,7 @@ pub(super) struct LocalAttrs {
     /// with. Held in memory only: a jjfsd restart forgets them.
     perm: Option<u16>,
     atime: Option<SystemTime>,
-    mtime: Option<SystemTime>,
+    pub(super) mtime: Option<SystemTime>,
     ctime: Option<SystemTime>,
     /// The staging file is hard-linked into a pin for an upload.
     pinned: bool,
@@ -217,6 +217,12 @@ impl JjFile {
         if let Some(origin_path) = self.origin_path() {
             overlay.note_staging_origin(&staging, crate::manifest::Origin::Committed(origin_path));
         }
+        // The content is about to change: the time recorded for the path
+        // must never come back for what a later checkout puts there.
+        if let Some(path) = self.origin_path() {
+            overlay.clean_times().forget(path);
+        }
+        self.recorded = None;
         self.state = JjFileState::Dirty {
             staging,
             generation: 0,
@@ -685,12 +691,26 @@ impl JjFile {
         // content gets a new one (the clock at the next getattr), so make and
         // editors notice.
         let mut size = size;
+        // The new path and content are recorded at the next `getattr`.
+        self.recorded = None;
+        self.moved = false;
         let as_uploaded = self.is_dirty() && self.local.uploaded.as_ref() == Some(&file_id);
         match &self.state {
             JjFileState::Dirty { staging, .. }
                 if self.local.uploaded.as_ref() == Some(&file_id) =>
             {
-                self.time = self.local.mtime.or(self.time);
+                self.time = if self.overlay_ino.is_some() {
+                    // An overlay file shows the mtime of its bytes file (see
+                    // `dirty_attr`); `self.time` is the clean time it had
+                    // before it was untracked, which an edit has outdated.
+                    self.local.mtime.or_else(|| {
+                        fs::metadata(staging)
+                            .and_then(|metadata| metadata.modified())
+                            .ok()
+                    })
+                } else {
+                    self.local.mtime.or(self.time)
+                };
                 // The staging file holds the committed bytes: its length
                 // spares a `StatFile` when the tree carries no size.
                 if size.is_none() {
@@ -699,9 +719,11 @@ impl JjFile {
             }
             JjFileState::Dirty { .. } => {
                 self.time = None;
+                self.fresh_time = true;
             }
             JjFileState::Clean { file_id: old, .. } if *old != file_id => {
                 self.time = None;
+                self.fresh_time = true;
             }
             JjFileState::Clean { .. } => {}
         }

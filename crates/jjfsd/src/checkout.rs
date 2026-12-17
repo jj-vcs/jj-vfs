@@ -333,6 +333,7 @@ pub fn checkout_keeping(
             apply: false,
             recording: false,
             kept: HashSet::new(),
+            kept_at: HashSet::new(),
             trees: HashMap::new(),
             uploads: HashMap::new(),
             invalidations: Invalidations::default(),
@@ -359,6 +360,7 @@ pub fn checkout_keeping(
         let recorded = merge.merge_root(root_tree_id);
         merge.recording = false;
         merge.apply = true;
+        overlay.clean_times().begin_batch();
         let applied = recorded
             .and_then(|()| merge.merge_root(root_tree_id))
             .and_then(|()| {
@@ -370,6 +372,11 @@ pub fn checkout_keeping(
                 }
                 Ok(())
             });
+        overlay.clean_times().sync();
+        if applied.is_ok() {
+            // Only a checkout that went through gave its nodes their paths.
+            overlay.clean_times().placed_again(&merge.kept_at);
+        }
         let invalidations = std::mem::take(&mut merge.invalidations);
         // Releases the borrow of `locked`, and deletes unused kept copies.
         drop(merge);
@@ -444,6 +451,7 @@ struct Unfinished<'a> {
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
+        self.overlay.clean_times().sync();
         self.overlay.fail_checkout();
         if self.applying {
             crate::control::renew_instance_id();
@@ -563,6 +571,10 @@ struct Merge<'l, 'a, 'c> {
     recording: bool,
     /// The entries that pass made overlay entries.
     kept: HashSet<INodeNo>,
+    /// Tree paths where the apply pass kept a change or an entry and did not
+    /// look further: while there is any, the clean-time store keeps all its
+    /// moved-away paths (see `CleanTimes::placed_again`).
+    kept_at: HashSet<String>,
     trees: HashMap<TreeId, BTreeMap<String, TreeEntryKind>>,
     /// What the last snapshot uploaded (see `Overlay::note_upload`).
     uploads: HashMap<INodeNo, (u64, FileId)>,
@@ -714,6 +726,7 @@ impl Merge<'_, '_, '_> {
                 // An overlay entry now: no record in `new_changes`, which
                 // would hide a later committed file of that name.
                 kept_inside = true;
+                self.kept_at.insert(child_path);
                 continue;
             }
             if let Some(change) = changes.get(&name)
@@ -727,6 +740,7 @@ impl Merge<'_, '_, '_> {
                     },
                 );
                 kept_inside |= cur.is_some();
+                self.kept_at.insert(child_path);
                 continue;
             }
             let outcome = match cur {
@@ -737,8 +751,16 @@ impl Merge<'_, '_, '_> {
                 }
             };
             match outcome {
-                Outcome::Merged { kept } => kept_inside |= kept,
+                Outcome::Merged { kept } => {
+                    // A directory was walked, so what is below it is
+                    // recorded on its own; a file is not looked at again.
+                    if kept && cur.is_some_and(|(_, kind)| kind != FileType::Directory) {
+                        self.kept_at.insert(child_path.clone());
+                    }
+                    kept_inside |= kept;
+                }
                 Outcome::Kept { generation } => {
+                    self.kept_at.insert(child_path.clone());
                     // The tree's entry is of another kind (an ignored entry
                     // it now tracks): it takes the name over at the next
                     // call, so the kernel must not go on serving the node it
@@ -937,6 +959,7 @@ impl Merge<'_, '_, '_> {
                 let keep = self.keep;
                 let apply = self.apply;
                 let upload = self.uploads.get(&ino).cloned();
+                let overlay = self.overlay;
                 let Some(file) = self.file(ino)? else {
                     return Ok(Outcome::Replace);
                 };
@@ -975,6 +998,7 @@ impl Merge<'_, '_, '_> {
                         file.note_upload(uploaded);
                     }
                     file.retire(file_id.clone(), path.to_owned(), *executable, *size);
+                    file.persist_time(overlay.clean_times());
                     if as_uploaded {
                         self.invalidations.attributes.insert(ino);
                     } else if attr_changed {
@@ -1117,6 +1141,12 @@ impl Merge<'_, '_, '_> {
                 .ok_or_else(|| VfsError::internal("merging an unread directory"))?
                 .insert_new_child(name.clone(), ino, kind_of(new), child)?;
         }
+        if new.is_none() {
+            // Nothing takes the path (`node` forgets it for a new entry): a
+            // time recorded for the old entry, or below it, must not come
+            // back once something else shows a time there.
+            self.overlay.clean_times().forget_tree(path);
+        }
         self.invalidations.entries.push((parent, name.clone()));
         Ok(())
     }
@@ -1172,23 +1202,37 @@ impl Merge<'_, '_, '_> {
                 file_id,
                 executable,
                 size,
-            } => NewChild::File(Box::new(JjFile::clean(
-                file_id,
-                path.to_owned(),
-                executable,
-                size,
-            ))),
-            TreeEntryKind::Symlink { symlink_id, target } => NewChild::Symlink(Box::new(
-                JjSymlink::clean(symlink_id, path.to_owned(), target),
-            )),
-            TreeEntryKind::Tree { tree_id } => NewChild::Directory(Box::new(JjDirectory::new(
-                JjNotHydrated {
-                    origin_path: path.to_owned(),
-                    tree_id,
-                },
-                directory_attr(self.context),
-                JjHydrator,
-            ))),
+            } => {
+                // A new node: whatever time was shown at this path for other
+                // content must not come back for this one.
+                self.overlay.clean_times().forget(path);
+                NewChild::File(Box::new(JjFile::clean(
+                    file_id,
+                    path.to_owned(),
+                    executable,
+                    size,
+                )))
+            }
+            TreeEntryKind::Symlink { symlink_id, target } => {
+                // As for a file: no older time may come back for a new node.
+                self.overlay.clean_times().forget(path);
+                NewChild::Symlink(Box::new(JjSymlink::clean(
+                    symlink_id,
+                    path.to_owned(),
+                    target,
+                )))
+            }
+            TreeEntryKind::Tree { tree_id } => {
+                self.overlay.clean_times().forget_tree(path);
+                NewChild::Directory(Box::new(JjDirectory::new(
+                    JjNotHydrated {
+                        origin_path: path.to_owned(),
+                        tree_id,
+                    },
+                    directory_attr(self.context),
+                    JjHydrator,
+                )))
+            }
         }
     }
 }

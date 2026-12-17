@@ -98,6 +98,13 @@ fn main() -> ExitCode {
     use tracing_subscriber::util::SubscriberInitExt as _;
 
     let args = Args::parse();
+    let passthrough = match args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV)) {
+        Ok(passthrough) => passthrough,
+        Err(error) => {
+            eprintln!("jjfsd: {error}");
+            return ExitCode::from(2);
+        }
+    };
     // Spans go to an OTLP collector only if `OTEL_EXPORTER_OTLP_ENDPOINT` is
     // set (see `jjfsd::telemetry`). The guard sends the last ones when it is
     // dropped at the end of `main`, after `run` has shut the runtime down.
@@ -110,13 +117,25 @@ fn main() -> ExitCode {
         )
         .with(otlp)
         .init();
-    match run(args) {
+    match run(args, passthrough) {
         Ok(Stopped::Clean) => ExitCode::SUCCESS,
         Ok(Stopped::ChangesLeft) => ExitCode::from(EXIT_CHANGES_LEFT),
         Err(error) => {
             eprintln!("jjfsd: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The adapter configuration jjfsd mounts with.
+fn adapter_config(passthrough: bool) -> AdapterConfig {
+    // readdirplus stays off in jjfsd: it makes every first listing of a
+    // directory call StatFile once per clean file, until ReadTree carries
+    // sizes. The kernel then does a plain readdir.
+    AdapterConfig {
+        readdirplus: false,
+        passthrough,
+        ..AdapterConfig::default()
     }
 }
 
@@ -166,7 +185,7 @@ fn is_mounted(mountpoint: &Path) -> bool {
         .any(|line| line.split(' ').nth(4) == Some(wanted.as_str()))
 }
 
-fn run(args: Args) -> VfsResult<Stopped> {
+fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     validate_workspace(&args.workspace)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -305,14 +324,10 @@ fn run(args: Args) -> VfsResult<Stopped> {
     // Every change goes through the gate, so that the Control task can make the
     // mount read-only without a write slipping past it.
     let gated = Arc::new(GatedFilesystem::new(core, handler.write_gate()));
-    // readdirplus stays off in jjfsd: it makes every first listing of a
-    // directory call StatFile once per clean file, until ReadTree carries
-    // sizes. The kernel then does a plain readdir.
-    let config = AdapterConfig {
-        readdirplus: false,
-        ..AdapterConfig::default()
-    };
-    let session = match FuserAdapter::new(gated, config).mount(&mount) {
+    if !passthrough {
+        tracing::info!("FUSE passthrough is off; jjfsd serves every read and write itself");
+    }
+    let session = match FuserAdapter::new(gated, adapter_config(passthrough)).mount(&mount) {
         Ok(session) => session,
         Err(error) => {
             // The Control task is attached: stop it before returning, so that
@@ -887,5 +902,17 @@ async fn count_changes(handler: &Arc<JjControlHandler>) -> Option<usize> {
             tracing::error!(%error, "cannot count the changes no snapshot has seen");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_config_follows_passthrough() {
+        assert!(adapter_config(true).passthrough);
+        assert!(!adapter_config(false).passthrough);
+        assert!(!adapter_config(true).readdirplus);
     }
 }

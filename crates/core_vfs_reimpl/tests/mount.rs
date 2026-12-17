@@ -39,7 +39,9 @@ use std::sync::Arc;
 
 use core_vfs_reimpl::clock::RealClock;
 use core_vfs_reimpl::extensions::ExtensionsBuilder;
-use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::filesystem::BackingFile;
+use core_vfs_reimpl::filesystem::BackingScope;
+use core_vfs_reimpl::filesystem::Filesystem;
 use core_vfs_reimpl::fuser_adapter::AdapterConfig;
 use core_vfs_reimpl::fuser_adapter::FuserAdapter;
 use core_vfs_reimpl::fuser_adapter::MountSession;
@@ -281,6 +283,12 @@ struct Mounted {
 }
 
 impl Mounted {
+    /// Mounts an empty memory tree with `config`; `None` (after printing why)
+    /// when this machine cannot mount.
+    fn new(config: AdapterConfig) -> Option<Self> {
+        Self::new_with_tree(config, &[], &[])
+    }
+
     /// Mounts a memory tree with `config`, with files of 5 bytes and
     /// directories created in the root before the mount, so the kernel has
     /// seen none of them; `None` (after printing why) when this machine
@@ -470,6 +478,8 @@ fn readdirplus_primes_the_kernel_and_balances_lookup_counts() {
 
 #[test]
 fn writeback_cache_delivers_every_acknowledged_write() {
+    // The memory backend offers no backing files, so passthrough (which
+    // would win over the writeback cache) is not requested.
     let config = AdapterConfig {
         writeback_cache: true,
         ..AdapterConfig::default()
@@ -781,4 +791,258 @@ fn test_readdirplus_skips_an_entry_whose_lookup_fails_and_lists_the_rest() {
     );
     drop(dir);
     m.unmount();
+}
+
+/// `VfsCore` that offers a local file as the backing file of every open, and
+/// counts the offers.
+struct Offering {
+    core: Arc<VfsCore>,
+    backing_path: std::path::PathBuf,
+    offers: std::sync::atomic::AtomicUsize,
+    /// Whether `backing_file` returns the file; off, it only counts the call.
+    offer_file: std::sync::atomic::AtomicBool,
+}
+
+macro_rules! delegate {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> $ret { self.core.$name($($arg),*) })*
+    };
+}
+
+impl Filesystem for Offering {
+    delegate! {
+        init() -> core_vfs_reimpl::error::VfsResult<()>;
+        lookup(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        forget(ino: INodeNo, nlookup: u64) -> ();
+        getattr(user: UserContext, ino: INodeNo, fh: Option<core_vfs_reimpl::types::FileHandle>)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        statfs(user: UserContext, ino: INodeNo)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::StatFs>;
+        setattr(user: UserContext, ino: INodeNo, fh: Option<core_vfs_reimpl::types::FileHandle>,
+            changes: core_vfs_reimpl::filesystem::SetAttrRequest)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        mknod(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, mode: u32, umask: u32,
+            rdev: u32) -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        mkdir(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, mode: u32, umask: u32)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        symlink(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr,
+            target: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        unlink(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        rmdir(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        rename(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, new_parent: INodeNo,
+            new_name: &std::ffi::OsStr, flags: core_vfs_reimpl::types::RenameFlags)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        link(user: UserContext, ino: INodeNo, new_parent: INodeNo, new_name: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::FileAttr>;
+        open(user: UserContext, ino: INodeNo, flags: OpenFlags)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::Opened>;
+        create(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, mode: u32, umask: u32,
+            flags: OpenFlags) -> core_vfs_reimpl::error::VfsResult<(
+                core_vfs_reimpl::filesystem::FileAttr, core_vfs_reimpl::filesystem::Opened)>;
+        read(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle, offset: u64,
+            size: u32) -> core_vfs_reimpl::error::VfsResult<Vec<u8>>;
+        write(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
+        append(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
+        flush(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        release(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        fsync(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            datasync: bool) -> core_vfs_reimpl::error::VfsResult<()>;
+        opendir(user: UserContext, ino: INodeNo, flags: OpenFlags)
+            -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::Opened>;
+        readdir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, callback: &mut core_vfs_reimpl::backends::ReaddirCallback<'_>)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        releasedir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        readlink(user: UserContext, ino: INodeNo)
+            -> core_vfs_reimpl::error::VfsResult<std::ffi::OsString>;
+        fallocate(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, length: u64, mode: i32) -> core_vfs_reimpl::error::VfsResult<()>;
+        fsyncdir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            datasync: bool) -> core_vfs_reimpl::error::VfsResult<()>;
+        set_notifier(notifier: Arc<dyn core_vfs_reimpl::filesystem::InvalidationNotifier>) -> ();
+        notify_inval_entry(parent: INodeNo, name: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        notify_inval_inode(ino: INodeNo) -> core_vfs_reimpl::error::VfsResult<()>;
+        create_context(user: UserContext) -> core_vfs_reimpl::fs_context::FsContext<'_>;
+    }
+
+    fn notifier(&self) -> Option<Arc<dyn core_vfs_reimpl::filesystem::InvalidationNotifier>> {
+        self.core.notifier()
+    }
+
+    fn rt(&self) -> &tokio::runtime::Handle {
+        self.core.rt()
+    }
+
+    fn supports_passthrough(&self) -> bool {
+        true
+    }
+
+    fn backing_file(
+        &self,
+        _user: UserContext,
+        _ino: INodeNo,
+        _flags: OpenFlags,
+    ) -> Option<BackingFile> {
+        self.offers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.offer_file
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| BackingFile {
+                file: fs::File::open(&self.backing_path).unwrap(),
+                scope: BackingScope::Overlay,
+            })
+    }
+}
+
+/// Remounts `m`'s core with passthrough on, through the offering wrapper.
+fn mount_offering(m: &mut Mounted) -> Option<(Arc<Offering>, MountSession, std::path::PathBuf)> {
+    m.unmount();
+    let backing_path = m._tempdir.path().join("backing");
+    fs::write(&backing_path, b"BACKING").unwrap();
+    let offering = Arc::new(Offering {
+        core: m.core.clone(),
+        backing_path,
+        offers: Default::default(),
+        offer_file: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mnt = m._tempdir.path().join("mnt2");
+    fs::create_dir(&mnt).unwrap();
+    // The default config: passthrough is on by default.
+    assert!(AdapterConfig::default().passthrough);
+    match FuserAdapter::new(offering.clone(), AdapterConfig::default()).mount(&mnt) {
+        Ok(session) => Some((offering, session, mnt)),
+        Err(error) => {
+            skip(&format!("mounting failed: {error}"));
+            None
+        }
+    }
+}
+
+fn offers(offering: &Offering) -> usize {
+    offering.offers.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Without `CAP_SYS_ADMIN` the kernel refuses to register a backing file
+/// (`EPERM`). The open must still succeed and show the daemon's bytes, and
+/// passthrough must be off from then on. Where the process is privileged, the
+/// registration succeeds and the open shows the backing file's bytes instead;
+/// either way the state must match what was read.
+#[test]
+fn passthrough_falls_back_to_the_normal_path_when_the_kernel_refuses() {
+    let Some(mut m) = Mounted::new_with_tree(AdapterConfig::default(), &["f"], &[]) else {
+        return;
+    };
+    let Some((offering, session, mnt)) = mount_offering(&mut m) else {
+        return;
+    };
+    let offered_at_mount = session.passthrough_active();
+    if !offered_at_mount {
+        // The kernel offers no passthrough at all: nothing to fall back from.
+        eprintln!("this kernel offers no FUSE passthrough; checking only the plain path");
+    }
+
+    let first = fs::read(mnt.join("f")).unwrap();
+    let after_first = session.passthrough_active();
+    let second = fs::read(mnt.join("f")).unwrap();
+    // The first open is never failed, whatever the kernel decided.
+    if after_first {
+        // Privileged: the kernel served the backing file.
+        assert_eq!(first, b"BACKING");
+        assert_eq!(second, b"BACKING");
+    } else {
+        assert_eq!(first, b"12345");
+        assert_eq!(second, b"12345");
+        // Writes through the fallback path reach the daemon.
+        fs::write(mnt.join("f"), b"written").unwrap();
+        assert_eq!(m.daemon_content("f"), b"written");
+        // After the first refusal the adapter stops asking the backend.
+        assert_eq!(offers(&offering), usize::from(offered_at_mount));
+    }
+    session.unmount().unwrap();
+}
+
+/// `create` takes the same hook and the same fallback as `open`: the new
+/// file is created and written through the daemon when the kernel refuses.
+#[test]
+fn create_falls_back_to_the_normal_path_when_the_kernel_refuses() {
+    let Some(mut m) = Mounted::new(AdapterConfig::default()) else {
+        return;
+    };
+    let Some((offering, session, mnt)) = mount_offering(&mut m) else {
+        return;
+    };
+    let offered_at_mount = session.passthrough_active();
+    fs::write(mnt.join("new"), b"created").unwrap();
+    // The create asked the backend for a backing file exactly once.
+    assert_eq!(offers(&offering), usize::from(offered_at_mount));
+    if session.passthrough_active() {
+        // Privileged: the new file lives in the backing file.
+        return;
+    }
+    assert_eq!(m.daemon_content("new"), b"created");
+    session.unmount().unwrap();
+}
+
+/// Requesting passthrough makes the kernel count the mount as one level of
+/// filesystem stacking: it allows only one more level on top (an overlayfs
+/// over the mount is the last) and backing files not on a stacked filesystem.
+/// So a backend that offers no backing files must not cause the request, even
+/// with the default config that asks for passthrough.
+#[test]
+fn passthrough_is_not_requested_for_a_backend_that_offers_no_backing_files() {
+    assert!(AdapterConfig::default().passthrough);
+    let Some(mut m) = Mounted::new(AdapterConfig::default()) else {
+        return;
+    };
+    assert!(!m.session.as_ref().unwrap().passthrough_active());
+    m.unmount();
+}
+
+/// `release` must reach the passthrough state: an inode with a live normal
+/// open is not offered to the backend again (the kernel would fail a mix of
+/// paths), so once the handle is closed, a later open must ask again. Without
+/// the adapter's `release` call, the count of normal opens never drops and
+/// the backend is never asked a second time. (Needs no privilege: the hook
+/// declines, so no registration is tried.)
+#[test]
+fn closing_a_handle_makes_the_inode_eligible_for_passthrough_again() {
+    let Some(mut m) = Mounted::new_with_tree(AdapterConfig::default(), &["f"], &[]) else {
+        return;
+    };
+    let Some((offering, session, mnt)) = mount_offering(&mut m) else {
+        return;
+    };
+    if !session.passthrough_active() {
+        eprintln!("this kernel offers no FUSE passthrough; nothing to check");
+        session.unmount().unwrap();
+        return;
+    }
+    offering
+        .offer_file
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // The first open takes the normal path, as the hook returns nothing.
+    drop(fs::File::open(mnt.join("f")).unwrap());
+    assert_eq!(offers(&offering), 1);
+    // The close reaches the daemon asynchronously: reopen until the backend
+    // is asked again, which it is only once the release was processed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while offers(&offering) < 2 && std::time::Instant::now() < deadline {
+        drop(fs::File::open(mnt.join("f")).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        offers(&offering) >= 2,
+        "the backend was not asked again after the handle was closed"
+    );
+    session.unmount().unwrap();
 }

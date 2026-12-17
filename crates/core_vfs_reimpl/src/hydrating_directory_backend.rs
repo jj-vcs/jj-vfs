@@ -306,6 +306,21 @@ where
         }
     }
 
+    fn fsyncdir(
+        &mut self,
+        context: &FsContext<'_>,
+        directory_handle: FileHandle,
+        datasync: bool,
+    ) -> VfsResult<()> {
+        match &mut self.state {
+            HydratingState::Hydrated(hydrated) => {
+                hydrated.fsyncdir(context, directory_handle, datasync)
+            }
+            // Nothing was opened or changed without hydrating.
+            _ => Ok(()),
+        }
+    }
+
     fn mknod(
         &mut self,
         context: &FsContext<'_>,

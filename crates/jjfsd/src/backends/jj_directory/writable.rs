@@ -115,6 +115,7 @@ use crate::classify::with_next_class;
 use crate::classify::with_next_ignored_path;
 use crate::marker::MARKER_NAME;
 use crate::overlay::ClaimedWaiting;
+use crate::overlay::NotedSymlink;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
@@ -1320,6 +1321,39 @@ impl JjDirectory {
         }
     }
 
+    /// Notes a new symlink in the overlay's `origins` before it is made: no
+    /// walk has seen it, and it has no staging file (see `manifest`). An
+    /// error means the line is not there, and the symlink is refused: with
+    /// `ENOSPC` if the disk is full, `EIO` otherwise.
+    fn note_symlink(
+        &self,
+        overlay: &Overlay,
+        name: &OsStr,
+        target: &OsStr,
+        generation: u64,
+    ) -> VfsResult<NotedSymlink> {
+        let dir_path = self
+            .own_ino()
+            .zip(self.classifier.as_ref())
+            .and_then(|(ino, classifier)| classifier.dir_path(ino));
+        let name = name.to_string_lossy();
+        let (path, known) = match dir_path {
+            Some(dir) if dir.is_empty() => (name.into_owned(), true),
+            Some(dir) => (format!("{dir}/{name}"), true),
+            None => (name.into_owned(), false),
+        };
+        overlay
+            .note_symlink(&path, known, &target.to_string_lossy(), generation)
+            .map_err(|error| {
+                tracing::warn!("cannot note the symlink {path} in the origins file: {error}");
+                let errno = match error.raw_os_error() {
+                    Some(libc::ENOSPC) => libc::ENOSPC,
+                    _ => libc::EIO,
+                };
+                VfsError::from(std::io::Error::from_raw_os_error(errno))
+            })
+    }
+
     /// Records an ignored entry: it is an overlay entry, and the directory
     /// records no change and takes no generation.
     fn record_ignored(&self, name: &OsStr, ino: INodeNo, entry: Persist) {
@@ -1668,6 +1702,7 @@ impl JjDirectory {
 #[cfg(feature = "test-hooks")]
 thread_local! {
     static FAIL_ADD_CHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SYMLINK_BACKEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Countdowns to the `add_child`, or the `remove_child_to_move`, that
     /// fails; negative for none.
     static FAIL_NTH_ADD_CHILD: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
@@ -1680,6 +1715,15 @@ thread_local! {
 #[cfg(feature = "test-hooks")]
 pub fn fail_add_child(fail: bool) {
     FAIL_ADD_CHILD.with(|cell| cell.set(fail));
+}
+
+/// Makes the backend refuse every `symlink` on this thread while `fail` is
+/// set, after the `origins` line was written, so tests can check the line is
+/// taken back.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn fail_symlink_backend(fail: bool) {
+    FAIL_SYMLINK_BACKEND.with(|cell| cell.set(fail));
 }
 
 /// Makes the `n`-th next `add_child` on this thread fail (counting from 0),
@@ -1909,6 +1953,22 @@ impl DirectoryBackend for JjDirectory {
         })
     }
 
+    /// Makes the `origins` lines of symlinks made so far durable, which is
+    /// what POSIX promises a new symlink after an fsync of its directory. A
+    /// failure (`EIO`, `ENOSPC`) goes back to the caller.
+    fn fsyncdir(
+        &mut self,
+        context: &FsContext<'_>,
+        _directory_handle: FileHandle,
+        _datasync: bool,
+    ) -> VfsResult<()> {
+        let overlay = context.extensions.require::<Arc<Overlay>>()?.clone();
+        overlay.sync_origins().map_err(|error| {
+            tracing::warn!("cannot sync the origins file: {error}");
+            VfsError::from(error)
+        })
+    }
+
     fn mknod(
         &mut self,
         context: &FsContext<'_>,
@@ -1997,9 +2057,9 @@ impl DirectoryBackend for JjDirectory {
     ) -> VfsResult<Box<dyn SymlinkBackend>> {
         let (overlay, base_kind) = self.before_change(context, name)?;
         let ignored = self.classify_new(context, name, false, base_kind);
-        if ignored {
-            self.check_name_free(name)?;
-        }
+        // Before any line is written: `ln -s T existing` is `EEXIST`, even
+        // when `origins` cannot be written, and leaves no line behind.
+        self.check_name_free(name)?;
         let class = if ignored {
             NextClass::Ignored
         } else {
@@ -2016,7 +2076,27 @@ impl DirectoryBackend for JjDirectory {
         } else {
             RecordedAhead::default()
         };
+        // The `origins` line of a symlink no walk has seen, first as well: if
+        // it cannot be written the symlink is refused, and nothing is made.
+        // The store stays locked, so the backend gives the symlink this
+        // generation.
+        let generation = overlay.next_generation();
+        let noted = if ignored {
+            None
+        } else {
+            match self.note_symlink(&overlay, name, target, generation) {
+                Ok(noted) => Some(noted),
+                Err(error) => {
+                    self.unrecord_ahead(name, recorded);
+                    return Err(error);
+                }
+            }
+        };
         let created = with_next_class(class, || {
+            #[cfg(feature = "test-hooks")]
+            if FAIL_SYMLINK_BACKEND.with(std::cell::Cell::get) {
+                return Err(VfsError::internal("symlink fails (test hook)").with_errno(libc::EIO));
+            }
             self.with_backend(context, |backend| {
                 backend.symlink(context, name, ino, target)
             })
@@ -2024,6 +2104,9 @@ impl DirectoryBackend for JjDirectory {
         let symlink = match created {
             Ok(symlink) => symlink,
             Err(error) => {
+                if let Some(noted) = noted {
+                    overlay.unnote_symlink(noted);
+                }
                 self.unrecord_ahead(name, recorded);
                 return Err(error);
             }
@@ -2385,9 +2468,36 @@ impl JjDirectory {
                 prepared = true;
             }
         }
+        // An ignored symlink that moves to a visible name becomes a change no
+        // walk has seen, and has no staging file: its `origins` line is
+        // written first, as `symlink` does, and a rename whose line cannot be
+        // written is refused with nothing moved. A rollback is never refused.
+        let mut noted = None;
+        if was_overlay
+            && !stays_hidden
+            && !rollback
+            && kind == FileType::Symlink
+            && let Some(Persist {
+                kind: PersistKind::Symlink,
+                data,
+                ..
+            }) = overlay.classifier().entry_of(ino)
+        {
+            let generation = overlay.next_generation();
+            match self.note_symlink(&overlay, name, OsStr::new(&data), generation) {
+                Ok(line) => noted = Some(line),
+                Err(error) => {
+                    overlay.restore_waiting(claimed);
+                    return Err(error);
+                }
+            }
+        }
         if let Err(error) = self.with_backend(context, |backend| {
             backend.add_child(context, name, ino, kind)
         }) {
+            if let Some(noted) = noted {
+                overlay.unnote_symlink(noted);
+            }
             if prepared {
                 overlay.classifier().abandon_move(ino);
             }

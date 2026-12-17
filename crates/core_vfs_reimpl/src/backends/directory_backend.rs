@@ -219,6 +219,17 @@ pub trait DirectoryBackend: Send {
         Ok(())
     }
 
+    /// Makes the directory's changes durable (`fsyncdir`). Default: nothing
+    /// to do. The handle is the one `opendir` returned.
+    fn fsyncdir(
+        &mut self,
+        _context: &FsContext<'_>,
+        _directory_handle: FileHandle,
+        _datasync: bool,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Creates a regular file (or another non-directory node of `kind`) and
     /// its entry.
     fn mknod(

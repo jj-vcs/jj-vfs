@@ -327,3 +327,5 @@ pub use writable::fail_add_child;
 pub use writable::fail_nth_add_child;
 #[cfg(feature = "test-hooks")]
 pub use writable::fail_nth_move_removal;
+#[cfg(feature = "test-hooks")]
+pub use writable::fail_symlink_backend;

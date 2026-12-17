@@ -147,9 +147,9 @@ impl Inode {
 
     /// Counts `n` more kernel lookups of this inode. vfs_core calls it for
     /// every reply that gives the kernel this inode: `lookup`, and the
-    /// `mknod`, `mkdir`, `symlink` and `create` replies. `link` and
+    /// `mknod`, `mkdir`, `symlink`, `create` and `link` replies.
     /// `readdirplus` would also hand the kernel an inode and must call it
-    /// too; neither is in use yet. The locking functions only register
+    /// too; it is not in use yet. The locking functions only register
     /// handed-over children and do not count.
     pub fn add_lookup(&mut self, n: u64) {
         self.lookup_count = self.lookup_count.saturating_add(n);

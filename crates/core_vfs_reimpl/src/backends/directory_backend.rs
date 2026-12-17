@@ -161,6 +161,21 @@ pub trait DirectoryBackend: Send {
         self.add_child(context, name, ino, kind)
     }
 
+    /// Adds the entry `name -> ino` as a further name (a hard link) of
+    /// `ino`, an existing file or symlink (`kind`), for `link`. Fails with
+    /// `AlreadyExists` if `name` is taken; vfs_core adds the child's parent
+    /// link after it succeeds (README) and never asks for a directory. The
+    /// default refuses with `EPERM`, as for a filesystem without hard links.
+    fn link_child(
+        &mut self,
+        _context: &FsContext<'_>,
+        _name: &OsStr,
+        _ino: INodeNo,
+        _kind: FileType,
+    ) -> VfsResult<()> {
+        Err(crate::filesystem::link_not_permitted())
+    }
+
     /// Whether `rename` may give the existing inode `ino` (of `kind`) the
     /// name `name` here. vfs_core asks the destination directory (each one,
     /// for an exchange) before the rename removes anything, so a refusal

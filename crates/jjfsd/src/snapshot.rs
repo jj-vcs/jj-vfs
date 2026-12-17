@@ -39,6 +39,13 @@
 //!   classifier re-evaluate the overlay entries first (after making those a
 //!   restart left waiting for their directory's hydration), so what no longer
 //!   matches is in this snapshot.
+//! * Before the re-evaluation, names of linked overlay files a restart left
+//!   waiting are linked (`restore_links`); after it, a name of a linked file
+//!   that the rules show now is split off as a file of its own (a copy of the
+//!   bytes, a real generation), so it is reported and the others stay hidden. A
+//!   handle opened on the file before the split stays on the shared inode, so
+//!   its later writes reach the names that stay ignored, not the copy. A split
+//!   that cannot copy leaves the name hidden and is tried again.
 //! * A child the hydrated directory has not handed to vfs_core yet is clean;
 //!   the walk registers it in the store only when it must report it.
 //! * Skips the walk, and the store lock, when no mutation happened since a
@@ -68,6 +75,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -743,10 +751,9 @@ pub(crate) fn prepare_classes(
     let Some(overlay) = context.extensions.get::<Arc<Overlay>>() else {
         return Ok(());
     };
-    for (ino, parent) in overlay.take_detached() {
-        if let Ok(inode) = locked.get_mut(ino) {
-            let _ = inode.add_remove_parent(None, Some(parent));
-        }
+    overlay.settle_detached(locked);
+    if overlay.has_link_work() {
+        restore_links(locked, context, &owner, overlay);
     }
     let classifier = overlay.classifier();
     if !classifier.reclassify_pending() {
@@ -754,6 +761,10 @@ pub(crate) fn prepare_classes(
     }
     if overlay.has_restored_pending() {
         restore_everywhere(locked, context, &owner, overlay)?;
+        // Those hydrations may have deferred names of linked files.
+        if overlay.has_link_work() {
+            restore_links(locked, context, &owner, overlay);
+        }
     }
     let name = OsString::from(GITIGNORE_NAME);
     for (dir, file) in classifier.unbound_gitignores() {
@@ -774,11 +785,17 @@ pub(crate) fn prepare_classes(
             node.attach_rules(classifier.cell_for(file));
         }
     }
-    classifier.reclassify(&clean_reader(context), &|path| {
+    let tracked = |path: &str| {
         // Asked for overlay files and symlinks only (see `reclassify`), so
         // as a file: only a file or symlink in the tree tracks one.
         crate::classify::base_tracks(context, overlay, path, false)
-    });
+    };
+    classifier.reclassify(&clean_reader(context), &tracked);
+    // Names of linked files that are visible now leave their inode first;
+    // a file left with one name is then evaluated again, as any other.
+    if split_links(locked, context, &owner, overlay) {
+        classifier.reclassify(&clean_reader(context), &tracked);
+    }
     // A node that stopped being an overlay entry takes a real generation
     // now, below the snapshot's, so the checkout that follows it retires the
     // node like any other dirty entry.
@@ -792,7 +809,7 @@ pub(crate) fn prepare_classes(
             if locked.get(parent).is_err()
                 && let Some(path) = classifier.dir_path(parent)
             {
-                register_chain(locked, context, &owner, &path)?;
+                register_path(locked, context, &owner, &path)?;
             }
             if register_child(locked, context, &owner, parent, &name, ino).is_err() {
                 continue;
@@ -844,46 +861,292 @@ fn restore_everywhere(
     // also those an earlier hydration made from the index: a promoted entry
     // can only be reported where its parent is in the store.
     for path in overlay.restored_dirs() {
-        register_chain(locked, context, owner, &path)?;
+        register_path(locked, context, owner, &path)?;
     }
     Ok(())
 }
 
-/// Hydrates and registers in the store every directory from the root down to
-/// the one at mount path `path`, stopping at the first that cannot be.
-fn register_chain(
+/// Hydrates and registers every directory from the root down to the
+/// directory at mount path `path`, and returns its inode; `None` when one on
+/// the way cannot be read or is not a directory.
+fn register_path(
     locked: &mut LockedInodes<'_>,
     context: &FsContext<'_>,
     owner: &UserContext,
     path: &str,
-) -> VfsResult<()> {
+) -> VfsResult<Option<INodeNo>> {
     let mut ino = INodeNo::ROOT;
     let mut parts = path.split('/').filter(|part| !part.is_empty());
     loop {
         let Some(directory) = jj_directory(locked, ino)? else {
-            break;
+            return Ok(None);
         };
         // A call through the directory adds the entries the index holds
         // in it (hydrating it first) and reports its `.gitignore`.
         if core_vfs_reimpl::backends::DirectoryBackend::is_empty(directory, context).is_err() {
-            break;
+            return Ok(None);
         }
         let Some(part) = parts.next() else {
-            break;
+            return Ok(Some(ino));
         };
         let name = OsString::from(part);
         let Some((child, FileType::Directory)) = jj_directory(locked, ino)?
             .and_then(|directory| directory.hydrated())
             .and_then(|hydrated| hydrated.entry(&name))
         else {
-            break;
+            return Ok(None);
         };
         if register_child(locked, context, owner, ino, &name, child).is_err() {
-            break;
+            return Ok(None);
         }
         ino = child;
     }
+}
+
+/// Whether the directory at mount path `path` is gone: a directory on the
+/// way was read and has no directory of that name (unlike one that cannot
+/// be read).
+fn path_is_gone(locked: &mut LockedInodes<'_>, context: &FsContext<'_>, path: &str) -> bool {
+    let mut ino = INodeNo::ROOT;
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        let Ok(Some(directory)) = jj_directory(locked, ino) else {
+            return false;
+        };
+        if core_vfs_reimpl::backends::DirectoryBackend::is_empty(directory, context).is_err() {
+            return false;
+        }
+        let entry = jj_directory(locked, ino)
+            .ok()
+            .flatten()
+            .and_then(|directory| directory.hydrated())
+            .and_then(|hydrated| hydrated.entry(OsStr::new(part)));
+        match entry {
+            Some((child, FileType::Directory)) if locked.get(child).is_ok() => ino = child,
+            Some((_, FileType::Directory)) => return false,
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Links again, after a restart, the names of each file that several
+/// records of the overlay index name the bytes file of (hard links): it
+/// hydrates their directories, whose hydration makes the inode at the first
+/// name it meets and defers the others (`Overlay::defer_link`), then gives
+/// that inode each deferred name, with its parent link. Runs at the start,
+/// before the mount serves anything, and at each snapshot while names wait
+/// (a directory that could not be read). A name whose place is taken
+/// leaves the index (the bytes stay with the file's other names); one whose
+/// file did not come back becomes that file, from its record.
+pub(crate) fn restore_links(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: &UserContext,
+    overlay: &Overlay,
+) {
+    let _busy = overlay.index_busy();
+    let mut unread = Vec::new();
+    for path in overlay.take_link_dirs() {
+        if !matches!(register_path(locked, context, owner, &path), Ok(Some(_))) {
+            unread.push(path);
+        }
+    }
+    if !unread.is_empty() {
+        tracing::warn!(
+            "cannot read {} directories ({unread:?}) to restore the hard links of ignored files \
+             there; their names stay hidden until a snapshot can read them",
+            unread.len()
+        );
+    }
+    let classifier = overlay.classifier();
+    for (dir_path, name, entry) in overlay.take_deferred_links() {
+        let path = join_path(&dir_path, &name);
+        let Ok(Some(dir)) = register_path(locked, context, owner, &dir_path) else {
+            if path_is_gone(locked, context, &dir_path) {
+                // Its directory is gone (a checkout removed it): the name
+                // cannot come back; its bytes go to `lost-` if no other
+                // name of the file has them.
+                tracing::warn!("{path} cannot come back: its directory is gone");
+                overlay.lose_waiting(&path, &entry);
+                continue;
+            }
+            // Hidden, with its record, until a later snapshot can read it.
+            overlay.defer_link(&dir_path, name, entry);
+            continue;
+        };
+        let file_name = OsString::from(&name);
+        let target = overlay.link_inode(&entry).and_then(|ino| {
+            let (parent, first) = classifier.first_name(ino)?;
+            // The inode's own directory may be one a hydration made from the
+            // index and nothing looked up yet.
+            let parent_path = classifier.dir_path(parent)?;
+            let parent = register_path(locked, context, owner, &parent_path).ok()??;
+            register_child(locked, context, owner, parent, &first, ino).ok()?;
+            Some(ino)
+        });
+        let Ok(Some(directory)) = jj_directory(locked, dir) else {
+            overlay.defer_link(&dir_path, name, entry);
+            continue;
+        };
+        match target {
+            Some(ino) => {
+                let kind = FileType::RegularFile;
+                match directory.link_restored(context, &file_name, ino, kind) {
+                    Ok(()) => {
+                        if let Ok(inode) = locked.get_mut(ino) {
+                            let _ = inode.add_remove_parent(Some(dir), None);
+                        }
+                        classifier.restore_link(ino, dir, file_name);
+                        // The file has one more name: the kernel's cached
+                        // link count is stale.
+                        overlay.queue_attribute_change(ino);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "{path} is not linked again ({error}); its bytes stay with the file's \
+                             other names"
+                        );
+                        // Only this name's own record: one another entry
+                        // wrote at the path since stays.
+                        classifier.forget_record(&path, &entry);
+                    }
+                }
+            }
+            None => {
+                if let Err(error) = directory.restore_file(context, &file_name, &entry) {
+                    tracing::warn!("{path} cannot come back ({error})");
+                    overlay.lose_waiting(&path, &entry);
+                }
+            }
+        }
+    }
+}
+
+/// [`restore_links`] at the start of jjfsd over `fs`, before it mounts.
+pub fn restore_hard_links(fs: &VfsCore) -> VfsResult<()> {
+    let owner = fs.store().owner();
+    let context = fs.create_context(owner);
+    let Some(overlay) = context.extensions.get::<Arc<Overlay>>().cloned() else {
+        return Ok(());
+    };
+    if !overlay.has_link_work() {
+        return Ok(());
+    }
+    let mut locked = lock_all(fs.store())?;
+    restore_links(&mut locked, &context, &owner, &overlay);
     Ok(())
+}
+
+/// Splits off the names `Classifier::take_splits` queued: each becomes a
+/// file (or symlink) of its own, with a copy of the bytes and a real
+/// generation, so the walk reports it, while the other names keep the shared
+/// inode. The copy is made before the name leaves the index, so a crash in
+/// between loses nothing (the copy is a staging file, which a restart sets
+/// aside in `lost-`). A split that cannot be made (no copy) leaves the name
+/// hidden, as a link, and is tried again by the next snapshot. Returns
+/// whether any was made.
+fn split_links(
+    locked: &mut LockedInodes<'_>,
+    context: &FsContext<'_>,
+    owner: &UserContext,
+    overlay: &Overlay,
+) -> bool {
+    let classifier = overlay.classifier();
+    let Some(allocator) = context
+        .extensions
+        .get::<core_vfs_reimpl::inode_store::InodeAllocator>()
+    else {
+        return false;
+    };
+    let mut done = false;
+    for split in classifier.take_splits() {
+        let crate::classify::Split { ino, parent, name } = split;
+        let made = (|| -> VfsResult<()> {
+            let entry = classifier
+                .entry_of(ino)
+                .ok_or_else(|| VfsError::internal("no longer an overlay entry"))?;
+            let generation = overlay.record_mutation();
+            let child = match &entry.kind {
+                crate::overlay_index::PersistKind::File { executable } => {
+                    let (source, source_unwritten) = match &mut locked.get_mut(ino)?.kind {
+                        InodeKind::File { backend, .. } => backend
+                            .as_any_mut()
+                            .and_then(|any| any.downcast_mut::<JjFile>())
+                            .and_then(|file| match file.state() {
+                                crate::backends::jj_file::JjFileState::Dirty {
+                                    staging, ..
+                                } => Some((staging.clone(), file.is_unwritten())),
+                                crate::backends::jj_file::JjFileState::Clean { .. } => None,
+                            }),
+                        _ => None,
+                    }
+                    .ok_or_else(|| VfsError::internal("not an overlay file"))?;
+                    let staging = overlay.new_staging_path();
+                    let unwritten = match std::fs::copy(&source, &staging) {
+                        Ok(_) => false,
+                        // Only a file never written has no bytes file yet; one
+                        // lost outside jjfsd is `EIO`, never an empty file (as
+                        // in `staging_error`).
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound && source_unwritten =>
+                        {
+                            true
+                        }
+                        Err(error) => {
+                            let _ = std::fs::remove_file(&staging);
+                            return Err(if error.kind() == std::io::ErrorKind::NotFound {
+                                VfsError::eio(format!(
+                                    "the bytes file {} is gone; its content is lost",
+                                    source.display()
+                                ))
+                            } else {
+                                VfsError::from(error)
+                            });
+                        }
+                    };
+                    core_vfs_reimpl::backends::NewChild::File(Box::new(JjFile::split_copy(
+                        staging,
+                        generation,
+                        *executable,
+                        entry.perm,
+                        unwritten,
+                    )))
+                }
+                crate::overlay_index::PersistKind::Symlink => {
+                    core_vfs_reimpl::backends::NewChild::Symlink(Box::new(JjSymlink::local(
+                        entry.data.clone(),
+                        generation,
+                    )))
+                }
+                crate::overlay_index::PersistKind::Dir => {
+                    return Err(VfsError::internal("a directory has no hard links"));
+                }
+            };
+            let new = allocator.next_for_workspace(None);
+            let directory = jj_directory(locked, parent)?
+                .ok_or_else(|| VfsError::internal("not a workspace directory"))?;
+            directory.replace_split(&name, ino, new, child, generation)?;
+            register_child(locked, context, owner, parent, &name, new)?;
+            locked.get_mut(ino)?.add_remove_parent(None, Some(parent))?;
+            classifier.finish_split(ino, parent, &name);
+            // The kernel knows the name as the shared inode, whose link
+            // count dropped.
+            overlay.queue_name_change(parent, name.clone(), ino);
+            Ok(())
+        })();
+        match made {
+            Ok(()) => done = true,
+            Err(error) => {
+                tracing::error!(
+                    "cannot split {} off its hard links ({error}); it stays hidden, as a link, \
+                     until a later snapshot",
+                    name.to_string_lossy()
+                );
+                classifier.mark_rules_changed();
+            }
+        }
+    }
+    done
 }
 
 /// Notes in the classifier what a snapshot at `generation` reports.

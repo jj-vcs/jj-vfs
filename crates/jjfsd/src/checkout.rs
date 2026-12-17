@@ -173,7 +173,13 @@ impl JjControlHandler {
 
 impl ControlHandler for JjControlHandler {
     fn snapshot(&self) -> Result<SnapshotOutcome, ControlFailure> {
-        crate::snapshot::snapshot(&self.fs, &self.overlay, &*self.cas, &self.workspace)
+        let outcome =
+            crate::snapshot::snapshot(&self.fs, &self.overlay, &*self.cas, &self.workspace);
+        // After the store lock: names the snapshot split off their hard
+        // links moved to inodes of their own, which the kernel must look up
+        // again.
+        self.overlay.take_invalidations().send(&self.fs);
+        outcome
     }
 
     fn checkout(
@@ -243,6 +249,7 @@ impl ControlHandler for JjControlHandler {
             }
             Ok(dirty)
         });
+        self.overlay.take_invalidations().send(&self.fs);
         dirty.unwrap_or_else(|error| {
             tracing::error!("cannot tell whether the workspace is dirty: {error}");
             // Re-announcing too often is harmless; missing a change is not.
@@ -390,9 +397,17 @@ pub fn checkout_keeping(
         overlay.classifier().checkout_applied(keep);
         overlay.end_checkout(keep);
         std::mem::forget(unfinished);
+        // Names the merge took out behind the store's back (a link's name
+        // that the tree tracks now) go from the store too, so `nlink` counts
+        // what is left.
+        overlay.settle_detached(&mut locked);
         overlay.clean_orphans(&mut locked);
         invalidations
     };
+    // What the snapshot's work before the merge queued in the overlay (names
+    // split off hard links), and the settling of detached names, goes too.
+    let mut invalidations = invalidations;
+    invalidations.merge(overlay.take_invalidations());
     invalidations.send(fs);
     Ok(())
 }
@@ -485,16 +500,22 @@ fn notify(what: &dyn Fn() -> String, mut send: impl FnMut() -> VfsResult<()>) {
 
 /// Kernel caches to drop once the store lock is released.
 #[derive(Default)]
-struct Invalidations {
-    entries: Vec<(INodeNo, OsString)>,
+pub(crate) struct Invalidations {
+    pub(crate) entries: Vec<(INodeNo, OsString)>,
     /// Attributes and cached pages.
-    inodes: BTreeSet<INodeNo>,
+    pub(crate) inodes: BTreeSet<INodeNo>,
     /// Attributes only.
-    attributes: BTreeSet<INodeNo>,
+    pub(crate) attributes: BTreeSet<INodeNo>,
 }
 
 impl Invalidations {
-    fn send(self, fs: &VfsCore) {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+        self.inodes.extend(other.inodes);
+        self.attributes.extend(other.attributes);
+    }
+
+    pub(crate) fn send(self, fs: &VfsCore) {
         let Some(notifier) = fs.notifier() else {
             return;
         };
@@ -718,6 +739,11 @@ impl Merge<'_, '_, '_> {
             let new = new_entries.get(&utf8);
             let base_kind = new.map(kind_of);
             let cur = current.get(&name).copied();
+            // The tree takes a name that waits to be linked again: the wait
+            // ends (its bytes go to `lost-` if it was the file's last name).
+            if apply && new.is_some() {
+                self.overlay.claim_waiting(path, &utf8);
+            }
             if new.is_none()
                 && self.keep_paths.contains(&child_path)
                 && let Some((child, kind)) = cur
@@ -801,7 +827,14 @@ impl Merge<'_, '_, '_> {
                 .iter()
                 .map(|(name, kind)| (OsString::from(name), kind_of(kind)))
                 .collect();
-            self.directory(ino)?.rebase(base, base_kinds, new_changes);
+            let taken = self.directory(ino)?.rebase(base, base_kinds, new_changes);
+            // The kernel knows each such name as the overlay entry's inode,
+            // which keeps its other names (fewer links now), or is gone.
+            listing_changed |= !taken.is_empty();
+            for (name, taken_ino) in taken {
+                self.invalidations.entries.push((ino, name));
+                self.invalidations.attributes.insert(taken_ino);
+            }
             if listing_changed {
                 self.invalidations.inodes.insert(ino);
             }

@@ -1207,3 +1207,250 @@ fn failed_second_add_of_an_exchange_puts_both_entries_back() {
     assert_eq!(f.parents(a), vec![src_dir]);
     assert_eq!(f.parents(b), vec![ROOT]);
 }
+
+// ---------------------------------------------------------------------------
+// Hard links through a backend that accepts them
+// ---------------------------------------------------------------------------
+
+/// A file that records that vfs_core called its `gone`.
+struct GoneFile {
+    gone: Arc<AtomicUsize>,
+}
+
+impl FileBackend for GoneFile {
+    fn read(
+        &mut self,
+        _: &FsContext<'_>,
+        _: Option<FileDescriptor>,
+        _: i64,
+        _: &mut [u8],
+    ) -> VfsResult<usize> {
+        Ok(0)
+    }
+
+    fn write(
+        &mut self,
+        _: &FsContext<'_>,
+        _: Option<FileDescriptor>,
+        _: i64,
+        data: &[u8],
+    ) -> VfsResult<u32> {
+        Ok(data.len() as u32)
+    }
+
+    fn getattr(&mut self, _: &FsContext<'_>) -> VfsResult<BackendAttr> {
+        Ok(BackendAttr::default_for_file())
+    }
+
+    fn setattr(
+        &mut self,
+        context: &FsContext<'_>,
+        _: Option<FileDescriptor>,
+        _: Option<u64>,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+        _: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        self.getattr(context)
+    }
+
+    fn gone(&mut self, _: &FsContext<'_>) {
+        self.gone.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A `FailingDirectory` (that never fails) whose `link_child` adds the
+/// entry, as a backend that supports hard links does.
+struct LinkingDirectory(FailingDirectory);
+
+impl DirectoryBackend for LinkingDirectory {
+    fn is_empty(&mut self, c: &FsContext<'_>) -> VfsResult<bool> {
+        self.0.is_empty(c)
+    }
+
+    fn lookup(&mut self, c: &FsContext<'_>, name: &OsStr) -> VfsResult<LookupResult> {
+        self.0.lookup(c, name)
+    }
+
+    fn find_name_by_inode(&mut self, c: &FsContext<'_>, ino: INodeNo) -> VfsResult<OsString> {
+        self.0.find_name_by_inode(c, ino)
+    }
+
+    fn get_children_count(&mut self, c: &FsContext<'_>) -> VfsResult<u64> {
+        self.0.get_children_count(c)
+    }
+
+    fn add_child(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.0.add_child(c, name, ino, kind)
+    }
+
+    fn link_child(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.0.add_child(c, name, ino, kind)
+    }
+
+    fn remove_child(&mut self, c: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
+        self.0.remove_child(c, name)
+    }
+
+    fn opendir(&mut self, c: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
+        self.0.opendir(c, flags)
+    }
+
+    fn readdir(
+        &mut self,
+        c: &FsContext<'_>,
+        handle: FileHandle,
+        offset: u64,
+        callback: &mut ReaddirCallback<'_>,
+    ) -> VfsResult<()> {
+        self.0.readdir(c, handle, offset, callback)
+    }
+
+    fn mknod(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+        perm: u16,
+        rdev: u32,
+    ) -> VfsResult<Box<dyn FileBackend>> {
+        self.0.mknod(c, name, ino, kind, perm, rdev)
+    }
+
+    fn mkdir(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        perm: u16,
+    ) -> VfsResult<Box<dyn DirectoryBackend>> {
+        self.0.mkdir(c, name, ino, perm)
+    }
+
+    fn symlink(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        target: &OsStr,
+    ) -> VfsResult<Box<dyn SymlinkBackend>> {
+        self.0.symlink(c, name, ino, target)
+    }
+
+    fn getattr(&mut self, c: &FsContext<'_>) -> VfsResult<BackendAttr> {
+        self.0.getattr(c)
+    }
+
+    fn setattr(
+        &mut self,
+        c: &FsContext<'_>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        self.0.setattr(c, size, atime, mtime, ctime, perm)
+    }
+}
+
+/// A linking root holding one `GoneFile` named "f", and the count of its
+/// `gone` calls.
+fn linking_fixture() -> (Fixture, Arc<AtomicUsize>) {
+    let gone = Arc::new(AtomicUsize::new(0));
+    let mut inner = memory_root();
+    inner
+        .insert_new_child(
+            "f".into(),
+            INodeNo::new(1_000_000),
+            FileType::RegularFile,
+            NewChild::File(Box::new(GoneFile { gone: gone.clone() })),
+        )
+        .unwrap();
+    let root = LinkingDirectory(FailingDirectory {
+        inner,
+        fail_add_child: Arc::new(AtomicBool::new(false)),
+    });
+    (fixture_with_root(Box::new(root)), gone)
+}
+
+#[test]
+fn a_link_the_backend_accepts_is_a_second_name_of_one_inode() {
+    let (f, gone) = linking_fixture();
+    let ino = f.lookup(ROOT, "f").unwrap().ino;
+    let before = f.lookup_count(ino);
+    let attr = f.fs.link(user(), ino, ROOT, name("g")).unwrap();
+    assert_eq!(attr.ino, ino);
+    assert_eq!(attr.nlink, 2);
+    // The entry reply hands the kernel the inode once more.
+    assert_eq!(f.lookup_count(ino), before + 1);
+    assert_eq!(f.lookup(ROOT, "g").unwrap().ino, ino);
+    assert_eq!(f.lookup(ROOT, "f").unwrap().nlink, 2);
+    assert_eq!(f.parents(ino), vec![ROOT, ROOT]);
+
+    // One name goes: the inode stays, with one link, and is not gone.
+    f.fs.unlink(user(), ROOT, name("f")).unwrap();
+    assert_eq!(f.lookup(ROOT, "g").unwrap().nlink, 1);
+    assert_eq!(gone.load(Ordering::SeqCst), 0);
+    // The last name goes: now it is.
+    f.fs.unlink(user(), ROOT, name("g")).unwrap();
+    assert_eq!(gone.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn renaming_over_one_name_of_a_linked_file_keeps_the_other() {
+    let (f, gone) = linking_fixture();
+    let ino = f.lookup(ROOT, "f").unwrap().ino;
+    f.fs.link(user(), ino, ROOT, name("g")).unwrap();
+    let other = f.write_file(ROOT, "h", b"h");
+    f.rename(ROOT, "h", ROOT, "g", NONE).unwrap();
+    assert_eq!(f.lookup(ROOT, "g").unwrap().ino, other);
+    assert_eq!(f.lookup(ROOT, "f").unwrap().nlink, 1);
+    assert_eq!(gone.load(Ordering::SeqCst), 0);
+    // A rename between two names of one inode does nothing (POSIX).
+    f.fs.link(user(), ino, ROOT, name("i")).unwrap();
+    f.rename(ROOT, "f", ROOT, "i", NONE).unwrap();
+    assert_eq!(f.lookup(ROOT, "f").unwrap().ino, ino);
+    assert_eq!(f.lookup(ROOT, "i").unwrap().nlink, 2);
+}
+
+#[test]
+fn link_errors_follow_posix() {
+    let (f, _) = linking_fixture();
+    let ino = f.lookup(ROOT, "f").unwrap().ino;
+    let dir = f.mkdir(ROOT, "d").ino;
+    // A directory is never linked (Linux: EPERM).
+    assert_eq!(errno(f.fs.link(user(), dir, ROOT, name("e"))), libc::EPERM);
+    // The new name exists.
+    f.write_file(ROOT, "x", b"x");
+    assert_eq!(errno(f.fs.link(user(), ino, ROOT, name("x"))), libc::EEXIST);
+    // The new parent is a file.
+    let file = f.lookup(ROOT, "x").unwrap().ino;
+    assert_eq!(
+        errno(f.fs.link(user(), ino, file, name("y"))),
+        libc::ENOTDIR
+    );
+    // Too long a name.
+    let long = "n".repeat(256);
+    assert_eq!(
+        errno(f.fs.link(user(), ino, ROOT, name(&long))),
+        libc::ENAMETOOLONG
+    );
+    // A backend without hard links (the in-memory subdirectory) refuses.
+    assert_eq!(errno(f.fs.link(user(), ino, dir, name("y"))), libc::EPERM);
+    assert_eq!(f.parents(ino), vec![ROOT]);
+}

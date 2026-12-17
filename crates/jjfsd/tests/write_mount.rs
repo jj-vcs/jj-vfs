@@ -357,6 +357,12 @@ impl Mounted {
         let state_dir = tempfile::tempdir().unwrap();
         let (signal, receiver) = DirtySignal::new();
         let overlay = Arc::new(Overlay::new(state_dir.path(), root.clone(), signal).unwrap());
+        // As after the first `Settings` (no excludes): jjfsd serves nothing
+        // before them, and "not ignored" is a doubt until they arrive.
+        overlay.apply_settings(&jjfsd::settings::Settings {
+            excludes: vec![],
+            jj_lib_version: jjfsd::settings::JJ_LIB_VERSION.to_owned(),
+        });
         let client: Arc<dyn CasClient> = cas.clone();
         let mut extensions = root_extensions(client.clone(), write_support::workspace(), None);
         extensions.insert(overlay.clone());
@@ -513,6 +519,145 @@ fn a_checkout_replacing_an_ignored_entry_with_another_kind_leaves_no_stale_entry
     assert_eq!(cat(&m.path("gen/a")), b"in gen");
     assert!(m.path("gen").is_dir());
     assert_eq!(cat(&m.path("ln")), b"tracked in place of the link");
+}
+
+/// `a.o` and `b.o` are linked and ignored. A rule change that ignores only
+/// `a.o` shows `b.o`: the snapshot splits it off as a file of its own. The
+/// kernel has `b.o` cached as the shared inode, so the split must tell it:
+/// what is written to `b.o` afterwards belongs to `b.o` (and the next
+/// snapshot), never to the ignored `a.o`, and `a.o` shows one link.
+#[test]
+fn a_snapshot_that_splits_a_linked_name_off_leaves_no_stale_entry() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (cas, root) = write_support_dirs::fixture_with_rules("*.o\n");
+    let Some(m) = Mounted::on_tree(AdapterConfig::default(), cas, root) else {
+        return;
+    };
+    fs::write(m.path("a.o"), b"object").unwrap();
+    fs::hard_link(m.path("a.o"), m.path("b.o")).unwrap();
+    // Fill the kernel's entry and attribute caches.
+    assert_eq!(cat(&m.path("a.o")), b"object");
+    assert_eq!(cat(&m.path("b.o")), b"object");
+    assert_eq!(fs::metadata(m.path("a.o")).unwrap().nlink(), 2);
+
+    fs::write(m.path(".gitignore"), b"a.o\n").unwrap();
+    let reported: Vec<String> = m
+        .handler
+        .snapshot()
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.repo_path)
+        .collect();
+    assert!(reported.contains(&"b.o".to_owned()), "{reported:?}");
+    assert_eq!(
+        fs::metadata(m.path("a.o")).unwrap().nlink(),
+        1,
+        "the kernel still shows the link count from before the split"
+    );
+
+    fs::write(m.path("b.o"), b"edited").unwrap();
+    assert_eq!(cat(&m.path("a.o")), b"object", "the edit went into a.o");
+    let reported: Vec<String> = m
+        .handler
+        .snapshot()
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.repo_path)
+        .collect();
+    assert!(
+        reported.contains(&"b.o".to_owned()),
+        "the edit of b.o is not in the next snapshot: {reported:?}"
+    );
+}
+
+/// `a.o` and `b.o` are linked and ignored; a checkout whose tree tracks
+/// `b.o` takes that name from the shared inode. The kernel must look `b.o`
+/// up again: it shows the committed bytes, a write to it never reaches the
+/// ignored `a.o`, and `a.o` shows one link.
+#[test]
+fn a_checkout_that_tracks_a_linked_name_leaves_no_stale_entry() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (cas, root) = write_support_dirs::fixture_with_rules("*.o\n");
+    let Some(m) = Mounted::on_tree(AdapterConfig::default(), cas, root) else {
+        return;
+    };
+    fs::write(m.path("a.o"), b"object").unwrap();
+    fs::hard_link(m.path("a.o"), m.path("b.o")).unwrap();
+    assert_eq!(cat(&m.path("a.o")), b"object");
+    assert_eq!(cat(&m.path("b.o")), b"object");
+    assert_eq!(fs::metadata(m.path("a.o")).unwrap().nlink(), 2);
+
+    let cas = &m.cas;
+    let tracked = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(b"*.o\n")),
+        file("a.txt", cas.insert_file(b"alpha")),
+        file("b.o", cas.insert_file(b"committed")),
+    ]);
+    m.handler.checkout(&tracked, None).unwrap();
+
+    assert_eq!(cat(&m.path("b.o")), b"committed");
+    assert_eq!(cat(&m.path("a.o")), b"object");
+    assert_eq!(fs::metadata(m.path("a.o")).unwrap().nlink(), 1);
+    fs::write(m.path("b.o"), b"edited").unwrap();
+    assert_eq!(cat(&m.path("a.o")), b"object", "the edit went into a.o");
+    let reported: Vec<String> = m
+        .handler
+        .snapshot()
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.repo_path)
+        .collect();
+    assert!(
+        reported.contains(&"b.o".to_owned()),
+        "the edit of b.o is not in the next snapshot: {reported:?}"
+    );
+}
+
+/// A checkout whose tree has a file `target` where the ignored directory
+/// `target/` was takes the directory, with `target/x`, a name of a file
+/// linked from `b.o`. jjfsd drops that name (`b.o` keeps the bytes, one
+/// link left), and the kernel must be told: the attributes it cached for the
+/// inode still say two links otherwise, for the whole attribute timeout.
+#[test]
+fn a_checkout_over_an_ignored_directory_refreshes_a_linked_name_outside_it() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (cas, root) = write_support_dirs::fixture_with_rules("*.o\ntarget/\n");
+    let Some(m) = Mounted::on_tree(AdapterConfig::default(), cas, root) else {
+        return;
+    };
+    fs::create_dir(m.path("target")).unwrap();
+    fs::write(m.path("target/x"), b"object").unwrap();
+    fs::hard_link(m.path("target/x"), m.path("b.o")).unwrap();
+    assert_eq!(fs::metadata(m.path("b.o")).unwrap().nlink(), 2);
+    let generation = m.handler.snapshot().unwrap().snapshot_gen;
+
+    let cas = &m.cas;
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let src = cas.insert_tree(vec![
+        file("lib.rs", cas.insert_file(b"lib")),
+        file("main.rs", cas.insert_file(b"main")),
+        tree("deep", deep),
+    ]);
+    let new_root = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(b"*.o\ntarget/\n")),
+        file("a.txt", cas.insert_file(b"alpha")),
+        symlink("link", cas.insert_symlink("a.txt")),
+        tree("src", src),
+        file("target", cas.insert_file(b"a file now")),
+    ]);
+    m.handler.checkout(&new_root, Some(generation)).unwrap();
+    assert_eq!(
+        fs::metadata(m.path("b.o")).unwrap().nlink(),
+        1,
+        "the kernel still shows the link count from before the checkout"
+    );
+    assert_eq!(cat(&m.path("b.o")), b"object");
 }
 
 /// A snapshot's checkout retires what was written through the mount: files
@@ -758,4 +903,81 @@ fn a_partial_truncate_after_a_read_shows_the_kept_prefix() {
     assert_eq!(cat(&m.path("a.txt")), b"al");
     // The read's 5 bytes, dropped at its release, then the 2 kept.
     assert_eq!(m.cas.calls().read_file_bytes, 5 + 2);
+}
+
+/// cargo's `link_or_copy`: a build script is written once, hard-linked to
+/// `build-script-build` in an ignored directory, and run through the link.
+/// The link needs no writable handle, so a fork elsewhere can never hold one
+/// open across the exec (which `ETXTBSY` would answer).
+#[test]
+fn a_build_script_hard_linked_in_target_runs() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !can_mount() {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cas, root) = write_support_dirs::fixture_with_rules("target/\n");
+    let state_dir = tempfile::tempdir().unwrap();
+    let (signal, _receiver) = DirtySignal::new();
+    let overlay = Arc::new(Overlay::new(state_dir.path(), root.clone(), signal).unwrap());
+    let client: Arc<dyn CasClient> = cas.clone();
+    let mut extensions = root_extensions(client.clone(), write_support::workspace(), None);
+    extensions.insert(overlay.clone());
+    // SAFETY: getuid and getgid have no preconditions and cannot fail.
+    let owner = UserContext::new(unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let core = Arc::new(VfsCore::new(
+        Box::new(root_directory(root)),
+        owner,
+        extensions,
+        Arc::new(RealClock),
+        rt.handle().clone(),
+    ));
+    let handler = JjControlHandler::new(core.clone(), overlay, client, write_support::workspace());
+    let mount_dir = tempfile::tempdir().unwrap();
+    let session = FuserAdapter::new(core, AdapterConfig::default())
+        .mount(mount_dir.path())
+        .unwrap();
+
+    let dir = mount_dir.path().join("target/debug/build/app-1234");
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("build_script_build-1234");
+    // Written by a child process, as rustc writes it: a writable descriptor
+    // held by this (multi-threaded, forking) test process could leak into
+    // another test's child and make the exec below fail with `ETXTBSY`,
+    // which is the very race the hard link removes from cargo.
+    let source = tempfile::tempdir().unwrap();
+    let source = source.path().join("script");
+    fs::write(&source, b"#!/bin/sh\necho built\n").unwrap();
+    let copied = Command::new("cp")
+        .arg(&source)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.join("build-script-build");
+    fs::hard_link(&script, &link).unwrap();
+    let (a, b) = (fs::metadata(&script).unwrap(), fs::metadata(&link).unwrap());
+    assert_eq!(a.ino(), b.ino());
+    assert_eq!((a.nlink(), b.nlink()), (2, 2));
+    for _ in 0..20 {
+        let output = Command::new(&link).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"built\n");
+    }
+    // A tracked path is never linked.
+    let refused = fs::hard_link(mount_dir.path().join("a.txt"), dir.join("a.txt")).unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+    // One name goes, the other keeps the bytes.
+    fs::remove_file(&script).unwrap();
+    assert_eq!(fs::metadata(&link).unwrap().nlink(), 1);
+    assert_eq!(Command::new(&link).output().unwrap().stdout, b"built\n");
+    assert!(handler.snapshot().unwrap().entries.is_empty());
+    session.unmount().unwrap();
 }

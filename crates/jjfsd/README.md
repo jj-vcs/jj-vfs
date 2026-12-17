@@ -195,6 +195,20 @@ renames and deletions are only in memory until a snapshot.
   so it never makes a checkout from a jj command fail with "files changed".
 * Reads name the origin path of an object (where it is in the committed
   tree), even after a local rename.
+* Hard links work between ignored files only (build outputs: cargo links
+  each build script and binary): both names are one inode with one bytes
+  file, kept across restarts. Linking a tracked or changed file, or to a name
+  that would not be ignored, fails with `EPERM`, since jj trees have no hard
+  links. A rename (or exchange) moves a linked name, or a directory holding
+  one, only where each linked name stays ignored (judged by the rules above
+  the destination and the rule files inside the moved directory, which move
+  with it; a file whose other name waits to be linked again after a restart
+  counts as linked); elsewhere it fails with `EXDEV` before anything changes,
+  and `mv` copies instead. A `.gitignore` is never linked from or to. A name
+  that a rule change makes visible becomes a file of its own, with a copy of
+  the bytes, at the next snapshot (a handle open on the file before that
+  keeps writing to the other names); one whose path a checkout tracks gives
+  way to the tree, and the other names keep the bytes.
 
 ## Tracing
 

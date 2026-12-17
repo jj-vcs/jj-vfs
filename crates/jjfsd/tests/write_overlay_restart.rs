@@ -1521,3 +1521,39 @@ fn the_record_kept_for_a_file_over_a_tracked_path_goes_when_the_file_is_removed(
     snapshot_paths(&m);
     assert!(!records().contains_key("x.o"), "{:?}", records());
 }
+
+#[test]
+fn a_promoted_file_removed_after_its_directory_was_renamed_stays_removed() {
+    // `d/x.o` is promoted by a rule edit. Before the checkout of that
+    // snapshot is applied, `d` is renamed to `e` and `e/x.o` removed.
+    // Passing means `e/x.o` stays removed after a restart, and is not
+    // reported as a change.
+    let (m, _root) = mount_on("*.o\n");
+    m.mkdir("d");
+    m.write("d/x.o", b"object");
+    m.write("d/keep.txt", b"keep");
+    m.write(".gitignore", b"");
+    snapshot_paths(&m);
+    m.rename("d", "e");
+    m.unlink("e/x.o");
+    let generation = snapshot_paths_gen(&m);
+    let e = m.env.cas.insert_tree(vec![write_support_dirs::file(
+        "keep.txt",
+        m.env.cas.insert_file(b"keep"),
+    )]);
+    let landed = tree_with(
+        &m.env.cas,
+        "",
+        Some("src"),
+        vec![write_support_dirs::tree("e", e)],
+    );
+    m.handler().checkout(&landed, Some(generation)).unwrap();
+    let m = m.restart(landed);
+    assert!(
+        m.try_ino("e/x.o").is_err(),
+        "e/x.o is back: {:?}",
+        m.read("e/x.o")
+    );
+    let paths = snapshot_paths(&m);
+    assert!(paths.is_empty(), "{paths:?}");
+}

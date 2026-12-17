@@ -29,6 +29,13 @@
 //! restart, from a random generator of its own, so the sequences of the first
 //! family, and the seeds fixed below, stay what they were.
 //!
+//! With links on (a test of its own, so the fixed seeds keep their sequences),
+//! steps also hard-link files: between ignored names only, every name of a
+//! linked file shows the same inode, `nlink` and bytes, a linked name (alone
+//! or in a directory) moves by rename only where it stays ignored (`EXDEV`
+//! elsewhere), and a name
+//! that the rules or the tree make visible leaves the link with its bytes.
+//!
 //! A failure prints its seed and the steps that led to it.
 
 mod write_support;
@@ -49,6 +56,9 @@ use write_support_dirs::Mount;
 /// Excludes files the model switches between (no negations, so a path is
 /// ignored when any of the rules of the excludes or a `.gitignore` match).
 const EXCLUDES: [&str; 5] = ["", "*.o\n", "t/\n", "*.env\n", "*.o\n*.env\n"];
+/// Hard links the link steps made, so a run shows it tested some.
+static LINKS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 const RULES: [&str; 4] = ["", "*.o\n", "t/\n", "*.env\n*.o\n"];
 const DIRS: [&str; 4] = ["src", "src2", "t", "u"];
 const NAMES: [&str; 3] = ["lib.rs", "y.o", "z.txt"];
@@ -117,6 +127,11 @@ struct Model {
     /// the runs that leave them alone.
     excludes: String,
     excludes_rng: Option<Rng>,
+    /// Whether steps hard-link files.
+    links: bool,
+    /// The names of each linked file (two or more), by group number.
+    groups: BTreeMap<u64, BTreeSet<String>>,
+    next_group: u64,
 }
 
 impl Drop for Model {
@@ -156,6 +171,113 @@ impl Model {
         self.m.as_ref().unwrap()
     }
 
+    /// The group `path` is linked in, if any.
+    fn group_of(&self, path: &str) -> Option<u64> {
+        self.groups
+            .iter()
+            .find(|(_, names)| names.contains(path))
+            .map(|(group, _)| *group)
+    }
+
+    /// `path` is no longer a name of a linked file (unlinked, replaced, or
+    /// split off with its bytes).
+    fn unlink_name(&mut self, path: &str) {
+        if let Some(group) = self.group_of(path) {
+            let names = self.groups.get_mut(&group).unwrap();
+            names.remove(path);
+            if names.len() < 2 {
+                self.groups.remove(&group);
+            }
+        }
+    }
+
+    /// Every other name linked with `path`.
+    fn linked_with(&self, path: &str) -> Vec<String> {
+        self.group_of(path)
+            .map(|group| {
+                self.groups[&group]
+                    .iter()
+                    .filter(|name| name.as_str() != path)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `path` is surely ignored where it is now, for a new name
+    /// (below a directory made ignored, the model is not sure).
+    fn surely_ignored(&self, path: &str) -> bool {
+        self.ignored(path, false) == Some(true)
+    }
+
+    fn link_file(&mut self) {
+        // Mostly from an ignored file, which is what can be linked.
+        let hidden: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, (_, class))| *class == Class::Overlay)
+            .map(|(path, _)| path.clone())
+            .collect();
+        let from = if !hidden.is_empty() && self.rng.below(4) != 0 {
+            hidden[self.rng.below(hidden.len())].clone()
+        } else {
+            let Some(from) = self.some_file() else { return };
+            from
+        };
+        // Anywhere, or next to the source under a name `*.o` rules ignore.
+        let to = if self.rng.below(2) == 0 {
+            self.random_path()
+        } else {
+            let name = self.rng.pick(&["y.o", "w.o", "v.o"]).to_string();
+            match parent_of(&from) {
+                "" => name,
+                dir => format!("{dir}/{name}"),
+            }
+        };
+        if to == from || self.files.contains_key(&to) {
+            return;
+        }
+        self.ensure_dir(parent_of(&to).to_owned().as_str());
+        if self.exists(&to) {
+            return;
+        }
+        let (bytes, class) = self.files[&from].clone();
+        let surely = class == Class::Overlay && self.surely_ignored(&to);
+        let never = matches!(class, Class::Clean | Class::Dirty | Class::Kept)
+            || self.ignored(&to, false) == Some(false);
+        self.log.push(format!("link {from} {to}"));
+        match self.mount().link(&from, &to) {
+            Ok(attr) => {
+                if never {
+                    self.fail(&format!("link {from} {to} succeeded ({class:?})"));
+                }
+                let group = match self.group_of(&from) {
+                    Some(group) => group,
+                    None => {
+                        self.next_group += 1;
+                        let group = self.next_group;
+                        self.groups.insert(group, BTreeSet::from([from.clone()]));
+                        group
+                    }
+                };
+                self.groups.get_mut(&group).unwrap().insert(to.clone());
+                if attr.nlink as usize != self.groups[&group].len() {
+                    self.fail(&format!("link {from} {to}: nlink {}", attr.nlink));
+                }
+                self.files.insert(to, (bytes, Class::Overlay));
+                LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(error) => {
+                if surely {
+                    self.fail(&format!("link {from} {to} refused: {error}"));
+                }
+                if ![libc::EPERM, libc::EEXIST].contains(&error.errno()) {
+                    self.fail(&format!("link {from} {to}: unexpected {error}"));
+                }
+            }
+        }
+    }
+
     /// Whether `path` exists in the mount (the helper's `try_ino` panics when
     /// a parent is missing).
     fn exists(&self, path: &str) -> bool {
@@ -178,6 +300,28 @@ impl Model {
         bytes.is_empty()
             || lost.iter().any(|b| b == bytes)
             || self.base.values().any(|b| b == bytes)
+    }
+
+    /// Every name of each linked file is one inode with as many links.
+    fn check_links(&self) {
+        for names in self.groups.values() {
+            let attrs: Vec<(String, core_vfs_reimpl::filesystem::FileAttr)> = names
+                .iter()
+                .filter(|name| self.exists(name))
+                .map(|name| (name.clone(), self.mount().attr(name)))
+                .collect();
+            if attrs.len() != names.len() {
+                self.fail(&format!("linked {names:?}: only {} are there", attrs.len()));
+            }
+            for (name, attr) in &attrs {
+                if attr.ino != attrs[0].1.ino || attr.nlink as usize != names.len() {
+                    self.fail(&format!(
+                        "linked {names:?}: {name} is inode {} with {} links",
+                        attr.ino, attr.nlink
+                    ));
+                }
+            }
+        }
     }
 
     fn fail(&self, what: &str) -> ! {
@@ -324,7 +468,15 @@ impl Model {
             self.change_excludes();
             return;
         }
-        match self.rng.below(100) {
+        let roll = if self.links {
+            self.rng.below(120)
+        } else {
+            self.rng.below(100)
+        };
+        if roll >= 100 {
+            return self.link_file();
+        }
+        match roll {
             0..=24 => {
                 let path = self.random_path();
                 if self.files.contains_key(&path) {
@@ -348,6 +500,11 @@ impl Model {
                     Class::Clean | Class::Kept => Class::Dirty,
                     other => other,
                 };
+                for other in self.linked_with(&path) {
+                    if let Some(file) = self.files.get_mut(&other) {
+                        file.0.clone_from(&bytes);
+                    }
+                }
                 self.files.insert(path, (bytes, class));
             }
             35..=41 => {
@@ -355,6 +512,7 @@ impl Model {
                 self.log.push(format!("unlink {path}"));
                 self.mount().unlink(&path);
                 self.files.remove(&path);
+                self.unlink_name(&path);
             }
             42..=54 => self.rename_file(),
             55..=62 => self.rename_dir(),
@@ -379,12 +537,53 @@ impl Model {
         if to == from {
             return;
         }
+        // Two names of one file: POSIX says the rename does nothing.
+        if self.linked_with(&from).contains(&to) {
+            return;
+        }
         let (bytes, class) = self.files[&from].clone();
         self.ensure_dir(parent_of(&to).to_owned().as_str());
         self.log.push(format!("rename {from} {to}"));
-        self.mount().rename(&from, &to);
+        if self.group_of(&from).is_some() {
+            // A name of a linked file moves only to another ignored name;
+            // elsewhere the rename fails as across filesystems, changing
+            // nothing.
+            use core_vfs_reimpl::filesystem::Filesystem as _;
+            let m = self.mount();
+            let result = m.fs.rename(
+                write_support::owner(),
+                m.ino(parent_of(&from)),
+                from.rsplit('/').next().unwrap().as_ref(),
+                m.ino(parent_of(&to)),
+                to.rsplit('/').next().unwrap().as_ref(),
+                core_vfs_reimpl::types::RenameFlags::new(0),
+            );
+            match (result, self.ignored(&to, false)) {
+                (Ok(()), Some(false)) => self.fail(&format!("linked {from} moved to visible {to}")),
+                (Ok(()), _) => {}
+                (Err(error), ignored) => {
+                    if error.errno() != libc::EXDEV || ignored == Some(true) {
+                        self.fail(&format!("rename {from} {to}: {error}"));
+                    }
+                    self.log.push("  (refused: EXDEV)".to_owned());
+                    return;
+                }
+            }
+        } else {
+            self.mount().rename(&from, &to);
+        }
         self.files.remove(&from);
+        // The name it replaces is gone; its own name moves.
+        self.unlink_name(&to);
+        let linked = self.group_of(&from);
+        if let Some(group) = linked {
+            let names = self.groups.get_mut(&group).unwrap();
+            names.remove(&from);
+            names.insert(to.clone());
+        }
         let class = match class {
+            // A name of a linked file only moves where it is ignored.
+            _ if linked.is_some() => Class::Overlay,
             Class::Overlay if self.reported_as_file(&to) => Class::Dirty,
             Class::Overlay => match self.ignored(&to, false) {
                 Some(true) => Class::Overlay,
@@ -420,7 +619,36 @@ impl Model {
             return;
         }
         self.log.push(format!("rename-dir {from} {to}"));
-        self.mount().rename(&from, &to);
+        let prefix = format!("{from}/");
+        let holds_links = self
+            .groups
+            .values()
+            .flatten()
+            .any(|name| name.starts_with(&prefix));
+        if holds_links {
+            // A directory holding linked names moves only where each stays
+            // ignored; elsewhere the rename fails as across filesystems,
+            // changing nothing.
+            use core_vfs_reimpl::filesystem::Filesystem as _;
+            let m = self.mount();
+            let result = m.fs.rename(
+                write_support::owner(),
+                m.ino(""),
+                from.as_ref(),
+                m.ino(""),
+                to.as_ref(),
+                core_vfs_reimpl::types::RenameFlags::new(0),
+            );
+            if let Err(error) = result {
+                if error.errno() != libc::EXDEV {
+                    self.fail(&format!("rename-dir {from} {to}: {error}"));
+                }
+                self.log.push("  (refused: EXDEV)".to_owned());
+                return;
+            }
+        } else {
+            self.mount().rename(&from, &to);
+        }
         let moved: Vec<String> = self
             .files
             .keys()
@@ -430,6 +658,11 @@ impl Model {
         for path in moved {
             let (bytes, class) = self.files.remove(&path).unwrap();
             let new = format!("{to}/{}", &path[from.len() + 1..]);
+            if let Some(group) = self.group_of(&path) {
+                let names = self.groups.get_mut(&group).unwrap();
+                names.remove(&path);
+                names.insert(new.clone());
+            }
             let class = if class == Class::Overlay && self.base.contains_key(&new) {
                 // Hidden until the next snapshot re-evaluates it, then a
                 // change.
@@ -470,13 +703,19 @@ impl Model {
         // overlay entries against the rules.
         self.doubt = false;
         let rules = self.rules();
+        let mut split = Vec::new();
         for (path, (_, class)) in self.files.iter_mut() {
             let tracked = self.base.contains_key(path.as_str());
             let unignored = matches!(class, Class::Overlay | Class::Either)
                 && !matches_rules(&rules, path, false);
             if (*class == Class::Either && tracked) || unignored {
                 *class = Class::Dirty;
+                split.push(path.clone());
             }
+        }
+        // A visible name of a linked file leaves the link with its bytes.
+        for path in split {
+            self.unlink_name(&path);
         }
         // A dirty file, or a renamed clean one, that is untracked, never
         // reported and ignored where it is now moves into the overlay, as
@@ -608,16 +847,73 @@ impl Model {
         for (path, bytes) in &next {
             files.insert(path.clone(), (bytes.clone(), Class::Clean));
         }
+        // Linked files every hidden name of which the tree tracks now: one
+        // name keeps the bytes as a change, or they are in lost-.
+        let all_tracked: Vec<(Vec<String>, Vec<u8>)> = self
+            .groups
+            .values()
+            .filter(|names| names.iter().all(|name| next.contains_key(name)))
+            .filter_map(|names| {
+                let first = names.iter().next()?;
+                Some((
+                    names.iter().cloned().collect(),
+                    self.files.get(first)?.0.clone(),
+                ))
+            })
+            .collect();
+        let mut gone = Vec::new();
         for (path, (bytes, class)) in &self.files {
             let hidden = matches!(class, Class::Overlay)
                 || (*class == Class::Either && !committed.contains_key(path));
-            if hidden {
-                let class = if next.contains_key(path) {
-                    Class::Dirty
-                } else {
-                    Class::Overlay
-                };
-                files.insert(path.clone(), (bytes.clone(), class));
+            if !hidden {
+                gone.push(path.clone());
+                continue;
+            }
+            if !next.contains_key(path) {
+                files.insert(path.clone(), (bytes.clone(), Class::Overlay));
+            } else if self.group_of(path).is_some() {
+                // A name of a linked file: the tree wins there, and the
+                // other names keep the bytes, unless every name is tracked
+                // now, when the last one keeps them as a change (or they go
+                // to lost-). Which one is last is the checkout's order: read.
+                gone.push(path.clone());
+                if self.mount().read(path) == *bytes {
+                    files.insert(path.clone(), (bytes.clone(), Class::Dirty));
+                }
+            } else {
+                files.insert(path.clone(), (bytes.clone(), Class::Dirty));
+            }
+        }
+        let lost = lost_bytes(self.mount());
+        for (names, bytes) in all_tracked {
+            let kept = names.iter().any(|name| {
+                files
+                    .get(name)
+                    .is_some_and(|(b, c)| *c == Class::Dirty && *b == bytes)
+            });
+            if !kept && !self.preserved(&bytes, &lost) {
+                self.fail(&format!(
+                    "the bytes of linked {names:?} are gone after a checkout"
+                ));
+            }
+        }
+        // A name the tree took leaves its link; so does a name no longer
+        // hidden (committed, it is the tree's now).
+        for path in gone {
+            self.unlink_name(&path);
+        }
+        // A group left with names that are all visible, or one, is no link.
+        let groups: Vec<u64> = self.groups.keys().copied().collect();
+        for group in groups {
+            let names: Vec<String> = self.groups[&group].iter().cloned().collect();
+            let keep: BTreeSet<String> = names
+                .into_iter()
+                .filter(|name| files.get(name).is_some_and(|(_, c)| *c == Class::Overlay))
+                .collect();
+            if keep.len() < 2 {
+                self.groups.remove(&group);
+            } else {
+                self.groups.insert(group, keep);
             }
         }
         self.files = files;
@@ -655,6 +951,11 @@ impl Model {
         let old = std::mem::take(&mut self.files);
         let seen: BTreeSet<String> = old.keys().filter(|p| self.exists(p)).cloned().collect();
         let lost = lost_bytes(self.mount());
+        let linked: BTreeMap<String, Vec<String>> = old
+            .keys()
+            .map(|path| (path.clone(), self.linked_with(path)))
+            .filter(|(_, others)| !others.is_empty())
+            .collect();
         for (path, (bytes, class)) in old {
             if class == Class::Clean {
                 continue;
@@ -667,7 +968,25 @@ impl Model {
                 Some(false)
             };
             let visible = seen.contains(&path);
-            if visible && hidden_class && tracked && self.mount().read(&path) == bytes {
+            let others = linked.get(&path).cloned().unwrap_or_default();
+            if visible
+                && hidden_class
+                && tracked
+                && !others.is_empty()
+                && self.mount().read(&path) != bytes
+            {
+                // A name of a linked file whose path the tree tracks now: the
+                // tree wins there; the bytes are another name's (hidden, or a
+                // change where every name is tracked), or in lost-.
+                if !self.preserved(&bytes, &lost)
+                    && !others
+                        .iter()
+                        .any(|other| seen.contains(other) && self.mount().read(other) == bytes)
+                {
+                    self.fail(&format!("linked {path} lost its bytes at a restart"));
+                }
+                self.unlink_name(&path);
+            } else if visible && hidden_class && tracked && self.mount().read(&path) == bytes {
                 // The tree tracks the path now: the ignored bytes show as a
                 // change to the tracked file.
                 files.insert(path, (bytes, Class::Dirty));
@@ -684,6 +1003,8 @@ impl Model {
                     Class::Overlay
                 };
                 files.insert(path, (bytes, class));
+            } else if !others.is_empty() && persistence.is_some() && class == Class::Overlay {
+                self.fail(&format!("linked {path} was not restored"));
             } else if persistence == Some(true) && class == Class::Overlay {
                 self.fail(&format!("ignored {path} was not restored"));
             } else if class == Class::Dirty
@@ -710,6 +1031,24 @@ impl Model {
             }
         }
         self.files = files;
+        // A link keeps the names that came back hidden.
+        let groups: Vec<u64> = self.groups.keys().copied().collect();
+        for group in groups {
+            let keep: BTreeSet<String> = self.groups[&group]
+                .iter()
+                .filter(|name| {
+                    self.files
+                        .get(name.as_str())
+                        .is_some_and(|(_, c)| *c == Class::Overlay)
+                })
+                .cloned()
+                .collect();
+            if keep.len() < 2 {
+                self.groups.remove(&group);
+            } else {
+                self.groups.insert(group, keep);
+            }
+        }
         self.reported.clear();
         let odirs = std::mem::take(&mut self.odirs);
         self.odirs = odirs.into_iter().filter(|(d, _)| self.exists(d)).collect();
@@ -783,7 +1122,9 @@ impl Model {
         }
         for path in gone {
             self.files.remove(&path);
+            self.unlink_name(&path);
         }
+        self.check_links();
         for dir in std::iter::once("").chain(DIRS) {
             if !dir.is_empty() && !self.exists(dir) {
                 continue;
@@ -829,10 +1170,10 @@ fn lost_bytes(m: &Mount) -> Vec<Vec<u8>> {
 }
 
 fn run(seed: u64, steps: usize) {
-    run_with(seed, steps, false);
+    run_with(seed, steps, false, false);
 }
 
-fn run_with(seed: u64, steps: usize, change_excludes: bool) {
+fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
     let cas = Arc::new(FakeCas::new());
     let mut model = Model {
         seed,
@@ -851,6 +1192,9 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool) {
         excludes: String::new(),
         excludes_rng: change_excludes
             .then(|| Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ 0x5851_F42D_4C95_7F2D | 1)),
+        links,
+        groups: BTreeMap::new(),
+        next_group: 0,
     };
     let rules = RULES[model.rng.below(RULES.len())];
     let mut base = BTreeMap::new();
@@ -913,11 +1257,33 @@ fn random_sequences_with_changing_excludes_never_lose_hide_or_upload_wrongly() {
         .unwrap_or(300);
     let mut failed = Vec::new();
     for seed in first..first + count {
-        if std::panic::catch_unwind(|| run_with(seed, 25, true)).is_err() {
+        if std::panic::catch_unwind(|| run_with(seed, 25, true, false)).is_err() {
             failed.push(seed);
         }
     }
     assert!(failed.is_empty(), "failing seeds: {failed:?}");
+}
+
+#[test]
+fn random_sequences_with_hard_links_never_lose_hide_or_upload_wrongly() {
+    let first: u64 = std::env::var("MODEL_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let count: u64 = std::env::var("MODEL_COUNT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let mut failed = Vec::new();
+    for seed in first..first + count {
+        if std::panic::catch_unwind(|| run_with(seed, 25, false, true)).is_err() {
+            failed.push(seed);
+        }
+    }
+    assert!(failed.is_empty(), "failing seeds: {failed:?}");
+    let made = LINKS_MADE.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("{made} hard links made");
+    assert!(count < 50 || made > 0, "no link step ever made a link");
 }
 
 /// Seeds that once failed, kept as fixed regressions. The restore ones lost
@@ -958,4 +1324,25 @@ fixed_seeds! {
     seed_9023788_restored_is_not_a_tree_entry: 9023788,
     seed_6_moved_into_the_overlay: 6,
     seed_11_moved_into_the_overlay: 11,
+}
+
+/// Seeds of the run with hard links that once failed: a refused rename (or
+/// exchange, or a directory rename) of a linked name lost the target, or
+/// carried a linked name onto a visible path.
+macro_rules! fixed_link_seeds {
+    ($($name:ident: $seed:expr,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                run_with($seed, 25, false, true);
+            }
+        )*
+    };
+}
+
+fixed_link_seeds! {
+    seed_17020552_refused_rename_kept_the_target: 17020552,
+    seed_17025443_refused_rename_kept_the_target: 17025443,
+    seed_17036586_refused_rename_kept_the_target: 17036586,
+    seed_17038837_refused_rename_kept_the_target: 17038837,
 }

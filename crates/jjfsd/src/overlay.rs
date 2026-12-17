@@ -61,12 +61,20 @@
 //!   entry there, the directory is gone, no record names the file) are moved to
 //!   `lost-`, never deleted; a record with no bytes file names nothing and is
 //!   dropped.
+//! * Hard links come back as one inode: records that name one bytes file are
+//!   the names of one file. A hydration makes the inode at the first such name
+//!   it meets and defers the others, which `snapshot::restore_links` links
+//!   under the store lock: at the start, before anything is served (it hydrates
+//!   their directories), and at later snapshots for those whose directory could
+//!   not be read yet. No bytes file a record names is ever deleted or set
+//!   aside.
 //! * Unlinked files that are still open keep their staging file. Their inodes
 //!   are queued as orphans and their staging files deleted by the next snapshot
 //!   or checkout that finds them closed.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd as _;
@@ -179,9 +187,26 @@ pub struct Overlay {
     /// Inodes a checkout took out of a directory behind the store's back, with
     /// that directory: the next snapshot unlinks them in the store.
     detached: Mutex<Vec<(INodeNo, INodeNo)>>,
+    /// What the kernel must be told once the store lock is released, from
+    /// work that runs under it outside a checkout's own merge (a snapshot's
+    /// split of a hard link; the settling of detached names): sent by the
+    /// control handler.
+    invalidations: Mutex<crate::checkout::Invalidations>,
     next_file: AtomicU64,
     /// The times clean files showed, kept across restarts.
     clean_times: crate::clean_times::CleanTimes,
+    /// Hard links after a restart: the directories that hold records of a
+    /// bytes file other records name too, not hydrated yet for them; see
+    /// `snapshot::restore_links`.
+    link_dirs: Mutex<Vec<String>>,
+    /// Further names of a linked file whose directory's hydration found the
+    /// inode of their bytes made already, as `(directory path, name,
+    /// record)`: they need that inode, which only a pass under the store lock
+    /// can reach (`snapshot::restore_links`).
+    deferred_links: Mutex<Vec<(String, String, Persist)>>,
+    /// The inode made this run for each bytes file that several records
+    /// name, so further names find it.
+    link_inodes: Mutex<HashMap<String, INodeNo>>,
     /// Holds the `flock` on the state directory.
     _lock: fs::File,
 }
@@ -350,6 +375,17 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+/// A waiting name that gave way to a new entry (see
+/// [`Overlay::claim_waiting`]), kept to be given back if the operation fails.
+pub struct ClaimedWaiting {
+    dir: String,
+    name: String,
+    path: String,
+    entry: Persist,
+    /// Where its bytes were set aside to, and where they were.
+    aside: Option<(PathBuf, PathBuf)>,
+}
+
 /// A test's callback for [`Overlay::test_point`].
 #[cfg(feature = "test-hooks")]
 pub type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -375,7 +411,12 @@ const MAX_CACHED_LISTINGS: usize = 4096;
 
 /// Moves `file` into the run's `lost-` directory, creating it on first use.
 /// Never deletes; a failure is logged and the file stays where it is.
-fn move_to_lost(state_dir: &Path, lost: &mut Option<PathBuf>, file: &Path, why: &str) -> bool {
+fn move_to_lost(
+    state_dir: &Path,
+    lost: &mut Option<PathBuf>,
+    file: &Path,
+    why: &str,
+) -> Option<PathBuf> {
     let result = (|| -> io::Result<PathBuf> {
         let dir = match lost {
             Some(dir) => dir.clone(),
@@ -395,11 +436,11 @@ fn move_to_lost(state_dir: &Path, lost: &mut Option<PathBuf>, file: &Path, why: 
     match result {
         Ok(target) => {
             tracing::warn!("{why}: its bytes are kept in {}", target.display());
-            true
+            Some(target)
         }
         Err(error) => {
             tracing::error!("cannot move {} aside ({why}): {error}", file.display());
-            false
+            None
         }
     }
 }
@@ -636,14 +677,232 @@ impl Overlay {
             .push((ino, parent));
     }
 
-    /// Takes the queued detachments.
+    /// Takes the queued detachments, the classifier's too.
     pub fn take_detached(&self) -> Vec<(INodeNo, INodeNo)> {
-        std::mem::take(
+        let mut detached = std::mem::take(
             &mut *self
                 .detached
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        detached.extend(self.classifier.take_detached());
+        detached
+    }
+
+    /// Notes that the kernel must forget the name `name` in `parent` (it
+    /// names another inode now) and the attributes of `ino` (the inode it
+    /// named, whose link count changed).
+    pub fn queue_name_change(&self, parent: INodeNo, name: OsString, ino: INodeNo) {
+        let mut queued = self
+            .invalidations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queued.entries.push((parent, name));
+        queued.attributes.insert(ino);
+    }
+
+    /// The attributes of `ino` changed (its link count) with no name
+    /// changing: queued like [`Self::queue_name_change`].
+    pub fn queue_attribute_change(&self, ino: INodeNo) {
+        self.invalidations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attributes
+            .insert(ino);
+    }
+
+    /// The inodes whose attributes the kernel is to be told to drop, as
+    /// queued so far (not taken).
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn queued_attribute_invalidations(&self) -> Vec<INodeNo> {
+        self.invalidations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attributes
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Takes what [`Self::queue_name_change`] noted, to send once no store
+    /// lock is held.
+    pub(crate) fn take_invalidations(&self) -> crate::checkout::Invalidations {
+        std::mem::take(
+            &mut *self
+                .invalidations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// Takes the directories to hydrate for hard links (see `link_dirs`).
+    pub fn take_link_dirs(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .link_dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Whether hard links wait to be restored.
+    pub fn has_link_work(&self) -> bool {
+        !self
+            .link_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            || !self
+                .deferred_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+    }
+
+    /// A further name `name` in the directory `dir_path` of a linked file
+    /// whose inode exists already; see `deferred_links`.
+    pub fn defer_link(&self, dir_path: &str, name: String, entry: Persist) {
+        self.deferred_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((dir_path.to_owned(), name, entry));
+    }
+
+    /// The name `name` in the directory `dir_path` is taken by a new entry
+    /// (made, linked or renamed there): a further name of a linked file that
+    /// waits for it gives way, and only its own record leaves the index; its
+    /// bytes stay with the file's other names.
+    pub fn claim_waiting(&self, dir_path: &str, name: &str) -> Vec<ClaimedWaiting> {
+        let claimed: Vec<(String, String, Persist)> = {
+            let mut deferred = self
+                .deferred_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (claimed, kept) = std::mem::take(&mut *deferred)
+                .into_iter()
+                .partition(|(dir, waiting, _)| dir == dir_path && waiting == name);
+            *deferred = kept;
+            claimed
+        };
+        claimed
+            .into_iter()
+            .map(|(dir, name, entry)| {
+                let path = if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                };
+                tracing::warn!(
+                    "{path} was made anew while it waited to be linked again; the new entry stays"
+                );
+                let aside = self.give_up_waiting(&path, &entry);
+                ClaimedWaiting {
+                    dir,
+                    name,
+                    path,
+                    entry,
+                    aside,
+                }
+            })
+            .collect()
+    }
+
+    /// The operation that claimed the names (see [`Self::claim_waiting`])
+    /// failed: they wait again, with their records, and the bytes set aside
+    /// for them come back.
+    pub fn restore_waiting(&self, claimed: Vec<ClaimedWaiting>) {
+        for waiting in claimed {
+            if let Some((aside, file)) = &waiting.aside
+                && let Err(error) = fs::rename(aside, file)
+            {
+                tracing::error!(
+                    "cannot put {} back from {}: {error}",
+                    file.display(),
+                    aside.display()
+                );
+            }
+            self.classifier
+                .restore_record(&waiting.path, &waiting.entry);
+            self.deferred_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((waiting.dir, waiting.name, waiting.entry));
+        }
+    }
+
+    /// Drops the waiting name at `path` (its record `entry` only). When it
+    /// was the last name of its file, its bytes are set aside in `lost-`
+    /// first, before the record goes: a bytes file is deleted only once no
+    /// record names it, so it must leave the data directory while one does.
+    /// Returns where the bytes went and where they were, if they were set
+    /// aside.
+    fn give_up_waiting(&self, path: &str, entry: &Persist) -> Option<(PathBuf, PathBuf)> {
+        let mut aside = None;
+        if matches!(entry.kind, PersistKind::File { .. })
+            && self.classifier.is_last_record(path, entry)
+        {
+            let file = self.data_dir.join(&entry.data);
+            if file.exists() {
+                let mut lost = self
+                    .lost
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let why = format!("{path} waited to be linked again and its place was taken");
+                match move_to_lost(&self.state_dir, &mut lost, &file, &why) {
+                    Some(target) => aside = Some((target, file)),
+                    // Kept where it is: nothing may delete it.
+                    None => self.classifier.keep_bytes(file),
+                }
+            }
+        }
+        self.classifier.forget_record(path, entry);
+        aside
+    }
+
+    /// A waiting name of a linked file cannot come back: its own record
+    /// leaves the index, and its bytes go to `lost-` unless another record
+    /// names them.
+    pub fn lose_waiting(&self, path: &str, entry: &Persist) {
+        let _ = self.give_up_waiting(path, entry);
+    }
+
+    /// Takes the deferred names.
+    pub fn take_deferred_links(&self) -> Vec<(String, String, Persist)> {
+        std::mem::take(
+            &mut *self
+                .deferred_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Whether the index holds another record of the bytes file of `entry`
+    /// than the one at `path`: a hard link, so its bytes are not this
+    /// name's alone.
+    pub fn bytes_shared(&self, entry: &Persist) -> bool {
+        matches!(entry.kind, PersistKind::File { .. })
+            && self.classifier.bytes_file_refs(&entry.data) > 1
+    }
+
+    /// The live overlay file made this run for the bytes file of `entry`.
+    pub fn link_inode(&self, entry: &Persist) -> Option<INodeNo> {
+        let ino = *self
+            .link_inodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&entry.data)?;
+        (self.classifier.name_count(ino) > 0).then_some(ino)
+    }
+
+    /// Notes the inode made for the bytes file of `entry`.
+    pub fn set_link_inode(&self, entry: &Persist, ino: INodeNo) {
+        if matches!(entry.kind, PersistKind::File { .. }) {
+            self.link_inodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.data.clone(), ino);
+        }
     }
 
     /// The path of the bytes file of a restored overlay file.
@@ -675,6 +934,11 @@ impl Overlay {
     fn lose_bytes(&self, path: &str, entry: &Persist) {
         let why = format!("the tree has an entry at {path} now, so the ignored one is set aside");
         match entry.kind {
+            // Another record names the bytes file (a hard link): the bytes
+            // are that name's too, and stay.
+            PersistKind::File { .. } if self.classifier.bytes_file_refs(&entry.data) > 0 => {
+                tracing::warn!("{why}; the bytes stay with another name of the file");
+            }
             PersistKind::File { .. } => {
                 let file = self.data_dir.join(&entry.data);
                 if file.exists() {
@@ -682,7 +946,7 @@ impl Overlay {
                         .lost
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !move_to_lost(&self.state_dir, &mut lost, &file, &why) {
+                    if move_to_lost(&self.state_dir, &mut lost, &file, &why).is_none() {
                         // Its node may still be cleaned up later: the bytes
                         // must stay where they are, not be deleted with it.
                         self.classifier.keep_bytes(file);
@@ -773,9 +1037,38 @@ impl Overlay {
     }
 
     /// The directory at `old` moved: entries the index holds below it, that no
-    /// hydration has made yet, move with it.
+    /// hydration has made yet, move with it, and so do the hard links that
+    /// wait to be linked again (their records moved in the index).
     pub fn rekey_restored(&self, old: &str, new: &str) {
         let below = format!("{old}/");
+        for (dir, name, _) in self
+            .deferred_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter_mut()
+        {
+            let path = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if path == old || path.starts_with(&below) {
+                let moved = format!("{new}{}", &path[old.len()..]);
+                let (moved_dir, moved_name) = moved.rsplit_once('/').unwrap_or(("", &moved));
+                *dir = moved_dir.to_owned();
+                *name = moved_name.to_owned();
+            }
+        }
+        for dir in self
+            .link_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter_mut()
+        {
+            if dir == old || dir.starts_with(&below) {
+                *dir = format!("{new}{}", &dir[old.len()..]);
+            }
+        }
         let mut restored = self
             .restored
             .lock()
@@ -877,8 +1170,22 @@ impl Overlay {
                         (path, entry.clone())
                     })
                 })
-                .collect()
+                .collect::<std::collections::BTreeMap<String, Persist>>()
         };
+        let mut pending = pending;
+        for (dir, name, entry) in self
+            .deferred_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            let path = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            pending.insert(path, entry.clone());
+        }
         self.classifier.compact_index(pending);
     }
 
@@ -917,6 +1224,25 @@ impl Overlay {
             // The rules may differ from the ones that ignored these entries.
             classifier.mark_rules_changed();
         }
+        // A bytes file several records name is one inode with several names
+        // (hard links): their directories are hydrated at the start, so the
+        // names are linked again before anyone looks (`restore_links`).
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for entry in entries.values() {
+            if matches!(entry.kind, PersistKind::File { .. }) {
+                *counts.entry(entry.data.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut link_dirs: Vec<String> = entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry.kind, PersistKind::File { .. })
+                    && counts.get(entry.data.as_str()).is_some_and(|n| *n > 1)
+            })
+            .map(|(path, _)| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned())
+            .collect();
+        link_dirs.sort();
+        link_dirs.dedup();
         let mut restored: HashMap<String, Vec<(String, Persist)>> = HashMap::new();
         for (path, entry) in entries {
             let (parent, name) = match path.rsplit_once('/') {
@@ -960,11 +1286,15 @@ impl Overlay {
             restored: Mutex::new(restored),
             lost: Mutex::new(lost),
             detached: Mutex::new(Vec::new()),
+            invalidations: Mutex::new(crate::checkout::Invalidations::default()),
             #[cfg(feature = "test-hooks")]
             test_hook: Mutex::new(None),
             busy: AtomicU64::new(0),
             listings: Mutex::new(HashMap::new()),
             next_file: AtomicU64::new(1),
+            link_dirs: Mutex::new(link_dirs),
+            deferred_links: Mutex::new(Vec::new()),
+            link_inodes: Mutex::new(HashMap::new()),
             clean_times: crate::clean_times::CleanTimes::open(state_dir),
             _lock: lock,
         })
@@ -1079,6 +1409,7 @@ impl Overlay {
             || self.classifier.reclassify_pending()
             || self.classifier.orphans_pending()
             || self.classifier.index_unwritten()
+            || self.has_link_work()
         {
             return None;
         }
@@ -1386,6 +1717,30 @@ impl Overlay {
 }
 
 impl Overlay {
+    /// Removes in the store the parent links of the queued detachments (see
+    /// [`Self::take_detached`]). Runs under the snapshot's or checkout's
+    /// `lock_all`.
+    pub fn settle_detached(&self, locked: &mut LockedInodes<'_>) {
+        for (ino, parent) in self.take_detached() {
+            if let Ok(inode) = locked.get_mut(ino) {
+                let _ = inode.add_remove_parent(None, Some(parent));
+                // A name of it is gone: its link count changed, which the
+                // kernel may still show from before.
+                self.invalidations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .attributes
+                    .insert(ino);
+                // Its last name went this way: the cleanup of closed,
+                // unlinked inodes takes it (and its bytes, once no record
+                // names them).
+                if inode.parents.is_empty() {
+                    self.add_orphan(ino);
+                }
+            }
+        }
+    }
+
     /// Deletes the staging files of queued orphans that no entry and no
     /// handle reaches any more, and re-queues those still open. Runs under
     /// the snapshot's or checkout's `lock_all`.

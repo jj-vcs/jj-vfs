@@ -94,6 +94,10 @@ pub struct JjFile {
     /// For a file made as an overlay file: the classifier, which deletes its
     /// bytes only once the index no longer records them on disk.
     bytes_owner: Option<Arc<crate::classify::Classifier>>,
+    /// The bytes file already handed to `bytes_owner` for deletion: never
+    /// handed twice, since by a later cleanup another inode may use it (a
+    /// further name of the file restored after a restart).
+    handed_over: Option<PathBuf>,
     /// Where this file's bytes are, when it is a directory's `.gitignore`;
     /// kept current so the classifier can read the rules (see `classify`).
     rules: Option<Arc<RuleCell>>,
@@ -122,6 +126,7 @@ impl JjFile {
             local: write::LocalAttrs::default(),
             overlay_ino: None,
             bytes_owner: None,
+            handed_over: None,
             rules: None,
         }
     }
@@ -144,6 +149,7 @@ impl JjFile {
             local: write::LocalAttrs::default(),
             overlay_ino: None,
             bytes_owner: None,
+            handed_over: None,
             rules: None,
         }
     }

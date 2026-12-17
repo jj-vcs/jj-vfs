@@ -14,7 +14,8 @@ Status: proposal for demo 3. Everything here may still change.
 
 ```text
 jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
-      --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>]
+      --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>] \
+      [--no-passthrough]
 ```
 
 * `--daemon-socket`: jj-daemon's Unix socket. jjfsd connects, calls `Hello`,
@@ -32,6 +33,12 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
   checkout still running, or a snapshot answered whose checkout has not come
   yet, extends it up to three times as long. jjfsd says on stderr that it is
   waiting; a second signal unmounts at once.
+* `--no-passthrough`: do not ask the kernel for FUSE passthrough; jjfsd serves
+  every read and write of a locally kept file itself, for example to compare or
+  benchmark the two. The environment variable `JJFSD_PASSTHROUGH` does the same
+  with `off`, `0`, `false` or `no` (any case); `on`, `1`, `true`, `yes`, empty
+  or unset keep passthrough on, and any other value is an error at startup. The
+  flag wins over the variable.
 
 jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
 from outside, or jj-daemon refusing the workspace on the `Control` stream

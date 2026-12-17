@@ -16,8 +16,10 @@
 //! themselves are a contract.
 //!
 //! `jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name>
-//! --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>]`
+//! --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>]
+//! [--no-passthrough]`
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -54,6 +56,42 @@ pub struct Args {
     /// changes left behind; the next start moves their bytes to `lost-*`.
     #[arg(long, value_name = "SECONDS", default_value = "5", value_parser = parse_seconds)]
     pub shutdown_wait: Duration,
+
+    /// Serve every read and write of a file jjfsd keeps locally itself,
+    /// without asking the kernel for FUSE passthrough, for example to compare
+    /// or benchmark the two. `JJFSD_PASSTHROUGH=off` (or `0`, `false`, `no`)
+    /// does the same; `on`, `1`, `true`, `yes` or unset leave passthrough on.
+    /// This flag wins over the variable.
+    #[arg(long)]
+    pub no_passthrough: bool,
+}
+
+/// The environment variable that turns FUSE passthrough off or on.
+pub const PASSTHROUGH_ENV: &str = "JJFSD_PASSTHROUGH";
+
+impl Args {
+    /// Whether to ask the kernel for FUSE passthrough, given the value of
+    /// [`PASSTHROUGH_ENV`]. `--no-passthrough` wins over the variable, but a
+    /// value the variable does not accept is an error either way.
+    pub fn passthrough(&self, env: Option<OsString>) -> Result<bool, String> {
+        let from_env = match env {
+            None => true,
+            Some(value) => parse_passthrough_env(&value)?,
+        };
+        Ok(from_env && !self.no_passthrough)
+    }
+}
+
+fn parse_passthrough_env(value: &std::ffi::OsStr) -> Result<bool, String> {
+    let text = value.to_string_lossy();
+    match text.to_ascii_lowercase().as_str() {
+        "" | "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "{PASSTHROUGH_ENV}={text:?} is not accepted: use off, 0, false or no to turn \
+             passthrough off, or on, 1, true or yes (or leave it unset) to keep it on"
+        )),
+    }
 }
 
 fn parse_seconds(value: &str) -> Result<Duration, String> {
@@ -61,4 +99,77 @@ fn parse_seconds(value: &str) -> Result<Duration, String> {
         .parse()
         .map_err(|error| format!("not a number of seconds: {error}"))?;
     Duration::try_from_secs_f64(seconds).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use clap::Parser as _;
+
+    use super::*;
+
+    fn args(extra: &[&str]) -> Args {
+        let mut argv = vec![
+            "jjfsd",
+            "--daemon-socket",
+            "/s",
+            "--workspace",
+            "repo/ws",
+            "--mount",
+            "/m",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).unwrap()
+    }
+
+    fn env(value: &str) -> Option<OsString> {
+        Some(OsString::from(value))
+    }
+
+    #[test]
+    fn passthrough_is_on_by_default() {
+        assert_eq!(args(&[]).passthrough(None), Ok(true));
+        assert_eq!(args(&[]).passthrough(env("")), Ok(true));
+    }
+
+    #[test]
+    fn no_passthrough_flag_turns_it_off() {
+        assert_eq!(args(&["--no-passthrough"]).passthrough(None), Ok(false));
+    }
+
+    #[test]
+    fn env_spellings_for_off() {
+        for value in ["off", "OFF", "0", "false", "False", "no", "NO"] {
+            assert_eq!(args(&[]).passthrough(env(value)), Ok(false), "{value}");
+        }
+    }
+
+    #[test]
+    fn env_spellings_for_on() {
+        for value in ["on", "On", "1", "true", "TRUE", "yes", "Yes"] {
+            assert_eq!(args(&[]).passthrough(env(value)), Ok(true), "{value}");
+        }
+    }
+
+    #[test]
+    fn flag_wins_over_env() {
+        let args = args(&["--no-passthrough"]);
+        assert_eq!(args.passthrough(env("on")), Ok(false));
+        assert_eq!(args.passthrough(env("off")), Ok(false));
+    }
+
+    #[test]
+    fn invalid_env_value_is_an_error() {
+        let error = args(&[]).passthrough(env("of")).unwrap_err();
+        assert!(error.contains(PASSTHROUGH_ENV), "{error}");
+        assert!(error.contains("of"), "{error}");
+        assert!(error.contains("off"), "{error}");
+        // A flag does not hide a typo in the variable either.
+        assert!(
+            args(&["--no-passthrough"])
+                .passthrough(env("bogus"))
+                .is_err()
+        );
+    }
 }

@@ -42,6 +42,19 @@
 //!   counted" holds for the calls that reach jjfsd, not for such stores.
 //!   Checkouts and snapshots are jj-daemon's, not the application's: they go
 //!   through `ControlHandler`, not this wrapper.
+//! * **Passthrough.** The calls of FUSE passthrough are forwarded, so a
+//!   writable mount serves ignored (overlay) files through it as usual. While
+//!   the mount is read-only no new backing file is offered: the open is served
+//!   by jjfsd, and a write through it fails with `EROFS`. An offer is made
+//!   under the same guard as a change, so one in flight when the switch comes
+//!   completes first and counts as handed over, and any later one is refused. A
+//!   file handed over before the switch stays writable by the kernel, which
+//!   bypasses jjfsd, until it is closed. A new open of such a file joins the
+//!   existing hand-over and can write too, for as long as any handle of the
+//!   file stays open. This gap is deliberate: passthrough applies only to
+//!   ignored, overlay files, which a snapshot never takes, while the gate
+//!   protects unsaved writes to tracked files. `readdirplus` only reads, and is
+//!   forwarded always.
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -52,10 +65,12 @@ use std::sync::RwLockReadGuard;
 use core_vfs_reimpl::backends::ReaddirCallback;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
+use core_vfs_reimpl::filesystem::BackingFile;
 use core_vfs_reimpl::filesystem::FileAttr;
 use core_vfs_reimpl::filesystem::Filesystem;
 use core_vfs_reimpl::filesystem::InvalidationNotifier;
 use core_vfs_reimpl::filesystem::Opened;
+use core_vfs_reimpl::filesystem::ReaddirPlusCallback;
 use core_vfs_reimpl::filesystem::SetAttrRequest;
 use core_vfs_reimpl::filesystem::StatFs;
 use core_vfs_reimpl::fs_context::FsContext;
@@ -95,6 +110,14 @@ impl WriteGate {
             return Err(read_only_error());
         }
         Ok(WriteGuard { _guard: guard })
+    }
+
+    /// Starts the offer of a backing file: `None` while read-only, otherwise a
+    /// guard to hold until the offer is made, so that [`Self::set_read_only`]
+    /// waits for it and an offer is either complete before the switch or
+    /// refused.
+    pub fn enter_offer(&self) -> Option<WriteGuard<'_>> {
+        self.enter().ok()
     }
 
     /// Switches read-only mode on or off. Returns once every change that
@@ -245,6 +268,27 @@ impl Filesystem for GatedFilesystem {
         self.inner.open(user, ino, flags)
     }
 
+    fn supports_passthrough(&self) -> bool {
+        self.inner.supports_passthrough()
+    }
+
+    /// Refused (`None`, so the open is served by jjfsd) while read-only. The
+    /// inner filesystem is then never asked, so nothing is registered and
+    /// there is nothing to report unused.
+    fn backing_file(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        flags: OpenFlags,
+    ) -> Option<BackingFile> {
+        let _offer = self.gate.enter_offer()?;
+        self.inner.backing_file(user, ino, flags)
+    }
+
+    fn backing_file_unused(&self, user: UserContext, ino: INodeNo) {
+        self.inner.backing_file_unused(user, ino);
+    }
+
     fn create(
         &self,
         user: UserContext,
@@ -324,6 +368,17 @@ impl Filesystem for GatedFilesystem {
         callback: &mut ReaddirCallback<'_>,
     ) -> VfsResult<()> {
         self.inner.readdir(user, ino, fh, offset, callback)
+    }
+
+    fn readdirplus(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        callback: &mut ReaddirPlusCallback<'_>,
+    ) -> VfsResult<()> {
+        self.inner.readdirplus(user, ino, fh, offset, callback)
     }
 
     fn releasedir(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()> {

@@ -86,6 +86,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
@@ -174,8 +175,18 @@ pub struct Overlay {
     /// Overlay entries the index holds that no hydration has made yet, by
     /// the path of their parent directory.
     restored: Mutex<HashMap<String, Vec<(String, Persist)>>>,
-    /// The `lost-` directory of this run, once something needed it.
-    lost: Mutex<Option<PathBuf>>,
+    /// The `lost-` directory of this run, once something needed it. Shared
+    /// with the files that set their data file aside (`LostDir`).
+    lost: Arc<Mutex<Option<PathBuf>>>,
+    /// Whether the state directory ever lent a data file to the kernel (the
+    /// marker file existed at the start): a mapping made then may still
+    /// write to a restored file.
+    lent_before_start: bool,
+    /// The marker's state this run.
+    lent_marker: Mutex<LentMarker>,
+    /// Data files held open for passthrough now, and how many may be.
+    held_files: AtomicUsize,
+    max_held_files: AtomicUsize,
     /// Called at the points a test names with [`Overlay::test_point`].
     #[cfg(feature = "test-hooks")]
     test_hook: Mutex<Option<TestHook>>,
@@ -443,6 +454,92 @@ fn move_to_lost(
             None
         }
     }
+}
+
+/// The `lost-` directory of one run of jjfsd, where overlay data files the
+/// kernel may still write to are set aside instead of deleted. One directory
+/// for the whole run, so that setting aside thousands of files (a build
+/// directory that stops being ignored) makes one directory, not thousands.
+#[derive(Clone, Debug)]
+pub struct LostDir {
+    state_dir: PathBuf,
+    lost: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl LostDir {
+    /// Moves the overlay data file `file` to the `lost-` directory instead of
+    /// deleting it: a file the kernel may still write to (it was lent to it,
+    /// and a mapping can outlive every handle) must stay reachable, so a
+    /// store that lands later is not lost. A rename: the inode, and any
+    /// mapping of it, moves along. Never deletes.
+    pub fn set_aside_data_file(&self, file: &Path, why: &str) {
+        if file.exists() {
+            let mut lost = self
+                .lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            move_to_lost(&self.state_dir, &mut lost, file, why);
+        }
+    }
+}
+
+/// How many data files may be held open for passthrough at once: a quarter
+/// of the process's soft limit on open files, which every other open (tracked
+/// files, uploads, sockets) shares.
+fn default_max_held_files() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit to write to.
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
+    let soft = if known && limit.rlim_cur != libc::RLIM_INFINITY {
+        usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    (soft / 4).max(16)
+}
+
+/// Raises the soft limit on open files to the hard limit: each file lent to
+/// the kernel holds a descriptor, and the usual soft limit of 1024 would be
+/// reached by a thousand build outputs. A failure is only logged.
+pub fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit to write to.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    if limit.rlim_cur >= limit.rlim_max {
+        return;
+    }
+    limit.rlim_cur = limit.rlim_max;
+    // SAFETY: `limit` is a valid rlimit to read from.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        tracing::warn!(
+            "cannot raise the limit on open files: {}",
+            io::Error::last_os_error()
+        );
+    }
+}
+
+/// The file in the state directory that says a data file was lent to the
+/// kernel by some run of jjfsd.
+const LENT_MARKER: &str = "lent";
+
+/// What this run knows of the marker (see [`Overlay::note_offer`]).
+#[derive(Debug, Default)]
+struct LentMarker {
+    /// The marker file is there.
+    present: bool,
+    /// This run created it (an earlier run's marker is never removed).
+    created_here: bool,
+    /// Offers made and offers reported unused this run.
+    offered: u64,
+    declined: u64,
 }
 
 /// Reads the overlay index, drops what cannot come back (a bytes file that is
@@ -1284,7 +1381,11 @@ impl Overlay {
             data_dir_syncs: AtomicU64::new(0),
             state_dir: state_dir.to_owned(),
             restored: Mutex::new(restored),
-            lost: Mutex::new(lost),
+            lost: Arc::new(Mutex::new(lost)),
+            lent_before_start: state_dir.join(LENT_MARKER).exists(),
+            lent_marker: Mutex::new(LentMarker::default()),
+            held_files: AtomicUsize::new(0),
+            max_held_files: AtomicUsize::new(default_max_held_files()),
             detached: Mutex::new(Vec::new()),
             invalidations: Mutex::new(crate::checkout::Invalidations::default()),
             #[cfg(feature = "test-hooks")]
@@ -1323,6 +1424,14 @@ impl Overlay {
             state.dirty_announced = true;
             self.signal.raise();
         }
+        state.generation
+    }
+
+    /// Assigns the next generation without announcing anything: for a change
+    /// that is already announced (it only re-dates it).
+    pub fn take_generation(&self) -> u64 {
+        let mut state = self.state();
+        state.generation += 1;
         state.generation
     }
 
@@ -1514,6 +1623,114 @@ impl Overlay {
     /// Whether a checkout is retiring entries right now.
     pub fn is_checkout_applying(&self) -> bool {
         self.checkout_phase() == CheckoutPhase::Retiring
+    }
+
+    /// The state directory: where `lost-` directories go.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Takes one of the slots for data files held open for passthrough:
+    /// `false` when they are all taken. Each held file keeps a descriptor, and
+    /// a process at its limit fails every open, tracked files included.
+    pub fn take_hold_slot(&self) -> bool {
+        let mut held = self.held_files.load(Ordering::SeqCst);
+        loop {
+            if held >= self.max_held_files.load(Ordering::SeqCst) {
+                return false;
+            }
+            match self.held_files.compare_exchange(
+                held,
+                held + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// Gives a slot back (see [`Self::take_hold_slot`]).
+    pub fn give_back_hold_slot(&self) {
+        let mut held = self.held_files.load(Ordering::SeqCst);
+        while held > 0 {
+            match self.held_files.compare_exchange(
+                held,
+                held - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// Sets how many data files may be held open for passthrough at once.
+    pub fn set_max_held_files(&self, max: usize) {
+        self.max_held_files.store(max, Ordering::SeqCst);
+    }
+
+    /// Where this run sets aside data files the kernel may write to.
+    pub fn lost_dir(&self) -> LostDir {
+        LostDir {
+            state_dir: self.state_dir.clone(),
+            lost: self.lost.clone(),
+        }
+    }
+
+    /// Whether an earlier run lent a data file to the kernel, so that a
+    /// restored file may be mapped by a process that outlived it. Only then
+    /// is a restored file a lent one: a state directory that never lent
+    /// anything (no privilege, or never an offer) has no such mapping, and
+    /// treating its files as lent would copy them for every pin and move
+    /// every retired one to `lost-`.
+    pub fn lent_before_start(&self) -> bool {
+        self.lent_before_start
+    }
+
+    /// A data file is about to be offered to the kernel: records, durably and
+    /// before the offer is made, that this state directory lends files. An
+    /// error means no offer may be made (a lent file with no marker would be
+    /// treated as never lent after a restart).
+    pub fn note_offer(&self) -> io::Result<()> {
+        let mut marker = self
+            .lent_marker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !marker.present {
+            let path = self.state_dir.join(LENT_MARKER);
+            let existed = path.exists();
+            if !existed {
+                fs::File::create(&path)?.sync_all()?;
+                sync_dir(&self.state_dir)?;
+            }
+            marker.present = true;
+            marker.created_here = !existed;
+        }
+        marker.offered += 1;
+        Ok(())
+    }
+
+    /// An offer was not used: the kernel refused the registration. When
+    /// every offer of this run was refused and this run made the marker, the
+    /// kernel never had a file, so the marker goes again (a mount without the
+    /// privilege leaves no trace).
+    pub fn note_offer_declined(&self) {
+        let mut marker = self
+            .lent_marker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        marker.declined += 1;
+        if marker.present
+            && marker.created_here
+            && marker.declined >= marker.offered
+            && fs::remove_file(self.state_dir.join(LENT_MARKER)).is_ok()
+        {
+            marker.present = false;
+            marker.created_here = false;
+        }
     }
 
     /// The root tree currently served.
@@ -1773,7 +1990,7 @@ impl Overlay {
                 .as_any_mut()
                 .and_then(|any| any.downcast_mut::<JjFile>())
             {
-                file.discard_staging();
+                file.discard_unreachable_staging();
             }
         }
     }

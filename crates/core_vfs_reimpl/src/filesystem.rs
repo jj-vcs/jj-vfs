@@ -100,6 +100,17 @@ pub enum BackingScope {
     Overlay,
 }
 
+/// A marker a product registers in the [`Extensions`] it gives `VfsCore` when
+/// its file backends may offer backing files ([`FileBackend::backing_file`]):
+/// `VfsCore::supports_passthrough` is then true, and the mount asks the kernel
+/// for passthrough, which has a price (see
+/// [`Filesystem::supports_passthrough`]).
+///
+/// [`Extensions`]: crate::extensions::Extensions
+/// [`FileBackend::backing_file`]: crate::backends::FileBackend::backing_file
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OffersBackingFiles;
+
 /// A local file a backend offers as the backing store of one open, from
 /// [`Filesystem::backing_file`].
 ///
@@ -143,9 +154,10 @@ impl BackingFile {
     /// Whether the open with `flags` may use passthrough. The one place the
     /// scope rule is applied; the adapter asks it before registering.
     pub fn permits(&self, _flags: OpenFlags) -> bool {
-        match self.scope {
-            BackingScope::Overlay => true,
-        }
+        // The one scope permits every open. A new scope must decide here:
+        // this irrefutable pattern stops compiling when one is added.
+        let BackingScope::Overlay = self.scope;
+        true
     }
 }
 
@@ -323,6 +335,12 @@ pub trait Filesystem: Send + Sync {
     ) -> Option<BackingFile> {
         None
     }
+
+    /// Called by the adapter when a file [`Self::backing_file`] offered for
+    /// an open was not used: the kernel refused it, so that open is served
+    /// through `read` and `write`. Nothing writes behind the backend's back
+    /// on account of that offer. Default: nothing.
+    fn backing_file_unused(&self, _user: UserContext, _ino: INodeNo) {}
 
     /// Creates and opens a regular file: `mknod` followed by `open`.
     fn create(

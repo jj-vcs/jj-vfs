@@ -24,6 +24,7 @@ use core_vfs_reimpl::extensions::Extensions;
 use core_vfs_reimpl::extensions::ExtensionsBuilder;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::user_context::UserContext;
+use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
@@ -40,14 +41,13 @@ pub fn owner() -> UserContext {
     UserContext::new(1000, 1000)
 }
 
-/// The extensions jjfsd registers: the client, the workspace and the
-/// overlay.
+/// The extensions jjfsd registers (`root_extensions`, as the daemon builds
+/// them) and the overlay.
 pub fn extensions(cas: &Arc<FakeCas>, overlay: &Arc<Overlay>) -> ExtensionsBuilder {
     let client: Arc<dyn CasClient> = cas.clone();
-    ExtensionsBuilder::new()
-        .with(client)
-        .with(workspace())
-        .with(overlay.clone())
+    let mut builder = root_extensions(client, workspace(), None);
+    builder.insert(overlay.clone());
+    builder
 }
 
 pub struct Env {

@@ -96,6 +96,17 @@ them into its page cache without asking jjfsd. Once the mount is read-only the
 kernel's later writeback of those pages fails with `EROFS` and the bytes are
 dropped; only a process that calls `msync` or `fsync` sees the error.
 
+Passthrough works on a writable mount as usual. While the mount is read-only no
+new file is handed to the kernel for passthrough: the open is served by jjfsd
+and a write through it fails with `EROFS`. A file handed over before the switch
+stays writable by the kernel, which bypasses jjfsd, until it is closed. A new
+open of such a file joins the existing hand-over and can write too, for as long
+as any handle of the file stays open. That is
+deliberate: passthrough applies only to ignored (overlay) files, which are never
+snapshotted, while the gate protects unsaved writes to tracked files. A hand-over
+in flight when the switch comes either completes first and counts as handed over,
+or is refused.
+
 Limitation: one jj-daemon runs per OS user and serves all of that user's mounts,
 so every mount gets the same global settings. A different `$HOME` or
 `$XDG_CONFIG_HOME` under one uid (sudo with a preserved environment, environment

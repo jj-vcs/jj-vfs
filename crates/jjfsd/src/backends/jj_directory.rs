@@ -210,7 +210,11 @@ pub fn root_extensions(
     marker: Option<MarkerConfig>,
 ) -> ExtensionsBuilder {
     let mut builder = ExtensionsBuilder::new();
-    builder.insert(cas).insert(workspace);
+    // Overlay files are offered for FUSE passthrough (see `JjFile`).
+    builder
+        .insert(cas)
+        .insert(workspace)
+        .insert(core_vfs_reimpl::filesystem::OffersBackingFiles);
     if let Some(marker) = marker {
         builder.insert(marker);
     }

@@ -787,9 +787,14 @@ impl fuser::Filesystem for FuserAdapter {
                     fh: fuser_fh(opened.fh),
                     can_cache: opened.can_cache,
                 };
-                let refused = self
-                    .passthrough
-                    .open(sink, ino(ino_), opened.fh, open_flags, offer);
+                let refused = self.passthrough.open_with(
+                    sink,
+                    ino(ino_),
+                    opened.fh,
+                    open_flags,
+                    offer,
+                    || self.fs.backing_file_unused(user(req), ino(ino_)),
+                );
                 if refused.is_err() {
                     self.release_refused(req, ino(ino_), opened.fh);
                 }
@@ -862,8 +867,12 @@ impl fuser::Filesystem for FuserAdapter {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let result = self.fs.release(user(req), ino(ino_), fh(fh_));
-        if let Some(ino) = self.passthrough.release(fh(fh_)) {
+        // The kernel registration first, then the backend's release (see
+        // `Passthrough::release_then`).
+        let (result, released) = self
+            .passthrough
+            .release_then(fh(fh_), || self.fs.release(user(req), ino(ino_), fh(fh_)));
+        if let Some(ino) = released {
             invalidate_attributes(&self.notifier, ino);
         }
         self.reply_empty(reply, result, "release");
@@ -1021,9 +1030,14 @@ impl fuser::Filesystem for FuserAdapter {
                     fh: fuser_fh(opened.fh),
                     can_cache: opened.can_cache,
                 };
-                let refused = self
-                    .passthrough
-                    .open(sink, attr.ino, opened.fh, open_flags, offer);
+                let refused = self.passthrough.open_with(
+                    sink,
+                    attr.ino,
+                    opened.fh,
+                    open_flags,
+                    offer,
+                    || self.fs.backing_file_unused(user(req), attr.ino),
+                );
                 if refused.is_err() {
                     // The kernel got an error, not the entry the create
                     // counted.

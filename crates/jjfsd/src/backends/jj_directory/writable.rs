@@ -326,6 +326,15 @@ impl JjDirectory {
         }
     }
 
+    /// Gives the recorded change of `name`, if any, a fresh generation: a
+    /// snapshot held its report back, so the checkout of that snapshot must
+    /// keep the change (see `merge_directory`).
+    pub(crate) fn restamp_change(&mut self, name: &OsStr, generation: impl FnOnce() -> u64) {
+        if let Some(change) = self.changes.get_mut(name) {
+            change.generation = generation();
+        }
+    }
+
     /// Every changed name since the base, sorted by name.
     pub fn changes(&self) -> &BTreeMap<OsString, EntryChange> {
         &self.changes
@@ -688,6 +697,8 @@ impl JjDirectory {
             executable,
             entry.perm,
             ino,
+            overlay.lost_dir(),
+            overlay.lent_before_start(),
         );
         file.own_bytes_by(overlay.classifier_handle());
         entries.insert_new_child(
@@ -970,6 +981,14 @@ impl JjDirectory {
                 continue;
             }
             found = true;
+            // A held file whose promotion waits for its handle, and whose
+            // name a snapshot kept a change for (it held back the deletion of
+            // what the base had there), is about to replace the base's entry:
+            // it keeps the name, so the file is not set aside and its later
+            // writes still reach a snapshot.
+            if self.changes.contains_key(&name) && classifier.is_promotion_deferred(ino) {
+                continue;
+            }
             // A name of a file with hard links gives way to the tree's entry,
             // whatever its kind: the other names keep the bytes.
             // A file whose bytes another record names (a name of it waits to
@@ -1919,13 +1938,14 @@ fn restore_overlay(
         }
         let (kind, child) = match &entry.kind {
             PersistKind::File { executable } => {
-                let file = JjFile::restored_overlay(
+                let mut file = JjFile::restored_overlay(
                     overlay.restored_data_path(&entry),
                     *executable,
                     entry.perm,
                     ino,
+                    overlay.lost_dir(),
+                    overlay.lent_before_start(),
                 );
-                let mut file = file;
                 file.own_bytes_by(overlay.classifier_handle());
                 (FileType::RegularFile, NewChild::File(Box::new(file)))
             }
@@ -2056,6 +2076,22 @@ impl JjDirectory {
         if FAIL_ADD_CHILD.with(std::cell::Cell::get) || trips(&FAIL_NTH_ADD_CHILD) {
             return Err(VfsError::internal("add_child fails (test hook)").with_errno(libc::EIO));
         }
+        if name == GITIGNORE_NAME
+            && self
+                .classifier
+                .as_ref()
+                .is_some_and(|classifier| classifier.is_held(ino))
+        {
+            // Writes the kernel makes straight to the file would never reach
+            // the classifier, which must see every change of a rule file.
+            // This is the only guard: `Classifier::hold` refuses a file that
+            // is named `.gitignore`, so a held file never is one, and without
+            // this refusal a rename could make one of it.
+            return Err(VfsError::failed_precondition(
+                "a file the kernel writes to directly cannot become a .gitignore; close it first",
+            )
+            .with_errno(libc::EBUSY));
+        }
         let (overlay, base_kind) = self.before_change(context, name)?;
         self.forget_times(&overlay, name);
         let was_overlay = overlay.classifier().is_ignored_node(ino);
@@ -2161,7 +2197,13 @@ impl JjDirectory {
                 overlay.classifier().mark_rules_changed();
                 return Ok(());
             }
-            overlay.classifier().unmark(ino);
+            if !overlay.classifier().unmark(ino) {
+                // The kernel writes to this file directly: it stays an
+                // overlay entry, hidden, until its last handle is released,
+                // which announces it. No change is recorded now; the walk
+                // reports it where it stands once it is a normal entry.
+                return Ok(());
+            }
         } else if let Some(old) = old_path {
             // Overlay entries below a directory that moves move with it.
             overlay.note_dir_moved(&old, ino);

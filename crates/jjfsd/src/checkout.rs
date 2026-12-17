@@ -914,7 +914,7 @@ impl Merge<'_, '_, '_> {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let perm = file.become_overlay(context, dest, child);
+                let perm = file.become_overlay(context, overlay, dest, child);
                 file.own_bytes_by(overlay.classifier_handle());
                 Persist {
                     kind: PersistKind::File { executable },
@@ -996,6 +996,10 @@ impl Merge<'_, '_, '_> {
                 let Some(file) = self.file(ino)? else {
                     return Ok(Outcome::Replace);
                 };
+                // A file the kernel may have written to since its snapshot
+                // (a mapping outlives the handle) is changed again: it is not
+                // what the snapshot committed, so it is kept.
+                file.heal_unseen_writes(overlay);
                 if let Some(generation) = file.generation()
                     && generation > keep
                 {
@@ -1189,7 +1193,15 @@ impl Merge<'_, '_, '_> {
     fn discard_subtree(&mut self, ino: INodeNo) -> VfsResult<()> {
         let inode = self.locked.get_mut(ino)?;
         match &mut inode.kind {
-            InodeKind::File { .. } => {
+            InodeKind::File { backend, .. } => {
+                // The checkout removes it, not the user: a lent data file is
+                // set aside by the orphan cleanup, not deleted.
+                if let Some(file) = backend
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<JjFile>())
+                {
+                    file.set_removed_by_checkout();
+                }
                 self.overlay.add_orphan(ino);
             }
             InodeKind::Directory { backend } => {

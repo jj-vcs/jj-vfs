@@ -14,10 +14,12 @@
 
 //! Backend trait and directory-iteration types for directory inodes.
 
+use std::any::Any;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::time::SystemTime;
 
+use crate::core_vfs::error::VfsError;
 use crate::core_vfs::error::VfsResult;
 use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::types::BackendAttr;
@@ -45,7 +47,11 @@ pub struct OpendirResult {
 pub type ReaddirCallback<'a> = &'a mut (dyn FnMut(InodeId, u64, FileType, &OsStr) -> bool + Send);
 
 /// Backend trait representing a single directory in the virtual filesystem.
-pub trait DirectoryBackend: Send {
+///
+/// Supertrait [`Any`] enables trait upcasting (`backend as &dyn Any`) so
+/// consumer-specific observers or adapters can downcast to concrete backend
+/// types without adding product-specific methods to this trait.
+pub trait DirectoryBackend: Any + Send {
     /// Returns `true` if the directory contains no child entries (excluding
     /// `.` and `..`).
     fn is_empty(&mut self, context: &FsContext<'_>) -> VfsResult<bool>;
@@ -89,6 +95,12 @@ pub trait DirectoryBackend: Send {
     /// Computes or retrieves the SHA256 hash of directory entries.
     fn get_digest(&mut self, _context: &FsContext<'_>) -> VfsResult<String> {
         Ok(String::new())
+    }
+
+    /// Returns the value of extended attribute `name`, or `ENODATA` if the
+    /// attribute is not present.
+    fn getxattr(&mut self, _context: &FsContext<'_>, _name: &OsStr) -> VfsResult<Vec<u8>> {
+        Err(VfsError::from_errno(libc::ENODATA))
     }
 
     /// Adds a child entry with `name`, `inode_id`, and `file_type` to the

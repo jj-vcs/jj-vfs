@@ -17,13 +17,15 @@
 use crate::core_vfs::clock::Clock;
 use crate::core_vfs::extensions::Extensions;
 use crate::core_vfs::inode_store::InodeStore;
+use crate::core_vfs::op_context::OpOrigin;
 use crate::core_vfs::user_context::UserContext;
 
-/// What an inode backend gets for one filesystem operation: who is calling, the
-/// in-memory inode store, the clock, the product's extensions, and the runtime
-/// to block on for async work.
+/// What an inode backend gets for one filesystem operation: who is calling,
+/// which subsystem initiated the operation, the in-memory inode store, the
+/// clock, the product's extensions, and the runtime to block on for async work.
 pub struct FsContext<'a> {
     pub user_context: UserContext,
+    pub origin: OpOrigin,
     pub inode_store: &'a InodeStore,
     pub clock: &'a dyn Clock,
     pub extensions: &'a Extensions,

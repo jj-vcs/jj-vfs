@@ -14,6 +14,7 @@
 
 //! In-memory inode representation and backend dispatch.
 
+use std::ffi::OsStr;
 use std::time::SystemTime;
 
 use crate::core_vfs::backends::DirectoryBackend;
@@ -209,6 +210,16 @@ impl Inode {
             InodeKind::Directory { backend } => backend.get_digest(context),
             InodeKind::File { backend, .. } => backend.get_digest(context),
             _ => Err(VfsError::from_errno(libc::ENODATA)),
+        }
+    }
+
+    /// Returns the value of extended attribute `name` from the underlying
+    /// backend, or `ENODATA` if the attribute is not present.
+    pub fn getxattr(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<Vec<u8>> {
+        match &mut self.inode_kind {
+            InodeKind::Directory { backend } => backend.getxattr(context, name),
+            InodeKind::File { backend, .. } => backend.getxattr(context, name),
+            InodeKind::Symlink { backend } => backend.getxattr(context, name),
         }
     }
 

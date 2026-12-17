@@ -55,7 +55,6 @@ use crate::core_vfs::types::InodeId;
 use crate::core_vfs::types::OpenFlags;
 use crate::core_vfs::types::RenameFlags;
 use crate::core_vfs::types::TimeOrNow;
-use crate::core_vfs::user_context::UserContext;
 
 /// Directory entry attributes together with transport-layer caching policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,20 +163,20 @@ impl VfsCore {
 
         let mut parent_inode = parent_inode_arc.lock().unwrap();
         let backend = parent_inode.try_as_dir_mut()?;
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let inode_id = backend.lookup(&context, name)?;
         drop(parent_inode);
 
         let Some(child_ino) = inode_id else {
-            let _ = self.observers.notify(&mut FsEvent {
-                caller: &op.user,
-                kind: FsEventKind::Lookup {
+            let _ = self.notify(
+                op,
+                FsEventKind::Lookup {
                     parent,
                     parent_path: parent_path.as_deref(),
                     name,
                     child: None,
                 },
-            });
+            );
             return Ok(LookupResult::NotFound { can_cache: true });
         };
 
@@ -187,9 +186,9 @@ impl VfsCore {
         let mut child_guard = child_arc.lock().unwrap();
         let attr = child_guard.getattr(&context)?;
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Lookup {
+        let _ = self.notify(
+            op,
+            FsEventKind::Lookup {
                 parent,
                 parent_path: parent_path.as_deref(),
                 name,
@@ -200,7 +199,7 @@ impl VfsCore {
                     None,
                 )),
             },
-        });
+        );
 
         Ok(LookupResult::Found(EntryResult {
             attr,
@@ -223,16 +222,16 @@ impl VfsCore {
         };
 
         let mut inode = inode_arc.lock().unwrap();
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let attr = inode.getattr(&context)?;
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Getattr {
+        let _ = self.notify(
+            op,
+            FsEventKind::Getattr {
                 inode: LockedInode::with_attr(&mut inode, &context, attr, path.as_deref()),
                 attr: &attr,
             },
-        });
+        );
 
         Ok(AttrResult {
             attr,
@@ -257,7 +256,7 @@ impl VfsCore {
         ctime: Option<SystemTime>,
         fh: Option<FileHandle>,
     ) -> VfsResult<AttrResult> {
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let path = self.resolve_path_if_needed(op, OpKind::Setattr, ino, None);
 
         let now = self.clock.now();
@@ -299,12 +298,12 @@ impl VfsCore {
             mode_update,
         )?;
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::AttrChanged {
+        let _ = self.notify(
+            op,
+            FsEventKind::AttrChanged {
                 inode: LockedInode::with_attr(&mut inode, &context, attr, path.as_deref()),
             },
-        });
+        );
 
         Ok(AttrResult {
             attr,
@@ -479,7 +478,7 @@ impl VfsCore {
         // should be fine for now since the only thing that can fail here is a
         // lazy materialization, which we expect to have already happened. It
         // would still be nice to avoid breaking atomicity more robustly.
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let mut topology = lock_for_rename(&context, parent, name, newparent, newname)?;
 
         let is_exchange = flags.contains(RenameFlags::EXCHANGE);
@@ -676,9 +675,9 @@ impl VfsCore {
             attr: outcome.tgt_parent_attr,
             path: dst_dir_path.as_deref(),
         };
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Renamed {
+        let _ = self.notify(
+            op,
+            FsEventKind::Renamed {
                 from: &from,
                 from_name: name,
                 to: &to,
@@ -686,7 +685,7 @@ impl VfsCore {
                 moved: LockedInode::new(outcome.moved, &context, None),
                 destination: outcome.destination,
             },
-        });
+        );
 
         Ok(())
     }
@@ -718,7 +717,7 @@ impl VfsCore {
 
         let parent_path = self.resolve_path_if_needed(op, OpKind::Link, newparent, None);
 
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let mut topology = lock_for_link(&context, ino, newparent)?;
 
         let parent_dir = topology.parent.try_as_dir_mut()?;
@@ -743,14 +742,14 @@ impl VfsCore {
         };
         // Notify before `getattr` so a `getattr` failure after mutating the
         // tree cannot leave memory and observers out of sync.
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Linked {
+        let _ = self.notify(
+            op,
+            FsEventKind::Linked {
                 parent: &parent_snap,
                 name: newname,
                 inode: LockedInode::new(&mut topology.child, &context, None),
             },
-        });
+        );
         let attr = topology.child.getattr(&context)?;
 
         Ok(EntryResult {
@@ -771,7 +770,7 @@ impl VfsCore {
         };
 
         let mut inode = inode.lock().unwrap();
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let (logical_fh, physical_fd, can_cache) = {
             let InodeKind::File {
                 backend,
@@ -806,14 +805,14 @@ impl VfsCore {
 
         // Notify observers before returning so the transport cannot reply and
         // receive a fast `release` before an observer registers handle state.
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Open {
+        let _ = self.notify(
+            op,
+            FsEventKind::Open {
                 inode: LockedInode::new(&mut inode, &context, path.as_deref()),
                 flags,
                 fh: logical_fh,
             },
-        });
+        );
 
         Ok(OpenOutcome {
             fh: logical_fh,
@@ -839,7 +838,7 @@ impl VfsCore {
         let offset = offset as i64;
         let mut inode = inode_arc.lock().unwrap();
 
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         match &mut inode.inode_kind {
             InodeKind::File { backend, .. } => {
                 let Some(file_descriptor) = self
@@ -878,7 +877,7 @@ impl VfsCore {
         };
 
         let mut inode = inode_arc.lock().unwrap();
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         match &mut inode.inode_kind {
             InodeKind::File { backend, .. } => {
                 let Some(file_descriptor) = self
@@ -904,7 +903,7 @@ impl VfsCore {
         };
 
         let mut inode = inode.lock().unwrap();
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         {
             let InodeKind::File {
                 backend,
@@ -924,13 +923,13 @@ impl VfsCore {
                 .context("failed to release backing file")?;
         }
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Release {
+        let _ = self.notify(
+            op,
+            FsEventKind::Release {
                 inode: LockedInode::new(&mut inode, &context, path.as_deref()),
                 fh,
             },
-        });
+        );
 
         Ok(())
     }
@@ -962,7 +961,7 @@ impl VfsCore {
             return Err(VfsError::from_errno(libc::EISDIR));
         };
 
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         backend.fallocate(&context, file_descriptor, offset, length, mode)
     }
 
@@ -981,23 +980,23 @@ impl VfsCore {
         };
 
         let mut inode = inode_arc.lock().unwrap();
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let opendir_result = inode.try_as_dir_mut()?.opendir(&context, flags)?;
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Opendir {
+        let _ = self.notify(
+            op,
+            FsEventKind::Opendir {
                 inode: LockedInode::new(&mut inode, &context, path.as_deref()),
             },
-        });
+        );
 
         Ok(opendir_result)
     }
 
     /// Streams directory entries for `ino` starting at `offset` into `reply`.
     ///
-    /// `op` carries the caller's [`UserContext`] and
-    /// [`crate::core_vfs::op_context::OpOrigin`] for future observer
+    /// `op` carries the caller's [`crate::core_vfs::user_context::UserContext`]
+    /// and [`crate::core_vfs::op_context::OpOrigin`] for future observer
     /// coordination (such as echo suppression or cache invalidation filtering).
     ///
     /// Returns `NotFound` (`ENOENT`) if `ino` does not exist, or `ENOTDIR` if
@@ -1017,7 +1016,7 @@ impl VfsCore {
         let mut inode = inode_arc.lock().unwrap();
         let parent_ino = inode.parents.first().copied().unwrap_or(InodeId::INVALID);
         let backend = inode.try_as_dir_mut()?;
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         backend.readdir(&context, fh, parent_ino, offset, reply)
     }
 
@@ -1029,7 +1028,7 @@ impl VfsCore {
 
         let mut inode = inode_arc.lock().unwrap();
         let backend = inode.try_as_dir_mut()?;
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         backend.releasedir(&context, fh)
     }
 
@@ -1050,15 +1049,34 @@ impl VfsCore {
         let target = backend.readlink()?;
         drop(inode);
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Readlink {
+        let _ = self.notify(
+            op,
+            FsEventKind::Readlink {
                 inode: ino,
                 path: path.as_deref(),
             },
-        });
+        );
 
         Ok(target)
+    }
+
+    /// Returns the value of extended attribute `name` for `ino`.
+    ///
+    /// Does not emit an observer event.
+    ///
+    /// # Errors
+    ///
+    /// - `NotFound` (`ENOENT`) if `ino` does not exist.
+    /// - `ENODATA` if the attribute is not present or unsupported.
+    /// - Any error returned by the underlying backend's `getxattr`.
+    pub fn getxattr(&self, op: &OpContext, ino: InodeId, name: &OsStr) -> VfsResult<Vec<u8>> {
+        let Some(inode_arc) = self.inode_store.get_inode(ino) else {
+            return Err(VfsError::not_found());
+        };
+
+        let mut inode = inode_arc.lock().unwrap();
+        let context = self.create_context(op);
+        inode.getxattr(&context, name)
     }
 
     /// Flushes observer state for directory `ino`, propagating the first
@@ -1079,13 +1097,13 @@ impl VfsCore {
     /// registered, and is shared verbatim by [`Self::fsyncdir`] (observers
     /// cannot distinguish `fsync` from `fsyncdir`).
     pub fn fsync(&self, op: &OpContext, ino: InodeId, datasync: bool) -> VfsResult<()> {
-        self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Fsync {
+        self.notify(
+            op,
+            FsEventKind::Fsync {
                 inode: ino,
                 datasync,
             },
-        })
+        )
     }
 
     /// Resolves all absolute paths from [`InodeId::ROOT`] to `ino` by walking
@@ -1095,7 +1113,7 @@ impl VfsCore {
             return Ok(vec![PathBuf::from("/")]);
         }
 
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let mut final_paths = Vec::new();
         let mut worklist = vec![(ino, Vec::<OsString>::new(), 0)];
 
@@ -1176,6 +1194,7 @@ impl VfsCore {
     ) -> Option<PathBuf> {
         if !self.observers.needs_paths(&PendingOp {
             caller: &op.user,
+            origin: op.origin,
             kind,
             fh,
         }) {
@@ -1194,15 +1213,24 @@ impl VfsCore {
         Some(path)
     }
 
-    /// Builds a per-operation [`FsContext`] for `user_context`.
-    pub fn create_context(&self, user_context: UserContext) -> FsContext<'_> {
+    /// Builds a per-operation [`FsContext`] from `op`.
+    pub fn create_context(&self, op: &OpContext) -> FsContext<'_> {
         FsContext {
-            user_context,
+            user_context: op.user,
+            origin: op.origin,
             inode_store: self.inode_store.as_ref(),
             clock: self.clock.as_ref(),
             extensions: self.extensions.as_ref(),
             rt: &self.runtime,
         }
+    }
+
+    fn notify<'a>(&self, op: &'a OpContext, kind: FsEventKind<'a>) -> VfsResult<()> {
+        self.observers.notify(&mut FsEvent {
+            caller: &op.user,
+            origin: op.origin,
+            kind,
+        })
     }
 
     fn create_child<F>(
@@ -1226,7 +1254,7 @@ impl VfsCore {
         let mut parent_inode = parent_inode_arc.lock().unwrap();
         let directory_backend = parent_inode.try_as_dir_mut()?;
 
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let new_inode_id = create(directory_backend, &context, name)?;
 
         let parent_attr = self.set_ctime_mtime(&context, &mut parent_inode, TimeOrNow::Now)?;
@@ -1244,15 +1272,15 @@ impl VfsCore {
         let mut child_guard = child_arc.lock().unwrap();
         let attr = child_guard.getattr(&context)?;
 
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Created {
+        let _ = self.notify(
+            op,
+            FsEventKind::Created {
                 parent: &parent_snap,
                 name,
                 child: LockedInode::with_attr(&mut child_guard, &context, attr, None),
                 symlink_target,
             },
-        });
+        );
 
         Ok(EntryResult {
             attr,
@@ -1274,7 +1302,7 @@ impl VfsCore {
     {
         let parent_path = self.resolve_path_if_needed(op, op_kind, parent, None);
 
-        let context = self.create_context(op.user);
+        let context = self.create_context(op);
         let mut topology = lock_for_remove_entry(&context, parent, name)?;
 
         validate_child(&context, &mut topology.child)?;
@@ -1292,15 +1320,15 @@ impl VfsCore {
             attr: parent_attr,
             path: parent_path.as_deref(),
         };
-        let _ = self.observers.notify(&mut FsEvent {
-            caller: &op.user,
-            kind: FsEventKind::Removed {
+        let _ = self.notify(
+            op,
+            FsEventKind::Removed {
                 parent: &parent_snap,
                 name,
                 child: LockedInode::new(&mut topology.child, &context, None),
                 last_link,
             },
-        });
+        );
 
         Ok(())
     }

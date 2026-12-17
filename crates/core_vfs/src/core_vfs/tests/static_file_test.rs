@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
+
 use crate::core_vfs::backends::FileBackend;
 use crate::core_vfs::backends::FileDescriptor;
 use crate::core_vfs::backends::StaticFile;
@@ -20,6 +22,7 @@ use crate::core_vfs::extensions::Extensions;
 use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
+use crate::core_vfs::op_context::OpOrigin;
 use crate::core_vfs::types::FileHandle;
 use crate::core_vfs::types::FileType;
 use crate::core_vfs::user_context::UserContext;
@@ -32,6 +35,7 @@ fn with_fs_context<R>(f: impl FnOnce(&FsContext<'_>) -> R) -> R {
     let extensions = Extensions::empty();
     let ctx = FsContext {
         user_context: UserContext::new(1000, 1000),
+        origin: OpOrigin::ANONYMOUS,
         inode_store: &inode_store,
         clock: &RealClock,
         extensions: &extensions,
@@ -107,4 +111,14 @@ fn static_file_rejects_writes_setattr_and_native_handles() {
             libc::EINVAL
         );
     });
+}
+
+#[test]
+fn file_backend_upcasts_to_any_for_downcasting() {
+    let mut boxed: Box<dyn FileBackend> = Box::new(StaticFile::new(b"abc".to_vec()));
+    let as_any: &dyn Any = boxed.as_ref();
+    assert!(as_any.downcast_ref::<StaticFile>().is_some());
+
+    let as_any_mut: &mut dyn Any = boxed.as_mut();
+    assert!(as_any_mut.downcast_mut::<StaticFile>().is_some());
 }

@@ -37,6 +37,7 @@ use crate::core_vfs::locking::LockedRenameTopology;
 use crate::core_vfs::locking::lock_for_link;
 use crate::core_vfs::locking::lock_for_remove_entry;
 use crate::core_vfs::locking::lock_for_rename;
+use crate::core_vfs::op_context::OpOrigin;
 use crate::core_vfs::types::BackendAttr;
 use crate::core_vfs::types::FileHandle;
 use crate::core_vfs::types::FileType;
@@ -196,6 +197,7 @@ impl LockingHarness {
     fn ctx(&self) -> FsContext<'_> {
         FsContext {
             user_context: UserContext::new(0, 0),
+            origin: OpOrigin::ANONYMOUS,
             inode_store: &self.store,
             clock: &self.clock,
             extensions: &self.extensions,

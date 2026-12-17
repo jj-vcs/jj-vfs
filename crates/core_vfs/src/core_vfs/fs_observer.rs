@@ -26,11 +26,13 @@ use crate::core_vfs::error::VfsResult;
 use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::inode::Inode;
 use crate::core_vfs::inode::InodeKind;
+use crate::core_vfs::op_context::OpOrigin;
 use crate::core_vfs::types::FileAttr;
 use crate::core_vfs::types::FileHandle;
 use crate::core_vfs::types::FileType;
 use crate::core_vfs::types::InodeId;
 use crate::core_vfs::types::OpenFlags;
+use crate::core_vfs::types::nanos_from_system_time;
 use crate::core_vfs::user_context::UserContext;
 
 /// Observer of core filesystem events.
@@ -86,6 +88,7 @@ pub enum OpKind {
 #[derive(Debug, Clone, Copy)]
 pub struct PendingOp<'a> {
     pub caller: &'a UserContext,
+    pub origin: OpOrigin,
     pub kind: OpKind,
     pub fh: Option<FileHandle>,
 }
@@ -93,6 +96,7 @@ pub struct PendingOp<'a> {
 /// A filesystem event delivered synchronously to registered [`FsObserver`]s.
 pub struct FsEvent<'a> {
     pub caller: &'a UserContext,
+    pub origin: OpOrigin,
     pub kind: FsEventKind<'a>,
 }
 
@@ -181,6 +185,63 @@ pub enum FsEventKind<'a> {
     /// Runs with no inode locks held and propagates errors returned by
     /// observers back to the caller.
     Fsync { inode: InodeId, datasync: bool },
+    /// Emitted when the inode graph changes outside standard POSIX operations
+    /// (such as file registration or directory hydration).
+    ///
+    /// Changes form a single atomic logical unit in slice order.
+    InodeGraphChanged { changes: &'a mut [GraphChange<'a>] },
+}
+
+/// Timestamps of an inode in nanoseconds since `UNIX_EPOCH`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InodeTimes {
+    pub atime_ns: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+}
+
+impl InodeTimes {
+    /// Extracts nanosecond timestamps from [`FileAttr`].
+    pub fn from_attr(attr: &FileAttr) -> Self {
+        Self {
+            atime_ns: nanos_from_system_time(&attr.atime),
+            mtime_ns: nanos_from_system_time(&attr.mtime),
+            ctime_ns: nanos_from_system_time(&attr.ctime),
+        }
+    }
+
+    /// Extracts nanosecond timestamps from backend persisted metadata.
+    pub fn from_persisted_metadata(metadata: Option<(u32, u64, u64, u64)>) -> Self {
+        match metadata {
+            Some((_, atime_ns, mtime_ns, ctime_ns)) => Self {
+                atime_ns,
+                mtime_ns,
+                ctime_ns,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+/// One change to the inode graph outside a standard POSIX operation, delivered
+/// in application order inside [`FsEventKind::InodeGraphChanged`].
+pub enum GraphChange<'a> {
+    /// A newly created inode with its full initial state.
+    InodeUpserted(LockedInode<'a>),
+    /// Updated backend state of an existing inode (for example, a directory
+    /// after hydration).
+    BackendUpdated {
+        ino: InodeId,
+        backend: BackendMut<'a>,
+    },
+    /// A child entry added to directory `dir`; `dir_times` holds `dir`'s
+    /// timestamps after the change.
+    EntryUpserted {
+        dir: InodeId,
+        dir_times: InodeTimes,
+        name: &'a OsStr,
+        child: InodeId,
+    },
 }
 
 /// What was at a rename destination and what happened to it.

@@ -24,10 +24,12 @@ use crate::core_vfs::backends::FileDescriptor;
 use crate::core_vfs::backends::OpenResult;
 use crate::core_vfs::backends::StaticFile;
 use crate::core_vfs::clock::Clock;
+use crate::core_vfs::error::VfsError;
 use crate::core_vfs::error::VfsErrorKind;
 use crate::core_vfs::extensions::Extensions;
 use crate::core_vfs::extensions::ExtensionsBuilder;
 use crate::core_vfs::fs_observer::FsObservers;
+use crate::core_vfs::fs_observer::OpKind;
 use crate::core_vfs::fs_observer::RenameDestination;
 use crate::core_vfs::inode::Inode;
 use crate::core_vfs::inode::InodeKind;
@@ -38,6 +40,7 @@ use crate::core_vfs::op_context::OpOrigin;
 use crate::core_vfs::tests::support::vfs_stubs::FailingObserver;
 use crate::core_vfs::tests::support::vfs_stubs::FixedClock;
 use crate::core_vfs::tests::support::vfs_stubs::ObservedEvent;
+use crate::core_vfs::tests::support::vfs_stubs::OriginRecordingObserver;
 use crate::core_vfs::tests::support::vfs_stubs::RecordedFallocateCall;
 use crate::core_vfs::tests::support::vfs_stubs::RecordedReaddirCall;
 use crate::core_vfs::tests::support::vfs_stubs::RecordedReleasedirCall;
@@ -85,12 +88,17 @@ fn vfs_core_exposes_shared_dependencies_and_context() {
     );
 
     let user = UserContext::with_pid(1000, 1000, 12345);
-    let ctx = core.create_context(user);
+    let origin = OpOrigin::next();
+    let ctx = core.create_context(&OpContext::with_origin(user, origin));
     assert_eq!(ctx.user_context, user);
+    assert_eq!(ctx.origin, origin);
     assert!(std::ptr::eq(ctx.inode_store, inode_store.as_ref()));
     assert_eq!(ctx.clock.now(), now);
     assert_eq!(ctx.extensions.get::<u32>(), Some(&42));
     assert_eq!(ctx.block_on(async { 7u32 }), 7);
+
+    let anon_ctx = core.create_context(&OpContext::new(user));
+    assert_eq!(anon_ctx.origin, OpOrigin::ANONYMOUS);
 }
 
 fn make_test_core() -> (tokio::runtime::Runtime, Arc<InodeStore>, VfsCore) {
@@ -173,7 +181,7 @@ fn dir_child(
     dir_ino: InodeId,
     name: &OsStr,
 ) -> Option<InodeId> {
-    let ctx = core.create_context(user);
+    let ctx = core.create_context(&OpContext::new(user));
     let arc = inode_store.get_inode(dir_ino).unwrap();
     let mut dir = arc.lock().unwrap();
     dir.try_as_dir_mut().unwrap().lookup(&ctx, name).unwrap()
@@ -561,9 +569,7 @@ fn readlink_symlink_returns_target_and_notifies_with_path() {
         link_ino,
         vec![InodeId::ROOT],
         InodeKind::Symlink {
-            backend: Box::new(StubSymlinkBackend {
-                target: OsString::from("../target"),
-            }),
+            backend: Box::new(StubSymlinkBackend::new("../target")),
         },
         FileType::Symlink,
     ));
@@ -2131,5 +2137,442 @@ fn fsyncdir_notifies_observers() {
             inode: dir_ino,
             datasync: false,
         }]
+    );
+}
+
+#[test]
+fn vfs_core_propagates_origin_to_directory_backend() {
+    // Arrange
+    let (_rt, inode_store, core) = make_test_core();
+    let user = UserContext::new(1000, 1000);
+    let origin_a = OpOrigin::next();
+    let origin_b = OpOrigin::next();
+    let op_a = OpContext::with_origin(user, origin_a);
+    let op_b = OpContext::with_origin(user, origin_b);
+    let file_ino = InodeId::new(10);
+    inode_store.store_inode(Inode::new(
+        &user,
+        file_ino,
+        vec![InodeId::ROOT],
+        InodeKind::File {
+            backend: Box::new(StubFileBackend::with_data(Vec::new())),
+            open_count: 0,
+        },
+        FileType::RegularFile,
+    ));
+    let root_backend = StubDirectoryBackend::with_entries(vec![(
+        file_ino,
+        1,
+        FileType::RegularFile,
+        OsString::from("seeded.txt"),
+    )]);
+    let origins = root_backend.origins_tracker();
+    inode_store.store_inode(Inode::new(
+        &user,
+        InodeId::ROOT,
+        vec![],
+        InodeKind::Directory {
+            backend: Box::new(root_backend),
+        },
+        FileType::Directory,
+    ));
+
+    // Act
+    let _ = core
+        .lookup(&op_a, InodeId::ROOT, OsStr::new("seeded.txt"))
+        .unwrap();
+    let _ = core.get_full_paths(&op_a, file_ino).unwrap();
+    let _ = core
+        .mknod(&op_a, InodeId::ROOT, OsStr::new("created.txt"), 0o644)
+        .unwrap();
+    let opendir = core
+        .opendir(&op_a, InodeId::ROOT, OpenFlags::new(0))
+        .unwrap();
+    core.readdir(
+        &op_a,
+        InodeId::ROOT,
+        opendir.directory_handle,
+        0,
+        &mut |_, _, _, _| false,
+    )
+    .unwrap();
+    core.releasedir(&op_a, InodeId::ROOT, opendir.directory_handle)
+        .unwrap();
+    core.rename(
+        &op_b,
+        InodeId::ROOT,
+        OsStr::new("seeded.txt"),
+        InodeId::ROOT,
+        OsStr::new("renamed.txt"),
+        RenameFlags::empty(),
+    )
+    .unwrap();
+    let _ = core
+        .link(&op_b, file_ino, InodeId::ROOT, OsStr::new("linked.txt"))
+        .unwrap();
+    core.unlink(&op_b, InodeId::ROOT, OsStr::new("linked.txt"))
+        .unwrap();
+
+    // Assert
+    let recorded = origins.lock().unwrap();
+    let a_ops: Vec<&str> = recorded
+        .iter()
+        .filter(|(_, o)| *o == origin_a)
+        .map(|(name, _)| *name)
+        .collect();
+    let b_ops: Vec<&str> = recorded
+        .iter()
+        .filter(|(_, o)| *o == origin_b)
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(a_ops.len() + b_ops.len(), recorded.len());
+    assert!(a_ops.contains(&"lookup"));
+    assert!(a_ops.contains(&"find_name_by_inode"));
+    assert!(a_ops.contains(&"mknod"));
+    assert!(a_ops.contains(&"opendir"));
+    assert!(a_ops.contains(&"readdir"));
+    assert!(a_ops.contains(&"releasedir"));
+    assert!(b_ops.contains(&"remove_child"));
+    assert!(b_ops.contains(&"add_child"));
+    assert!(b_ops.contains(&"setattr"));
+}
+
+#[test]
+fn vfs_core_propagates_origin_to_file_backend() {
+    // Arrange
+    let (_rt, inode_store, core) = make_test_core();
+    let user = UserContext::new(1000, 1000);
+    let origin = OpOrigin::next();
+    let op = OpContext::with_origin(user, origin);
+    let file_ino = InodeId::new(10);
+    let file_backend = StubFileBackend::with_data(b"hello".to_vec());
+    let origins = file_backend.origins_tracker();
+    inode_store.store_inode(Inode::new(
+        &user,
+        file_ino,
+        vec![InodeId::ROOT],
+        InodeKind::File {
+            backend: Box::new(file_backend),
+            open_count: 0,
+        },
+        FileType::RegularFile,
+    ));
+
+    // Act
+    let _ = core.getattr(&op, file_ino).unwrap();
+    let open = core.open(&op, file_ino, OpenFlags::new(0)).unwrap();
+    let _ = core.write(&op, file_ino, open.fh, 0, b"world").unwrap();
+    let _ = core.read(&op, file_ino, open.fh, 0, 5).unwrap();
+    core.fallocate(&op, file_ino, open.fh, 0, 16, 0).unwrap();
+    let _ = core
+        .setattr(
+            &op,
+            file_ino,
+            Some(0o600),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(open.fh),
+        )
+        .unwrap();
+    core.release(&op, file_ino, open.fh).unwrap();
+
+    // Assert
+    let recorded = origins.lock().unwrap();
+    assert_eq!(
+        *recorded,
+        vec![
+            ("getattr", origin),
+            ("open", origin),
+            ("write", origin),
+            ("read", origin),
+            ("fallocate", origin),
+            ("setattr", origin),
+            ("release", origin),
+        ]
+    );
+}
+
+#[test]
+fn getxattr_returns_enoent_for_missing_inode() {
+    let (_rt, _inode_store, core) = make_test_core();
+    let op = OpContext::new(UserContext::new(0, 0));
+
+    let err = core
+        .getxattr(&op, InodeId::new(999), OsStr::new("user.test"))
+        .unwrap_err();
+    assert_eq!(err.kind(), VfsErrorKind::NotFound);
+    assert_eq!(err.errno(), libc::ENOENT);
+}
+
+#[test]
+fn getxattr_dispatches_to_backends_propagates_origin_and_skips_observers() {
+    let (observer, events) = RecordingObserver::new(true);
+    let (_rt, inode_store, core) =
+        make_test_core_with_observers(Arc::new(FsObservers::new(vec![Arc::new(observer)])));
+    let user = UserContext::new(1000, 1000);
+    let origin = OpOrigin::next();
+    let op = OpContext::with_origin(user, origin);
+
+    let file_ino = InodeId::new(10);
+    let file_backend = StubFileBackend::with_data(Vec::new())
+        .with_xattr("user.file", b"file-val".to_vec())
+        .with_xattr_error("user.err", VfsError::from_errno(libc::EIO));
+    let file_origins = file_backend.origins_tracker();
+    inode_store.store_inode(Inode::new(
+        &user,
+        file_ino,
+        vec![InodeId::ROOT],
+        InodeKind::File {
+            backend: Box::new(file_backend),
+            open_count: 0,
+        },
+        FileType::RegularFile,
+    ));
+
+    let dir_ino = InodeId::new(11);
+    let dir_backend =
+        StubDirectoryBackend::with_entries(vec![]).with_xattr("user.dir", b"dir-val".to_vec());
+    let dir_origins = dir_backend.origins_tracker();
+    inode_store.store_inode(Inode::new(
+        &user,
+        dir_ino,
+        vec![InodeId::ROOT],
+        InodeKind::Directory {
+            backend: Box::new(dir_backend),
+        },
+        FileType::Directory,
+    ));
+
+    let symlink_ino = InodeId::new(12);
+    inode_store.store_inode(Inode::new(
+        &user,
+        symlink_ino,
+        vec![InodeId::ROOT],
+        InodeKind::Symlink {
+            backend: Box::new(
+                StubSymlinkBackend::new("target").with_xattr("user.link", b"link-val".to_vec()),
+            ),
+        },
+        FileType::Symlink,
+    ));
+
+    assert_eq!(
+        core.getxattr(&op, file_ino, OsStr::new("user.file"))
+            .unwrap(),
+        b"file-val"
+    );
+    assert_eq!(
+        core.getxattr(&op, file_ino, OsStr::new("user.err"))
+            .unwrap_err()
+            .errno(),
+        libc::EIO
+    );
+    assert_eq!(
+        core.getxattr(&op, file_ino, OsStr::new("user.absent"))
+            .unwrap_err()
+            .errno(),
+        libc::ENODATA
+    );
+    assert_eq!(
+        core.getxattr(&op, dir_ino, OsStr::new("user.dir")).unwrap(),
+        b"dir-val"
+    );
+    assert_eq!(
+        core.getxattr(&op, symlink_ino, OsStr::new("user.link"))
+            .unwrap(),
+        b"link-val"
+    );
+    assert_eq!(
+        *file_origins.lock().unwrap(),
+        vec![
+            ("getxattr", origin),
+            ("getxattr", origin),
+            ("getxattr", origin),
+        ]
+    );
+    assert_eq!(*dir_origins.lock().unwrap(), vec![("getxattr", origin)]);
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn vfs_core_forwards_origin_on_read_ops_and_needs_paths() {
+    let observer = OriginRecordingObserver::new();
+    let pending_origins = observer.pending_ops_tracker();
+    let event_origins = observer.event_origins_tracker();
+    let (_rt, inode_store, core) =
+        make_test_core_with_observers(Arc::new(FsObservers::new(vec![Arc::new(observer)])));
+    let user = UserContext::new(1000, 1000);
+    let origin_a = OpOrigin::next();
+    let origin_b = OpOrigin::next();
+    let op_a = OpContext::with_origin(user, origin_a);
+    let op_b = OpContext::with_origin(user, origin_b);
+
+    let file_ino = InodeId::new(10);
+    let link_ino = InodeId::new(11);
+    store_file(&inode_store, &user, file_ino, vec![InodeId::ROOT]);
+    inode_store.store_inode(Inode::new(
+        &user,
+        link_ino,
+        vec![InodeId::ROOT],
+        InodeKind::Symlink {
+            backend: Box::new(StubSymlinkBackend::new("/target")),
+        },
+        FileType::Symlink,
+    ));
+    store_dir(
+        &inode_store,
+        &user,
+        InodeId::ROOT,
+        vec![],
+        vec![
+            (file_ino, 1, FileType::RegularFile, OsString::from("f.txt")),
+            (link_ino, 2, FileType::Symlink, OsString::from("sym")),
+        ],
+    );
+
+    let _ = core
+        .lookup(&op_a, InodeId::ROOT, OsStr::new("f.txt"))
+        .unwrap();
+    let _ = core
+        .lookup(&op_b, InodeId::ROOT, OsStr::new("missing"))
+        .unwrap();
+    let _ = core.getattr(&op_a, file_ino).unwrap();
+    let _ = core
+        .opendir(&op_b, InodeId::ROOT, OpenFlags::new(0))
+        .unwrap();
+    let _ = core.readlink(&op_a, link_ino).unwrap();
+
+    assert_eq!(
+        *pending_origins.lock().unwrap(),
+        vec![
+            (OpKind::Lookup, origin_a),
+            (OpKind::Lookup, origin_b),
+            (OpKind::Getattr, origin_a),
+            (OpKind::Opendir, origin_b),
+            (OpKind::Readlink, origin_a),
+        ]
+    );
+    assert_eq!(
+        *event_origins.lock().unwrap(),
+        vec![origin_a, origin_b, origin_a, origin_b, origin_a]
+    );
+}
+
+#[test]
+fn vfs_core_forwards_origin_on_mutation_ops_and_needs_paths() {
+    let observer = OriginRecordingObserver::new();
+    let pending_origins = observer.pending_ops_tracker();
+    let event_origins = observer.event_origins_tracker();
+    let (_rt, inode_store, core) =
+        make_test_core_with_observers(Arc::new(FsObservers::new(vec![Arc::new(observer)])));
+    let user = UserContext::new(1000, 1000);
+    let origin_a = OpOrigin::next();
+    let origin_b = OpOrigin::next();
+    let op_a = OpContext::with_origin(user, origin_a);
+    let op_b = OpContext::with_origin(user, origin_b);
+
+    store_dir(&inode_store, &user, InodeId::ROOT, vec![], vec![]);
+
+    let file_ino = core
+        .mknod(&op_a, InodeId::ROOT, OsStr::new("a.txt"), 0o644)
+        .unwrap()
+        .attr
+        .ino;
+    let _ = core
+        .mkdir(&op_b, InodeId::ROOT, OsStr::new("dir"), 0o755)
+        .unwrap();
+    let _ = core
+        .symlink(&op_a, InodeId::ROOT, OsStr::new("sym"), OsStr::new("a.txt"))
+        .unwrap();
+    let _ = core
+        .setattr(
+            &op_b,
+            file_ino,
+            Some(0o600),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let _ = core
+        .link(&op_a, file_ino, InodeId::ROOT, OsStr::new("hard.txt"))
+        .unwrap();
+    core.rename(
+        &op_b,
+        InodeId::ROOT,
+        OsStr::new("hard.txt"),
+        InodeId::ROOT,
+        OsStr::new("moved.txt"),
+        RenameFlags::empty(),
+    )
+    .unwrap();
+    core.unlink(&op_a, InodeId::ROOT, OsStr::new("moved.txt"))
+        .unwrap();
+    core.rmdir(&op_b, InodeId::ROOT, OsStr::new("dir")).unwrap();
+
+    assert_eq!(
+        *pending_origins.lock().unwrap(),
+        vec![
+            (OpKind::Mknod, origin_a),
+            (OpKind::Mkdir, origin_b),
+            (OpKind::Symlink, origin_a),
+            (OpKind::Setattr, origin_b),
+            (OpKind::Link, origin_a),
+            (OpKind::Rename, origin_b),
+            (OpKind::Unlink, origin_a),
+            (OpKind::Rmdir, origin_b),
+        ]
+    );
+    assert_eq!(
+        *event_origins.lock().unwrap(),
+        vec![
+            origin_a, origin_b, origin_a, origin_b, origin_a, origin_b, origin_a, origin_b,
+        ]
+    );
+}
+
+#[test]
+fn vfs_core_forwards_origin_on_handle_and_fsync_ops() {
+    let observer = OriginRecordingObserver::new();
+    let pending_origins = observer.pending_ops_tracker();
+    let event_origins = observer.event_origins_tracker();
+    let (_rt, inode_store, core) =
+        make_test_core_with_observers(Arc::new(FsObservers::new(vec![Arc::new(observer)])));
+    let user = UserContext::new(1000, 1000);
+    let origin_a = OpOrigin::next();
+    let origin_b = OpOrigin::next();
+    let op_a = OpContext::with_origin(user, origin_a);
+    let op_b = OpContext::with_origin(user, origin_b);
+
+    let file_ino = InodeId::new(10);
+    store_file(&inode_store, &user, file_ino, vec![InodeId::ROOT]);
+    store_dir(
+        &inode_store,
+        &user,
+        InodeId::ROOT,
+        vec![],
+        vec![(file_ino, 1, FileType::RegularFile, OsString::from("f.txt"))],
+    );
+
+    let open = core.open(&op_a, file_ino, OpenFlags::new(0)).unwrap();
+    core.fsync(&op_b, file_ino, false).unwrap();
+    core.fsyncdir(&op_a, InodeId::ROOT, true).unwrap();
+    core.release(&op_b, file_ino, open.fh).unwrap();
+
+    assert_eq!(
+        *pending_origins.lock().unwrap(),
+        vec![(OpKind::Open, origin_a), (OpKind::Release, origin_b)]
+    );
+    assert_eq!(
+        *event_origins.lock().unwrap(),
+        vec![origin_a, origin_b, origin_a, origin_b]
     );
 }

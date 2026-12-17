@@ -303,7 +303,14 @@ fn run(args: Args) -> VfsResult<Stopped> {
     // Every change goes through the gate, so that the Control task can make the
     // mount read-only without a write slipping past it.
     let gated = Arc::new(GatedFilesystem::new(core, handler.write_gate()));
-    let session = match FuserAdapter::new(gated, AdapterConfig::default()).mount(&mount) {
+    // readdirplus stays off in jjfsd: it makes every first listing of a
+    // directory call StatFile once per clean file, until ReadTree carries
+    // sizes. The kernel then does a plain readdir.
+    let config = AdapterConfig {
+        readdirplus: false,
+        ..AdapterConfig::default()
+    };
+    let session = match FuserAdapter::new(gated, config).mount(&mount) {
         Ok(session) => session,
         Err(error) => {
             // The Control task is attached: stop it before returning, so that

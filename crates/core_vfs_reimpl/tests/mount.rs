@@ -20,6 +20,11 @@
 //! calls, the equivalents of `ls`, `stat`, `cat`, `mkdir`, `mv`, `rm` and
 //! `ln -s`. It skips with a message when `/dev/fuse` or `fusermount3` is
 //! missing, unless `JJ_VFS_REQUIRE_E2E=1`.
+//!
+//! The later tests check the kernel-facing options (`readdirplus`, the
+//! writeback cache) by comparing what the kernel shows with what the
+//! filesystem core holds, which is where a lost or mis-counted request
+//! would show.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -34,11 +39,16 @@ use std::sync::Arc;
 
 use core_vfs_reimpl::clock::RealClock;
 use core_vfs_reimpl::extensions::ExtensionsBuilder;
+use core_vfs_reimpl::filesystem::Filesystem as _;
 use core_vfs_reimpl::fuser_adapter::AdapterConfig;
 use core_vfs_reimpl::fuser_adapter::FuserAdapter;
+use core_vfs_reimpl::fuser_adapter::MountSession;
+use core_vfs_reimpl::locking::lock_inode;
 use core_vfs_reimpl::memory_nodes::MemoryChildFactory;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
+use core_vfs_reimpl::types::OpenFlags;
 use core_vfs_reimpl::user_context::UserContext;
 use core_vfs_reimpl::vfs_core::VfsCore;
 use core_vfs_reimpl::virtual_dir::VirtualDirectory;
@@ -256,4 +266,519 @@ fn mount_serves_the_in_memory_tree() {
         "the mount is still in /proc/self/mountinfo"
     );
     drop(fs_core);
+}
+
+/// A memory-backed mount for the option tests.
+struct Mounted {
+    core: Arc<VfsCore>,
+    mnt: std::path::PathBuf,
+    session: Option<MountSession>,
+    owner: UserContext,
+    // Dropped last: the core's backends `block_on` this runtime, and the
+    // directory must outlive the mount.
+    _rt: tokio::runtime::Runtime,
+    _tempdir: tempfile::TempDir,
+}
+
+impl Mounted {
+    /// Mounts a memory tree with `config`, with files of 5 bytes and
+    /// directories created in the root before the mount, so the kernel has
+    /// seen none of them; `None` (after printing why) when this machine
+    /// cannot mount.
+    fn new_with_tree(config: AdapterConfig, files: &[&str], dirs: &[&str]) -> Option<Self> {
+        if !can_mount() {
+            return None;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let owner = UserContext::new(unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let root_attr = BackendAttr {
+            kind: FileType::Directory,
+            perm: 0o755,
+            ..BackendAttr::default_for_file()
+        };
+        let root = VirtualDirectory::new(root_attr, Arc::new(MemoryChildFactory::new()));
+        let core = Arc::new(VfsCore::new(
+            Box::new(root),
+            owner,
+            ExtensionsBuilder::new(),
+            Arc::new(RealClock),
+            rt.handle().clone(),
+        ));
+        let name = std::ffi::OsStr::new;
+        for file in files {
+            let (attr, opened) = core
+                .create(
+                    owner,
+                    INodeNo::ROOT,
+                    name(file),
+                    0o100644,
+                    0o022,
+                    OpenFlags::new(libc::O_RDWR),
+                )
+                .unwrap();
+            core.write(owner, attr.ino, opened.fh, 0, b"12345").unwrap();
+            core.release(owner, attr.ino, opened.fh).unwrap();
+            core.forget(attr.ino, 1);
+        }
+        for dir in dirs {
+            let attr = core
+                .mkdir(owner, INodeNo::ROOT, name(dir), 0o755, 0)
+                .unwrap();
+            core.forget(attr.ino, 1);
+        }
+        let mut mounted = Self {
+            core,
+            mnt: std::path::PathBuf::new(),
+            session: None,
+            owner,
+            _rt: rt,
+            _tempdir: tempfile::tempdir().unwrap(),
+        };
+        mounted.start(config)?;
+        Some(mounted)
+    }
+
+    fn start(&mut self, config: AdapterConfig) -> Option<()> {
+        let mnt = self._tempdir.path().join("mnt");
+        fs::create_dir(&mnt).unwrap();
+        self.mnt = mnt.canonicalize().unwrap();
+        match FuserAdapter::new(self.core.clone(), config).mount(&self.mnt) {
+            Ok(session) => {
+                self.session = Some(session);
+                Some(())
+            }
+            Err(error) => {
+                skip(&format!("mounting failed: {error}"));
+                None
+            }
+        }
+    }
+
+    fn unmount(&mut self) {
+        self.session.take().unwrap().unmount().unwrap();
+        assert!(!is_mounted(&self.mnt));
+    }
+
+    fn user(&self) -> UserContext {
+        self.owner
+    }
+
+    /// The filesystem core's own copy of the file `name` in the root,
+    /// read without the kernel.
+    fn daemon_content(&self, name: &str) -> Vec<u8> {
+        let attr = self
+            .core
+            .lookup(self.user(), INodeNo::ROOT, std::ffi::OsStr::new(name))
+            .unwrap();
+        let opened = self
+            .core
+            .open(self.user(), attr.ino, OpenFlags::new(libc::O_RDONLY))
+            .unwrap();
+        let data = self
+            .core
+            .read(self.user(), attr.ino, opened.fh, 0, 1 << 20)
+            .unwrap();
+        self.core.release(self.user(), attr.ino, opened.fh).unwrap();
+        // The lookup above counted one for the kernel that never saw it.
+        self.core.forget(attr.ino, 1);
+        data
+    }
+
+    fn kernel_lookup_count(&self, ino: INodeNo) -> u64 {
+        lock_inode(self.core.store(), ino)
+            .unwrap()
+            .get(ino)
+            .unwrap()
+            .lookup_count
+    }
+}
+
+#[test]
+fn readdirplus_primes_the_kernel_and_balances_lookup_counts() {
+    let Some(mut m) = Mounted::new_with_tree(AdapterConfig::default(), &["a", "b"], &["d"]) else {
+        return;
+    };
+    let before_listing = m.core.lookup_count();
+    let names: Vec<String> = fs::read_dir(&m.mnt)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let after_listing = m.core.lookup_count();
+    assert_eq!(names.len(), 3);
+    // The listing itself resolved the entries (one lookup each)...
+    assert_eq!(after_listing - before_listing, 3);
+    // ...so statting them needs no lookup request.
+    for name in &names {
+        let meta = fs::symlink_metadata(m.mnt.join(name)).unwrap();
+        assert_eq!(meta.is_dir(), name == "d");
+        if name != "d" {
+            assert_eq!(meta.len(), 5, "{name}");
+        }
+    }
+    assert_eq!(m.core.lookup_count(), after_listing);
+
+    // The kernel holds exactly one reference per entry it was handed.
+    for name in &names {
+        let attr = m
+            .core
+            .lookup(m.user(), INodeNo::ROOT, std::ffi::OsStr::new(name))
+            .unwrap();
+        // One from the listing, one from this lookup.
+        assert_eq!(m.kernel_lookup_count(attr.ino), 2, "{name}");
+        m.core.forget(attr.ino, 1);
+    }
+
+    // Invalidating the entries makes the kernel drop its dentries and
+    // inodes, and with them send `forget` for everything it holds. Nothing
+    // may be left over (a count that stays up is a leak), and no inode may be
+    // forgotten more often than it was counted (a debug build panics on
+    // that).
+    let inos: Vec<INodeNo> = names
+        .iter()
+        .map(|name| {
+            let attr = m
+                .core
+                .lookup(m.user(), INodeNo::ROOT, std::ffi::OsStr::new(name))
+                .unwrap();
+            // Keep this check's own lookup out of the count.
+            m.core.forget(attr.ino, 1);
+            attr.ino
+        })
+        .collect();
+    for name in &names {
+        m.core
+            .notify_inval_entry(INodeNo::ROOT, std::ffi::OsStr::new(name))
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while inos.iter().any(|ino| m.kernel_lookup_count(*ino) != 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the kernel did not forget every entry: {:?}",
+            inos.iter()
+                .map(|ino| m.kernel_lookup_count(*ino))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    m.unmount();
+}
+
+#[test]
+fn writeback_cache_delivers_every_acknowledged_write() {
+    let config = AdapterConfig {
+        writeback_cache: true,
+        ..AdapterConfig::default()
+    };
+    // "w" exists in the core with content the kernel has never read.
+    let Some(mut m) = Mounted::new_with_tree(config, &["w"], &[]) else {
+        return;
+    };
+    let file = m.mnt.join("f");
+
+    // A write-only open overwriting the middle of a page the kernel has not
+    // cached: with a writeback cache it must read the page first, although
+    // the descriptor cannot read, or it would write zeros around the bytes.
+    {
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .open(m.mnt.join("w"))
+            .unwrap();
+        handle.seek(SeekFrom::Start(1)).unwrap();
+        handle.write_all(b"jj").unwrap();
+    }
+    assert_eq!(m.daemon_content("w"), b"1jj45");
+
+    // Write, read back through the kernel before closing, then close: the
+    // close flushes the kernel's dirty pages to the filesystem core.
+    {
+        let mut handle = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&file)
+            .unwrap();
+        handle.write_all(b"hello, world\n").unwrap();
+        handle.seek(SeekFrom::Start(0)).unwrap();
+        let mut content = String::new();
+        handle.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "hello, world\n");
+    }
+    assert_eq!(m.daemon_content("f"), b"hello, world\n");
+
+    // O_APPEND lands after the end the kernel and the core agree on.
+    for chunk in [b"one\n", b"two\n"] {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(chunk)
+            .unwrap();
+    }
+    assert_eq!(m.daemon_content("f"), b"hello, world\none\ntwo\n");
+    assert_eq!(fs::read(&file).unwrap(), b"hello, world\none\ntwo\n");
+
+    // fsync reaches the core while the file is still open.
+    let mut open = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    open.write_all(b"three\n").unwrap();
+    open.sync_all().unwrap();
+    assert_eq!(m.daemon_content("f"), b"hello, world\none\ntwo\nthree\n");
+
+    open.write_all(b"four\n").unwrap();
+    drop(open);
+
+    // The size the kernel reports is the size the core holds.
+    let meta = fs::metadata(&file).unwrap();
+    assert_eq!(meta.len(), 32);
+    m.unmount();
+}
+
+use core_vfs_reimpl::error::VfsResult;
+
+/// A `VirtualDirectory` whose `lookup` of `fail` fails with `EIO` once
+/// `armed` is set, though `readdir` still lists it: a clean file whose
+/// `StatFile` fails in jjfsd, for example.
+struct FailingLookup {
+    inner: VirtualDirectory,
+    fail: &'static str,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl core_vfs_reimpl::backends::DirectoryBackend for FailingLookup {
+    fn is_empty(&mut self, c: &core_vfs_reimpl::fs_context::FsContext<'_>) -> VfsResult<bool> {
+        self.inner.is_empty(c)
+    }
+
+    fn lookup(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        name: &std::ffi::OsStr,
+    ) -> VfsResult<core_vfs_reimpl::backends::LookupResult> {
+        if self.armed.load(std::sync::atomic::Ordering::SeqCst) && name == self.fail {
+            return Err(core_vfs_reimpl::error::VfsError::from_errno(libc::EIO));
+        }
+        self.inner.lookup(c, name)
+    }
+
+    fn find_name_by_inode(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        ino: INodeNo,
+    ) -> VfsResult<std::ffi::OsString> {
+        self.inner.find_name_by_inode(c, ino)
+    }
+
+    fn get_children_count(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+    ) -> VfsResult<u64> {
+        self.inner.get_children_count(c)
+    }
+
+    fn add_child(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        name: &std::ffi::OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.inner.add_child(c, name, ino, kind)
+    }
+
+    fn remove_child(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        name: &std::ffi::OsStr,
+    ) -> VfsResult<INodeNo> {
+        self.inner.remove_child(c, name)
+    }
+
+    fn opendir(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        flags: OpenFlags,
+    ) -> VfsResult<core_vfs_reimpl::backends::OpendirResult> {
+        self.inner.opendir(c, flags)
+    }
+
+    fn readdir(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        handle: core_vfs_reimpl::types::FileHandle,
+        offset: u64,
+        callback: &mut core_vfs_reimpl::backends::ReaddirCallback<'_>,
+    ) -> VfsResult<()> {
+        self.inner.readdir(c, handle, offset, callback)
+    }
+
+    fn mknod(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        name: &std::ffi::OsStr,
+        ino: INodeNo,
+        kind: FileType,
+        perm: u16,
+        rdev: u32,
+    ) -> VfsResult<Box<dyn core_vfs_reimpl::backends::FileBackend>> {
+        self.inner.mknod(c, name, ino, kind, perm, rdev)
+    }
+
+    fn mkdir(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        name: &std::ffi::OsStr,
+        ino: INodeNo,
+        perm: u16,
+    ) -> VfsResult<Box<dyn core_vfs_reimpl::backends::DirectoryBackend>> {
+        self.inner.mkdir(c, name, ino, perm)
+    }
+
+    fn symlink(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        name: &std::ffi::OsStr,
+        ino: INodeNo,
+        target: &std::ffi::OsStr,
+    ) -> VfsResult<Box<dyn core_vfs_reimpl::backends::SymlinkBackend>> {
+        self.inner.symlink(c, name, ino, target)
+    }
+
+    fn getattr(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+    ) -> VfsResult<BackendAttr> {
+        self.inner.getattr(c)
+    }
+
+    fn setattr(
+        &mut self,
+        c: &core_vfs_reimpl::fs_context::FsContext<'_>,
+        size: Option<u64>,
+        atime: Option<std::time::SystemTime>,
+        mtime: Option<std::time::SystemTime>,
+        ctime: Option<std::time::SystemTime>,
+        perm: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        self.inner.setattr(c, size, atime, mtime, ctime, perm)
+    }
+}
+
+/// One `getdents64` call on `fd`: the names it returned, or its errno.
+fn getdents_once(fd: libc::c_int) -> Result<Vec<String>, i32> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is writable for its length.
+    let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap());
+    }
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < n as usize {
+        // linux_dirent64: ino (8), off (8), reclen (2), type (1), name.
+        let reclen = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
+        let name = &buf[at + 19..at + reclen];
+        let len = name.iter().position(|b| *b == 0).unwrap();
+        names.push(String::from_utf8(name[..len].to_vec()).unwrap());
+        at += reclen;
+    }
+    Ok(names)
+}
+
+#[test]
+fn test_readdirplus_skips_an_entry_whose_lookup_fails_and_lists_the_rest() {
+    // Scenario: the root holds `a` to `e`, and `c` is listed but its lookup
+    // fails with `EIO` (in jjfsd, a clean file whose `StatFile` fails).
+    // The first `getdents` is a READDIRPLUS at offset 0. A lookup in the
+    // directory (here `stat e`, as any concurrent tool or the lister itself
+    // may do) sets the kernel's FUSE_I_ADVISE_RDPLUS, so the next `getdents`
+    // is a READDIRPLUS again.
+    //
+    // Why it used to fail: `Filesystem::readdirplus` ended the reply early at
+    // `c`, and the next READDIRPLUS, which starts at `c`, handed over nothing
+    // and failed with `EIO`: `d` and `e` were never listed.
+    //
+    // Passing means: the listing has every entry except `c` and no `getdents`
+    // fails. `c` cannot be listed: a READDIRPLUS entry needs valid
+    // attributes (fuser takes the node id from them), which `c` lacks. The
+    // warning that names `c` and the error is not asserted: the tests have no
+    // log capture.
+    if !can_mount() {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let owner = UserContext::new(unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+    let root_attr = BackendAttr {
+        kind: FileType::Directory,
+        perm: 0o755,
+        ..BackendAttr::default_for_file()
+    };
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let root = FailingLookup {
+        inner: VirtualDirectory::new(root_attr, Arc::new(MemoryChildFactory::new())),
+        fail: "c",
+        armed: armed.clone(),
+    };
+    let core = Arc::new(VfsCore::new(
+        Box::new(root),
+        owner,
+        ExtensionsBuilder::new(),
+        Arc::new(RealClock),
+        rt.handle().clone(),
+    ));
+    for name in ["a", "b", "c", "d", "e"] {
+        let attr = core
+            .mknod(
+                owner,
+                INodeNo::ROOT,
+                std::ffi::OsStr::new(name),
+                0o100644,
+                0o022,
+                0,
+            )
+            .unwrap();
+        core.forget(attr.ino, 1);
+    }
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut m = Mounted {
+        core,
+        mnt: std::path::PathBuf::new(),
+        session: None,
+        owner,
+        _rt: rt,
+        _tempdir: tempfile::tempdir().unwrap(),
+    };
+    if m.start(AdapterConfig::default()).is_none() {
+        return;
+    }
+
+    let dir = fs::File::open(&m.mnt).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    let mut names = getdents_once(fd).unwrap();
+    // A lookup in the directory between two `getdents` calls.
+    fs::symlink_metadata(m.mnt.join("e")).unwrap();
+    loop {
+        match getdents_once(fd) {
+            Ok(batch) if batch.is_empty() => break,
+            Ok(batch) => names.extend(batch),
+            Err(errno) => panic!("getdents failed with errno {errno} after listing {names:?}"),
+        }
+    }
+    names.sort();
+    assert_eq!(names, [".", "..", "a", "b", "d", "e"]);
+    // `c` is unreadable, and only `c`.
+    assert_eq!(
+        raw_errno(fs::symlink_metadata(m.mnt.join("c")).unwrap_err()),
+        libc::EIO
+    );
+    drop(dir);
+    m.unmount();
 }

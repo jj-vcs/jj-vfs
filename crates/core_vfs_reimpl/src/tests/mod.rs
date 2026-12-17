@@ -30,6 +30,7 @@ mod extensions_test;
 mod file_type_test;
 mod filesystem_test;
 mod flags_test;
+mod fuser_adapter_test;
 mod hydrator_test;
 mod inode_no_test;
 mod open_and_ids_test;

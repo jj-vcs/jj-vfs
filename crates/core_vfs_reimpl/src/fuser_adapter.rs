@@ -26,6 +26,12 @@
 //!   itself, and not for `FUSE_AUTO_INVAL_DATA` (see `init`). A symlink's
 //!   target never changes in place: checkout replaces a changed symlink with a
 //!   new inode and invalidates its entry.
+//! * Asks the kernel for parallel directory operations, a deeper background
+//!   queue and `readdirplus` (see [`AdapterConfig`]). `readdirplus` hands the
+//!   kernel an inode per entry, so each entry counts one lookup like `lookup`
+//!   does and a refused one is taken back before the reply. The writeback cache
+//!   is off by default: acknowledged writes would sit in kernel memory and be
+//!   dropped if the daemon crashed.
 //! * Mounts with `default_permissions` and without `allow_other` (C-D).
 //! * Implements [`InvalidationNotifier`] over `fuser::Notifier` and installs it
 //!   with `Filesystem::set_notifier` once the session runs.
@@ -61,6 +67,7 @@ use fuser::ReplyAttr;
 use fuser::ReplyCreate;
 use fuser::ReplyData;
 use fuser::ReplyDirectory;
+use fuser::ReplyDirectoryPlus;
 use fuser::ReplyEmpty;
 use fuser::ReplyEntry;
 use fuser::ReplyOpen;
@@ -94,6 +101,45 @@ pub struct AdapterConfig {
     pub negative_ttl: Duration,
     /// FUSE request threads.
     pub n_threads: usize,
+    /// Let the kernel run `lookup` and `readdir` on one directory at the same
+    /// time (`FUSE_PARALLEL_DIROPS`). Safe: every operation takes the
+    /// store-wide lock, so the core already serializes what it must.
+    pub parallel_dirops: bool,
+    /// Pending background requests (readahead, asynchronous writes) the
+    /// kernel allows before it blocks the caller; its congestion threshold
+    /// is set to three quarters of it. The kernel default of 16 starves a
+    /// parallel build's I/O.
+    pub max_background: u16,
+    /// Answer `readdir` with entries and attributes (`FUSE_DO_READDIRPLUS`,
+    /// in its adaptive form), which saves the `lookup` the kernel would send
+    /// for each entry of a listing that is then stat'ed.
+    pub readdirplus: bool,
+    /// Let the kernel acknowledge `write` from its page cache and send the
+    /// data later (`FUSE_WRITEBACK_CACHE`). **Unsafe for jjfsd: for tests and
+    /// experiments only.** OFF by default, and it must stay off in production,
+    /// for these reasons:
+    ///
+    /// * An acknowledged write exists only in kernel memory until it is written
+    ///   back. If the daemon crashes, the connection aborts and the kernel
+    ///   drops those dirty pages, while without this option the bytes are
+    ///   already in the daemon's own storage when `write` returns.
+    /// * Besides `close` and `fsync`, background writeback and memory pressure
+    ///   flush too, at times the daemon does not control. There is no reliable
+    ///   way to drain the pages of files that stay open: on the kernels tried
+    ///   (7.x), `syncfs` returned before the writes reached the daemon, so a
+    ///   snapshot of the daemon's files can miss acknowledged writes. Other
+    ///   kernel versions may differ; do not rely on it.
+    /// * The kernel then trusts its own size, `mtime` and `ctime` of a file, so
+    ///   `inval_inode` after a checkout does not refresh the size.
+    /// * Dirty pages from before a checkout are written back by the kernel
+    ///   (`fuse_launder_folio`) during the checkout's invalidation: whole pages
+    ///   land on top of the new tree's content, under a new generation, and
+    ///   corrupt it.
+    ///
+    /// It also lets the kernel read through write-only descriptors, handle
+    /// `O_APPEND` itself from its cached size, and set `mtime` and `ctime`
+    /// with `setattr`, all of which the adapter handles.
+    pub writeback_cache: bool,
 }
 
 impl Default for AdapterConfig {
@@ -108,6 +154,10 @@ impl Default for AdapterConfig {
             attr_ttl: Duration::from_secs(60 * 60),
             negative_ttl: Duration::from_secs(1),
             n_threads: 1,
+            parallel_dirops: true,
+            max_background: 64,
+            readdirplus: true,
+            writeback_cache: false,
         }
     }
 }
@@ -265,6 +315,14 @@ fn fopen_flags(opened: &Opened) -> FopenFlags {
     }
 }
 
+/// The one timeout `readdirplus` gives an entry together with its attributes
+/// (fuser's `add` takes a single one). `lookup` gives them separate ones, and
+/// the kernel keeps the name for the entry timeout, so the shorter of the two
+/// keeps an entry from outliving its configured timeout.
+pub(crate) fn readdirplus_ttl(config: &AdapterConfig) -> Duration {
+    config.entry_ttl.min(config.attr_ttl)
+}
+
 /// Resolves a `setattr` time; "now" is the filesystem's injected clock
 /// (`FsContext::clock`), so tests with a fixed clock see fixed times.
 fn resolve_time(time: Option<TimeOrNow>, clock: &dyn Clock) -> Option<SystemTime> {
@@ -300,6 +358,33 @@ fn errno(op: &str, error: &VfsError) -> Errno {
     Errno::from_i32(errno)
 }
 
+impl FuserAdapter {
+    /// Requests the throughput options of [`AdapterConfig`]. A kernel that
+    /// refuses one only costs speed, never correctness, so each refusal is
+    /// logged and skipped.
+    fn configure_kernel(&self, config: &mut KernelConfig) {
+        let wanted = [
+            (self.config.parallel_dirops, InitFlags::FUSE_PARALLEL_DIROPS),
+            (self.config.readdirplus, InitFlags::FUSE_DO_READDIRPLUS),
+            // Without the adaptive form the kernel would ask for entries
+            // and attributes on every listing, even of directories nobody
+            // stats.
+            (self.config.readdirplus, InitFlags::FUSE_READDIRPLUS_AUTO),
+            (self.config.writeback_cache, InitFlags::FUSE_WRITEBACK_CACHE),
+        ];
+        for (enabled, flag) in wanted {
+            if enabled && let Err(unsupported) = config.add_capabilities(flag) {
+                tracing::warn!("the kernel refuses {unsupported:?}; continuing without it");
+            }
+        }
+        let max_background = self.config.max_background.max(1);
+        // Both setters only reject values below 1 or above a kernel limit
+        // they report; the nearest accepted value is good enough.
+        let _ = config.set_max_background(max_background);
+        let _ = config.set_congestion_threshold((max_background / 4 * 3).max(1));
+    }
+}
+
 impl fuser::Filesystem for FuserAdapter {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // Not FUSE_AUTO_INVAL_DATA: the kernel's own mtime after a write
@@ -308,6 +393,7 @@ impl fuser::Filesystem for FuserAdapter {
         if let Err(unsupported) = config.add_capabilities(InitFlags::FUSE_CACHE_SYMLINKS) {
             tracing::warn!("the kernel refuses {unsupported:?}; every readlink will reach jjfsd");
         }
+        self.configure_kernel(config);
         Ok(self.fs.init()?)
     }
 
@@ -611,6 +697,40 @@ impl fuser::Filesystem for FuserAdapter {
         match result {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(errno("readdir", &error)),
+        }
+    }
+
+    fn readdirplus(
+        &self,
+        req: &Request,
+        ino_: fuser::INodeNo,
+        fh_: fuser::FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        // The filesystem counts one kernel lookup for each entry it passes
+        // to the callback that is accepted (`false`), and takes it back for
+        // a refused one. An error reply would discard accepted entries, so
+        // `Filesystem::readdirplus` returns `Ok` once it handed any over.
+        let result = self.fs.readdirplus(
+            user(req),
+            ino(ino_),
+            fh(fh_),
+            offset,
+            &mut |attr, next_offset, name| {
+                reply.add(
+                    fuser_ino(attr.ino),
+                    next_offset,
+                    name,
+                    &readdirplus_ttl(&self.config),
+                    &to_fuser_attr(attr),
+                    Generation(0),
+                )
+            },
+        );
+        match result {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno("readdirplus", &error)),
         }
     }
 

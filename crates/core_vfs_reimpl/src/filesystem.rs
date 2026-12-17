@@ -43,7 +43,6 @@
 //!   files).
 //! * `open` takes no `ReplyOpen`: passthrough is off, so there is no backing
 //!   file to register. Contract note: it comes back with passthrough.
-//! * `readdirplus` comes later.
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -82,6 +81,11 @@ pub struct FileAttr {
     pub rdev: u32,
     pub blksize: u32,
 }
+
+/// Receives one `readdirplus` entry: its attributes, the offset to resume
+/// after it, and its name. Returns `true` when the kernel's buffer is full,
+/// in which case the entry was not added.
+pub type ReaddirPlusCallback<'a> = dyn FnMut(&FileAttr, u64, &OsStr) -> bool + 'a;
 
 /// Result of `statfs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -309,6 +313,87 @@ pub trait Filesystem: Send + Sync {
         offset: u64,
         callback: &mut ReaddirCallback<'_>,
     ) -> VfsResult<()>;
+
+    /// `readdir` that also resolves each entry, so the kernel needs no
+    /// `lookup` for it (`FUSE_READDIRPLUS`).
+    ///
+    /// Every entry other than `.` and `..` is a reply that hands the kernel
+    /// an inode, so it counts one lookup exactly as `lookup` does and the
+    /// kernel's later `forget` balances it. An entry the callback refuses
+    /// (buffer full) is forgotten again here before this returns, so no count
+    /// outlives the reply that created it. `.` and `..` are never looked up
+    /// by the kernel and count nothing.
+    ///
+    /// The default builds this from `readdir`, `lookup` and `forget`: it
+    /// collects a batch of entries under `readdir`'s lock first, because
+    /// `lookup` takes the same lock. An entry that disappears in between is
+    /// skipped; if that empties a whole batch, the next batch is read, since
+    /// an empty reply would end the listing. An entry whose lookup fails is
+    /// skipped and logged at warn level, with its name and the error, and the
+    /// listing goes on: an error reply would discard the entries already handed
+    /// over (their lookups are counted) and end the listing for every entry
+    /// after it. The entry cannot be listed without attributes, because fuser
+    /// takes the node id of a `readdirplus` entry from its attributes. A plain
+    /// `readdir` still lists it by name.
+    fn readdirplus(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        callback: &mut ReaddirPlusCallback<'_>,
+    ) -> VfsResult<()> {
+        // Bounds the lookups wasted when the kernel's buffer holds fewer.
+        const BATCH: usize = 128;
+        let mut handed_over = false;
+        let mut from = offset;
+        loop {
+            let mut entries = Vec::new();
+            self.readdir(user, ino, fh, from, &mut |child, next, _kind, name| {
+                entries.push((child, next, name.to_os_string()));
+                entries.len() >= BATCH
+            })?;
+            let Some(&(_, last_offset, _)) = entries.last() else {
+                // The directory really ended.
+                return Ok(());
+            };
+            for (child, next, name) in entries {
+                let is_dot = name == "." || name == "..";
+                let result = if is_dot {
+                    self.getattr(user, child, None)
+                } else {
+                    self.lookup(user, ino, &name)
+                };
+                let attr = match result {
+                    Ok(attr) => attr,
+                    Err(error) if error.errno() == libc::ENOENT && !is_dot => continue,
+                    Err(error) if !is_dot => {
+                        tracing::warn!(
+                            ino = %ino,
+                            name = %name.to_string_lossy(),
+                            error = %error,
+                            "readdirplus skips an entry whose lookup failed"
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if callback(&attr, next, &name) {
+                    if !is_dot {
+                        self.forget(attr.ino, 1);
+                    }
+                    return Ok(());
+                }
+                handed_over = true;
+            }
+            // An empty reply means end of directory to the kernel, so when
+            // every entry of the batch vanished, go on with the next batch.
+            if handed_over {
+                return Ok(());
+            }
+            from = last_offset;
+        }
+    }
 
     fn releasedir(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()>;
 

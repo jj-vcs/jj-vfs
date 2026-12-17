@@ -525,6 +525,307 @@ fn readdir_resumes_after_a_full_buffer() {
     assert_eq!(seen, vec![".", "..", "f0", "f1", "f2", "f3", "f4"]);
 }
 
+/// Every entry of `dir` from `readdirplus` as `(name, attr, offset)`.
+fn list_plus(f: &Fixture, dir: INodeNo) -> Vec<(OsString, FileAttr, u64)> {
+    let opened = f.fs.opendir(user(), dir, OpenFlags::new(0)).unwrap();
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    loop {
+        let mut batch = Vec::new();
+        f.fs.readdirplus(user(), dir, opened.fh, offset, &mut |attr, off, n| {
+            batch.push((n.to_os_string(), *attr, off));
+            false
+        })
+        .unwrap();
+        let Some(last) = batch.last() else { break };
+        offset = last.2;
+        entries.extend(batch);
+    }
+    f.fs.releasedir(user(), dir, opened.fh).unwrap();
+    entries
+}
+
+#[test]
+fn readdirplus_returns_attributes_and_counts_one_lookup_per_entry() {
+    let f = fixture();
+    let d = f.mkdir(ROOT, "d");
+    let file = f.write_file(d.ino, "a", b"abc");
+    let sub = f.mkdir(d.ino, "b");
+    // The creates counted one lookup each; start from what a kernel that
+    // forgot everything holds.
+    f.fs.forget(d.ino, 1);
+    f.fs.forget(file, 1);
+    f.fs.forget(sub.ino, 1);
+
+    let entries = list_plus(&f, d.ino);
+    let names: Vec<_> = entries.iter().map(|(n, ..)| n.clone()).collect();
+    assert_eq!(&names[..2], [OsString::from("."), OsString::from("..")]);
+    let mut rest: Vec<_> = entries[2..].iter().collect();
+    rest.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(rest[0].0, "a");
+    assert_eq!(rest[0].1.ino, file);
+    assert_eq!(rest[0].1.size, 3);
+    assert_eq!(rest[0].1.kind, FileType::RegularFile);
+    assert_eq!(rest[1].0, "b");
+    assert_eq!(rest[1].1.ino, sub.ino);
+    assert_eq!(rest[1].1.kind, FileType::Directory);
+    // The attributes are the ones getattr reports.
+    assert_eq!(rest[0].1, f.fs.getattr(user(), file, None).unwrap());
+
+    // The kernel counts a lookup for each entry it was given, except `.`
+    // and `..`, which it never looks up.
+    assert_eq!(f.lookup_count(file), 1);
+    assert_eq!(f.lookup_count(sub.ino), 1);
+    assert_eq!(f.lookup_count(d.ino), 0);
+    assert_eq!(f.lookup_count(ROOT), 0);
+
+    // A second listing hands the kernel the entries again.
+    list_plus(&f, d.ino);
+    assert_eq!(f.lookup_count(file), 2);
+    assert_eq!(f.lookup_count(sub.ino), 2);
+    f.fs.forget(file, 2);
+    f.fs.forget(sub.ino, 2);
+    assert_eq!(f.lookup_count(file), 0);
+}
+
+/// A `VirtualDirectory` whose listing starts with `ghosts` names that no
+/// longer resolve, as if they were removed between `readdir` and `lookup`.
+struct GhostDirectory {
+    inner: VirtualDirectory,
+    ghosts: u64,
+    /// A name whose `lookup` fails with `EIO`, though it is listed.
+    fail_lookup: Option<OsString>,
+}
+
+impl DirectoryBackend for GhostDirectory {
+    fn is_empty(&mut self, c: &FsContext<'_>) -> VfsResult<bool> {
+        self.inner.is_empty(c)
+    }
+
+    fn lookup(&mut self, c: &FsContext<'_>, name: &OsStr) -> VfsResult<LookupResult> {
+        if self.fail_lookup.as_deref() == Some(name) {
+            return Err(VfsError::from_errno(libc::EIO));
+        }
+        self.inner.lookup(c, name)
+    }
+
+    fn find_name_by_inode(&mut self, c: &FsContext<'_>, ino: INodeNo) -> VfsResult<OsString> {
+        self.inner.find_name_by_inode(c, ino)
+    }
+
+    fn get_children_count(&mut self, c: &FsContext<'_>) -> VfsResult<u64> {
+        self.inner.get_children_count(c)
+    }
+
+    fn add_child(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        self.inner.add_child(c, name, ino, kind)
+    }
+
+    fn remove_child(&mut self, c: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
+        self.inner.remove_child(c, name)
+    }
+
+    fn opendir(&mut self, c: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
+        self.inner.opendir(c, flags)
+    }
+
+    fn readdir(
+        &mut self,
+        c: &FsContext<'_>,
+        handle: FileHandle,
+        offset: u64,
+        callback: &mut ReaddirCallback<'_>,
+    ) -> VfsResult<()> {
+        // Ghost `i` has offset `3 + i`; the real entries follow, shifted.
+        for i in offset.max(2) - 2..self.ghosts {
+            let name = format!("ghost{i}");
+            if callback(
+                INodeNo::new(1 << 40 | i),
+                3 + i,
+                FileType::RegularFile,
+                OsStr::new(&name),
+            ) {
+                return Ok(());
+            }
+        }
+        let ghosts = self.ghosts;
+        self.inner.readdir(
+            c,
+            handle,
+            offset.saturating_sub(ghosts).max(2),
+            &mut |ino, off, kind, name| callback(ino, off + ghosts, kind, name),
+        )
+    }
+
+    fn mknod(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+        perm: u16,
+        rdev: u32,
+    ) -> VfsResult<Box<dyn FileBackend>> {
+        self.inner.mknod(c, name, ino, kind, perm, rdev)
+    }
+
+    fn mkdir(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        perm: u16,
+    ) -> VfsResult<Box<dyn DirectoryBackend>> {
+        self.inner.mkdir(c, name, ino, perm)
+    }
+
+    fn symlink(
+        &mut self,
+        c: &FsContext<'_>,
+        name: &OsStr,
+        ino: INodeNo,
+        target: &OsStr,
+    ) -> VfsResult<Box<dyn SymlinkBackend>> {
+        self.inner.symlink(c, name, ino, target)
+    }
+
+    fn getattr(&mut self, c: &FsContext<'_>) -> VfsResult<BackendAttr> {
+        self.inner.getattr(c)
+    }
+
+    fn setattr(
+        &mut self,
+        c: &FsContext<'_>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        self.inner.setattr(c, size, atime, mtime, ctime, perm)
+    }
+}
+
+#[test]
+fn readdirplus_goes_on_past_a_batch_whose_entries_all_vanished() {
+    // More ghosts than one batch holds: a reply with no entries would tell
+    // the kernel the directory ended, and the real entries would never show.
+    let f = fixture_with_root(Box::new(GhostDirectory {
+        inner: memory_root(),
+        ghosts: 300,
+        fail_lookup: None,
+    }));
+    let a = f.write_file(ROOT, "a", b"");
+    let b = f.write_file(ROOT, "b", b"");
+    f.fs.forget(a, 1);
+    f.fs.forget(b, 1);
+    let mut names: Vec<_> = list_plus(&f, ROOT)
+        .into_iter()
+        .map(|(n, ..)| n.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![".", "..", "a", "b"]);
+    assert_eq!(f.lookup_count(a), 1);
+    assert_eq!(f.lookup_count(b), 1);
+}
+
+#[test]
+fn readdirplus_skips_an_entry_whose_lookup_fails_and_lists_the_rest() {
+    let f = fixture_with_root(Box::new(GhostDirectory {
+        inner: memory_root(),
+        ghosts: 0,
+        fail_lookup: Some(OsString::from("c")),
+    }));
+    let inos: Vec<_> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|n| f.write_file(ROOT, n, b""))
+        .collect();
+    for ino in &inos {
+        f.fs.forget(*ino, 1);
+    }
+    let opened = f.fs.opendir(user(), ROOT, OpenFlags::new(0)).unwrap();
+
+    // `c` cannot be listed without attributes, so it is skipped (and
+    // logged); the listing goes on with `d` and no call fails.
+    let mut handed = Vec::new();
+    f.fs.readdirplus(user(), ROOT, opened.fh, 0, &mut |attr, off, n| {
+        handed.push((attr.ino, off, n.to_os_string()));
+        false
+    })
+    .unwrap();
+    let names: Vec<_> = handed.iter().map(|(.., n)| n.clone()).collect();
+    assert_eq!(names, vec![".", "..", "a", "b", "d"]);
+
+    // Resumed after `b`, the first entry is the failing `c`: it is skipped
+    // too, instead of failing the call, and `d` follows.
+    let resume = handed[3].1;
+    let mut again = Vec::new();
+    f.fs.readdirplus(user(), ROOT, opened.fh, resume, &mut |_, _, n| {
+        again.push(n.to_os_string());
+        false
+    })
+    .unwrap();
+    assert_eq!(again, vec![OsString::from("d")]);
+    f.fs.releasedir(user(), ROOT, opened.fh).unwrap();
+
+    // Each handed-over file holds one lookup per reply that listed it (`d`
+    // twice); the failed one none.
+    assert_eq!(f.lookup_count(inos[0]), 1);
+    assert_eq!(f.lookup_count(inos[1]), 1);
+    assert_eq!(f.lookup_count(inos[2]), 0);
+    assert_eq!(f.lookup_count(inos[3]), 2);
+}
+
+#[test]
+fn readdirplus_counts_nothing_for_an_entry_the_kernel_buffer_refused() {
+    let f = fixture();
+    let inos: Vec<_> = (0..5)
+        .map(|i| f.write_file(ROOT, &format!("f{i}"), b""))
+        .collect();
+    for ino in &inos {
+        f.fs.forget(*ino, 1);
+    }
+    let opened = f.fs.opendir(user(), ROOT, OpenFlags::new(0)).unwrap();
+    let mut accepted = Vec::new();
+    let mut offset = 0;
+    loop {
+        let mut batch = Vec::new();
+        f.fs.readdirplus(user(), ROOT, opened.fh, offset, &mut |attr, off, n| {
+            // Two entries fit; the third does not.
+            if batch.len() == 2 {
+                return true;
+            }
+            batch.push((attr.ino, off, n.to_os_string()));
+            false
+        })
+        .unwrap();
+        let Some(last) = batch.last() else { break };
+        offset = last.1;
+        accepted.extend(batch);
+    }
+    f.fs.releasedir(user(), ROOT, opened.fh).unwrap();
+    // Every file was handed over once, so each has exactly one lookup: a
+    // refused entry must not leave a count the kernel never learns of.
+    let mut handed: Vec<_> = accepted
+        .iter()
+        .filter(|(ino, ..)| inos.contains(ino))
+        .map(|(ino, ..)| *ino)
+        .collect();
+    handed.sort();
+    let mut expected = inos.clone();
+    expected.sort();
+    assert_eq!(handed, expected);
+    for ino in inos {
+        assert_eq!(f.lookup_count(ino), 1, "inode {ino}");
+    }
+}
+
 #[test]
 fn opendir_never_lets_the_kernel_cache() {
     let f = fixture();

@@ -906,3 +906,85 @@ fn committing_a_file_as_written_keeps_its_times_moving_forward() {
     assert!(after.ctime >= before.ctime, "{before:?} -> {after:?}");
     assert!(after.atime >= before.atime, "{before:?} -> {after:?}");
 }
+
+/// A file keeps the mode it was created with or given by `chmod`, as on a disk
+/// where jj records only the executable bit: across the snapshot that commits
+/// it as written, and across a later checkout that leaves it alone. A key
+/// made 600 must stay 600, or ssh refuses it.
+#[test]
+fn a_snapshot_keeps_a_written_files_mode() {
+    use core_vfs_reimpl::filesystem::SetAttrRequest;
+    use core_vfs_reimpl::types::OpenFlags;
+
+    let m = Mount::fixture();
+    // `id_key` is written and then made 600; `secret` is created 660 under
+    // umask 027, so 640.
+    m.write("id_key", b"key");
+    let key = m.ino("id_key");
+    let set = SetAttrRequest {
+        perm: Some(0o600),
+        ..Default::default()
+    };
+    m.fs.setattr(owner(), key, None, set).unwrap();
+    let flags = OpenFlags::new(libc::O_RDWR);
+    let (attr, opened) =
+        m.fs.create(
+            owner(),
+            m.ino(""),
+            "secret".as_ref(),
+            0o100660,
+            0o027,
+            flags,
+        )
+        .unwrap();
+    let secret = attr.ino;
+    m.fs.write(owner(), secret, opened.fh, 0, b"s").unwrap();
+    m.fs.release(owner(), secret, opened.fh).unwrap();
+    let perm = |ino| m.fs.getattr(owner(), ino, None).unwrap().perm;
+    assert_eq!(
+        (perm(key), perm(secret)),
+        (0o600, 0o640),
+        "before the snapshot"
+    );
+
+    // The snapshot commits both as written.
+    let outcome = m.handler().snapshot().unwrap();
+    let cas = &m.env.cas;
+    let with_files = |main: &[u8]| {
+        let src = cas.insert_tree(vec![
+            file("lib.rs", cas.insert_file(b"lib")),
+            file("main.rs", cas.insert_file(main)),
+            tree(
+                "deep",
+                cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]),
+            ),
+        ]);
+        cas.insert_tree(vec![
+            file("a.txt", cas.insert_file(b"alpha")),
+            file("id_key", cas.insert_file(b"key")),
+            file("secret", cas.insert_file(b"s")),
+            tree("src", src),
+            symlink("link", cas.insert_symlink("a.txt")),
+        ])
+    };
+    m.handler()
+        .checkout(&with_files(b"main"), Some(outcome.snapshot_gen))
+        .unwrap();
+    assert_eq!(
+        (perm(key), perm(secret)),
+        (0o600, 0o640),
+        "after the snapshot"
+    );
+    assert!(m.handler().snapshot().unwrap().entries.is_empty());
+
+    // A checkout that changes only another file leaves them alone.
+    let outcome = m.handler().snapshot().unwrap();
+    m.handler()
+        .checkout(&with_files(b"other main"), Some(outcome.snapshot_gen))
+        .unwrap();
+    assert_eq!(
+        (perm(key), perm(secret)),
+        (0o600, 0o640),
+        "after a checkout"
+    );
+}

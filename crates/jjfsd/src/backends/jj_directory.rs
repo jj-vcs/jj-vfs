@@ -272,11 +272,7 @@ impl ChildFactory for JjChildFactory {
             &staging,
             crate::manifest::Origin::New(&name.to_string_lossy()),
         );
-        Ok(Box::new(JjFile::new_empty(
-            staging,
-            generation,
-            perm & 0o111 != 0,
-        )))
+        Ok(Box::new(JjFile::new_empty(staging, generation, perm)))
     }
 
     fn new_directory(

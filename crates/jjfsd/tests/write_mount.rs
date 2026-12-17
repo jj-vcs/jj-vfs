@@ -565,10 +565,10 @@ fn retiring_a_snapshot_leaves_no_stale_kernel_cache() {
 
 /// A file committed as written keeps its pages in the kernel, even with
 /// `FUSE_AUTO_INVAL_DATA`: reading it after its checkout calls no
-/// `ReadFile`. Its attributes are still refreshed: the mode set locally
-/// (jj records only the executable bit) goes back to the tree's.
+/// `ReadFile`. It keeps the mode set locally too, as on a disk where jj
+/// records only the executable bit.
 #[test]
-fn a_file_committed_as_written_keeps_its_pages_and_refreshes_its_mode() {
+fn a_file_committed_as_written_keeps_its_pages_and_its_mode() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let Some(m) = Mounted::fixture() else {
@@ -598,7 +598,7 @@ fn a_file_committed_as_written_keeps_its_pages_and_refreshes_its_mode() {
         .checkout(&committed, Some(outcome.snapshot_gen))
         .unwrap();
 
-    assert_eq!(m.mode("a.txt") & 0o777, 0o644);
+    assert_eq!(m.mode("a.txt") & 0o777, 0o600);
     let reads = cas.calls().read_file;
     assert_eq!(cat(&m.path("a.txt")), b"written");
     assert_eq!(

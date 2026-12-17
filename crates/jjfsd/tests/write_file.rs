@@ -628,14 +628,14 @@ fn dropping_a_dirty_file_keeps_its_staging_file() {
 fn a_new_empty_file_has_no_staging_file_until_written() {
     let env = env();
     let path = env.overlay.new_staging_path();
-    let mut file = JjFile::new_empty(path.clone(), 1, false);
+    let mut file = JjFile::new_empty(path.clone(), 1, 0o644);
     assert_eq!(file.getattr(&env.context()).unwrap().size, 0);
     assert!(read_all(&env, &mut file).is_empty());
     assert!(!path.exists(), "a rolled-back create leaves nothing");
     file.write(&env.context(), None, 0, b"x").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"x");
     // An empty file pins and uploads as empty.
-    let mut empty = JjFile::new_empty(env.overlay.new_staging_path(), 2, false);
+    let mut empty = JjFile::new_empty(env.overlay.new_staging_path(), 2, 0o644);
     let pin = empty.pin_for_upload(&env.overlay).unwrap().unwrap();
     assert_eq!(std::fs::read(pin).unwrap(), b"");
 }
@@ -747,7 +747,7 @@ fn fsync_of_a_clean_or_unwritten_file_does_nothing() {
     assert!(!file.is_dirty());
 
     let path = env.overlay.new_staging_path();
-    let mut empty = JjFile::new_empty(path.clone(), 1, false);
+    let mut empty = JjFile::new_empty(path.clone(), 1, 0o644);
     empty
         .fsync(&env.context(), FileDescriptor::Stateless, true)
         .unwrap();

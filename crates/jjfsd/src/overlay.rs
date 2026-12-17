@@ -731,7 +731,9 @@ impl Overlay {
     /// A tree directory moved from `old`: overlay entries below it move with
     /// it in the index and, if no hydration made them yet, in the pending set.
     pub fn note_dir_moved(&self, old: &str, ino: INodeNo) {
-        let moved = self.has_restored_pending() || self.classifier.has_ignored();
+        let moved = self.has_restored_pending()
+            || self.classifier.has_ignored()
+            || self.classifier.has_retained_links();
         if !moved {
             self.classifier.forget_prepared(ino);
             return;

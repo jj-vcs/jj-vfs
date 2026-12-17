@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::time::SystemTime;
 
+use crate::core_vfs::backends::DirectoryBackend;
+use crate::core_vfs::backends::OpendirResult;
+use crate::core_vfs::backends::ReaddirCallback;
 use crate::core_vfs::backends::StaticFile;
 use crate::core_vfs::backends::SymlinkBackend;
 use crate::core_vfs::clock::RealClock;
@@ -25,9 +30,12 @@ use crate::core_vfs::inode::Inode;
 use crate::core_vfs::inode::InodeKind;
 use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
+use crate::core_vfs::op_context::OpOrigin;
 use crate::core_vfs::types::BackendAttr;
+use crate::core_vfs::types::FileHandle;
 use crate::core_vfs::types::FileType;
 use crate::core_vfs::types::InodeId;
+use crate::core_vfs::types::OpenFlags;
 use crate::core_vfs::user_context::UserContext;
 
 fn with_fs_context<R>(f: impl FnOnce(&FsContext<'_>) -> R) -> R {
@@ -38,6 +46,7 @@ fn with_fs_context<R>(f: impl FnOnce(&FsContext<'_>) -> R) -> R {
     let extensions = Extensions::empty();
     let ctx = FsContext {
         user_context: UserContext::new(1000, 2000),
+        origin: OpOrigin::ANONYMOUS,
         inode_store: &inode_store,
         clock: &RealClock,
         extensions: &extensions,
@@ -67,6 +76,109 @@ impl SymlinkBackend for OkSymlinkBackend {
         _perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
         Ok(self.0)
+    }
+}
+
+struct DefaultDirBackend;
+
+impl DirectoryBackend for DefaultDirBackend {
+    fn is_empty(&mut self, _context: &FsContext<'_>) -> VfsResult<bool> {
+        Ok(true)
+    }
+
+    fn lookup(&mut self, _context: &FsContext<'_>, _name: &OsStr) -> VfsResult<Option<InodeId>> {
+        Ok(None)
+    }
+
+    fn find_name_by_inode(
+        &mut self,
+        _context: &FsContext<'_>,
+        _child: InodeId,
+    ) -> VfsResult<Option<OsString>> {
+        Ok(None)
+    }
+
+    fn opendir(&mut self, _context: &FsContext<'_>, _flags: OpenFlags) -> VfsResult<OpendirResult> {
+        Ok(OpendirResult {
+            directory_handle: FileHandle::new(1),
+            can_cache: false,
+        })
+    }
+
+    fn releasedir(
+        &mut self,
+        _context: &FsContext<'_>,
+        _directory_handle: FileHandle,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn readdir(
+        &mut self,
+        _context: &FsContext<'_>,
+        _directory_handle: FileHandle,
+        _parent_ino: InodeId,
+        _offset: u64,
+        _reply: ReaddirCallback<'_>,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn add_child(
+        &mut self,
+        _context: &FsContext<'_>,
+        _name: OsString,
+        _inode_id: InodeId,
+        _file_type: FileType,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn remove_child(
+        &mut self,
+        _context: &FsContext<'_>,
+        _name: &OsStr,
+    ) -> VfsResult<Option<InodeId>> {
+        Ok(None)
+    }
+
+    fn mknod(&mut self, _context: &FsContext<'_>, _name: &OsStr, _mode: u32) -> VfsResult<InodeId> {
+        Ok(InodeId::new(99))
+    }
+
+    fn mkdir(&mut self, _context: &FsContext<'_>, _name: &OsStr, _mode: u32) -> VfsResult<InodeId> {
+        Ok(InodeId::new(99))
+    }
+
+    fn getattr(&mut self, _context: &FsContext<'_>) -> VfsResult<BackendAttr> {
+        Ok(BackendAttr {
+            kind: FileType::Directory,
+            ..BackendAttr::default_for_file()
+        })
+    }
+
+    fn setattr(
+        &mut self,
+        _context: &FsContext<'_>,
+        _size: Option<u64>,
+        _atime: Option<SystemTime>,
+        _mtime: Option<SystemTime>,
+        _ctime: Option<SystemTime>,
+        _perm: Option<u16>,
+    ) -> VfsResult<BackendAttr> {
+        Ok(BackendAttr {
+            kind: FileType::Directory,
+            ..BackendAttr::default_for_file()
+        })
+    }
+
+    fn symlink(
+        &mut self,
+        _context: &FsContext<'_>,
+        _link_name: &OsStr,
+        _target: &OsStr,
+    ) -> VfsResult<InodeId> {
+        Ok(InodeId::new(99))
     }
 }
 
@@ -145,4 +257,59 @@ fn setattr_success_updates_uid_and_gid() {
         assert_eq!(final_attr.uid, 1002);
         assert_eq!(final_attr.gid, 2002);
     });
+}
+
+#[test]
+fn getxattr_defaults_to_enodata_across_inode_kinds() {
+    with_fs_context(|ctx| {
+        let name = OsStr::new("user.missing");
+        let mut file = Inode::new(
+            &ctx.user_context,
+            InodeId::new(1),
+            vec![InodeId::ROOT],
+            InodeKind::File {
+                backend: Box::new(StaticFile::new(Vec::new())),
+                open_count: 0,
+            },
+            FileType::RegularFile,
+        );
+        let mut dir = Inode::new(
+            &ctx.user_context,
+            InodeId::new(2),
+            vec![InodeId::ROOT],
+            InodeKind::Directory {
+                backend: Box::new(DefaultDirBackend),
+            },
+            FileType::Directory,
+        );
+        let mut symlink = Inode::new(
+            &ctx.user_context,
+            InodeId::new(3),
+            vec![InodeId::ROOT],
+            InodeKind::Symlink {
+                backend: Box::new(OkSymlinkBackend(BackendAttr {
+                    kind: FileType::Symlink,
+                    ..BackendAttr::default_for_file()
+                })),
+            },
+            FileType::Symlink,
+        );
+
+        assert_eq!(file.getxattr(ctx, name).unwrap_err().errno(), libc::ENODATA);
+        assert_eq!(dir.getxattr(ctx, name).unwrap_err().errno(), libc::ENODATA);
+        assert_eq!(
+            symlink.getxattr(ctx, name).unwrap_err().errno(),
+            libc::ENODATA
+        );
+    });
+}
+
+#[test]
+fn directory_backend_upcasts_to_any_for_downcasting() {
+    let mut boxed: Box<dyn DirectoryBackend> = Box::new(DefaultDirBackend);
+    let as_any: &dyn Any = boxed.as_ref();
+    assert!(as_any.downcast_ref::<DefaultDirBackend>().is_some());
+
+    let as_any_mut: &mut dyn Any = boxed.as_mut();
+    assert!(as_any_mut.downcast_mut::<DefaultDirBackend>().is_some());
 }

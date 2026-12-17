@@ -14,6 +14,8 @@
 
 //! Backend trait and open-handle types for regular file inodes.
 
+use std::any::Any;
+use std::ffi::OsStr;
 use std::time::SystemTime;
 
 use crate::core_vfs::error::VfsError;
@@ -50,7 +52,11 @@ pub struct OpenResult {
 }
 
 /// Backend trait representing a single file in the virtual filesystem.
-pub trait FileBackend: Send {
+///
+/// Supertrait [`Any`] enables trait upcasting (`backend as &dyn Any`) so
+/// consumer-specific observers or adapters can downcast to concrete backend
+/// types without adding product-specific methods to this trait.
+pub trait FileBackend: Any + Send {
     /// Reads bytes starting at `offset` into `buffer`, returning the byte count
     /// read.
     fn read(
@@ -123,6 +129,12 @@ pub trait FileBackend: Send {
     /// Computes or retrieves the content digest string for this file.
     fn get_digest(&mut self, _context: &FsContext<'_>) -> VfsResult<String> {
         Err(VfsError::unimplemented("Not supported"))
+    }
+
+    /// Returns the value of extended attribute `name`, or `ENODATA` if the
+    /// attribute is not present.
+    fn getxattr(&mut self, _context: &FsContext<'_>, _name: &OsStr) -> VfsResult<Vec<u8>> {
+        Err(VfsError::from_errno(libc::ENODATA))
     }
 
     /// Snapshots a file located in the scratch directory to local CAS.

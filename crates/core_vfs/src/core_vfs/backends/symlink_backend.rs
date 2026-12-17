@@ -14,9 +14,11 @@
 
 //! Backend trait for symbolic link inodes.
 
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::time::SystemTime;
 
+use crate::core_vfs::error::VfsError;
 use crate::core_vfs::error::VfsResult;
 use crate::core_vfs::fs_context::FsContext;
 use crate::core_vfs::types::BackendAttr;
@@ -39,6 +41,12 @@ pub trait SymlinkBackend: Send {
         ctime: Option<SystemTime>,
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr>;
+
+    /// Returns the value of extended attribute `name`, or `ENODATA` if the
+    /// attribute is not present.
+    fn getxattr(&mut self, _context: &FsContext<'_>, _name: &OsStr) -> VfsResult<Vec<u8>> {
+        Err(VfsError::from_errno(libc::ENODATA))
+    }
 
     /// Returns the backend's saved state, encoded by the backend itself, if
     /// supported. The bytes are opaque to the filesystem.

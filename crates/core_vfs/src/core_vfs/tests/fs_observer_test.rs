@@ -38,7 +38,9 @@ use crate::core_vfs::fs_observer::FsEvent;
 use crate::core_vfs::fs_observer::FsEventKind;
 use crate::core_vfs::fs_observer::FsObserver;
 use crate::core_vfs::fs_observer::FsObservers;
+use crate::core_vfs::fs_observer::GraphChange;
 use crate::core_vfs::fs_observer::InodeSnapshot;
+use crate::core_vfs::fs_observer::InodeTimes;
 use crate::core_vfs::fs_observer::LockedInode;
 use crate::core_vfs::fs_observer::OpKind;
 use crate::core_vfs::fs_observer::PendingOp;
@@ -46,6 +48,13 @@ use crate::core_vfs::inode::Inode;
 use crate::core_vfs::inode::InodeKind;
 use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
+use crate::core_vfs::op_context::OpOrigin;
+use crate::core_vfs::tests::support::vfs_stubs::ObservedBackendKind;
+use crate::core_vfs::tests::support::vfs_stubs::ObservedEvent;
+use crate::core_vfs::tests::support::vfs_stubs::ObservedGraphChange;
+use crate::core_vfs::tests::support::vfs_stubs::OriginRecordingObserver;
+use crate::core_vfs::tests::support::vfs_stubs::RecordingObserver as StubRecordingObserver;
+use crate::core_vfs::tests::support::vfs_stubs::StubDirectoryBackend as SupportStubDirectoryBackend;
 use crate::core_vfs::types::BackendAttr;
 use crate::core_vfs::types::FileAttr;
 use crate::core_vfs::types::FileHandle;
@@ -297,6 +306,7 @@ fn make_context<'a>(
 ) -> FsContext<'a> {
     FsContext {
         user_context: UserContext::new(1000, 1000),
+        origin: OpOrigin::ANONYMOUS,
         inode_store,
         clock,
         extensions,
@@ -358,6 +368,7 @@ fn default_needs_paths_returns_false() {
     let caller = UserContext::new(0, 0);
     let op = PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Mknod,
         fh: None,
     };
@@ -369,6 +380,7 @@ fn empty_observers_needs_paths_returns_false() {
     let caller = UserContext::new(0, 0);
     let op = PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Mknod,
         fh: None,
     };
@@ -389,6 +401,7 @@ fn empty_observers_notify_returns_ok() {
     let mut inode = make_file_inode(InodeId::new(7), 0, 0);
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Created {
             parent: &parent,
             name: OsStr::new("file.txt"),
@@ -419,6 +432,7 @@ fn needs_paths_returns_true_when_any_observer_requests_paths() {
     let caller = UserContext::new(0, 0);
     let op = PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Mknod,
         fh: None,
     };
@@ -445,6 +459,7 @@ fn needs_paths_returns_false_when_no_observer_requests_paths() {
     let caller = UserContext::new(0, 0);
     let op = PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Mknod,
         fh: None,
     };
@@ -480,6 +495,7 @@ fn notify_invokes_observers_in_registration_order() {
     let mut inode = make_file_inode(InodeId::new(7), 0, 0);
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Created {
             parent: &parent,
             name: OsStr::new("file.txt"),
@@ -528,6 +544,7 @@ fn notify_continues_after_error_and_returns_first_error() {
     let mut inode = make_file_inode(InodeId::new(7), 0, 0);
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Created {
             parent: &parent,
             name: OsStr::new("file.txt"),
@@ -563,6 +580,7 @@ fn created_event_exposes_parent_snapshot_and_child_locked_inode() {
     let mut inode = make_file_inode(InodeId::new(42), 1000, 1000);
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Created {
             parent: &parent,
             name: OsStr::new("main.rs"),
@@ -876,6 +894,7 @@ fn created_symlink_event_exposes_target_and_symlink_inode() {
     );
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Created {
             parent: &parent,
             name: OsStr::new("sym"),
@@ -918,11 +937,13 @@ fn needs_paths_passes_symlink_op_kind() {
 
     assert!(observers.needs_paths(&PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Symlink,
         fh: None,
     }));
     assert!(!observers.needs_paths(&PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Mknod,
         fh: None,
     }));
@@ -986,6 +1007,7 @@ fn linked_event_exposes_parent_and_locked_child() {
     );
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Linked {
             parent: &parent,
             name: OsStr::new("hardlink"),
@@ -1028,6 +1050,7 @@ fn fsync_event_exposes_inode_and_datasync() {
     let caller = UserContext::new(1000, 1000);
     let mut event = FsEvent {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: FsEventKind::Fsync {
             inode: InodeId::new(52),
             datasync: true,
@@ -1064,14 +1087,162 @@ fn needs_paths_passes_link_and_fsync_op_kinds() {
 
     assert!(!observers.needs_paths(&PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Link,
         fh: None,
     }));
     assert!(!observers.needs_paths(&PendingOp {
         caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
         kind: OpKind::Fsync,
         fh: None,
     }));
 
     assert_eq!(*kinds.lock().unwrap(), vec![OpKind::Link, OpKind::Fsync]);
+}
+
+#[test]
+fn inode_times_from_attr_extracts_nanoseconds() {
+    use crate::core_vfs::types::system_time_from_nanos;
+
+    let attr = FileAttr {
+        atime: system_time_from_nanos(100),
+        mtime: system_time_from_nanos(200),
+        ctime: system_time_from_nanos(300),
+        ..FileAttr::zero()
+    };
+
+    let times = InodeTimes::from_attr(&attr);
+
+    assert_eq!(
+        times,
+        InodeTimes {
+            atime_ns: 100,
+            mtime_ns: 200,
+            ctime_ns: 300,
+        }
+    );
+}
+
+#[test]
+fn inode_times_from_persisted_metadata_handles_some_and_none() {
+    assert_eq!(
+        InodeTimes::from_persisted_metadata(Some((0o100644, 11, 22, 33))),
+        InodeTimes {
+            atime_ns: 11,
+            mtime_ns: 22,
+            ctime_ns: 33,
+        }
+    );
+    assert_eq!(
+        InodeTimes::from_persisted_metadata(None),
+        InodeTimes::default()
+    );
+}
+
+#[test]
+fn inode_graph_changed_exposes_changes_in_order() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let inode_store = InodeStore::new(SequentialInodeIdAllocator::new());
+    let clock = RealClock;
+    let extensions = Extensions::empty();
+    let context = make_context(&inode_store, &clock, &extensions, rt.handle());
+    let (observer, events) = StubRecordingObserver::new(false);
+    let observers = FsObservers::new(vec![Arc::new(observer)]);
+    let caller = UserContext::new(1000, 1000);
+    let mut child = make_file_inode(InodeId::new(71), 0, 0);
+    let mut dir_backend = SupportStubDirectoryBackend::with_entries(vec![]);
+    let mut changes = [
+        GraphChange::InodeUpserted(LockedInode::new(&mut child, &context, None)),
+        GraphChange::EntryUpserted {
+            dir: InodeId::ROOT,
+            dir_times: InodeTimes {
+                atime_ns: 10,
+                mtime_ns: 20,
+                ctime_ns: 30,
+            },
+            name: OsStr::new("child.txt"),
+            child: InodeId::new(71),
+        },
+        GraphChange::BackendUpdated {
+            ino: InodeId::ROOT,
+            backend: BackendMut::Dir(&mut dir_backend),
+        },
+    ];
+    let mut event = FsEvent {
+        caller: &caller,
+        origin: OpOrigin::ANONYMOUS,
+        kind: FsEventKind::InodeGraphChanged {
+            changes: &mut changes,
+        },
+    };
+
+    observers.notify(&mut event).unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![ObservedEvent::InodeGraphChanged {
+            changes: vec![
+                ObservedGraphChange::InodeUpserted {
+                    ino: InodeId::new(71),
+                },
+                ObservedGraphChange::EntryUpserted {
+                    dir: InodeId::ROOT,
+                    dir_times: InodeTimes {
+                        atime_ns: 10,
+                        mtime_ns: 20,
+                        ctime_ns: 30,
+                    },
+                    name: OsString::from("child.txt"),
+                    child: InodeId::new(71),
+                },
+                ObservedGraphChange::BackendUpdated {
+                    ino: InodeId::ROOT,
+                    backend_kind: ObservedBackendKind::Dir,
+                },
+            ],
+        }]
+    );
+}
+
+#[test]
+fn needs_paths_forwards_pending_op_origin() {
+    let observer = OriginRecordingObserver::new();
+    let op_origins = observer.pending_ops_tracker();
+    let observers = FsObservers::new(vec![Arc::new(observer)]);
+    let caller = UserContext::new(0, 0);
+    let origin = OpOrigin::next();
+
+    let needs = observers.needs_paths(&PendingOp {
+        caller: &caller,
+        origin,
+        kind: OpKind::Lookup,
+        fh: None,
+    });
+
+    assert!(!needs);
+    assert_eq!(*op_origins.lock().unwrap(), vec![(OpKind::Lookup, origin)]);
+}
+
+#[test]
+fn notify_forwards_fs_event_origin() {
+    let observer = OriginRecordingObserver::new();
+    let event_origins = observer.event_origins_tracker();
+    let observers = FsObservers::new(vec![Arc::new(observer)]);
+    let caller = UserContext::new(1000, 1000);
+    let origin = OpOrigin::next();
+    let mut event = FsEvent {
+        caller: &caller,
+        origin,
+        kind: FsEventKind::Fsync {
+            inode: InodeId::new(52),
+            datasync: false,
+        },
+    };
+
+    observers.notify(&mut event).unwrap();
+
+    assert_eq!(*event_origins.lock().unwrap(), vec![origin]);
 }

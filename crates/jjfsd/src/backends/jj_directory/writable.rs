@@ -103,6 +103,7 @@ use super::JjNotHydrated;
 use crate::backends::jj_file::JjFile;
 use crate::backends::jj_file::JjFileState;
 use crate::backends::jj_symlink::JjSymlink;
+use crate::cas::TreeId;
 use crate::classify::Classifier;
 use crate::classify::GITIGNORE_NAME;
 use crate::classify::NextClass;
@@ -172,6 +173,15 @@ pub struct JjDirectory {
     /// The `.gitignore` child, taken from the hydrated entries to bind its
     /// rule cell before vfs_core has seen it; the next `lookup` returns it.
     stashed: Option<(INodeNo, NewChild)>,
+    /// Whether the time `CleanTimes` remembers for this directory was looked
+    /// up (see `load_time`): before any change of its entries.
+    times_loaded: bool,
+    /// The mtime last stored in `CleanTimes` for this directory, so a changed
+    /// one is stored once and a stat costs nothing more.
+    recorded: Option<SystemTime>,
+    /// Whether the records below this directory were pruned to the names its
+    /// tree lists (see `prune_times`). Cleared when it becomes another tree.
+    times_pruned: bool,
 }
 
 /// Fails unless `name` can be a protocol path component.
@@ -222,6 +232,9 @@ impl JjDirectory {
             missing: BTreeSet::new(),
             gitignore_synced: false,
             stashed: None,
+            times_loaded: false,
+            recorded: None,
+            times_pruned: false,
         }
     }
 
@@ -241,6 +254,9 @@ impl JjDirectory {
             missing: BTreeSet::new(),
             gitignore_synced: false,
             stashed: None,
+            times_loaded: false,
+            recorded: None,
+            times_pruned: false,
         }
     }
 
@@ -280,6 +296,7 @@ impl JjDirectory {
 
     /// Hydrates if needed and returns the entries.
     pub fn ensure_hydrated(&mut self, context: &FsContext<'_>) -> VfsResult<&mut VirtualDirectory> {
+        self.load_time(context);
         self.forget_transient_failure(context);
         self.fill_missing(context);
         self.restore_pending(context);
@@ -476,6 +493,7 @@ impl JjDirectory {
         context: &FsContext<'_>,
         call: impl FnOnce(&mut dyn DirectoryBackend) -> VfsResult<T>,
     ) -> VfsResult<T> {
+        self.load_time(context);
         self.forget_transient_failure(context);
         self.fill_missing(context);
         self.restore_pending(context);
@@ -545,7 +563,15 @@ impl JjDirectory {
         else {
             return;
         };
-        let attr = self.not_hydrated_attr;
+        // The directories restored from the index are ignored ones, which no
+        // tree gives a time: they show the restart time, never the older time
+        // this tracked directory persisted.
+        let now = context.clock.now();
+        let attr = BackendAttr {
+            mtime: now,
+            ctime: now,
+            ..self.not_hydrated_attr
+        };
         if !self.is_hydrated() {
             return;
         }
@@ -836,6 +862,204 @@ impl JjDirectory {
         self.restore_pending(context);
         if !self.gitignore_synced && self.is_hydrated() {
             self.sync_gitignore(context, false);
+        }
+        self.prune_times(context);
+        self.sync_time(context);
+    }
+
+    /// Once the listing of this tree directory is in memory, forgets the
+    /// times recorded below it for names its tree does not list. A name can
+    /// only be seen missing through its parent's listing, so this is the
+    /// moment: if the name returns later (a checkout back, or a restart on
+    /// the old tree), the entry must not get its old time back. The records
+    /// of the names the tree lists stay, changed below or not.
+    fn prune_times(&mut self, context: &FsContext<'_>) {
+        if self.times_pruned || !self.is_hydrated() {
+            return;
+        }
+        let (Some(base), Some(overlay)) = (
+            &self.base,
+            context.extensions.get::<Arc<Overlay>>().cloned(),
+        ) else {
+            return;
+        };
+        // The tree's own names: not an overlay entry's, and not one made by
+        // a change.
+        let names: BTreeSet<String> = match &self.base_kinds {
+            Some(kinds) => kinds
+                .keys()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect(),
+            None if self.changes.is_empty() => self
+                .hydrated()
+                .into_iter()
+                .flat_map(|directory| directory.entries())
+                .filter(|(_, ino, _)| !overlay.classifier().is_ignored_node(*ino))
+                .map(|(name, _, _)| name.to_string_lossy().into_owned())
+                .collect(),
+            None => return,
+        };
+        self.times_pruned = true;
+        overlay
+            .clean_times()
+            .retain_children(&base.origin_path, &names);
+    }
+
+    /// The tree path and tree id this directory's time is recorded under, if
+    /// it is a tracked directory still at its tree path: a renamed one shows
+    /// a time that belongs to no path of the tree, and a local one has none.
+    fn time_key(&self, overlay: &Overlay) -> Option<(String, TreeId)> {
+        let base = self.base.as_ref()?;
+        if !base.origin_path.is_empty() {
+            let ino = self.self_ino?;
+            if overlay.classifier().dir_path(ino).as_deref() != Some(base.origin_path.as_str()) {
+                return None;
+            }
+        }
+        Some((base.origin_path.clone(), base.tree_id.clone()))
+    }
+
+    /// The mtime this directory shows; `None` when its read failed.
+    fn current_mtime(&mut self, context: &FsContext<'_>) -> Option<SystemTime> {
+        if self.read_failed() {
+            return None;
+        }
+        match self.hydrated_mut() {
+            Some(directory) => DirectoryBackend::getattr(directory, context)
+                .ok()
+                .map(|attr| attr.mtime),
+            None => Some(self.not_hydrated_attr.mtime),
+        }
+    }
+
+    /// Shows `time` as the mtime and ctime, without hydrating.
+    fn show_time(&mut self, context: &FsContext<'_>, time: SystemTime) {
+        self.not_hydrated_attr.mtime = time;
+        self.not_hydrated_attr.ctime = time;
+        match &mut self.inner {
+            Inner::Tree(tree) => {
+                if let Some(state) = tree.not_hydrated().cloned() {
+                    *tree = TreeBackend::new(state, self.not_hydrated_attr, JjHydrator);
+                } else if let Some(directory) = tree.hydrated_mut() {
+                    // A read-only directory refuses; this one does not.
+                    let _ = DirectoryBackend::setattr(
+                        directory,
+                        context,
+                        None,
+                        None,
+                        Some(time),
+                        Some(time),
+                        None,
+                    );
+                }
+            }
+            Inner::Local(directory) => {
+                let _ = DirectoryBackend::setattr(
+                    directory,
+                    context,
+                    None,
+                    None,
+                    Some(time),
+                    Some(time),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Before the first call that can change the entries: takes the time the
+    /// store remembers for this tree at this path (see `clean_times`).
+    fn load_time(&mut self, context: &FsContext<'_>) {
+        if self.times_loaded {
+            return;
+        }
+        let Some(overlay) = context.extensions.get::<Arc<Overlay>>().cloned() else {
+            return;
+        };
+        let Some((path, tree_id)) = self.time_key(&overlay) else {
+            return;
+        };
+        self.times_loaded = true;
+        if let Some(time) = overlay.clean_times().get_directory(&path, &tree_id) {
+            self.show_time(context, time);
+            self.recorded = Some(time);
+        }
+    }
+
+    /// After a call: stores the mtime if it changed since it was last stored
+    /// (the first stat, a name added or removed, a `touch`).
+    fn sync_time(&mut self, context: &FsContext<'_>) {
+        if !self.times_loaded {
+            return;
+        }
+        let Some(mtime) = self.current_mtime(context) else {
+            return;
+        };
+        if !self.changes.is_empty() {
+            // A restart sets these changes aside, and the listing is the
+            // tree's again: no time may stay recorded under its id.
+            self.forget_own_time();
+            return;
+        }
+        if self.recorded == Some(mtime) {
+            return;
+        }
+        self.recorded = Some(mtime);
+        let Some(overlay) = context.extensions.get::<Arc<Overlay>>() else {
+            return;
+        };
+        if let Some((path, tree_id)) = self.time_key(overlay) {
+            overlay.clean_times().put_directory(&path, &tree_id, mtime);
+        }
+    }
+
+    /// Drops this directory's own record, if one is held: while it has
+    /// changes recorded, its listing is not its tree's, and a restart brings
+    /// the tree's back. The checkout that clears them stores a time again
+    /// (`settle_times`).
+    fn forget_own_time(&mut self) {
+        if self.recorded.take().is_none() {
+            return;
+        }
+        let Some(overlay) = self.overlay.clone() else {
+            return;
+        };
+        if let Some((path, _)) = self.time_key(&overlay) {
+            overlay.clean_times().forget(&path);
+        }
+    }
+
+    /// After checkout merged this hydrated directory at `path` with
+    /// `new_tree`: a changed listing moves the mtime forward, and the time
+    /// kept is stored under the new tree (or forgotten, with none).
+    pub(crate) fn settle_times(
+        &mut self,
+        context: &FsContext<'_>,
+        overlay: &Overlay,
+        path: &str,
+        new_tree: Option<&TreeId>,
+        listing_changed: bool,
+    ) {
+        if listing_changed {
+            self.show_time(context, context.clock.now());
+        }
+        self.times_loaded = true;
+        let Some(tree_id) = new_tree else {
+            overlay.clean_times().forget(path);
+            self.recorded = None;
+            return;
+        };
+        let Some(mtime) = self.current_mtime(context) else {
+            overlay.clean_times().forget(path);
+            self.recorded = None;
+            return;
+        };
+        if self.changes.is_empty() {
+            overlay.clean_times().put_directory(path, tree_id, mtime);
+            self.recorded = Some(mtime);
+        } else {
+            overlay.clean_times().forget(path);
+            self.recorded = None;
         }
     }
 
@@ -1429,6 +1653,7 @@ impl JjDirectory {
 
     fn record(&mut self, overlay: &Overlay, name: &OsStr, base_kind: Option<FileType>) {
         self.forget_times(overlay, name);
+        self.forget_own_time();
         let generation = overlay.record_mutation();
         self.changes.insert(
             name.to_owned(),
@@ -1818,6 +2043,7 @@ impl DirectoryBackend for JjDirectory {
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
         // A stat needs no tree: it works even while reading the tree fails.
+        self.load_time(context);
         self.forget_transient_failure(context);
         if self.read_failed() {
             return Ok(self.not_hydrated_attr);

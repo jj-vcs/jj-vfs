@@ -14,28 +14,40 @@
 
 //! The times a clean (tracked, unchanged) file showed, kept across restarts.
 //!
-//! A clean file (or symlink) has no timestamps in the tree, so jjfsd shows the
-//! clock of its first `getattr`. Without this store a restart forgot them,
-//! every file showed the new mount time, and `cargo build` rebuilt every crate.
+//! A clean file, symlink or directory has no timestamps in the tree, so jjfsd
+//! shows the clock of its first `getattr`. Without this store a restart forgot
+//! them, every file showed the new mount time, and `cargo build` rebuilt every
+//! crate. Directories matter too: a build script that asks cargo to watch a
+//! directory (`rerun-if-changed`) is rerun when its mtime moves.
 //!
 //! * One file, `<state dir>/clean-times`, of tab-separated lines appended as
-//!   times are first shown: `<path> <file id in hex> <f|x> <seconds> <nanos>`
-//!   (`x` for an executable file). Fields escape `\`, tab, newline and carriage
-//!   return. The last line for a path wins.
+//!   times are first shown: `<path> <id in hex> <f|x> <seconds> <nanos>` (`x`
+//!   for an executable file; the id of a symlink or a directory is tagged
+//!   `symlink:` or `tree:` before it is hexed). Fields escape `\`, tab, newline
+//!   and carriage return. The last line for a path wins.
 //! * Invariant: a record on disk for a path is never older than the newest time
 //!   shown for that path since it was written. So every place that shows a new
 //!   time for a path (a first stat, a checkout that retires or replaces a file,
 //!   a file made dirty, created, renamed away or removed) either persists that
 //!   time at once or forgets the path. A forgotten path shows the clock at its
 //!   next stat, which is later than any time shown before.
+//! * A directory's record carries its tree id, and its time is the last time
+//!   its own entry list changed (a name added, removed or replaced, through a
+//!   mount or a checkout; not a change deeper down). A change of that list
+//!   persists the new time at once (or forgets the path), and a checkout that
+//!   gives the directory a new tree id stores the time it keeps under the new
+//!   id, so a record never outlives its listing. An overlay (ignored) directory
+//!   is not a tree directory and keeps no time here.
 //! * A record applies only while the path still has the same content id and
 //!   executable bit; otherwise the file's content changed, and the time is the
 //!   clock again, so it moves forward (a revert to older content too).
 //! * Records are written lazily, one `write` each when a file is first stat'ed
 //!   (no fsync, and no buffer outside a checkout, which batches its lines: a
 //!   killed jjfsd loses nothing outside a batch, a power loss costs the tail,
-//!   which only means those files show a later time). The store holds no user
-//!   data: a lost or corrupt line costs a rebuild, never a write.
+//!   which only means those files show a later time; a directory whose time
+//!   moved forward may show the older time it had before, as no line is
+//!   synced). The store holds no user data: a lost or corrupt line costs a
+//!   rebuild, never a write.
 //! * Only the mtime is kept. After a restart the atime and the ctime show the
 //!   stored mtime too.
 //! * Bounded: at load the file is rewritten (temporary file and rename) when it
@@ -61,6 +73,7 @@ use std::time::SystemTime;
 
 use crate::cas::FileId;
 use crate::cas::SymlinkId;
+use crate::cas::TreeId;
 
 /// Name of the store under the state directory.
 pub const FILE_NAME: &str = "clean-times";
@@ -87,6 +100,14 @@ struct Record {
 fn symlink_key(symlink_id: &SymlinkId) -> Vec<u8> {
     let mut key = b"symlink:".to_vec();
     key.extend_from_slice(symlink_id.as_bytes());
+    key
+}
+
+/// The id a directory's record carries: tagged, so it never matches a file's
+/// or a symlink's record.
+fn tree_key(tree_id: &TreeId) -> Vec<u8> {
+    let mut key = b"tree:".to_vec();
+    key.extend_from_slice(tree_id.as_bytes());
     key
 }
 
@@ -511,6 +532,11 @@ impl CleanTimes {
         self.get_raw(path, &symlink_key(symlink_id), false)
     }
 
+    /// [`Self::get`] for a directory, valid while its tree has the same id.
+    pub fn get_directory(&self, path: &str, tree_id: &TreeId) -> Option<SystemTime> {
+        self.get_raw(path, &tree_key(tree_id), false)
+    }
+
     fn get_raw(&self, path: &str, id: &[u8], executable: bool) -> Option<SystemTime> {
         let inner = self.inner();
         let record = inner.records.get(path)?;
@@ -525,6 +551,11 @@ impl CleanTimes {
     /// [`Self::put`] for a symlink.
     pub fn put_symlink(&self, path: &str, symlink_id: &SymlinkId, time: SystemTime) {
         self.put_raw(path, symlink_key(symlink_id), false, time);
+    }
+
+    /// [`Self::put`] for a directory.
+    pub fn put_directory(&self, path: &str, tree_id: &TreeId, time: SystemTime) {
+        self.put_raw(path, tree_key(tree_id), false, time);
     }
 
     fn put_raw(&self, path: &str, id: Vec<u8>, executable: bool, time: SystemTime) {
@@ -610,6 +641,46 @@ impl CleanTimes {
             return;
         }
         self.inner().moved_away.clear();
+    }
+
+    /// Forgets the records of the entries below `dir` (a tree path, `""` for
+    /// the root) whose first name is not in `names`, with everything below
+    /// them: the listing `dir` has now lacks them, so no time recorded for an
+    /// older listing may come back if they return. Records of the names that
+    /// are in `names` stay, changed below or not.
+    pub fn retain_children(&self, dir: &str, names: &BTreeSet<String>) {
+        let mut inner = self.inner();
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let end = format!("{dir}0");
+        let mut stale = BTreeSet::new();
+        for key in inner.records.range(prefix.clone()..).map(|(key, _)| key) {
+            if !dir.is_empty() && *key >= end {
+                break;
+            }
+            if key.is_empty() {
+                // The root's own record.
+                continue;
+            }
+            let child = key[prefix.len()..].split('/').next().unwrap_or_default();
+            if !names.contains(child) {
+                stale.insert(format!("{prefix}{child}"));
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        for path in &stale {
+            remove_tree(&mut inner.records, path);
+            inner.append(&format!("{}\t-\t/\n", escape(path)));
+            inner.unsynced += 1;
+        }
+        let sync = inner.take_sync(false);
+        drop(inner);
+        Self::sync_file(sync);
     }
 
     /// Starts a batch: until [`Self::sync`], lines are collected and written
@@ -791,6 +862,38 @@ mod tests {
         assert_eq!(store.get("d/a", &id(1), false), None);
         assert_eq!(store.get("d/e/b", &id(1), false), None);
         assert_eq!(store.get("dd/c", &id(1), false), Some(at(1)));
+    }
+
+    #[test]
+    fn retained_children_keep_their_records_and_the_others_go_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("", &id(9), false, at(1));
+        store.put("a", &id(1), false, at(1));
+        store.put("d", &id(1), false, at(1));
+        store.put("d/a", &id(1), false, at(1));
+        store.put("d/e/b", &id(1), false, at(1));
+        store.put("d/e-x/c", &id(1), false, at(1));
+        store.put("d/f", &id(1), false, at(1));
+        store.put("dd/c", &id(1), false, at(1));
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        store.retain_children("d", &names(&["a", "e-x"]));
+        assert_eq!(store.get("d/a", &id(1), false), Some(at(1)));
+        assert_eq!(store.get("d/e-x/c", &id(1), false), Some(at(1)));
+        assert_eq!(store.get("d/e/b", &id(1), false), None);
+        assert_eq!(store.get("d/f", &id(1), false), None);
+        assert_eq!(store.get("d", &id(1), false), Some(at(1)));
+        assert_eq!(store.get("dd/c", &id(1), false), Some(at(1)));
+        // The root: its own record stays.
+        store.retain_children("", &names(&["d", "dd"]));
+        assert_eq!(store.get("", &id(9), false), Some(at(1)));
+        assert_eq!(store.get("a", &id(1), false), None);
+        assert_eq!(store.get("d/a", &id(1), false), Some(at(1)));
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("d/f", &id(1), false), None);
+        assert_eq!(store.get("a", &id(1), false), None);
+        assert_eq!(store.get("d/a", &id(1), false), Some(at(1)));
     }
 
     #[test]

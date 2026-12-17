@@ -676,6 +676,7 @@ impl Merge<'_, '_, '_> {
     ) -> VfsResult<bool> {
         let context = self.context;
         let apply = self.apply;
+        let overlay = self.overlay;
         let directory = self.directory(ino)?;
         // Unread, or its read failed: unchanged either way, it simply becomes
         // the new tree. A failed one is reset even to the same tree, so it is
@@ -690,7 +691,19 @@ impl Merge<'_, '_, '_> {
                     }))
                 && apply
             {
-                let attr = directory.unread_attr();
+                let mut attr = directory.unread_attr();
+                // An unread directory's listing is not known: a new tree may
+                // have changed it, so its mtime moves forward, and the new
+                // time is what a restart must show again.
+                let moved = directory.base().is_none_or(|base| {
+                    Some(&base.tree_id) != Some(tree_id) || base.origin_path != path
+                });
+                if moved {
+                    let now = context.clock.now();
+                    attr.mtime = now;
+                    attr.ctime = now;
+                    overlay.clean_times().put_directory(path, tree_id, now);
+                }
                 directory.reset_to_tree(
                     JjNotHydrated {
                         origin_path: path.to_owned(),
@@ -730,6 +743,9 @@ impl Merge<'_, '_, '_> {
         let mut kept_inside = false;
         let mut new_changes = BTreeMap::new();
         let mut listing_changed = false;
+        // Set once an entry is replaced: from then on the directory's
+        // recorded time is older than the mtime it shows.
+        let mut time_forgotten = false;
         for name in names {
             if path.is_empty() && name == MARKER_NAME {
                 continue;
@@ -813,6 +829,12 @@ impl Merge<'_, '_, '_> {
                     }
                     listing_changed = true;
                     if self.apply {
+                        if !time_forgotten {
+                            // The removal touches the directory; a failure
+                            // below must not leave an older time on record.
+                            overlay.clean_times().forget(path);
+                            time_forgotten = true;
+                        }
                         self.replace(ino, &name, cur.map(|(child, _)| child), &child_path, new)?;
                     }
                 }
@@ -835,6 +857,8 @@ impl Merge<'_, '_, '_> {
                 self.invalidations.entries.push((ino, name));
                 self.invalidations.attributes.insert(taken_ino);
             }
+            self.directory(ino)?
+                .settle_times(context, overlay, path, new_tree, listing_changed);
             if listing_changed {
                 self.invalidations.inodes.insert(ino);
             }

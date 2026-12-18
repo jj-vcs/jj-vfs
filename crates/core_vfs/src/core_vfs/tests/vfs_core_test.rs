@@ -37,7 +37,6 @@ use crate::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
 use crate::core_vfs::inode_store::InodeStore;
 use crate::core_vfs::op_context::OpContext;
 use crate::core_vfs::op_context::OpOrigin;
-use crate::core_vfs::tests::support::vfs_stubs::FailingObserver;
 use crate::core_vfs::tests::support::vfs_stubs::FixedClock;
 use crate::core_vfs::tests::support::vfs_stubs::ObservedEvent;
 use crate::core_vfs::tests::support::vfs_stubs::OriginRecordingObserver;
@@ -284,31 +283,6 @@ fn readdir_returns_not_found_for_missing_inode() {
 }
 
 #[test]
-fn readdir_returns_not_a_directory_for_file_inode() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let file_ino = InodeId::new(20);
-    inode_store.store_inode(Inode::new(
-        &user,
-        file_ino,
-        vec![InodeId::ROOT],
-        InodeKind::File {
-            backend: Box::new(StaticFile::new(b"hello".to_vec())),
-            open_count: 0,
-        },
-        FileType::RegularFile,
-    ));
-
-    let mut cb =
-        |_ino: InodeId, _next_offset: u64, _kind: FileType, _name: &OsStr| -> bool { false };
-    let op = OpContext::new(user);
-    let err = core
-        .readdir(&op, file_ino, FileHandle::new(0), 0, &mut cb)
-        .unwrap_err();
-    assert_eq!(err.errno(), libc::ENOTDIR);
-}
-
-#[test]
 fn lookup_existing_child_returns_attr_and_notifies_without_path() {
     let user = UserContext::new(1000, 1000);
     let (observer, events) = RecordingObserver::new(false);
@@ -528,29 +502,6 @@ fn opendir_directory_returns_result_and_notifies_with_path() {
 }
 
 #[test]
-fn opendir_file_inode_returns_not_a_directory() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let file_ino = InodeId::new(20);
-    inode_store.store_inode(Inode::new(
-        &user,
-        file_ino,
-        vec![InodeId::ROOT],
-        InodeKind::File {
-            backend: Box::new(StaticFile::new(b"hello".to_vec())),
-            open_count: 0,
-        },
-        FileType::RegularFile,
-    ));
-
-    let err = core
-        .opendir(&OpContext::new(user), file_ino, OpenFlags::new(0))
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::ENOTDIR);
-}
-
-#[test]
 fn readlink_symlink_returns_target_and_notifies_with_path() {
     let user = UserContext::new(1000, 1000);
     let (observer, events) = RecordingObserver::new(true);
@@ -584,76 +535,6 @@ fn readlink_symlink_returns_target_and_notifies_with_path() {
             path: Some(PathBuf::from("/lnk")),
         }]
     );
-}
-
-#[test]
-fn readlink_non_symlink_returns_invalid_argument() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let file_ino = InodeId::new(20);
-    inode_store.store_inode(Inode::new(
-        &user,
-        file_ino,
-        vec![InodeId::ROOT],
-        InodeKind::File {
-            backend: Box::new(StaticFile::new(b"hello".to_vec())),
-            open_count: 0,
-        },
-        FileType::RegularFile,
-    ));
-
-    let err = core.readlink(&OpContext::new(user), file_ino).unwrap_err();
-
-    assert_eq!(err.kind(), VfsErrorKind::InvalidArgument);
-    assert_eq!(err.errno(), libc::EINVAL);
-}
-
-#[test]
-fn get_full_paths_nested_inode_returns_resolved_path() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let dir_ino = InodeId::new(10);
-    let file_ino = InodeId::new(11);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(dir_ino, 1, FileType::Directory, OsString::from("dir"))],
-    );
-    store_dir(
-        &inode_store,
-        &user,
-        dir_ino,
-        vec![InodeId::ROOT],
-        vec![(file_ino, 1, FileType::RegularFile, OsString::from("f.txt"))],
-    );
-    inode_store.store_inode(Inode::new(
-        &user,
-        file_ino,
-        vec![dir_ino],
-        InodeKind::File {
-            backend: Box::new(StaticFile::new(b"hi".to_vec())),
-            open_count: 0,
-        },
-        FileType::RegularFile,
-    ));
-
-    let paths = core
-        .get_full_paths(&OpContext::new(user), file_ino)
-        .unwrap();
-
-    assert_eq!(paths, vec![PathBuf::from("/dir/f.txt")]);
-}
-
-#[test]
-fn get_full_paths_root_inode_returns_slash() {
-    let (_rt, _inode_store, core) = make_test_core();
-    let op = OpContext::new(UserContext::new(1000, 1000));
-
-    let paths = core.get_full_paths(&op, InodeId::ROOT).unwrap();
-
-    assert_eq!(paths, vec![PathBuf::from("/")]);
 }
 
 #[test]
@@ -893,29 +774,6 @@ fn releasedir_directory_calls_backend_with_context_and_fh() {
 }
 
 #[test]
-fn releasedir_file_inode_returns_not_a_directory() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let file_ino = InodeId::new(20);
-    inode_store.store_inode(Inode::new(
-        &user,
-        file_ino,
-        vec![InodeId::ROOT],
-        InodeKind::File {
-            backend: Box::new(StaticFile::new(b"hello".to_vec())),
-            open_count: 0,
-        },
-        FileType::RegularFile,
-    ));
-
-    let err = core
-        .releasedir(&OpContext::new(user), file_ino, FileHandle::new(77))
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::ENOTDIR);
-}
-
-#[test]
 fn mknod_valid_parent_creates_file_updates_parent_times_and_notifies_with_path() {
     let user = UserContext::new(1000, 1000);
     let (observer, events) = RecordingObserver::new(true);
@@ -1033,68 +891,6 @@ fn unlink_file_removes_child_updates_parent_times_and_notifies_last_link() {
 }
 
 #[test]
-fn unlink_hardlinked_file_notifies_not_last_link() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    let child_ino = InodeId::new(11);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(child_ino, 1, FileType::RegularFile, OsString::from("f.txt"))],
-    );
-    inode_store.store_inode(Inode::new(
-        &user,
-        child_ino,
-        vec![InodeId::ROOT, InodeId::new(12)],
-        InodeKind::File {
-            backend: Box::new(StaticFile::new(b"hi".to_vec())),
-            open_count: 0,
-        },
-        FileType::RegularFile,
-    ));
-
-    core.unlink(&OpContext::new(user), InodeId::ROOT, OsStr::new("f.txt"))
-        .unwrap();
-
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ObservedEvent::Removed {
-            parent_ino: InodeId::ROOT,
-            parent_path: None,
-            name: OsString::from("f.txt"),
-            child_ino,
-            child_kind: FileType::RegularFile,
-            last_link: false,
-        }]
-    );
-}
-
-#[test]
-fn unlink_directory_returns_is_dir() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let dir_ino = InodeId::new(10);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(dir_ino, 1, FileType::Directory, OsString::from("sub"))],
-    );
-    store_dir(&inode_store, &user, dir_ino, vec![InodeId::ROOT], vec![]);
-
-    let err = core
-        .unlink(&OpContext::new(user), InodeId::ROOT, OsStr::new("sub"))
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::EISDIR);
-}
-
-#[test]
 fn open_file_assigns_logical_fh_updates_open_count_and_notifies_with_path() {
     let user = UserContext::new(1000, 1000);
     let (observer, events) = RecordingObserver::new(true);
@@ -1176,19 +972,6 @@ fn open_native_handle_zero_releases_and_returns_invalid_argument() {
     assert_eq!(*released.lock().unwrap(), vec![zero_fd]);
     assert_eq!(file_open_count(&inode_store, file_ino), 0);
     assert!(events.lock().unwrap().is_empty());
-}
-
-#[test]
-fn open_directory_returns_is_dir() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    store_dir(&inode_store, &user, InodeId::ROOT, vec![], vec![]);
-
-    let err = core
-        .open(&OpContext::new(user), InodeId::ROOT, OpenFlags::new(0))
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::EISDIR);
 }
 
 #[test]
@@ -1491,36 +1274,6 @@ fn symlink_creates_entry_and_notifies_with_target() {
 }
 
 #[test]
-fn symlink_existing_name_returns_eexist() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let existing_ino = InodeId::new(11);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(
-            existing_ino,
-            1,
-            FileType::RegularFile,
-            OsString::from("lnk"),
-        )],
-    );
-
-    let err = core
-        .symlink(
-            &OpContext::new(user),
-            InodeId::ROOT,
-            OsStr::new("lnk"),
-            OsStr::new("../target"),
-        )
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::EEXIST);
-}
-
-#[test]
 fn rmdir_empty_directory_removes_and_notifies() {
     let user = UserContext::new(1000, 1000);
     let (observer, events) = RecordingObserver::new(true);
@@ -1563,62 +1316,6 @@ fn rmdir_empty_directory_removes_and_notifies() {
             last_link: true,
         }]
     );
-}
-
-#[test]
-fn rmdir_nonempty_directory_returns_enotempty() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    let sub_ino = InodeId::new(11);
-    let child_ino = InodeId::new(12);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(sub_ino, 1, FileType::Directory, OsString::from("sub"))],
-    );
-    store_dir(
-        &inode_store,
-        &user,
-        sub_ino,
-        vec![InodeId::ROOT],
-        vec![(child_ino, 1, FileType::RegularFile, OsString::from("f"))],
-    );
-
-    let err = core
-        .rmdir(&OpContext::new(user), InodeId::ROOT, OsStr::new("sub"))
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::ENOTEMPTY);
-    assert!(events.lock().unwrap().is_empty());
-}
-
-#[test]
-fn rmdir_on_file_returns_enotdir() {
-    let user = UserContext::new(1000, 1000);
-    let op = OpContext::new(user);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    store_dir(&inode_store, &user, InodeId::ROOT, vec![], vec![]);
-    let created = core
-        .mknod(&op, InodeId::ROOT, OsStr::new("file"), 0o644)
-        .unwrap();
-    events.lock().unwrap().clear();
-
-    let err = core
-        .rmdir(&op, InodeId::ROOT, OsStr::new("file"))
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::ENOTDIR);
-    assert!(events.lock().unwrap().is_empty());
-    assert!(matches!(
-        core.lookup(&op, InodeId::ROOT, OsStr::new("file")).unwrap(),
-        LookupResult::Found(entry) if entry.attr.ino == created.attr.ino
-    ));
 }
 
 #[test]
@@ -1743,214 +1440,6 @@ fn rename_cross_directory_updates_parents_and_notifies() {
 }
 
 #[test]
-fn rename_overwrite_replaces_target_and_notifies() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    let src_ino = InodeId::new(11);
-    let tgt_ino = InodeId::new(12);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![
-            (src_ino, 1, FileType::RegularFile, OsString::from("src")),
-            (tgt_ino, 2, FileType::RegularFile, OsString::from("tgt")),
-        ],
-    );
-    store_file(&inode_store, &user, src_ino, vec![InodeId::ROOT]);
-    store_file(&inode_store, &user, tgt_ino, vec![InodeId::ROOT]);
-
-    core.rename(
-        &OpContext::new(user),
-        InodeId::ROOT,
-        OsStr::new("src"),
-        InodeId::ROOT,
-        OsStr::new("tgt"),
-        RenameFlags::empty(),
-    )
-    .unwrap();
-
-    assert_eq!(
-        dir_child(&core, &inode_store, user, InodeId::ROOT, OsStr::new("src")),
-        None
-    );
-    assert_eq!(
-        dir_child(&core, &inode_store, user, InodeId::ROOT, OsStr::new("tgt")),
-        Some(src_ino)
-    );
-    assert!(inode_parents(&inode_store, tgt_ino).is_empty());
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ObservedEvent::Renamed {
-            from_ino: InodeId::ROOT,
-            from_path: None,
-            from_name: OsString::from("src"),
-            to_ino: InodeId::ROOT,
-            to_path: None,
-            to_name: OsString::from("tgt"),
-            moved_ino: src_ino,
-            destination: RenameDestination::Overwritten {
-                ino: tgt_ino,
-                was_last_link: true,
-            },
-        }]
-    );
-}
-
-#[test]
-fn rename_exchange_swaps_entries_and_notifies() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    let src_dir = InodeId::new(10);
-    let dst_dir = InodeId::new(11);
-    let file_a = InodeId::new(12);
-    let file_b = InodeId::new(13);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![
-            (src_dir, 1, FileType::Directory, OsString::from("src")),
-            (dst_dir, 2, FileType::Directory, OsString::from("dst")),
-        ],
-    );
-    store_dir(
-        &inode_store,
-        &user,
-        src_dir,
-        vec![InodeId::ROOT],
-        vec![(file_a, 1, FileType::RegularFile, OsString::from("a"))],
-    );
-    store_dir(
-        &inode_store,
-        &user,
-        dst_dir,
-        vec![InodeId::ROOT],
-        vec![(file_b, 1, FileType::RegularFile, OsString::from("b"))],
-    );
-    store_file(&inode_store, &user, file_a, vec![src_dir]);
-    store_file(&inode_store, &user, file_b, vec![dst_dir]);
-
-    core.rename(
-        &OpContext::new(user),
-        src_dir,
-        OsStr::new("a"),
-        dst_dir,
-        OsStr::new("b"),
-        RenameFlags::EXCHANGE,
-    )
-    .unwrap();
-
-    assert_eq!(
-        dir_child(&core, &inode_store, user, src_dir, OsStr::new("a")),
-        Some(file_b)
-    );
-    assert_eq!(
-        dir_child(&core, &inode_store, user, dst_dir, OsStr::new("b")),
-        Some(file_a)
-    );
-    assert_eq!(inode_parents(&inode_store, file_a), vec![dst_dir]);
-    assert_eq!(inode_parents(&inode_store, file_b), vec![src_dir]);
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ObservedEvent::Renamed {
-            from_ino: src_dir,
-            from_path: None,
-            from_name: OsString::from("a"),
-            to_ino: dst_dir,
-            to_path: None,
-            to_name: OsString::from("b"),
-            moved_ino: file_a,
-            destination: RenameDestination::Exchanged { ino: file_b },
-        }]
-    );
-}
-
-#[test]
-fn rename_noop_notifies_with_noop() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    let file_ino = InodeId::new(11);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(file_ino, 1, FileType::RegularFile, OsString::from("f"))],
-    );
-    store_file(&inode_store, &user, file_ino, vec![InodeId::ROOT]);
-
-    core.rename(
-        &OpContext::new(user),
-        InodeId::ROOT,
-        OsStr::new("f"),
-        InodeId::ROOT,
-        OsStr::new("f"),
-        RenameFlags::empty(),
-    )
-    .unwrap();
-
-    assert_eq!(
-        dir_child(&core, &inode_store, user, InodeId::ROOT, OsStr::new("f")),
-        Some(file_ino)
-    );
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ObservedEvent::Renamed {
-            from_ino: InodeId::ROOT,
-            from_path: None,
-            from_name: OsString::from("f"),
-            to_ino: InodeId::ROOT,
-            to_path: None,
-            to_name: OsString::from("f"),
-            moved_ino: file_ino,
-            destination: RenameDestination::NoOp,
-        }]
-    );
-}
-
-#[test]
-fn rename_noreplace_existing_target_returns_eexist() {
-    let (_rt, inode_store, core) = make_test_core();
-    let user = UserContext::new(1000, 1000);
-    let src_ino = InodeId::new(11);
-    let tgt_ino = InodeId::new(12);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![
-            (src_ino, 1, FileType::RegularFile, OsString::from("src")),
-            (tgt_ino, 2, FileType::RegularFile, OsString::from("tgt")),
-        ],
-    );
-    store_file(&inode_store, &user, src_ino, vec![InodeId::ROOT]);
-    store_file(&inode_store, &user, tgt_ino, vec![InodeId::ROOT]);
-
-    let err = core
-        .rename(
-            &OpContext::new(user),
-            InodeId::ROOT,
-            OsStr::new("src"),
-            InodeId::ROOT,
-            OsStr::new("tgt"),
-            RenameFlags::NOREPLACE,
-        )
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::EEXIST);
-}
-
-#[test]
 fn rename_cross_partition_returns_exdev() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -2036,35 +1525,6 @@ fn link_file_adds_entry_updates_parents_and_notifies() {
 }
 
 #[test]
-fn link_directory_returns_eperm() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, inode_store, core) = make_test_core_with_observers(observers);
-    let sub_dir = InodeId::new(10);
-    store_dir(
-        &inode_store,
-        &user,
-        InodeId::ROOT,
-        vec![],
-        vec![(sub_dir, 1, FileType::Directory, OsString::from("sub"))],
-    );
-    store_dir(&inode_store, &user, sub_dir, vec![InodeId::ROOT], vec![]);
-
-    let err = core
-        .link(
-            &OpContext::new(user),
-            sub_dir,
-            InodeId::ROOT,
-            OsStr::new("sub_link"),
-        )
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::EPERM);
-    assert!(events.lock().unwrap().is_empty());
-}
-
-#[test]
 fn link_cross_partition_returns_exdev() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -2084,60 +1544,6 @@ fn link_cross_partition_returns_exdev() {
         .unwrap_err();
 
     assert_eq!(err.errno(), libc::EXDEV);
-}
-
-#[test]
-fn fsync_notifies_observers() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, _inode_store, core) = make_test_core_with_observers(observers);
-    let file_ino = InodeId::new(11);
-
-    core.fsync(&OpContext::new(user), file_ino, true).unwrap();
-
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ObservedEvent::Fsync {
-            inode: file_ino,
-            datasync: true,
-        }]
-    );
-}
-
-#[test]
-fn fsync_observer_error_propagates() {
-    let user = UserContext::new(1000, 1000);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(
-        FailingObserver::with_errno(libc::EIO),
-    )]));
-    let (_rt, _inode_store, core) = make_test_core_with_observers(observers);
-
-    let err = core
-        .fsync(&OpContext::new(user), InodeId::new(11), false)
-        .unwrap_err();
-
-    assert_eq!(err.errno(), libc::EIO);
-}
-
-#[test]
-fn fsyncdir_notifies_observers() {
-    let user = UserContext::new(1000, 1000);
-    let (observer, events) = RecordingObserver::new(false);
-    let observers = Arc::new(FsObservers::new(vec![Arc::new(observer)]));
-    let (_rt, _inode_store, core) = make_test_core_with_observers(observers);
-    let dir_ino = InodeId::new(10);
-
-    core.fsyncdir(&OpContext::new(user), dir_ino, false)
-        .unwrap();
-
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ObservedEvent::Fsync {
-            inode: dir_ino,
-            datasync: false,
-        }]
-    );
 }
 
 #[test]

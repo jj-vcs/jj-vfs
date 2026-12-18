@@ -61,6 +61,28 @@ impl Clock for FixedClock {
     }
 }
 
+/// A clock that only moves when the test advances it.
+pub struct ManualClock(Mutex<SystemTime>);
+
+impl ManualClock {
+    pub fn new(start: SystemTime) -> Self {
+        Self(Mutex::new(start))
+    }
+
+    /// Moves the clock forward by `by` and returns the new time.
+    pub fn advance(&self, by: Duration) -> SystemTime {
+        let mut now = self.0.lock().unwrap();
+        *now += by;
+        *now
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> SystemTime {
+        *self.0.lock().unwrap()
+    }
+}
+
 pub struct SplitPartitionAllocator;
 
 impl InodeIdAllocator for SplitPartitionAllocator {

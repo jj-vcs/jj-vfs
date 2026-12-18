@@ -16,6 +16,7 @@
 
 mod support {
     pub mod debug_fmt;
+    pub mod test_vfs;
     pub mod vfs_stubs;
 }
 
@@ -42,3 +43,4 @@ mod path_utils_test;
 mod static_file_test;
 mod time_test;
 mod vfs_core_test;
+mod vfs_invariants;

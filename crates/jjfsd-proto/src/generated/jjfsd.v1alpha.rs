@@ -201,7 +201,9 @@ pub struct ReadFileRequest {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReadFileResponse {
-    /// At most 1 MiB. Chunks arrive in order and are contiguous.
+    /// At most 1 MiB. Chunks arrive in order and are contiguous. A chunk may be
+    /// empty: jj-daemon may send one while it waits, and each restarts jjfsd's
+    /// idle deadline.
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
 }

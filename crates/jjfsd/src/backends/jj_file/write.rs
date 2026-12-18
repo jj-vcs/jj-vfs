@@ -15,15 +15,14 @@
 //! The write side of [`JjFile`]. Owner: package A6.
 //!
 //! * The first write, truncate or change of the executable bit makes a clean
-//!   file dirty: its content (the cached copy, or one `ReadFile`) goes into a
-//!   new staging file under the overlay's state directory, which then serves
-//!   every read and write. A content cached by an earlier read is reused; a
-//!   truncate otherwise fetches only the bytes it keeps (none for a truncate to
-//!   0) and caches none of them. A failed fetch, or a reply shorter or longer
-//!   than the bytes wanted (the prefix, or the size, known or asked with
-//!   `StatFile`), leaves the file clean (`EIO`). An empty file needs no fetch,
-//!   so it can be overwritten while jj-daemon is away. A truncate to exactly
-//!   the known size changes no content: no fetch, the file stays clean.
+//!   file dirty: its content (one `ReadFile`) goes into a new staging file
+//!   under the overlay's state directory, which then serves every read and
+//!   write. A truncate fetches only the bytes it keeps (none for a truncate to
+//!   0). A failed fetch, or a reply shorter or longer than the bytes wanted
+//!   (the prefix, or the size, known or asked with `StatFile`), leaves the file
+//!   clean (`EIO`). An empty file needs no fetch, so it can be overwritten
+//!   while jj-daemon is away. A truncate to exactly the known size changes no
+//!   content: no fetch, the file stays clean.
 //! * Every change takes the next workspace generation
 //!   (`Overlay::record_mutation`), which also raises the dirty signal. Changes
 //!   only to times or to permission bits other than the executable bits do not
@@ -246,18 +245,12 @@ impl JjFile {
         if self.is_dirty() {
             return Ok(());
         }
-        // Only the whole content is cached, and only a cached one goes back
-        // to the cache when the staging file cannot be written.
-        let (content, whole) = match (self.content.take(), keep) {
-            (Some(content), _) => (content, true),
-            (None, Some(0)) => (Vec::new(), false),
-            (None, Some(keep)) if self.size.is_none_or(|size| keep < size) => {
-                (self.fetch_checked(context, Some(keep))?, false)
+        let content = match keep {
+            Some(0) => Vec::new(),
+            Some(keep) if self.size.is_none_or(|size| keep < size) => {
+                self.fetch_checked(context, Some(keep))?
             }
-            (None, _) => {
-                self.clean_content(context)?;
-                (self.content.take().unwrap_or_default(), true)
-            }
+            _ => self.fetch_checked(context, None)?,
         };
         let kept = match keep.and_then(|keep| usize::try_from(keep).ok()) {
             Some(keep) if keep < content.len() => &content[..keep],
@@ -277,9 +270,6 @@ impl JjFile {
             });
         if let Err(error) = written {
             remove_if_present(&staging);
-            if whole {
-                self.content = Some(content);
-            }
             return Err(error.into());
         }
         if let Some(origin_path) = self.origin_path() {
@@ -368,7 +358,7 @@ impl JjFile {
         Ok(bytes)
     }
 
-    fn reply_error(origin_path: &str, got: u64, expected: &str) -> VfsError {
+    pub(super) fn reply_error(origin_path: &str, got: u64, expected: &str) -> VfsError {
         tracing::error!(
             "ReadFile of {origin_path} returned {got} bytes, not the expected {expected}"
         );
@@ -898,7 +888,6 @@ impl JjFile {
         };
         self.publish_rules();
         self.size = size;
-        self.content = None;
         let same_bit = self.executable == executable;
         self.executable = executable;
         self.local = if same_clean {
@@ -1109,10 +1098,7 @@ impl JjFile {
     pub fn copy_for_overlay(&mut self, context: &FsContext<'_>, dest: &Path) -> VfsResult<()> {
         let copied = match &self.state {
             JjFileState::Clean { .. } => {
-                let bytes = match &self.content {
-                    Some(bytes) => bytes.clone(),
-                    None => self.fetch_checked(context, None)?,
-                };
+                let bytes = self.fetch_checked(context, None)?;
                 fs::write(dest, &bytes).map_err(VfsError::from)
             }
             JjFileState::Dirty { staging, .. } => match fs::copy(staging, dest) {
@@ -1160,7 +1146,6 @@ impl JjFile {
             generation: OVERLAY_GENERATION,
         };
         self.overlay_ino = Some(ino);
-        self.content = None;
         self.size = None;
         self.local.pinned = false;
         self.local.uploaded = None;

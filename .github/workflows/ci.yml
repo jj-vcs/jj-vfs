@@ -104,6 +104,8 @@ jobs:
 
       - name: Read the jj fork pin
         id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           rev=$(grep -v '^#' ci/jj-fork-rev | tr -d '[:space:]')
           if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
@@ -111,13 +113,47 @@ jobs:
             exit 1
           fi
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
-          # The fork's branch that keeps the pinned commit reachable (see
-          # ci/jj-fork-rev). A warning, not a failure: the commit may still
-          # be reachable some other way.
-          # `|| true`: a network blip must not fail the job, even with pipefail.
-          kept=$(git ls-remote https://github.com/pashadia/jj refs/heads/pashadia/jj-vfs-ci-pin | cut -f1 || true)
-          if [[ "$kept" != "$rev" ]]; then
-            echo "::warning file=ci/jj-fork-rev::the pin is $rev, but the fork's pashadia/jj-vfs-ci-pin is at '${kept:-missing}'; the pinned commit may become unreachable (see ci/jj-fork-rev)"
+          # The pin must stay reachable in the fork (see ci/jj-fork-rev), or the
+          # checkout below fails for every jj-vfs PR once GitHub collects it.
+          # It is reachable if it is on the fork's main, or on the branch that
+          # keeps a pin for an unmerged fork PR. The compare API reports
+          # "identical" (the pin is the ref) or "ahead" (the ref is ahead of the
+          # pin, so the pin is its ancestor) in those cases.
+          # reachable <ref>: 0 = the pin is the ref or its ancestor, 1 = it is
+          # not (including 404/422: an unknown commit), 2 = the API call failed.
+          reachable() {
+            local status
+            if status=$(gh api "repos/pashadia/jj/compare/${rev}...$1" --jq .status 2>"$RUNNER_TEMP/compare.err"); then
+              case "$status" in
+                ahead|identical) return 0 ;;
+                *) return 1 ;;
+              esac
+            fi
+            if grep -qE 'HTTP (404|422)' "$RUNNER_TEMP/compare.err"; then
+              return 1
+            fi
+            return 2
+          }
+          branch=pashadia/jj-vfs-ci-pin
+          # A failure of the API call itself (network, rate limit) only warns.
+          api_warning() {
+            echo "::warning file=ci/jj-fork-rev::could not check that the pin $rev is reachable in the fork: $(head -c 300 "$RUNNER_TEMP/compare.err")"
+          }
+          rc=0
+          reachable main || rc=$?
+          if [[ $rc == 2 ]]; then
+            api_warning
+          elif [[ $rc == 1 ]]; then
+            rc=0
+            reachable "${branch//\//%2F}" || rc=$?
+            if [[ $rc == 2 ]]; then
+              api_warning
+            elif [[ $rc == 0 ]]; then
+              echo "::warning file=ci/jj-fork-rev::the pin $rev is not on the fork's main yet; it is kept reachable by the fork's $branch. Re-pin to a commit on main once the fork change merges (see ci/jj-fork-rev)"
+            else
+              echo "::error file=ci/jj-fork-rev::the pin $rev is reachable from neither the fork's main nor its $branch (or that branch is missing), so it can be garbage-collected. Re-pin to a commit on main, or move $branch to a descendant of the pin (see ci/jj-fork-rev)"
+              exit 1
+            fi
           fi
 
       - name: Checkout the jj fork

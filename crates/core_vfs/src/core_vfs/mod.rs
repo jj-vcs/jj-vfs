@@ -55,6 +55,7 @@ pub mod locking;
 pub mod logical_file_handles;
 pub mod op_context;
 pub mod path_utils;
+pub mod test_fs_context;
 #[cfg(test)]
 mod tests;
 pub mod types;

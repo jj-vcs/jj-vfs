@@ -20,9 +20,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::FileBackend as _;
 use core_vfs_reimpl::backends::NewChild;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsErrorKind;
+use jjfsd::backends::jj_file::JjFile;
 use jjfsd::fake_cas::CallRecord;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
@@ -106,8 +108,10 @@ fn stat_of_a_file_makes_no_read_file_call() {
     assert_eq!(paths(&env, Rpc::StatFile), ["run.sh"]);
 }
 
+/// A clean file holds no content: each read is one `ReadFile` for exactly
+/// its range, and the one that reaches the end asks for one byte more.
 #[test]
-fn a_ten_mib_file_read_in_128_kib_pieces_calls_read_file_once() {
+fn a_ten_mib_file_read_in_128_kib_pieces_reads_each_piece_once() {
     let env = Env::new(Arc::new(FakeCas::new()));
     let content = pattern(10 * 1024 * 1024);
     let root_id = env.cas.insert_tree(vec![jjfsd::cas::TreeEntry {
@@ -124,9 +128,106 @@ fn a_ten_mib_file_read_in_128_kib_pieces_calls_read_file_once() {
     else {
         panic!("big is a file");
     };
-    assert_eq!(read_all(&mut *file, &ctx, 128 * 1024), content);
-    assert_eq!(env.cas.calls().read_file, 1);
-    assert_eq!(paths(&env, Rpc::ReadFile), ["big"]);
+    let piece = 128 * 1024;
+    assert_eq!(read_all(&mut *file, &ctx, piece), content);
+    let mut expected: Vec<_> = (0..80u64)
+        .map(|i| (i * piece as u64, Some(piece as u64)))
+        .collect();
+    expected[79].1 = Some(piece as u64 + 1);
+    assert_eq!(env.cas.read_ranges(), expected);
+    assert_eq!(paths(&env, Rpc::ReadFile), vec!["big"; 80]);
+    assert_eq!(env.cas.calls().stat_file, 0);
+}
+
+/// Reads at the start, in the middle (across no boundary the size sets) and
+/// up to the end each ask for exactly their range; a read at or past the end,
+/// or into an empty buffer, asks for nothing.
+#[test]
+fn a_clean_file_reads_exactly_the_ranges_asked_for() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let content = pattern(1000);
+    let mut file = JjFile::clean(
+        env.cas.insert_file(&content),
+        "f".to_owned(),
+        false,
+        Some(1000),
+    );
+    let ctx = env.context();
+    let mut read = |offset: i64, len: usize| {
+        let mut buffer = vec![0; len];
+        let n = file.read(&ctx, None, offset, &mut buffer).unwrap();
+        buffer.truncate(n);
+        buffer
+    };
+    assert_eq!(read(0, 10), content[..10]);
+    assert_eq!(read(500, 100), content[500..600]);
+    assert_eq!(read(990, 100), content[990..]);
+    assert_eq!(read(900, 100), content[900..]);
+    assert_eq!(
+        env.cas.read_ranges(),
+        [
+            (0, Some(10)),
+            (500, Some(100)),
+            (990, Some(11)),
+            (900, Some(101)),
+        ]
+    );
+    assert_eq!(read(1000, 10), b"");
+    assert_eq!(read(5000, 10), b"");
+    assert_eq!(read(0, 0), b"");
+    assert_eq!(
+        env.cas.calls().read_file,
+        4,
+        "a read that needs no byte asked"
+    );
+}
+
+/// A file whose tree entry carried no size asks `StatFile` once, then reads
+/// ranges as any other.
+#[test]
+fn a_clean_file_of_unknown_size_stats_once_then_reads_ranges() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let content = pattern(300);
+    let mut file = JjFile::clean(env.cas.insert_file(&content), "f".to_owned(), false, None);
+    let ctx = env.context();
+    // An empty buffer needs no byte, and so no size.
+    let mut empty = [0; 0];
+    assert_eq!(file.read(&ctx, None, 0, &mut empty).unwrap(), 0);
+    assert_eq!(env.cas.calls().total(), 0);
+    assert_eq!(read_all(&mut file, &ctx, 128), content);
+    assert_eq!(env.cas.calls().stat_file, 1);
+    assert_eq!(
+        env.cas.read_ranges(),
+        [(0, Some(128)), (128, Some(128)), (256, Some(45))]
+    );
+}
+
+/// A reply shorter or longer than the range is `EIO`, wherever the range is:
+/// never bytes padded or served past what was asked.
+#[test]
+fn a_range_reply_of_the_wrong_length_fails() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let content = pattern(1000);
+    let mut file = JjFile::clean(
+        env.cas.insert_file(&content),
+        "f".to_owned(),
+        false,
+        Some(1000),
+    );
+    let ctx = env.context();
+    let mut buffer = [0; 100];
+    for offset in [0, 900] {
+        env.cas.cap_read_file(Some(99));
+        let error = file.read(&ctx, None, offset, &mut buffer).unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "short at {offset}: {error}");
+        env.cas.cap_read_file(None);
+        env.cas.extend_read_file(b"x");
+        let error = file.read(&ctx, None, offset, &mut buffer).unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "long at {offset}: {error}");
+        env.cas.extend_read_file(b"");
+    }
+    assert_eq!(file.read(&ctx, None, 900, &mut buffer).unwrap(), 100);
+    assert_eq!(buffer[..], content[900..]);
 }
 
 /// jj-daemon down (UNAVAILABLE) or slow (DEADLINE_EXCEEDED) is transient: the
@@ -250,9 +351,7 @@ fn a_read_tree_error_that_is_not_transient_is_cached() {
 
 #[test]
 fn a_file_and_a_symlink_work_without_a_directory() {
-    use core_vfs_reimpl::backends::FileBackend as _;
     use core_vfs_reimpl::backends::SymlinkBackend as _;
-    use jjfsd::backends::jj_file::JjFile;
     use jjfsd::backends::jj_symlink::JjSymlink;
 
     let env = Env::new(Arc::new(FakeCas::new()));
@@ -263,7 +362,8 @@ fn a_file_and_a_symlink_work_without_a_directory() {
     assert_eq!((attr.size, attr.perm), (300_000, 0o755));
     assert_eq!(env.cas.calls().read_file, 0);
     assert_eq!(read_all(&mut file, &ctx, 4096), content);
-    assert_eq!(env.cas.calls().read_file, 1);
+    // One per read: 300_000 bytes in 4096-byte reads.
+    assert_eq!(env.cas.calls().read_file, 74);
     // A read past the end is empty, not an error.
     let mut buffer = [0; 8];
     assert_eq!(file.read(&ctx, None, 400_000, &mut buffer).unwrap(), 0);

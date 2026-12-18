@@ -206,6 +206,9 @@ pub struct Fake {
     pub read_stall_after: Mutex<Option<usize>>,
     /// `ReadFile` chunk size instead of `FAKE_READ_CHUNK`.
     pub read_chunk: Mutex<Option<usize>>,
+    /// `ReadFile` sends this many empty chunks before the data, as jj-daemon
+    /// does while it waits for a download.
+    pub read_empty_chunks: Mutex<usize>,
     /// `ReadFile` sends everything from the offset on, whatever the length.
     pub read_ignores_length: Mutex<bool>,
     /// `WriteFile` answers right after the header, without reading the rest.
@@ -390,8 +393,9 @@ impl VfsObjects for Objects {
             _ => data.len(),
         };
         let chunk_size = self.0.read_chunk.lock().unwrap().unwrap_or(FAKE_READ_CHUNK);
-        let chunks: Vec<_> = data[start..end]
-            .chunks(chunk_size)
+        let empty = *self.0.read_empty_chunks.lock().unwrap();
+        let chunks: Vec<_> = std::iter::repeat_n(&[][..], empty)
+            .chain(data[start..end].chunks(chunk_size))
             .map(|chunk| {
                 Ok(ReadFileResponse {
                     data: chunk.to_vec(),

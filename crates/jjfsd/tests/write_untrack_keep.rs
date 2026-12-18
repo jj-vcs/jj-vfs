@@ -468,6 +468,43 @@ fn a_failed_read_changes_nothing_and_leaves_no_copy_behind() {
     assert_kept(&m, "src/local.env", b"SECRET");
 }
 
+/// A clean file open after a partial read holds no content: keeping it
+/// fetches the whole file, and a failed fetch rolls the checkout back while
+/// the handle goes on reading the committed bytes.
+#[test]
+fn keeping_a_file_open_after_a_partial_read_fetches_it_whole() {
+    use core_vfs_reimpl::filesystem::Filesystem as _;
+    use jjfsd::fake_cas::Rpc;
+    let (m, root) = mount();
+    let owner = write_support::owner();
+    let ino = m.ino("src/local.env");
+    let flags = core_vfs_reimpl::types::OpenFlags::new(libc::O_RDONLY);
+    let fh = m.fs.open(owner, ino, flags).unwrap().fh;
+    assert_eq!(m.fs.read(owner, ino, fh, 2, 3).unwrap(), b"CRE");
+    let untracked = tree_of(&m.env.cas, None, vec![]);
+
+    m.env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::unavailable("jj-daemon is down"),
+    );
+    m.handler()
+        .checkout_keeping(&untracked, Some(0), &keep(&["src/local.env"]))
+        .unwrap_err();
+    m.env.cas.clear_error(Rpc::ReadFile);
+    assert_eq!(m.handler().current_root(), root, "nothing was applied");
+    assert!(index(&m).is_empty());
+    assert_eq!(m.fs.read(owner, ino, fh, 0, 64).unwrap(), b"SECRET");
+
+    let before = m.env.cas.read_ranges().len();
+    m.handler()
+        .checkout_keeping(&untracked, Some(0), &keep(&["src/local.env"]))
+        .unwrap();
+    assert_eq!(m.env.cas.read_ranges()[before..], [(0, Some(7))]);
+    assert_eq!(m.fs.read(owner, ino, fh, 0, 64).unwrap(), b"SECRET");
+    m.fs.release(owner, ino, fh).unwrap();
+    assert_kept(&m, "src/local.env", b"SECRET");
+}
+
 #[test]
 fn keeping_reads_each_clean_file_once_and_uploads_nothing() {
     let (m, _root) = mount();

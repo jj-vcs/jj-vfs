@@ -268,7 +268,9 @@ message ReadFileRequest {
 }
 
 message ReadFileResponse {
-  // At most 1 MiB. Chunks arrive in order and are contiguous.
+  // At most 1 MiB. Chunks arrive in order and are contiguous. A chunk may be
+  // empty: jj-daemon may send one while it waits, and each restarts jjfsd's
+  // idle deadline.
   bytes data = 1;
 }
 

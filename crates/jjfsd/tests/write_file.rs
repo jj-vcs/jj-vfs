@@ -253,10 +253,10 @@ fn truncate_to_the_known_size_downloads_nothing_and_stays_clean() {
     assert_eq!(read_all(&env, &mut file), b"hello");
 }
 
-/// When the staging file cannot be created, the cached whole content goes
-/// back to the cache, so the next call needs no new `ReadFile`.
+/// When the staging file cannot be created, the file stays clean and its
+/// content is still jj-daemon's: the next read asks for it again.
 #[test]
-fn a_staging_failure_restores_the_cached_content() {
+fn a_staging_failure_leaves_the_file_clean() {
     let mut env = env();
     let mut file = clean_file(&env, b"hello");
     assert_eq!(read_all(&env, &mut file), b"hello");
@@ -268,10 +268,12 @@ fn a_staging_failure_restores_the_cached_content() {
     file.write(&env.context(), None, 0, b"J").unwrap_err();
     assert!(!file.is_dirty());
     assert_eq!(env.drain_signals(), 0);
+    let fetches = env.cas.calls().read_file;
+    assert_eq!(read_all(&env, &mut file), b"hello");
+    assert_eq!(env.cas.calls().read_file, fetches + 1);
     std::fs::rename(&moved, &staging_dir).unwrap();
     file.write(&env.context(), None, 0, b"J").unwrap();
     assert_eq!(read_all(&env, &mut file), b"Jello");
-    assert_eq!(env.cas.calls().read_file, 1, "the cached content was lost");
 }
 
 /// A clean file whose tree entry carried no size.
@@ -338,16 +340,31 @@ fn a_short_reply_to_a_truncate_of_a_file_of_unknown_size_fails() {
     assert_eq!(read_all(&env, &mut file), b"hello");
 }
 
-/// A cached clean content serves a truncate without a new fetch.
+/// A read keeps no content: a truncate after it fetches only the bytes it
+/// keeps.
 #[test]
-fn truncate_after_a_read_uses_the_cached_content() {
+fn truncate_after_a_read_fetches_only_the_bytes_it_keeps() {
     let env = env();
     let mut file = clean_file(&env, b"hello");
     assert_eq!(read_all(&env, &mut file), b"hello");
     file.setattr(&env.context(), None, Some(2), None, None, None, None)
         .unwrap();
     assert_eq!(read_all(&env, &mut file), b"he");
-    assert_eq!(env.cas.calls().read_file, 1);
+    assert_eq!(env.cas.read_ranges(), [(0, Some(6)), (0, Some(2))]);
+}
+
+/// A read keeps no content: a write after it fetches the whole content once
+/// more, with the byte that shows a longer file.
+#[test]
+fn write_after_a_read_fetches_the_whole_content() {
+    let env = env();
+    let mut file = clean_file(&env, b"hello");
+    let mut buffer = [0; 2];
+    assert_eq!(file.read(&env.context(), None, 1, &mut buffer).unwrap(), 2);
+    assert_eq!(&buffer, b"el");
+    file.write(&env.context(), None, 0, b"J").unwrap();
+    assert_eq!(read_all(&env, &mut file), b"Jello");
+    assert_eq!(env.cas.read_ranges(), [(1, Some(2)), (0, Some(6))]);
 }
 
 #[test]
@@ -483,20 +500,15 @@ fn setattr_on_a_symlink_changes_nothing_that_snapshots_see() {
     assert_eq!(link.readlink().unwrap(), "target");
 }
 
+/// A clean file holds no content, open or not: the same range read twice is
+/// asked for twice.
 #[test]
-fn the_last_release_drops_the_cached_content_of_a_clean_file() {
+fn a_clean_file_holds_no_content() {
     let env = env();
     let mut file = clean_file(&env, b"cached");
     assert_eq!(read_all(&env, &mut file), b"cached");
     assert_eq!(read_all(&env, &mut file), b"cached");
-    assert_eq!(env.cas.calls().read_file, 1, "cached while open");
-    file.release(
-        &env.context(),
-        core_vfs_reimpl::backends::FileDescriptor::Stateless,
-    )
-    .unwrap();
-    assert_eq!(read_all(&env, &mut file), b"cached");
-    assert_eq!(env.cas.calls().read_file, 2, "fetched again after release");
+    assert_eq!(env.cas.read_ranges(), [(0, Some(7)), (0, Some(7))]);
 }
 
 #[test]

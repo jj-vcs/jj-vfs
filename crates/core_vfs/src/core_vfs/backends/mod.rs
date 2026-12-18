@@ -16,6 +16,10 @@
 
 pub mod directory_backend;
 pub mod file_backend;
+pub mod in_memory_directory;
+pub mod in_memory_directory_backend;
+pub mod in_memory_file;
+pub mod in_memory_symlink;
 pub mod static_file;
 pub mod symlink_backend;
 
@@ -25,5 +29,9 @@ pub use directory_backend::ReaddirCallback;
 pub use file_backend::FileBackend;
 pub use file_backend::FileDescriptor;
 pub use file_backend::OpenResult;
+pub use in_memory_directory::InMemoryDirectory;
+pub use in_memory_directory_backend::InMemoryDirectoryBackend;
+pub use in_memory_file::InMemoryFile;
+pub use in_memory_symlink::InMemorySymlink;
 pub use static_file::StaticFile;
 pub use symlink_backend::SymlinkBackend;

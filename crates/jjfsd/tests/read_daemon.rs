@@ -303,6 +303,7 @@ fn expect_attach(
 fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
     use std::io::Read as _;
     use std::io::Seek as _;
+    use std::os::fd::AsRawFd as _;
     if !can_mount() {
         return;
     }
@@ -316,6 +317,16 @@ fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
     let _session = runtime.block_on(daemon.next_session());
     // A file open across the outage keeps serving what it read.
     let mut open = fs::File::open(mount.join("a.txt")).unwrap();
+    // `wait_until_served` left "hello" in the page cache, so this handle's read
+    // would never reach jjfsd, which keeps a file's content only from a read
+    // through the handle until its release. Drop those pages first, so the read
+    // below is jjfsd's and a page evicted during the outage is served again.
+    // SAFETY: `open` is an open descriptor; posix_fadvise has no other
+    // preconditions.
+    assert_eq!(
+        unsafe { libc::posix_fadvise(open.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) },
+        0
+    );
     let mut content = String::new();
     open.read_to_string(&mut content).unwrap();
     assert_eq!(content, "hello");

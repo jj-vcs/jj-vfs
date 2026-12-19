@@ -190,7 +190,8 @@ pub struct Overlay {
     lent_before_start: bool,
     /// The marker's state this run.
     lent_marker: Mutex<LentMarker>,
-    /// Data files held open for passthrough now, and how many may be.
+    /// Data files held open for passthrough, and content descriptors of
+    /// clean files (`backends/jj_file.rs`), now, and how many may be.
     held_files: AtomicUsize,
     max_held_files: AtomicUsize,
     /// Called at the points a test names with [`Overlay::test_point`].
@@ -1692,7 +1693,8 @@ impl Overlay {
         &self.state_dir
     }
 
-    /// Takes one of the slots for data files held open for passthrough:
+    /// Takes one of the slots for data files held open for passthrough, or
+    /// for a clean file's content descriptor (`backends/jj_file.rs`):
     /// `false` when they are all taken. Each held file keeps a descriptor, and
     /// a process at its limit fails every open, tracked files included.
     pub fn take_hold_slot(&self) -> bool {

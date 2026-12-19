@@ -284,6 +284,21 @@ pub trait CasClient: Send + Sync {
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId>;
 
+    /// An open, read-only descriptor of the file's content from jj-daemon's
+    /// cache, over the content socket (see the proto), or `None` for any
+    /// reason: then read it with [`Self::read_file`]. Not an RPC of
+    /// `VfsObjects`; implementations without a content socket keep the
+    /// default.
+    async fn open_content(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+    ) -> Option<std::fs::File> {
+        let _ = (workspace, repo_path, file_id);
+        None
+    }
+
     async fn read_symlink(
         &self,
         workspace: &WorkspaceRef,

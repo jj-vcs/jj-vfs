@@ -331,6 +331,59 @@ message WriteSymlinkResponse {
 }
 
 // ===========================================================================
+// Content socket
+//
+// Not gRPC: a second Unix socket at jj-daemon's socket path (symlinks
+// resolved) with ".content" appended, on which jj-daemon hands jjfsd an open,
+// read-only descriptor of a file it serves from its content cache, so jjfsd
+// reads a large file with pread instead of one ReadFile per range. Optional:
+// when the socket is missing, refused or fails in any way, jjfsd reads the
+// file with ReadFile. Both sides make the trust checks of the gRPC socket
+// (private directory, peer UID) on every connection.
+//
+// One connection per handoff: jjfsd connects, sends one OpenContentRequest,
+// and reads OpenContentResponses until `file` or `use_read_file`; then both
+// sides close. A frame is a little-endian u32 length followed by that many
+// bytes of the message: at most jjfsd_proto::content::MAX_REQUEST_BYTES for
+// the request and MAX_RESPONSE_BYTES for a response. Each read and write has
+// the call deadline (10 s); a `pending` response restarts jjfsd's. A frame
+// over its bound, a missed deadline or a broken frame closes the connection.
+// A descriptor travels as SCM_RIGHTS ancillary data of the response frame.
+// ===========================================================================
+
+// Asks for a descriptor of a file's content: the fields of ReadFileRequest
+// without the range.
+message OpenContentRequest {
+  WorkspaceRef workspace = 1;
+  string repo_path = 2;
+  bytes file_id = 3;
+}
+
+message OpenContentResponse {
+  oneof reply {
+    // jj-daemon is still fetching the content; another response follows.
+    // Sent every few seconds while it waits.
+    OpenContentPending pending = 1;
+    // Carries exactly one descriptor: the content, open read-only, a regular
+    // file of `size` bytes. jj-daemon keeps nothing for it: the content stays
+    // readable through the descriptor after jj-daemon evicts it, until jjfsd
+    // closes it. Every other response carries no descriptor.
+    OpenContentFile file = 2;
+    // No descriptor for this file, for any reason, errors included: read it
+    // with ReadFile, which serves it or reports the error.
+    OpenContentUseReadFile use_read_file = 3;
+  }
+}
+
+message OpenContentPending {}
+
+message OpenContentFile {
+  uint64 size = 1;
+}
+
+message OpenContentUseReadFile {}
+
+// ===========================================================================
 // VfsControl
 //
 // Snapshot semantics. Every mutation in jjfsd takes the next value of a

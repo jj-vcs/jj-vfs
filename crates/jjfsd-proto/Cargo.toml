@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 prost = { workspace = true }
+rustix = { workspace = true }
+tokio = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 

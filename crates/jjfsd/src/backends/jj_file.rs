@@ -35,6 +35,18 @@
 //!   only by a jj-daemon that verifies the whole file before serving it (from
 //!   its cache or a transient download); an older one verifies only a read from
 //!   0 that covers the whole file.
+//! * Clean and larger than `HANDOFF_MIN_BYTES`: the first read asks jj-daemon
+//!   once for an open, read-only descriptor of the file in its content cache
+//!   (`CasClient::open_content`), holding one of the overlay's slots for open
+//!   files (see `Overlay::take_hold_slot`), and then serves every read with
+//!   `pread` on it, no `ReadFile`, no window. The descriptor must be a regular
+//!   file of the known size opened read-only. Without a slot, a descriptor or a
+//!   check, the file reads through windows until the answer is dropped; a
+//!   failed `pread` fails that read with `EIO` and the file reads through
+//!   windows after it. The answer is dropped, and the slot given back, wherever
+//!   the window is. The descriptor keeps the bytes readable after jj-daemon
+//!   evicts them, so they take disk outside jj-daemon's cache budget until it
+//!   closes.
 //! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
 //!   overlay entry (see `checkout`): same inode, so open handles go on.
 //! * On the first write, truncate or change of the executable bit, the content
@@ -95,6 +107,59 @@ mod write;
 /// open clean file holds.
 const WINDOW_BYTES: u64 = 4 << 20;
 
+/// A clean file larger than this reads through jj-daemon's descriptor.
+/// Measured on Linux against 4 MiB: the first read of a 1 MiB file took a
+/// median 0.7 ms instead of 2.0 ms; files of 64 KiB and under did not change.
+const HANDOFF_MIN_BYTES: u64 = 512 << 10;
+
+/// What a clean file larger than `HANDOFF_MIN_BYTES` knows of jj-daemon's
+/// descriptor of its content.
+enum Content {
+    /// Not asked since the file was opened, or since its content changed.
+    Unasked,
+    /// The descriptor, and the slot it holds until it closes.
+    File {
+        file: std::fs::File,
+        _slot: HoldSlot,
+    },
+    /// No descriptor: read with `ReadFile` until the answer is dropped.
+    ReadFile,
+}
+
+/// One of the overlay's slots for open files, given back when dropped.
+struct HoldSlot(Arc<crate::overlay::Overlay>);
+
+impl HoldSlot {
+    fn take(context: &FsContext<'_>) -> Option<Self> {
+        let overlay = context.extensions.get::<Arc<crate::overlay::Overlay>>()?;
+        overlay.take_hold_slot().then(|| Self(Arc::clone(overlay)))
+    }
+}
+
+impl Drop for HoldSlot {
+    fn drop(&mut self) {
+        self.0.give_back_hold_slot();
+    }
+}
+
+/// Whether jj-daemon's descriptor can serve a clean file of `size` bytes:
+/// a regular file of that length, open read-only (not `O_PATH`, which can't
+/// be read).
+fn usable(file: &std::fs::File, size: u64) -> bool {
+    use rustix::fs::OFlags;
+    #[cfg(target_os = "linux")]
+    let path_only = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let path_only = OFlags::empty();
+    let read_only = rustix::fs::fcntl_getfl(file).is_ok_and(|flags| {
+        flags & OFlags::ACCMODE == OFlags::RDONLY && !flags.intersects(path_only)
+    });
+    read_only
+        && file
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+}
+
 /// Where a file's content is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JjFileState {
@@ -117,6 +182,9 @@ pub struct JjFile {
     /// A clean file's window: its first byte and its content (see the module
     /// docs).
     window: Option<(u64, Vec<u8>)>,
+    /// A clean file larger than `HANDOFF_MIN_BYTES`: whether jj-daemon handed
+    /// over a descriptor of its content (see the module docs).
+    content: Content,
     /// Where the last read of a clean file ended: a read that starts here is
     /// sequential and fetches a window.
     read_end: u64,
@@ -205,6 +273,7 @@ impl JjFile {
             executable,
             size,
             window: None,
+            content: Content::Unasked,
             read_end: 0,
             time: None,
             recorded: None,
@@ -237,6 +306,7 @@ impl JjFile {
             executable,
             size: None,
             window: None,
+            content: Content::Unasked,
             read_end: 0,
             time: None,
             recorded: None,
@@ -355,6 +425,18 @@ impl JjFile {
         if offset >= size {
             return Ok(0);
         }
+        if size > HANDOFF_MIN_BYTES
+            && let Some(read) = read_content(
+                &mut self.content,
+                context,
+                (origin_path, file_id),
+                size,
+                offset,
+                buffer,
+            )
+        {
+            return read;
+        }
         // A file no larger than a window is fetched whole by any read.
         let windowed = offset == self.read_end || size <= WINDOW_BYTES;
         let (start, want) = if windowed {
@@ -394,9 +476,11 @@ impl JjFile {
         Ok(n)
     }
 
-    /// Forgets the window and where the last read ended.
+    /// Forgets the window, where the last read ended, and the answer about
+    /// jj-daemon's descriptor (closing it and giving its slot back).
     fn drop_window(&mut self) {
         self.window = None;
+        self.content = Content::Unasked;
         self.read_end = 0;
     }
 
@@ -409,6 +493,44 @@ impl JjFile {
         let n = rest.len().min(buffer.len());
         buffer[..n].copy_from_slice(&rest[..n]);
         Some(n)
+    }
+}
+
+/// Serves a read of a clean file of `size` bytes, past `HANDOFF_MIN_BYTES`,
+/// from jj-daemon's descriptor of its content, asking for one first if
+/// `content` is `Unasked`. `None`: read with `ReadFile`.
+fn read_content(
+    content: &mut Content,
+    context: &FsContext<'_>,
+    (origin_path, file_id): (&str, &FileId),
+    size: u64,
+    offset: u64,
+    buffer: &mut [u8],
+) -> Option<VfsResult<usize>> {
+    use std::os::unix::fs::FileExt as _;
+
+    if let Content::Unasked = content {
+        *content = Content::ReadFile;
+        let slot = HoldSlot::take(context)?;
+        let (cas, workspace) = cas_and_workspace(context).ok()?;
+        let file = context
+            .block_on(cas.open_content(workspace, origin_path, file_id))
+            .filter(|file| usable(file, size))?;
+        *content = Content::File { file, _slot: slot };
+    }
+    let Content::File { file, .. } = content else {
+        return None;
+    };
+    // Below `size - offset`, which is positive, so it fits the buffer.
+    let n = (buffer.len() as u64).min(size - offset) as usize;
+    match file.read_exact_at(&mut buffer[..n], offset) {
+        Ok(()) => Some(Ok(n)),
+        Err(error) => {
+            *content = Content::ReadFile;
+            Some(Err(VfsError::eio(format!(
+                "cannot read {origin_path} from jj-daemon's cached copy: {error}"
+            ))))
+        }
     }
 }
 
@@ -566,5 +688,47 @@ impl FileBackend for JjFile {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable;
+
+    /// A file of the right length, open read-only, is usable; the fixtures
+    /// below differ from it in one way each.
+    fn file_of(len: usize) -> (tempfile::TempPath, std::fs::File) {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::write(&path, vec![7; len]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        (path, file)
+    }
+
+    #[test]
+    fn a_read_only_regular_file_of_the_size_is_usable() {
+        let (_path, file) = file_of(10);
+        assert!(usable(&file, 10));
+        assert!(!usable(&file, 11));
+    }
+
+    /// Of its own length, so that only the file-type check refuses it.
+    #[test]
+    fn a_directory_is_not_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::open(dir.path()).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert!(!usable(&file, len));
+    }
+
+    /// `O_PATH` has no access bits, as `O_RDONLY`, and `fstat` works on it,
+    /// but it can't be read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_o_path_descriptor_is_not_usable() {
+        use rustix::fs::Mode;
+        use rustix::fs::OFlags;
+        let (path, _) = file_of(10);
+        let fd = rustix::fs::open(&*path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        assert!(!usable(&std::fs::File::from(fd), 10));
     }
 }

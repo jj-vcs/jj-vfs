@@ -21,6 +21,7 @@ jj-lib = "0.48.0"
 libc = "0.2.189"
 pollster = "0.4.0"
 prost = "0.14.3"
+rustix = { version = "1.1.6", features = ["fs", "net"] }
 sha2 = "0.10.9"
 tempfile = "3"
 thiserror = "2.0.19"

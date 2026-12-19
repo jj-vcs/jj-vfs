@@ -299,6 +299,57 @@ pub struct WriteSymlinkResponse {
     #[prost(bytes = "vec", tag = "1")]
     pub symlink_id: ::prost::alloc::vec::Vec<u8>,
 }
+/// Asks for a descriptor of a file's content: the fields of ReadFileRequest
+/// without the range.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenContentRequest {
+    #[prost(message, optional, tag = "1")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
+    #[prost(string, tag = "2")]
+    pub repo_path: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub file_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenContentResponse {
+    #[prost(oneof = "open_content_response::Reply", tags = "1, 2, 3")]
+    pub reply: ::core::option::Option<open_content_response::Reply>,
+}
+/// Nested message and enum types in `OpenContentResponse`.
+pub mod open_content_response {
+    #[allow(clippy::all)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Reply {
+        /// jj-daemon is still fetching the content; another response follows.
+        /// Sent every few seconds while it waits.
+        #[prost(message, tag = "1")]
+        Pending(super::OpenContentPending),
+        /// Carries exactly one descriptor: the content, open read-only, a regular
+        /// file of `size` bytes. jj-daemon keeps nothing for it: the content stays
+        /// readable through the descriptor after jj-daemon evicts it, until jjfsd
+        /// closes it. Every other response carries no descriptor.
+        #[prost(message, tag = "2")]
+        File(super::OpenContentFile),
+        /// No descriptor for this file, for any reason, errors included: read it
+        /// with ReadFile, which serves it or reports the error.
+        #[prost(message, tag = "3")]
+        UseReadFile(super::OpenContentUseReadFile),
+    }
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenContentPending {}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenContentFile {
+    #[prost(uint64, tag = "1")]
+    pub size: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenContentUseReadFile {}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlFromJjfsd {

@@ -340,8 +340,8 @@ fn a_short_reply_to_a_truncate_of_a_file_of_unknown_size_fails() {
     assert_eq!(read_all(&env, &mut file), b"hello");
 }
 
-/// A read keeps no content: a truncate after it fetches only the bytes it
-/// keeps.
+/// The window is not reused: a truncate after a read fetches only the bytes
+/// it keeps.
 #[test]
 fn truncate_after_a_read_fetches_only_the_bytes_it_keeps() {
     let env = env();
@@ -353,8 +353,8 @@ fn truncate_after_a_read_fetches_only_the_bytes_it_keeps() {
     assert_eq!(env.cas.read_ranges(), [(0, Some(6)), (0, Some(2))]);
 }
 
-/// A read keeps no content: a write after it fetches the whole content once
-/// more, with the byte that shows a longer file.
+/// The window is not reused: a write after a read fetches the whole content
+/// once more, with the byte that shows a longer file.
 #[test]
 fn write_after_a_read_fetches_the_whole_content() {
     let env = env();
@@ -500,15 +500,34 @@ fn setattr_on_a_symlink_changes_nothing_that_snapshots_see() {
     assert_eq!(link.readlink().unwrap(), "target");
 }
 
-/// A clean file holds no content, open or not: the same range read twice is
-/// asked for twice.
+/// A clean file's window serves repeat reads while open and never outlives
+/// the last release.
 #[test]
-fn a_clean_file_holds_no_content() {
+fn the_last_release_drops_the_window_of_a_clean_file() {
     let env = env();
     let mut file = clean_file(&env, b"cached");
     assert_eq!(read_all(&env, &mut file), b"cached");
     assert_eq!(read_all(&env, &mut file), b"cached");
+    assert_eq!(env.cas.calls().read_file, 1, "the window serves while open");
+    file.release(
+        &env.context(),
+        core_vfs_reimpl::backends::FileDescriptor::Stateless,
+    )
+    .unwrap();
+    assert_eq!(read_all(&env, &mut file), b"cached");
     assert_eq!(env.cas.read_ranges(), [(0, Some(7)), (0, Some(7))]);
+}
+
+/// A checkout that gives an open clean file new content drops its window:
+/// the next read is the new content, never the old window.
+#[test]
+fn retire_drops_the_window_of_a_clean_file() {
+    let env = env();
+    let mut file = clean_file(&env, b"old");
+    assert_eq!(read_all(&env, &mut file), b"old");
+    let new_id = env.cas.insert_file(b"new");
+    file.retire(new_id, "dir/a.txt".to_owned(), false, Some(3));
+    assert_eq!(read_all(&env, &mut file), b"new");
 }
 
 #[test]

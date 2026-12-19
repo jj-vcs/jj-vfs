@@ -245,6 +245,7 @@ impl JjFile {
         if self.is_dirty() {
             return Ok(());
         }
+        self.drop_window();
         let content = match keep {
             Some(0) => Vec::new(),
             Some(keep) if self.size.is_none_or(|size| keep < size) => {
@@ -888,6 +889,7 @@ impl JjFile {
         };
         self.publish_rules();
         self.size = size;
+        self.drop_window();
         let same_bit = self.executable == executable;
         self.executable = executable;
         self.local = if same_clean {
@@ -1146,6 +1148,7 @@ impl JjFile {
             generation: OVERLAY_GENERATION,
         };
         self.overlay_ino = Some(ino);
+        self.drop_window();
         self.size = None;
         self.local.pinned = false;
         self.local.uploaded = None;

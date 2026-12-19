@@ -21,15 +21,16 @@
 //!   aligned to that size, for sequential reads. A `read` inside the window is
 //!   served from it. Any other `read` makes one `ReadFile`: one that starts
 //!   where the last read ended (the first at 0 too) fetches the window that
-//!   holds its offset; any other fetches exactly its range and keeps the
-//!   window, since a 4 MiB fetch per random 4 KiB read costs about ten times
-//!   more (measured on Linux: 1000 random reads of a 100 MiB file took about
-//!   3.7 s with windows, 0.4 s with exact ranges). The last read position is
-//!   per file, not per handle: two readers interleaving on one file fall back
-//!   to exact ranges (slower, never wrong). A first read at 0 fetches a whole
-//!   window even if only a header is read (up to 4 MiB once per open). The
-//!   fetch that reaches the end asks for one byte more, so a longer file shows
-//!   (`EIO`, as a reply of any other length). `release`, `retire`,
+//!   holds its offset, and so does any read of a file no larger than a window
+//!   (the whole file, kept while the file is open); any other fetches exactly
+//!   its range and keeps the window, since a 4 MiB fetch per random 4 KiB read
+//!   costs about ten times more (measured on Linux: 1000 random reads of a 100
+//!   MiB file took about 3.7 s with windows, 0.4 s with exact ranges). The last
+//!   read position is per file, not per handle: two readers interleaving on one
+//!   file fall back to exact ranges (slower, never wrong). A first read at 0
+//!   fetches a whole window even if only a header is read (up to 4 MiB once per
+//!   open). The fetch that reaches the end asks for one byte more, so a longer
+//!   file shows (`EIO`, as a reply of any other length). `release`, `retire`,
 //!   `become_overlay` and `make_dirty` drop the window. A range is verified
 //!   only by a jj-daemon that verifies the whole file before serving it (from
 //!   its cache or a transient download); an older one verifies only a read from
@@ -354,8 +355,9 @@ impl JjFile {
         if offset >= size {
             return Ok(0);
         }
-        let sequential = offset == self.read_end;
-        let (start, want) = if sequential {
+        // A file no larger than a window is fetched whole by any read.
+        let windowed = offset == self.read_end || size <= WINDOW_BYTES;
+        let (start, want) = if windowed {
             let start = offset - offset % WINDOW_BYTES;
             (start, WINDOW_BYTES.min(size - start))
         } else {
@@ -375,7 +377,7 @@ impl JjFile {
                 &want.to_string(),
             ));
         }
-        let n = if sequential {
+        let n = if windowed {
             self.window = Some((start, bytes));
             self.read_window(offset, buffer).unwrap_or(0)
         } else {

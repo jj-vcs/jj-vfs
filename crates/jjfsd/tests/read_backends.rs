@@ -245,6 +245,28 @@ fn random_reads_fetch_exact_ranges() {
     );
 }
 
+/// Any read of a file no larger than a window fetches the whole file once:
+/// random reads of a small file are then served from memory.
+#[test]
+fn random_reads_of_a_small_file_fetch_it_once() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let content = pattern(WINDOW as usize - 100);
+    let mut file = JjFile::clean(
+        env.cas.insert_file(&content),
+        "f".to_owned(),
+        false,
+        Some(content.len() as u64),
+    );
+    let ctx = env.context();
+    let mut buffer = [0; 4096];
+    for offset in [3 << 20, 1 << 20, 2 << 20, 8192] {
+        assert_eq!(file.read(&ctx, None, offset, &mut buffer).unwrap(), 4096);
+        let offset = offset as usize;
+        assert_eq!(buffer[..], content[offset..offset + 4096], "at {offset}");
+    }
+    assert_eq!(env.cas.read_ranges(), [(0, Some(WINDOW - 100 + 1))]);
+}
+
 /// A file whose tree entry carried no size asks `StatFile` once, then reads
 /// as any other.
 #[test]

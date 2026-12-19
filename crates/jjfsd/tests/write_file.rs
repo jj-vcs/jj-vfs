@@ -364,7 +364,7 @@ fn write_after_a_read_fetches_the_whole_content() {
     assert_eq!(&buffer, b"el");
     file.write(&env.context(), None, 0, b"J").unwrap();
     assert_eq!(read_all(&env, &mut file), b"Jello");
-    assert_eq!(env.cas.read_ranges(), [(1, Some(2)), (0, Some(6))]);
+    assert_eq!(env.cas.read_ranges(), [(0, Some(6)), (0, Some(6))]);
 }
 
 #[test]

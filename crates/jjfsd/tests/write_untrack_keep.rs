@@ -468,9 +468,9 @@ fn a_failed_read_changes_nothing_and_leaves_no_copy_behind() {
     assert_kept(&m, "src/local.env", b"SECRET");
 }
 
-/// A clean file open after a partial read holds no content: keeping it
-/// fetches the whole file, and a failed fetch rolls the checkout back while
-/// the handle goes on reading the committed bytes.
+/// A clean file open after a partial read: keeping it fetches the whole file
+/// anew, never from what the reads fetched, and a failed fetch rolls the
+/// checkout back while the handle goes on reading the committed bytes.
 #[test]
 fn keeping_a_file_open_after_a_partial_read_fetches_it_whole() {
     use core_vfs_reimpl::filesystem::Filesystem as _;

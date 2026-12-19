@@ -108,10 +108,13 @@ fn stat_of_a_file_makes_no_read_file_call() {
     assert_eq!(paths(&env, Rpc::StatFile), ["run.sh"]);
 }
 
-/// A clean file holds no content: each read is one `ReadFile` for exactly
-/// its range, and the one that reaches the end asks for one byte more.
+/// Window size of a clean file.
+const WINDOW: u64 = 4 << 20;
+
+/// A clean file fetches one aligned 4 MiB window per `ReadFile`; the window
+/// that reaches the end asks for one byte more.
 #[test]
-fn a_ten_mib_file_read_in_128_kib_pieces_reads_each_piece_once() {
+fn a_ten_mib_file_read_in_128_kib_pieces_fetches_each_window_once() {
     let env = Env::new(Arc::new(FakeCas::new()));
     let content = pattern(10 * 1024 * 1024);
     let root_id = env.cas.insert_tree(vec![jjfsd::cas::TreeEntry {
@@ -128,62 +131,122 @@ fn a_ten_mib_file_read_in_128_kib_pieces_reads_each_piece_once() {
     else {
         panic!("big is a file");
     };
-    let piece = 128 * 1024;
-    assert_eq!(read_all(&mut *file, &ctx, piece), content);
-    let mut expected: Vec<_> = (0..80u64)
-        .map(|i| (i * piece as u64, Some(piece as u64)))
-        .collect();
-    expected[79].1 = Some(piece as u64 + 1);
-    assert_eq!(env.cas.read_ranges(), expected);
-    assert_eq!(paths(&env, Rpc::ReadFile), vec!["big"; 80]);
-    assert_eq!(env.cas.calls().stat_file, 0);
-}
-
-/// Reads at the start, in the middle (across no boundary the size sets) and
-/// up to the end each ask for exactly their range; a read at or past the end,
-/// or into an empty buffer, asks for nothing.
-#[test]
-fn a_clean_file_reads_exactly_the_ranges_asked_for() {
-    let env = Env::new(Arc::new(FakeCas::new()));
-    let content = pattern(1000);
-    let mut file = JjFile::clean(
-        env.cas.insert_file(&content),
-        "f".to_owned(),
-        false,
-        Some(1000),
-    );
-    let ctx = env.context();
-    let mut read = |offset: i64, len: usize| {
-        let mut buffer = vec![0; len];
-        let n = file.read(&ctx, None, offset, &mut buffer).unwrap();
-        buffer.truncate(n);
-        buffer
-    };
-    assert_eq!(read(0, 10), content[..10]);
-    assert_eq!(read(500, 100), content[500..600]);
-    assert_eq!(read(990, 100), content[990..]);
-    assert_eq!(read(900, 100), content[900..]);
+    assert_eq!(read_all(&mut *file, &ctx, 128 * 1024), content);
     assert_eq!(
         env.cas.read_ranges(),
         [
-            (0, Some(10)),
-            (500, Some(100)),
-            (990, Some(11)),
-            (900, Some(101)),
+            (0, Some(WINDOW)),
+            (WINDOW, Some(WINDOW)),
+            (2 * WINDOW, Some(WINDOW / 2 + 1)),
         ]
     );
-    assert_eq!(read(1000, 10), b"");
-    assert_eq!(read(5000, 10), b"");
+    assert_eq!(paths(&env, Rpc::ReadFile), vec!["big"; 3]);
+    assert_eq!(env.cas.calls().stat_file, 0);
+}
+
+/// A clean file of 2.5 windows. Returns the file and its content.
+fn two_and_a_half_windows(env: &Env) -> (JjFile, Vec<u8>) {
+    let content = pattern((2 * WINDOW + WINDOW / 2) as usize);
+    let file = JjFile::clean(
+        env.cas.insert_file(&content),
+        "f".to_owned(),
+        false,
+        Some(content.len() as u64),
+    );
+    (file, content)
+}
+
+/// Sequential reads go through aligned windows: a read inside the window is
+/// served from it, a read that spans two windows returns the rest of the
+/// first, and the read that continues it fetches the second. A jump fetches
+/// exactly its range and keeps the window; the read that continues the jump
+/// fetches a window again. A read at or past the end, or into an empty
+/// buffer, asks for nothing.
+#[test]
+fn a_clean_file_reads_through_aligned_windows() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let (mut file, content) = two_and_a_half_windows(&env);
+    let size = content.len();
+    let ctx = env.context();
+    let mut read = |offset: usize, len: usize| {
+        let mut buffer = vec![0; len];
+        let n = file.read(&ctx, None, offset as i64, &mut buffer).unwrap();
+        buffer.truncate(n);
+        buffer
+    };
+    let m = WINDOW as usize;
+    assert_eq!(read(0, 100), content[..100]);
+    assert_eq!(read(500, 100), content[500..600]);
+    assert_eq!(
+        read(m - 50, 100),
+        content[m - 50..m],
+        "the rest of window 0"
+    );
+    assert_eq!(read(m, 50), content[m..m + 50]);
+    assert_eq!(read(2 * m - 10, 10), content[2 * m - 10..2 * m]);
+    assert_eq!(read(2 * m, 100), content[2 * m..2 * m + 100]);
+    assert_eq!(read(size - 10, 100), content[size - 10..]);
+    assert_eq!(read(20, 10), content[20..30], "a jump");
+    assert_eq!(read(2 * m + 5, 10), content[2 * m + 5..2 * m + 15], "kept");
+    assert_eq!(read(20, 10), content[20..30], "a jump again");
+    assert_eq!(read(30, 10), content[30..40], "continues the jump");
+    assert_eq!(
+        env.cas.read_ranges(),
+        [
+            (0, Some(WINDOW)),
+            (WINDOW, Some(WINDOW)),
+            (2 * WINDOW, Some(WINDOW / 2 + 1)),
+            (20, Some(10)),
+            (20, Some(10)),
+            (0, Some(WINDOW)),
+        ]
+    );
+    assert_eq!(read(size, 10), b"");
+    assert_eq!(read(size + 5000, 10), b"");
     assert_eq!(read(0, 0), b"");
     assert_eq!(
         env.cas.calls().read_file,
-        4,
+        6,
         "a read that needs no byte asked"
     );
 }
 
+/// Random reads fetch exactly their ranges, never a window: a window per
+/// random 4 KiB read costs far more than the read. A read that continues one
+/// of them fetches the window.
+#[test]
+fn random_reads_fetch_exact_ranges() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let content = pattern(10 << 20);
+    let mut file = JjFile::clean(
+        env.cas.insert_file(&content),
+        "f".to_owned(),
+        false,
+        Some(content.len() as u64),
+    );
+    let ctx = env.context();
+    let mut buffer = [0; 4096];
+    let mib = 1 << 20;
+    for offset in [8 * mib, mib, 5 * mib, 5 * mib + 4096, 5 * mib + 8192] {
+        assert_eq!(
+            file.read(&ctx, None, offset as i64, &mut buffer).unwrap(),
+            4096
+        );
+        assert_eq!(buffer[..], content[offset..offset + 4096], "at {offset}");
+    }
+    assert_eq!(
+        env.cas.read_ranges(),
+        [
+            (8 << 20, Some(4096)),
+            (1 << 20, Some(4096)),
+            (5 << 20, Some(4096)),
+            (WINDOW, Some(WINDOW)),
+        ]
+    );
+}
+
 /// A file whose tree entry carried no size asks `StatFile` once, then reads
-/// ranges as any other.
+/// as any other.
 #[test]
 fn a_clean_file_of_unknown_size_stats_once_then_reads_ranges() {
     let env = Env::new(Arc::new(FakeCas::new()));
@@ -196,28 +259,21 @@ fn a_clean_file_of_unknown_size_stats_once_then_reads_ranges() {
     assert_eq!(env.cas.calls().total(), 0);
     assert_eq!(read_all(&mut file, &ctx, 128), content);
     assert_eq!(env.cas.calls().stat_file, 1);
-    assert_eq!(
-        env.cas.read_ranges(),
-        [(0, Some(128)), (128, Some(128)), (256, Some(45))]
-    );
+    assert_eq!(env.cas.read_ranges(), [(0, Some(301))]);
 }
 
-/// A reply shorter or longer than the range is `EIO`, wherever the range is:
-/// never bytes padded or served past what was asked.
+/// A reply shorter or longer than asked is `EIO`, for a window and for an
+/// exact range that reaches the end: never bytes padded or served past what
+/// was asked.
 #[test]
-fn a_range_reply_of_the_wrong_length_fails() {
+fn a_window_reply_of_the_wrong_length_fails() {
     let env = Env::new(Arc::new(FakeCas::new()));
-    let content = pattern(1000);
-    let mut file = JjFile::clean(
-        env.cas.insert_file(&content),
-        "f".to_owned(),
-        false,
-        Some(1000),
-    );
+    let (mut file, content) = two_and_a_half_windows(&env);
     let ctx = env.context();
     let mut buffer = [0; 100];
-    for offset in [0, 900] {
-        env.cas.cap_read_file(Some(99));
+    let end = content.len() as i64 - 100;
+    for offset in [0, end] {
+        env.cas.cap_read_file(Some(50));
         let error = file.read(&ctx, None, offset, &mut buffer).unwrap_err();
         assert_eq!(error.errno(), libc::EIO, "short at {offset}: {error}");
         env.cas.cap_read_file(None);
@@ -226,8 +282,18 @@ fn a_range_reply_of_the_wrong_length_fails() {
         assert_eq!(error.errno(), libc::EIO, "long at {offset}: {error}");
         env.cas.extend_read_file(b"");
     }
-    assert_eq!(file.read(&ctx, None, 900, &mut buffer).unwrap(), 100);
-    assert_eq!(buffer[..], content[900..]);
+    assert_eq!(file.read(&ctx, None, end, &mut buffer).unwrap(), 100);
+    assert_eq!(buffer[..], content[end as usize..]);
+    assert_eq!(
+        env.cas.read_ranges(),
+        [
+            (0, Some(WINDOW)),
+            (0, Some(WINDOW)),
+            (end as u64, Some(101)),
+            (end as u64, Some(101)),
+            (end as u64, Some(101)),
+        ]
+    );
 }
 
 /// jj-daemon down (UNAVAILABLE) or slow (DEADLINE_EXCEEDED) is transient: the
@@ -362,8 +428,8 @@ fn a_file_and_a_symlink_work_without_a_directory() {
     assert_eq!((attr.size, attr.perm), (300_000, 0o755));
     assert_eq!(env.cas.calls().read_file, 0);
     assert_eq!(read_all(&mut file, &ctx, 4096), content);
-    // One per read: 300_000 bytes in 4096-byte reads.
-    assert_eq!(env.cas.calls().read_file, 74);
+    // One window: the file is smaller than 4 MiB.
+    assert_eq!(env.cas.calls().read_file, 1);
     // A read past the end is empty, not an error.
     let mut buffer = [0; 8];
     assert_eq!(file.read(&ctx, None, 400_000, &mut buffer).unwrap(), 0);

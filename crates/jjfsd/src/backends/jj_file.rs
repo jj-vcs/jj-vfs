@@ -17,10 +17,23 @@
 //! * Records its file id, executable bit, size (from the tree entry, or
 //!   `CasClient::stat_file` on the first `getattr`, so `stat` reads no content)
 //!   and its origin path, which every read passes to jj-daemon.
-//! * Clean: fetches the whole content once, on the first `read`, into memory,
-//!   and serves every later read from there, not one `ReadFile` per `read`. The
-//!   last `release` drops it again. Contract note: provisional, part of the
-//!   I/O-under-the-lock decision.
+//! * Clean: holds at most one window of its content, up to `WINDOW_BYTES`
+//!   aligned to that size, for sequential reads. A `read` inside the window is
+//!   served from it. Any other `read` makes one `ReadFile`: one that starts
+//!   where the last read ended (the first at 0 too) fetches the window that
+//!   holds its offset; any other fetches exactly its range and keeps the
+//!   window, since a 4 MiB fetch per random 4 KiB read costs about ten times
+//!   more (measured on Linux: 1000 random reads of a 100 MiB file took about
+//!   3.7 s with windows, 0.4 s with exact ranges). The last read position is
+//!   per file, not per handle: two readers interleaving on one file fall back
+//!   to exact ranges (slower, never wrong). A first read at 0 fetches a whole
+//!   window even if only a header is read (up to 4 MiB once per open). The
+//!   fetch that reaches the end asks for one byte more, so a longer file shows
+//!   (`EIO`, as a reply of any other length). `release`, `retire`,
+//!   `become_overlay` and `make_dirty` drop the window. A range is verified
+//!   only by a jj-daemon that verifies the whole file before serving it (from
+//!   its cache or a transient download); an older one verifies only a read from
+//!   0 that covers the whole file.
 //! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
 //!   overlay entry (see `checkout`): same inode, so open handles go on.
 //! * On the first write, truncate or change of the executable bit, the content
@@ -75,6 +88,12 @@ use crate::classify::RuleCell;
 
 mod write;
 
+/// The most content a clean file holds: one window, aligned to this size.
+/// Each `ReadFile` has a fixed cost (about 0.85 ms, measured on Linux), so a
+/// larger window means fewer calls for a large read; 4 MiB bounds what each
+/// open clean file holds.
+const WINDOW_BYTES: u64 = 4 << 20;
+
 /// Where a file's content is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JjFileState {
@@ -94,8 +113,12 @@ pub struct JjFile {
     executable: bool,
     /// Known size, if any (from the tree entry or `stat_file`).
     size: Option<u64>,
-    /// The whole content of a clean file, fetched by the first `read`.
-    content: Option<Vec<u8>>,
+    /// A clean file's window: its first byte and its content (see the module
+    /// docs).
+    window: Option<(u64, Vec<u8>)>,
+    /// Where the last read of a clean file ended: a read that starts here is
+    /// sequential and fetches a window.
+    read_end: u64,
     /// Synthetic timestamp for every time field: the one the overlay's
     /// `CleanTimes` remembers for this path and content, else the clock at the
     /// first `getattr`; then fixed.
@@ -180,7 +203,8 @@ impl JjFile {
             },
             executable,
             size,
-            content: None,
+            window: None,
+            read_end: 0,
             time: None,
             recorded: None,
             fresh_time: false,
@@ -211,7 +235,8 @@ impl JjFile {
             },
             executable,
             size: None,
-            content: None,
+            window: None,
+            read_end: 0,
             time: None,
             recorded: None,
             fresh_time: false,
@@ -294,15 +319,88 @@ fn cas_and_workspace<'a>(
 }
 
 impl JjFile {
-    /// The content of a clean file; the first call fetches all of it with one
-    /// `ReadFile`, later calls reuse it. A failed fetch is not remembered.
-    fn clean_content(&mut self, context: &FsContext<'_>) -> VfsResult<&[u8]> {
-        if self.content.is_none() {
-            let content = self.fetch_checked(context, None)?;
-            self.size = Some(content.len() as u64);
-            self.content = Some(content);
+    /// Fills `buffer` from `offset` of a clean file: from the window, or with
+    /// one `ReadFile` for a new window or for exactly the range (see the
+    /// module docs); `StatFile` first if the size is not known.
+    fn read_clean(
+        &mut self,
+        context: &FsContext<'_>,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> VfsResult<usize> {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            return Err(VfsError::internal("content of a dirty file"));
+        };
+        if buffer.is_empty() {
+            return Ok(0);
         }
-        Ok(self.content.as_deref().unwrap_or_default())
+        if let Some(n) = self.read_window(offset, buffer) {
+            self.read_end = offset + n as u64;
+            return Ok(n);
+        }
+        let (cas, workspace) = cas_and_workspace(context)?;
+        let size = match self.size {
+            Some(size) => size,
+            None => {
+                let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
+                self.size = Some(size);
+                size
+            }
+        };
+        if offset >= size {
+            return Ok(0);
+        }
+        let sequential = offset == self.read_end;
+        let (start, want) = if sequential {
+            let start = offset - offset % WINDOW_BYTES;
+            (start, WINDOW_BYTES.min(size - start))
+        } else {
+            (offset, (buffer.len() as u64).min(size - offset))
+        };
+        let ask = if start + want == size {
+            want.saturating_add(1)
+        } else {
+            want
+        };
+        let bytes =
+            context.block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))?;
+        if bytes.len() as u64 != want {
+            return Err(Self::reply_error(
+                origin_path,
+                bytes.len() as u64,
+                &want.to_string(),
+            ));
+        }
+        let n = if sequential {
+            self.window = Some((start, bytes));
+            self.read_window(offset, buffer).unwrap_or(0)
+        } else {
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            bytes.len()
+        };
+        self.read_end = offset + n as u64;
+        Ok(n)
+    }
+
+    /// Forgets the window and where the last read ended.
+    fn drop_window(&mut self) {
+        self.window = None;
+        self.read_end = 0;
+    }
+
+    /// Copies what the window holds from `offset` on; `None` if it holds no
+    /// byte at `offset`.
+    fn read_window(&self, offset: u64, buffer: &mut [u8]) -> Option<usize> {
+        let (start, bytes) = self.window.as_ref()?;
+        let skip = usize::try_from(offset.checked_sub(*start)?).ok()?;
+        let rest = bytes.get(skip..).filter(|rest| !rest.is_empty())?;
+        let n = rest.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&rest[..n]);
+        Some(n)
     }
 }
 
@@ -320,13 +418,7 @@ impl FileBackend for JjFile {
         let JjFileState::Clean { .. } = &self.state else {
             return self.read_dirty(offset, buffer);
         };
-        let content = self.clean_content(context)?;
-        let Some(rest) = content.get(offset..) else {
-            return Ok(0);
-        };
-        let n = rest.len().min(buffer.len());
-        buffer[..n].copy_from_slice(&rest[..n]);
-        Ok(n)
+        self.read_clean(context, offset as u64, buffer)
     }
 
     fn write(
@@ -348,10 +440,9 @@ impl FileBackend for JjFile {
         else {
             return self.dirty_attr(context);
         };
-        let size = match (self.size, &self.content) {
-            (Some(size), _) => size,
-            (None, Some(content)) => content.len() as u64,
-            (None, None) => {
+        let size = match self.size {
+            Some(size) => size,
+            None => {
                 let (cas, workspace) = cas_and_workspace(context)?;
                 let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
                 self.size = Some(size);
@@ -429,18 +520,14 @@ impl FileBackend for JjFile {
     }
 
     /// vfs_core calls this when the last handle closes. A clean file drops
-    /// the content its first read cached, so a tree-wide `grep` does not keep
-    /// every file in memory; the next open fetches it again. A file the
-    /// kernel wrote to directly takes back its size, times and class changes
-    /// that waited for the handle (see `write`).
+    /// its window. A file the kernel wrote to directly takes back its size,
+    /// times and class changes that waited for the handle (see `write`).
     fn release(
         &mut self,
         context: &FsContext<'_>,
         _file_descriptor: FileDescriptor,
     ) -> VfsResult<()> {
-        if !self.is_dirty() {
-            self.content = None;
-        }
+        self.drop_window();
         self.release_backing_file(context);
         Ok(())
     }

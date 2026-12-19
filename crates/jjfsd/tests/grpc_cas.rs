@@ -924,6 +924,28 @@ async fn read_file_is_not_cut_off_while_chunks_keep_coming() {
     assert!(started.elapsed() > Duration::from_millis(300));
 }
 
+/// Empty chunks carry no data but restart the idle deadline, so a reply
+/// that jj-daemon keeps alive while it waits for a download is not cut off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_file_empty_chunks_restart_the_idle_deadline() {
+    let daemon = Daemon::start();
+    let data = pattern(FAKE_READ_CHUNK + 10);
+    put_file(&daemon, b"f", data.clone());
+    // Five empty chunks of 100 ms before the data: more than the deadline.
+    *daemon.fake.read_empty_chunks.lock().unwrap() = 5;
+    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(100);
+    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_millis(300))
+        .await
+        .unwrap();
+    let id = FileId::new(b"f".to_vec());
+    let started = Instant::now();
+    assert_eq!(
+        client.read_file(&ws(), "f", &id, 0, None).await.unwrap(),
+        data
+    );
+    assert!(started.elapsed() > Duration::from_millis(300));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_file_that_stalls_mid_stream_hits_the_idle_deadline() {
     let daemon = Daemon::start();

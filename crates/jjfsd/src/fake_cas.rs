@@ -157,6 +157,8 @@ struct State {
     /// Bytes added to every `ReadFile` reply, past what was asked for, to
     /// fake a reply that is too long.
     read_file_extra: Vec<u8>,
+    /// `(offset, length)` of every answered `ReadFile`, in order.
+    read_ranges: Vec<(u64, Option<u64>)>,
 }
 
 /// In-memory content store implementing [`CasClient`].
@@ -184,6 +186,7 @@ impl FakeCas {
                 path_errors: HashMap::new(),
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
+                read_ranges: Vec::new(),
             }),
         }
     }
@@ -234,6 +237,11 @@ impl FakeCas {
     /// Every call made so far, in order, including failed ones.
     pub fn call_log(&self) -> Vec<CallRecord> {
         self.state().log.clone()
+    }
+
+    /// `(offset, length)` of every `ReadFile` answered so far, in order.
+    pub fn read_ranges(&self) -> Vec<(u64, Option<u64>)> {
+        self.state().read_ranges.clone()
     }
 
     /// Makes every later `ReadFile` return at most `cap` bytes, fewer than
@@ -384,6 +392,7 @@ impl CasClient for FakeCas {
         let mut bytes = content[start as usize..end as usize].to_vec();
         bytes.extend_from_slice(&state.read_file_extra);
         state.calls.read_file_bytes += bytes.len() as u64;
+        state.read_ranges.push((offset, length));
         Ok(bytes)
     }
 

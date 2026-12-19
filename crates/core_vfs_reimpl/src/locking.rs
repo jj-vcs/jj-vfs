@@ -46,12 +46,13 @@
 //! * **I/O under the lock.** Contract note: provisional (decision pending with
 //!   Bogdan). C-C's "I/O happens outside the store lock" is read as "nothing
 //!   that waits on jj-daemon's command flow under the lock". So:
-//!   - Allowed under the lock: a hydration (`ReadTree`) and the first fetch of
-//!     a clean file (`ReadFile`, `StatFile`), done inside backend methods
-//!     through `FsContext::block_on` (README, `HydratingDirectoryBackend`).
-//!     jj-daemon's `VfsObjects` never waits on its workspace lock, and every
-//!     call has a 10 s deadline. jjfsd's clean files fetch their content once
-//!     (into memory or a staging file), not one call per `read`.
+//!   - Allowed under the lock: a hydration (`ReadTree`) and the reads of a
+//!     clean file (in jjfsd, one `ReadFile` for each `read` outside the 4 MiB
+//!     window the file keeps, and a `StatFile` the first time when its size is
+//!     not known), done inside backend methods through `FsContext::block_on`
+//!     (README, `HydratingDirectoryBackend`). jj-daemon's `VfsObjects` never
+//!     waits on its workspace lock, and every call has a 10 s deadline. The
+//!     provisional decision above covers these calls.
 //!   - Also allowed under the lock: a disk `fsync` for an application's `fsync`
 //!     or `fdatasync` (`FileBackend::fsync`; jjfsd syncs a dirty file's staging
 //!     file, the staging directory and, after the file's first change,

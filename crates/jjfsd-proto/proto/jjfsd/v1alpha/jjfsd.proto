@@ -168,7 +168,13 @@ message HelloResponse {
   repeated string features = 2;
 }
 
-message ListWorkspacesRequest {}
+message ListWorkspacesRequest {
+  // If set, only this workspace is listed (none if jj-daemon doesn't serve
+  // it), and jj-daemon loads no other. Unset lists every workspace. A
+  // jj-daemon from before this field ignores it and lists every workspace,
+  // so a client looks for its own workspace in the answer either way.
+  WorkspaceRef workspace = 1;
+}
 
 message ListWorkspacesResponse {
   repeated WorkspaceInfo workspaces = 1;

@@ -191,6 +191,45 @@ async fn list_workspaces_round_trip() {
     assert_eq!(workspaces[0].operation_id, b"op".to_vec());
 }
 
+/// `workspace_info` asks for its workspace only, and finds it in the
+/// answer of a jj-daemon that lists every workspace (one from before the
+/// filter). `list_workspaces` asks for all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_info_asks_for_its_workspace() {
+    let daemon = Daemon::start();
+    *daemon.fake.workspaces.lock().unwrap() = ["other", "default"]
+        .map(|name| WorkspaceInfo {
+            workspace: Some(jjfsd_proto::v1alpha::WorkspaceRef {
+                repository_id: "repo".to_owned(),
+                workspace_name: name.to_owned(),
+            }),
+            root_tree_id: format!("root of {name}").into_bytes(),
+            operation_id: b"op".to_vec(),
+        })
+        .to_vec();
+    let client = connect(&daemon).await;
+    let info = client.workspace_info(&ws()).await.unwrap().unwrap();
+    assert_eq!(info.workspace, ws());
+    assert_eq!(info.root_tree_id, TreeId::new(b"root of default".to_vec()));
+    let missing = WorkspaceRef::new("repo", "missing");
+    assert_eq!(client.workspace_info(&missing).await.unwrap(), None);
+    client.list_workspaces().await.unwrap();
+    let lists: Vec<_> = daemon
+        .fake
+        .seen()
+        .into_iter()
+        .filter(|call| call.starts_with("list_workspaces"))
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            "list_workspaces repo/default ",
+            "list_workspaces repo/missing ",
+            "list_workspaces / ",
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_tree_pages_and_converts_every_kind() {
     let daemon = Daemon::start();

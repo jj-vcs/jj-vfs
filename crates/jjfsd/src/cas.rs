@@ -213,6 +213,16 @@ pub trait CasClient: Send + Sync {
 
     async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>>;
 
+    /// `workspace`, if jj-daemon serves it. Unlike `list_workspaces`, a
+    /// jj-daemon that knows the request's filter loads no other workspace.
+    async fn workspace_info(&self, workspace: &WorkspaceRef) -> VfsResult<Option<WorkspaceInfo>> {
+        Ok(self
+            .list_workspaces()
+            .await?
+            .into_iter()
+            .find(|info| info.workspace == *workspace))
+    }
+
     /// One page of `tree_id`'s entries. `page_token` is `""` for the first
     /// page; `page_size` 0 lets the server choose. Unknown tree: `NotFound`.
     /// Unknown token: `InvalidArgument`.

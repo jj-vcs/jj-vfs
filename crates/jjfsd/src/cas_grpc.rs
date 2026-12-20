@@ -397,22 +397,16 @@ impl CasClient for GrpcCasClient {
     }
 
     async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>> {
-        let request = self.request(v1alpha::ListWorkspacesRequest {});
-        let response = self
-            .call(self.objects().list_workspaces(request))
+        self.list(None).await
+    }
+
+    async fn workspace_info(&self, workspace: &WorkspaceRef) -> VfsResult<Option<WorkspaceInfo>> {
+        // A jj-daemon from before the filter answers with every workspace.
+        Ok(self
+            .list(Some(workspace))
             .await?
-            .into_inner();
-        response
-            .workspaces
             .into_iter()
-            .map(|info| {
-                Ok(WorkspaceInfo {
-                    workspace: workspace_from_proto(info.workspace)?,
-                    root_tree_id: TreeId::new(info.root_tree_id),
-                    operation_id: info.operation_id,
-                })
-            })
-            .collect()
+            .find(|info| info.workspace == *workspace))
     }
 
     async fn read_tree(
@@ -711,6 +705,28 @@ fn length_mismatch(repo_path: &str, length: u64, which: &str) -> VfsError {
 }
 
 impl GrpcCasClient {
+    /// `ListWorkspaces`, for `workspace` only if set.
+    async fn list(&self, workspace: Option<&WorkspaceRef>) -> VfsResult<Vec<WorkspaceInfo>> {
+        let request = self.request(v1alpha::ListWorkspacesRequest {
+            workspace: workspace.and_then(proto_workspace),
+        });
+        let response = self
+            .call(self.objects().list_workspaces(request))
+            .await?
+            .into_inner();
+        response
+            .workspaces
+            .into_iter()
+            .map(|info| {
+                Ok(WorkspaceInfo {
+                    workspace: workspace_from_proto(info.workspace)?,
+                    root_tree_id: TreeId::new(info.root_tree_id),
+                    operation_id: info.operation_id,
+                })
+            })
+            .collect()
+    }
+
     /// Queues one upload message under the deadline. `Ok(false)` means the
     /// call has already ended and nothing more should be sent.
     async fn send(

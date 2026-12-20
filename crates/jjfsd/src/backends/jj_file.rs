@@ -35,6 +35,14 @@
 //!   only by a jj-daemon that verifies the whole file before serving it (from
 //!   its cache or a transient download); an older one verifies only a read from
 //!   0 that covers the whole file.
+//! * A `ReadFile` of a clean file whose size is known runs without the store
+//!   lock (`read_fetch`, see `core_vfs_reimpl::locking`), except while the
+//!   descriptor below is unasked or held. Its bytes are kept, as the window or
+//!   for the one read, only if the file is still clean with the same file id
+//!   and size when the lock is taken again; otherwise the read runs under the
+//!   lock as before (a write made the file dirty, a checkout gave it other
+//!   content). Two readers of one file may fetch the same window; the last one
+//!   kept wins.
 //! * Clean and larger than `HANDOFF_MIN_BYTES`: the first read asks jj-daemon
 //!   once for an open, read-only descriptor of the file in its content cache
 //!   (`CasClient::open_content`), holding one of the overlay's slots for open
@@ -85,6 +93,7 @@ use std::time::SystemTime;
 
 use core_vfs_reimpl::backends::FileBackend;
 use core_vfs_reimpl::backends::FileDescriptor;
+use core_vfs_reimpl::backends::ReadFetch;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::filesystem::BackingFile;
@@ -437,19 +446,7 @@ impl JjFile {
         {
             return read;
         }
-        // A file no larger than a window is fetched whole by any read.
-        let windowed = offset == self.read_end || size <= WINDOW_BYTES;
-        let (start, want) = if windowed {
-            let start = offset - offset % WINDOW_BYTES;
-            (start, WINDOW_BYTES.min(size - start))
-        } else {
-            (offset, (buffer.len() as u64).min(size - offset))
-        };
-        let ask = if start + want == size {
-            want.saturating_add(1)
-        } else {
-            want
-        };
+        let (start, want, ask, windowed) = self.fetch_range(offset, buffer.len(), size);
         let bytes = context.block_on(cas.read_file_sized(
             workspace,
             origin_path,
@@ -458,13 +455,41 @@ impl JjFile {
             Some(ask),
             Some(size),
         ))?;
-        if bytes.len() as u64 != want {
-            return Err(Self::reply_error(
-                origin_path,
-                bytes.len() as u64,
-                &want.to_string(),
-            ));
-        }
+        check_reply(origin_path, &bytes, want)?;
+        Ok(self.keep_fetched(start, bytes, windowed, offset, buffer))
+    }
+
+    /// What one `ReadFile` for a read of `len` bytes at `offset`, before the
+    /// end of a file of `size` bytes, asks for: `(start, want, ask,
+    /// windowed)`, the bytes expected (`want`) and asked for (`ask`, one
+    /// more at the end) from `start`, and whether they become the window.
+    fn fetch_range(&self, offset: u64, len: usize, size: u64) -> (u64, u64, u64, bool) {
+        // A file no larger than a window is fetched whole by any read.
+        let windowed = offset == self.read_end || size <= WINDOW_BYTES;
+        let (start, want) = if windowed {
+            let start = offset - offset % WINDOW_BYTES;
+            (start, WINDOW_BYTES.min(size - start))
+        } else {
+            (offset, (len as u64).min(size - offset))
+        };
+        let ask = if start + want == size {
+            want.saturating_add(1)
+        } else {
+            want
+        };
+        (start, want, ask, windowed)
+    }
+
+    /// Serves `buffer` from `offset` with the `bytes` of a `ReadFile` from
+    /// `start`, kept as the window if `windowed`.
+    fn keep_fetched(
+        &mut self,
+        start: u64,
+        bytes: Vec<u8>,
+        windowed: bool,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> usize {
         let n = if windowed {
             self.window = Some((start, bytes));
             self.read_window(offset, buffer).unwrap_or(0)
@@ -473,7 +498,94 @@ impl JjFile {
             bytes.len()
         };
         self.read_end = offset + n as u64;
-        Ok(n)
+        n
+    }
+
+    /// The `ReadFile` of a clean file's read that vfs_core may make without
+    /// the store lock (see the module docs): only for a known size, a window
+    /// miss before the end, and not while a descriptor is unasked or held.
+    fn fetch_clean(&self, context: &FsContext<'_>, offset: u64, len: usize) -> Option<ReadFetch> {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            return None;
+        };
+        let size = self.size?;
+        let in_window = self
+            .window
+            .as_ref()
+            .is_some_and(|(start, bytes)| offset >= *start && offset - start < bytes.len() as u64);
+        if len == 0 || offset >= size || in_window {
+            return None;
+        }
+        if size > HANDOFF_MIN_BYTES && !matches!(self.content, Content::ReadFile) {
+            return None;
+        }
+        let (start, want, ask, windowed) = self.fetch_range(offset, len, size);
+        let (cas, workspace) = cas_and_workspace(context).ok()?;
+        let (cas, workspace) = (Arc::clone(cas), workspace.clone());
+        let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
+        Some(ReadFetch::new(move |context| {
+            let bytes = context.block_on(cas.read_file_sized(
+                &workspace,
+                &origin_path,
+                &file_id,
+                start,
+                Some(ask),
+                Some(size),
+            ));
+            Box::new(Fetched {
+                file_id,
+                size,
+                start,
+                want,
+                windowed,
+                bytes,
+            })
+        }))
+    }
+
+    /// Serves a read from an unlocked fetch if the file is still the clean
+    /// content it read (same file id); `None` otherwise (see the module docs).
+    fn read_clean_fetched(
+        &mut self,
+        fetched: Fetched,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            return Ok(None);
+        };
+        if *file_id != fetched.file_id
+            || self.size != Some(fetched.size)
+            || (!fetched.windowed && fetched.want > buffer.len() as u64)
+        {
+            return Ok(None);
+        }
+        let bytes = match fetched.bytes {
+            Ok(bytes) => bytes,
+            // Another reader may have filled the window meanwhile; the error
+            // matters only if the read still needs it.
+            Err(error) => {
+                let n = self.read_window(offset, buffer).ok_or(error)?;
+                self.read_end = offset + n as u64;
+                return Ok(Some(n));
+            }
+        };
+        check_reply(origin_path, &bytes, fetched.want)?;
+        Ok(Some(self.keep_fetched(
+            fetched.start,
+            bytes,
+            fetched.windowed,
+            offset,
+            buffer,
+        )))
     }
 
     /// Forgets the window, where the last read ended, and the answer about
@@ -493,6 +605,29 @@ impl JjFile {
         let n = rest.len().min(buffer.len());
         buffer[..n].copy_from_slice(&rest[..n]);
         Some(n)
+    }
+}
+
+/// A `ReadFile` made without the store lock, and what it was planned for.
+struct Fetched {
+    file_id: FileId,
+    size: u64,
+    start: u64,
+    want: u64,
+    windowed: bool,
+    bytes: VfsResult<Vec<u8>>,
+}
+
+/// Fails a `ReadFile` reply that is not the `want` bytes asked for.
+fn check_reply(origin_path: &str, bytes: &[u8], want: u64) -> VfsResult<()> {
+    if bytes.len() as u64 == want {
+        Ok(())
+    } else {
+        Err(JjFile::reply_error(
+            origin_path,
+            bytes.len() as u64,
+            &want.to_string(),
+        ))
     }
 }
 
@@ -551,6 +686,29 @@ impl FileBackend for JjFile {
             return self.read_dirty(offset, buffer);
         };
         self.read_clean(context, offset as u64, buffer)
+    }
+
+    fn read_fetch(
+        &mut self,
+        context: &FsContext<'_>,
+        offset: i64,
+        len: usize,
+    ) -> Option<ReadFetch> {
+        self.fetch_clean(context, u64::try_from(offset).ok()?, len)
+    }
+
+    fn read_fetched(
+        &mut self,
+        _context: &FsContext<'_>,
+        fetched: Box<dyn Any>,
+        offset: i64,
+        buffer: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let (Ok(fetched), Ok(offset)) = (fetched.downcast::<Fetched>(), u64::try_from(offset))
+        else {
+            return Ok(None);
+        };
+        self.read_clean_fetched(*fetched, offset, buffer)
     }
 
     fn write(

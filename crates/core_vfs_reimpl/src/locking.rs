@@ -46,27 +46,49 @@
 //! * **I/O under the lock.** Contract note: provisional (decision pending with
 //!   Bogdan). C-C's "I/O happens outside the store lock" is read as "nothing
 //!   that waits on jj-daemon's command flow under the lock". So:
-//!   - Allowed under the lock: a hydration (`ReadTree`) and the reads of a
-//!     clean file (in jjfsd, one `ReadFile` for each `read` outside the 4 MiB
-//!     window the file keeps, and a `StatFile` the first time when its size is
-//!     not known), done inside backend methods through `FsContext::block_on`
-//!     (README, `HydratingDirectoryBackend`). jj-daemon's `VfsObjects` never
-//!     waits on its workspace lock, and every call has a 10 s deadline. The
-//!     provisional decision above covers these calls.
+//!   - Outside the lock: a read's fetch that the file backend offers
+//!     (`FileBackend::read_fetch`; in jjfsd, the `ReadFile` of a clean file
+//!     whose size is known, outside its window and not served by jj-daemon's
+//!     descriptor). `VfsCore::read` takes the lock to ask for the fetch,
+//!     releases it while the fetch runs, and takes it again to hand the result
+//!     to `FileBackend::read_fetched`; only for the first byte of a reply, so a
+//!     reply never joins bytes from before and after a change. In between the
+//!     inode may change in any way. `read` first checks that the handle is
+//!     still open and fails with `EBADF` if not (defensive: the kernel sends no
+//!     release for a handle with a read in flight). The backend then keeps the
+//!     result only if the file is still what the fetch read (jjfsd: clean, with
+//!     the same file id, which names the content, and the same size); otherwise
+//!     it drops the result, an error included, and `read` runs under the lock
+//!     as below. The fetch itself holds no lock of the store and reaches no
+//!     inode.
+//!   - Allowed under the lock: a hydration (`ReadTree`) and the other reads of
+//!     a clean file (in jjfsd, a `StatFile` the first time when its size is not
+//!     known, jj-daemon's descriptor for a file larger than 512 KiB, and a
+//!     `ReadFile` the backend did not offer as a fetch), done inside backend
+//!     methods through `FsContext::block_on` (README,
+//!     `HydratingDirectoryBackend`). jj-daemon's `VfsObjects` never waits on
+//!     its workspace lock. Every call has a 10 s deadline, but for `ReadFile`
+//!     it applies to each chunk and for the descriptor to each frame (a
+//!     `pending` frame restarts it), so a large file's download can hold the
+//!     lock longer. The provisional decision above covers these calls.
 //!   - Also allowed under the lock: a disk `fsync` for an application's `fsync`
 //!     or `fdatasync` (`FileBackend::fsync`; jjfsd syncs a dirty file's staging
 //!     file, the staging directory and, after the file's first change,
 //!     `origins` and the state directory). It can take long for a large file on
 //!     a slow disk, and the kernel sends one after each write to an `O_SYNC` or
-//!     `O_DSYNC` file; acceptable with one request thread. Moving it out of the
-//!     lock needs the file opened under the lock, and the copy that replaces a
-//!     staging file (`unpin`) synced whenever an `fsync` may be running, not
-//!     only after one succeeded.
+//!     `O_DSYNC` file, and every other request of the mount waits for it,
+//!     whatever the number of request threads. Moving it out of the lock needs
+//!     the file opened under the lock, and the copy that replaces a staging
+//!     file (`unpin`) synced whenever an `fsync` may be running, not only after
+//!     one succeeded.
 //!   - Never under the lock: the `Control` stream, snapshot uploads
 //!     (`WriteFile`) and kernel invalidations (`InvalidationNotifier`). The
 //!     snapshot holds [`lock_all`] only for its walk.
-//!   - The FUSE adapter runs one request thread (`AdapterConfig::n_threads` is
-//!     1), so the single lock costs no extra concurrency for the demo.
+//!   - The FUSE adapter runs `AdapterConfig::n_threads` request threads (1 by
+//!     default; jjfsd's `--fuse-threads`). With more than one, a read waiting
+//!     on its fetch lets the others run. Every other locked step above holds
+//!     the one lock for its whole duration, so its waits still serialize the
+//!     mount.
 //! * **Threads.** FUSE callbacks take the lock on fuser's threads. Tokio tasks
 //!   (the `Control` stream) take it only inside `spawn_blocking`.
 

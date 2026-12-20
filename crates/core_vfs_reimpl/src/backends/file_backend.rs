@@ -16,6 +16,7 @@
 //!
 //! Status: contract; change it only through Bogdan.
 
+use std::any::Any;
 use std::time::SystemTime;
 
 use crate::error::VfsError;
@@ -31,7 +32,9 @@ use crate::types::OpenFlags;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileDescriptor {
     /// For files without a backing file on the underlying filesystem.
-    /// Callers must invoke [`FileBackend::read`] and [`FileBackend::write`].
+    /// Callers must invoke [`FileBackend::read`] and [`FileBackend::write`],
+    /// except that a read served by [`FileBackend::read_fetched`] skips
+    /// `read`.
     Stateless,
 
     /// For files backed by the underlying filesystem.
@@ -52,6 +55,25 @@ pub struct OpenResult {
     pub can_cache: bool,
 }
 
+/// A fetch that a read needs and that vfs_core runs without the store lock
+/// (see `locking`, "I/O under the lock"): made by [`FileBackend::read_fetch`]
+/// under the lock, run without it, and its result handed to
+/// [`FileBackend::read_fetched`] under the lock again.
+pub struct ReadFetch(Box<FetchFn>);
+
+type FetchFn = dyn FnOnce(&FsContext<'_>) -> Box<dyn Any>;
+
+impl ReadFetch {
+    pub fn new(fetch: impl FnOnce(&FsContext<'_>) -> Box<dyn Any> + 'static) -> Self {
+        Self(Box::new(fetch))
+    }
+
+    /// Runs the fetch; the caller holds no store lock.
+    pub fn run(self, context: &FsContext<'_>) -> Box<dyn Any> {
+        (self.0)(context)
+    }
+}
+
 /// Backend trait representing a single file in the virtual filesystem.
 pub trait FileBackend: Send {
     /// Reads bytes starting at `offset` into `buffer`, returning the byte count
@@ -63,6 +85,39 @@ pub trait FileBackend: Send {
         offset: i64,
         buffer: &mut [u8],
     ) -> VfsResult<usize>;
+
+    /// A fetch that a read of up to `len` bytes at `offset` needs and that
+    /// may run without the store lock, so that other requests go on while it
+    /// waits; `None` does the whole read in [`Self::read`] under the lock.
+    /// The fetch must read only what its own inputs name (for jjfsd, content
+    /// by file id): the file may change before its result comes back.
+    /// Default: `None`.
+    fn read_fetch(
+        &mut self,
+        _context: &FsContext<'_>,
+        _offset: i64,
+        _len: usize,
+    ) -> Option<ReadFetch> {
+        None
+    }
+
+    /// Serves a read at `offset` into `buffer` (the length given to
+    /// [`Self::read_fetch`]) from the result of this file's fetch, after
+    /// checking under the lock that the file is still what the fetch read.
+    /// `None`: it is not, and nothing was kept; a fetch error is dropped too,
+    /// as it may concern content the file no longer has. vfs_core then calls
+    /// [`Self::read`]. vfs_core asks for a fetch only before the first byte
+    /// of a reply, so nothing copied earlier mixes with the new content.
+    /// Default: `None`.
+    fn read_fetched(
+        &mut self,
+        _context: &FsContext<'_>,
+        _fetched: Box<dyn Any>,
+        _offset: i64,
+        _buffer: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        Ok(None)
+    }
 
     /// Writes `data` starting at `offset`, returning the byte count written.
     fn write(

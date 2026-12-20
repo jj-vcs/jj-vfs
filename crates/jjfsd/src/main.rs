@@ -128,13 +128,14 @@ fn main() -> ExitCode {
 }
 
 /// The adapter configuration jjfsd mounts with.
-fn adapter_config(passthrough: bool) -> AdapterConfig {
+fn adapter_config(passthrough: bool, fuse_threads: u16) -> AdapterConfig {
     // readdirplus stays off in jjfsd: it makes every first listing of a
     // directory call StatFile once per clean file, until ReadTree carries
     // sizes. The kernel then does a plain readdir.
     AdapterConfig {
         readdirplus: false,
         passthrough,
+        n_threads: usize::from(fuse_threads),
         ..AdapterConfig::default()
     }
 }
@@ -325,7 +326,9 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     if !passthrough {
         tracing::info!("FUSE passthrough is off; jjfsd serves every read and write itself");
     }
-    let session = match FuserAdapter::new(gated, adapter_config(passthrough)).mount(&mount) {
+    let session = match FuserAdapter::new(gated, adapter_config(passthrough, args.fuse_threads))
+        .mount(&mount)
+    {
         Ok(session) => session,
         Err(error) => {
             // The Control task is attached: stop it before returning, so that
@@ -909,8 +912,13 @@ mod tests {
 
     #[test]
     fn adapter_config_follows_passthrough() {
-        assert!(adapter_config(true).passthrough);
-        assert!(!adapter_config(false).passthrough);
-        assert!(!adapter_config(true).readdirplus);
+        assert!(adapter_config(true, 1).passthrough);
+        assert!(!adapter_config(false, 1).passthrough);
+        assert!(!adapter_config(true, 1).readdirplus);
+    }
+
+    #[test]
+    fn adapter_config_takes_the_thread_count() {
+        assert_eq!(adapter_config(true, 8).n_threads, 8);
     }
 }

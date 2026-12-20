@@ -17,7 +17,7 @@
 //!
 //! `jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name>
 //! --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>]
-//! [--no-passthrough]`
+//! [--no-passthrough] [--fuse-threads <n>]`
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -64,7 +64,16 @@ pub struct Args {
     /// This flag wins over the variable.
     #[arg(long)]
     pub no_passthrough: bool,
+
+    /// Threads that serve FUSE requests, 1 to 64. More than 1 only on Linux:
+    /// elsewhere the FUSE session refuses them.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_FUSE_THREADS,
+          value_parser = parse_fuse_threads)]
+    pub fuse_threads: u16,
 }
+
+/// The default of `--fuse-threads`.
+pub const DEFAULT_FUSE_THREADS: u16 = 1;
 
 /// The environment variable that turns FUSE passthrough off or on.
 pub const PASSTHROUGH_ENV: &str = "JJFSD_PASSTHROUGH";
@@ -91,6 +100,17 @@ fn parse_passthrough_env(value: &std::ffi::OsStr) -> Result<bool, String> {
             "{PASSTHROUGH_ENV}={text:?} is not accepted: use off, 0, false or no to turn \
              passthrough off, or on, 1, true or yes (or leave it unset) to keep it on"
         )),
+    }
+}
+
+fn parse_fuse_threads(value: &str) -> Result<u16, String> {
+    let threads: u16 = value
+        .parse()
+        .map_err(|error| format!("not a thread count: {error}"))?;
+    match threads {
+        1..=64 if threads == 1 || cfg!(target_os = "linux") => Ok(threads),
+        1..=64 => Err("more than 1 FUSE thread needs Linux".to_owned()),
+        _ => Err("use 1 to 64 threads".to_owned()),
     }
 }
 
@@ -157,6 +177,28 @@ mod tests {
         let args = args(&["--no-passthrough"]);
         assert_eq!(args.passthrough(env("on")), Ok(false));
         assert_eq!(args.passthrough(env("off")), Ok(false));
+    }
+
+    #[test]
+    fn fuse_threads_above_one_need_linux() {
+        assert_eq!(args(&[]).fuse_threads, 1);
+        let parse = |n: &str| {
+            Args::try_parse_from([
+                "jjfsd",
+                "--daemon-socket",
+                "/s",
+                "--workspace",
+                "repo/ws",
+                "--mount",
+                "/m",
+                "--fuse-threads",
+                n,
+            ])
+        };
+        assert!(parse("0").is_err());
+        assert!(parse("65").is_err());
+        assert_eq!(parse("1").unwrap().fuse_threads, 1);
+        assert_eq!(parse("8").is_ok(), cfg!(target_os = "linux"));
     }
 
     #[test]

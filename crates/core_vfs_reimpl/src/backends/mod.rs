@@ -30,4 +30,5 @@ pub use directory_backend::RegisteredFile;
 pub use file_backend::FileBackend;
 pub use file_backend::FileDescriptor;
 pub use file_backend::OpenResult;
+pub use file_backend::ReadFetch;
 pub use symlink_backend::SymlinkBackend;

@@ -23,14 +23,18 @@
 //! RPC, with their workspace and path, so tests can assert that an operation
 //! made no call (for example, that `stat` reads no file content) or which
 //! origin path it read, and it can fail one RPC on demand
-//! ([`FakeCas::inject_error`]).
+//! ([`FakeCas::inject_error`]) or hold the `ReadFile` calls of one path until
+//! a test lets them go ([`FakeCas::hold_read_file`]).
 //!
 //! Workspace and path arguments are logged but do not change the result, as
 //! with a content store.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use core_vfs_reimpl::error::VfsError;
@@ -165,6 +169,66 @@ struct State {
     read_ranges: Vec<(u64, Option<u64>)>,
     /// What `open_content` answers for a file's content, if set.
     serve_content: Option<ServeContent>,
+    /// Gates that hold the `ReadFile` calls of a repo path.
+    read_gates: HashMap<String, ReadGate>,
+}
+
+/// Holds `ReadFile` calls until opened; see [`FakeCas::hold_read_file`].
+#[derive(Clone, Default)]
+pub struct ReadGate(Arc<(Mutex<GateState>, Condvar)>);
+
+#[derive(Default)]
+struct GateState {
+    held: usize,
+    open: bool,
+    /// A held call stopped waiting before the gate opened.
+    expired: bool,
+}
+
+/// How long a held call waits, so a broken test ends instead of hanging.
+const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`ReadGate::wait_held`] waits: shorter than [`GATE_TIMEOUT`], so
+/// no held call has expired when it returns.
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl ReadGate {
+    /// Whether `n` calls arrived at the gate (held or let through) within
+    /// 5 s.
+    pub fn wait_held(&self, n: usize) -> bool {
+        let (state, changed) = &*self.0;
+        let state = state.lock().unwrap();
+        let (state, _) = changed
+            .wait_timeout_while(state, OBSERVE_TIMEOUT, |state| state.held < n)
+            .unwrap();
+        state.held >= n
+    }
+
+    /// Lets every held and later call go. Panics if a held call already
+    /// stopped waiting (10 s), which means the test did not hold it.
+    pub fn open(&self) {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap();
+        state.open = true;
+        changed.notify_all();
+        assert!(
+            !state.expired,
+            "a held ReadFile stopped waiting at the gate"
+        );
+    }
+
+    /// Counts a call and blocks its thread until the gate opens, at most
+    /// 10 s.
+    fn pass(&self) {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap();
+        state.held += 1;
+        changed.notify_all();
+        let (mut state, _) = changed
+            .wait_timeout_while(state, GATE_TIMEOUT, |state| !state.open)
+            .unwrap();
+        state.expired |= !state.open;
+    }
 }
 
 /// See [`FakeCas::serve_content`].
@@ -197,6 +261,7 @@ impl FakeCas {
                 read_file_extra: Vec::new(),
                 read_ranges: Vec::new(),
                 serve_content: None,
+                read_gates: HashMap::new(),
             }),
         }
     }
@@ -271,6 +336,17 @@ impl FakeCas {
     /// `None` and is not counted, as a jj-daemon without a content socket.
     pub fn serve_content(&self, serve: ServeContent) {
         self.state().serve_content = Some(serve);
+    }
+
+    /// Holds every later `ReadFile` at `repo_path` until the returned gate
+    /// opens (at most 10 s). The call blocks the thread that waits on it, as
+    /// jjfsd's `FsContext::block_on` does: no runtime thread is used.
+    pub fn hold_read_file(&self, repo_path: &str) -> ReadGate {
+        let gate = ReadGate::default();
+        self.state()
+            .read_gates
+            .insert(repo_path.to_owned(), gate.clone());
+        gate
     }
 
     /// Makes every later call to `rpc` fail with `error` (still counted and
@@ -394,6 +470,10 @@ impl CasClient for FakeCas {
         offset: u64,
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
+        let gate = self.state().read_gates.get(repo_path).cloned();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         let mut state = self.begin(Rpc::ReadFile, Some(workspace), Some(repo_path))?;
         let content = state.files.get(file_id.as_bytes(), "file")?;
         let size = content.len() as u64;

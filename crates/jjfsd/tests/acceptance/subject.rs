@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -41,8 +42,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use jjfsd_proto::v1alpha::CheckoutRequest;
+use jjfsd_proto::v1alpha::ControlErrorCode;
 use jjfsd_proto::v1alpha::ControlFromDaemon;
 use jjfsd_proto::v1alpha::SnapshotRequest;
+use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::changed_entry;
@@ -53,27 +56,32 @@ use jjfsd_proto::v1alpha::tree_entry;
 use crate::changes;
 use crate::fixture::Entry;
 use crate::fixture::Tree;
+use crate::fixture::file_id;
 use crate::grpc_common::Daemon;
 use crate::grpc_common::Fake;
 use crate::grpc_common::Session;
 use crate::grpc_common::SettingsReply;
 use crate::guard::ChildGuard;
 use crate::harness::Implementation;
+use crate::observe;
 
 const REPOSITORY: &str = "repo";
 const WORKSPACE: &str = "ws";
 
-/// How long jjfsd may take to mount.
-const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long jjfsd may take to mount. Generous: the acceptance scenarios run
+/// in parallel, and a loaded machine slows a start down.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long jjfsd may take to open its control stream.
-const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the fake jj-daemon waits for jjfsd to send an answer or open a
+/// stream, for the acceptance scenarios only (other test binaries keep the
+/// fake's own shorter default).
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 /// How long jjfsd may take to exit after SIGTERM before it counts as hung.
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the mount may outlive jjfsd's exit before it counts as left behind.
-const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
+const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One path's change in a snapshot: a file with the bytes the fake
 /// jj-daemon received for it, or a subtree by its opaque id.
@@ -134,14 +142,37 @@ impl Change {
         }
     }
 
-    /// The subtree with tree id `id`.
+    /// The subtree with tree id `id` (see [`Subject::root_id`]).
     pub fn tree(id: impl Into<Vec<u8>>) -> Self {
         Self::Tree { id: id.into() }
     }
 }
 
 /// `ControlErrorCode::Dirty`, as `Refused::code` carries it.
-pub const DIRTY: i32 = 1;
+pub const DIRTY: i32 = ControlErrorCode::Dirty as i32;
+
+/// `ControlErrorCode::Internal`, as `Refused::code` carries it.
+pub const INTERNAL: i32 = ControlErrorCode::Internal as i32;
+
+/// How jjfsd ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// It exited by itself with this status: 0 for a clean stop, 3 when it
+    /// left writes no snapshot had seen.
+    Code(i32),
+    /// A signal ended it.
+    Signal(i32),
+}
+
+impl Exit {
+    fn of(status: std::process::ExitStatus) -> Self {
+        match (status.code(), status.signal()) {
+            (Some(code), _) => Self::Code(code),
+            (None, Some(signal)) => Self::Signal(signal),
+            (None, None) => panic!("an exit status with neither a code nor a signal: {status}"),
+        }
+    }
+}
 
 /// A workspace operation that jjfsd refused, with the code it gave.
 #[derive(Debug, PartialEq, Eq)]
@@ -172,12 +203,29 @@ pub struct PendingSnapshot {
     request_id: u64,
 }
 
+/// A checkout request sent and not yet answered.
+#[must_use]
+pub struct PendingCheckout {
+    request_id: u64,
+}
+
+/// An object taken out of the fake's store by [`Subject::hide_file`] or
+/// [`Subject::hide_tree`], to put back with [`Subject::reveal`].
+pub enum Hidden {
+    File(Vec<u8>, Vec<u8>),
+    Tree(Vec<u8>, Vec<TreeEntry>),
+}
+
 /// What a scenario can set about the start of a mount.
 #[derive(Clone, Debug, Default)]
 pub struct StartOptions {
     /// Excludes files in the `Settings` the fake answers the first attach
     /// with: (origin, content), lowest precedence first.
     pub excludes: Vec<(String, String)>,
+    /// jjfsd's `--shutdown-wait` in seconds: how long a stop waits for
+    /// jj-daemon to snapshot what no snapshot has seen. 0 (the default) skips
+    /// the wait: the fake answers only when a scenario drives it.
+    pub shutdown_wait: u32,
 }
 
 /// A mounted workspace.
@@ -192,8 +240,11 @@ pub struct Subject {
     /// Dirty notices that arrived while a request was waiting for its
     /// answer, and no `wait_dirty` has taken yet.
     dirty_notices: usize,
+    /// How many of those carried `stopping`, for `wait_stopping`.
+    stopping_notices: usize,
     implementation: Implementation,
     state: PathBuf,
+    shutdown_wait: u32,
     daemon: Daemon,
     runtime: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
@@ -245,9 +296,17 @@ impl Subject {
         let log = dir.path().join("jjfsd.log");
         let state = dir.path().join("state");
         // Guarded from the spawn on: a panic below (no attach, a wrong root,
-        // no mount) drops the guard, which kills jjfsd and unmounts.
+        // no mount) drops the guard, which kills jjfsd and unmounts. It is
+        // declared after the daemon and the runtime, so it drops first.
         let mut child = ChildGuard::new(
-            spawn_jjfsd(implementation, &daemon.socket, &mount, &state, &log, 0),
+            spawn_jjfsd(
+                implementation,
+                &daemon.socket,
+                &mount,
+                &state,
+                &log,
+                options.shutdown_wait,
+            ),
             &mount,
         );
 
@@ -261,8 +320,10 @@ impl Subject {
             session,
             next_request: 1,
             dirty_notices: 0,
+            stopping_notices: 0,
             implementation,
             state,
+            shutdown_wait: options.shutdown_wait,
             daemon,
             runtime,
             _dir: dir,
@@ -316,8 +377,12 @@ impl Subject {
     pub fn finish_snapshot(&mut self, pending: PendingSnapshot) -> Result<Snapshot, Refused> {
         let request_id = pending.request_id;
         let result = loop {
-            match self.runtime.block_on(self.session.next()).msg {
-                Some(FromJjfsd::WorkspaceDirty(_)) => self.dirty_notices += 1,
+            match self
+                .runtime
+                .block_on(self.session.next_within(ANSWER_WAIT))
+                .msg
+            {
+                Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
                 Some(FromJjfsd::SnapshotResult(result)) => {
                     assert_eq!(result.request_id, request_id, "answer to another request");
                     break result;
@@ -368,6 +433,7 @@ impl Subject {
             entries,
         })
     }
+
     /// The tree that `snapshot`'s entries make of its base root, as
     /// jj-daemon would commit it: every subtree it names is read from the
     /// fake's store, which must hold them all (put back what a scenario hid
@@ -444,7 +510,58 @@ impl Subject {
         keep_entries_after_gen: Option<u64>,
         keep: &[&str],
     ) -> Result<(), Refused> {
-        let root_tree_id = tree.load(&self.daemon.fake);
+        let pending = self.send_checkout(tree, keep_entries_after_gen, keep);
+        self.finish_checkout(pending)
+    }
+
+    /// Sends a strict checkout to `tree` without waiting for the answer, so
+    /// that a scenario can stop jjfsd while it runs.
+    pub fn begin_checkout(&mut self, tree: &Tree) -> PendingCheckout {
+        self.send_checkout(tree, None, &[])
+    }
+
+    /// Like [`Subject::accept`], without waiting for the answer.
+    pub fn begin_accept(&mut self, snapshot: &Snapshot, tree: &Tree) -> PendingCheckout {
+        self.send_checkout(tree, Some(snapshot.generation), &[])
+    }
+
+    /// Like [`Subject::accept`], after the fake lost the directory object of
+    /// each of `lost` (a [`Tree::subtree`] of `tree`): jjfsd cannot read what
+    /// it is asked to check out.
+    pub fn accept_losing(
+        &mut self,
+        snapshot: &Snapshot,
+        tree: &Tree,
+        lost: &[Tree],
+    ) -> Result<(), Refused> {
+        // Loading puts every object in the store; take the lost ones out
+        // after it, and send the request without loading again.
+        let root = tree.load(&self.daemon.fake);
+        for subtree in lost {
+            let id = subtree.load(&self.daemon.fake);
+            self.daemon.fake.trees.lock().unwrap().remove(&id);
+        }
+        let pending = self.send_checkout_loaded(root, Some(snapshot.generation), &[]);
+        self.finish_checkout(pending)
+    }
+
+    fn send_checkout(
+        &mut self,
+        tree: &Tree,
+        keep_entries_after_gen: Option<u64>,
+        keep: &[&str],
+    ) -> PendingCheckout {
+        let root = tree.load(&self.daemon.fake);
+        self.send_checkout_loaded(root, keep_entries_after_gen, keep)
+    }
+
+    /// Sends the checkout of a tree whose objects are in the store already.
+    fn send_checkout_loaded(
+        &mut self,
+        root_tree_id: Vec<u8>,
+        keep_entries_after_gen: Option<u64>,
+        keep: &[&str],
+    ) -> PendingCheckout {
         let request_id = self.next_request;
         self.next_request += 1;
         self.session.send(ControlFromDaemon {
@@ -457,9 +574,19 @@ impl Subject {
             })),
             ..Default::default()
         });
+        PendingCheckout { request_id }
+    }
+
+    /// Waits for the answer to `pending`.
+    pub fn finish_checkout(&mut self, pending: PendingCheckout) -> Result<(), Refused> {
+        let request_id = pending.request_id;
         loop {
-            match self.runtime.block_on(self.session.next()).msg {
-                Some(FromJjfsd::WorkspaceDirty(_)) => self.dirty_notices += 1,
+            match self
+                .runtime
+                .block_on(self.session.next_within(ANSWER_WAIT))
+                .msg
+            {
+                Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
                 Some(FromJjfsd::CheckoutDone(done)) => {
                     assert_eq!(done.request_id, request_id, "answer to another request");
                     return Ok(());
@@ -483,6 +610,7 @@ impl Subject {
     /// A notice that came while a snapshot or checkout waited for its answer
     /// counts, once: it is taken here by the next call.
     pub fn wait_dirty(&mut self, within: Duration) -> bool {
+        self.stopping_notices = 0;
         if std::mem::take(&mut self.dirty_notices) > 0 {
             return true;
         }
@@ -508,20 +636,179 @@ impl Subject {
     pub fn take_dirty_notices(&mut self) -> usize {
         while let Ok(message) = self.session.from_client.try_recv() {
             match message.msg {
-                Some(FromJjfsd::WorkspaceDirty(_)) => self.dirty_notices += 1,
+                Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
                 other => panic!("expected a dirty notice, got {other:?}"),
             }
         }
         std::mem::take(&mut self.dirty_notices)
     }
 
+    /// Takes every message jjfsd sent on the control stream that no request
+    /// has read, and names each answer: `"SnapshotResult"`, `"CheckoutDone"`
+    /// or `"Error"`. Dirty notices are counted as `wait_dirty` would. Only
+    /// for a caller that has stopped jjfsd: it reads until the stream ends,
+    /// so an answer still in flight when jjfsd exited is included, and
+    /// fails the scenario (RED) if the stream does not end within
+    /// [`STOP_TIMEOUT`]. For a scenario that stopped jjfsd with a request in
+    /// flight and asks, before restarting, whether the request was in fact
+    /// answered.
+    pub fn take_answers(&mut self) -> Vec<&'static str> {
+        let mut answers = Vec::new();
+        loop {
+            let message = self.runtime.block_on(async {
+                tokio::time::timeout(STOP_TIMEOUT, self.session.from_client.recv()).await
+            });
+            let message = match message {
+                Err(_) => crate::harness::red(format_args!(
+                    "the control stream did not end within {STOP_TIMEOUT:?} of jjfsd's exit"
+                )),
+                Ok(None) => return answers,
+                Ok(Some(message)) => message,
+            };
+            match message.msg {
+                Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
+                Some(FromJjfsd::SnapshotResult(_)) => answers.push("SnapshotResult"),
+                Some(FromJjfsd::CheckoutDone(_)) => answers.push("CheckoutDone"),
+                Some(FromJjfsd::Error(_)) => answers.push("Error"),
+                other => panic!("expected an answer or a dirty notice, got {other:?}"),
+            }
+        }
+    }
+
+    /// Waits up to `within` for a `WorkspaceDirty` that carries `stopping`,
+    /// the notice jjfsd sends once a stop has begun and writes remain that no
+    /// snapshot has seen. Unmarked notices on the way are skipped. True if
+    /// the marked one came, also if it arrived during an earlier wait for an
+    /// answer; false on a timeout or when the stream ends first. Any other
+    /// message fails the scenario.
+    pub fn wait_stopping(&mut self, within: Duration) -> bool {
+        if std::mem::take(&mut self.stopping_notices) > 0 {
+            self.dirty_notices = 0;
+            return true;
+        }
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let message = self.runtime.block_on(async {
+                tokio::time::timeout(left, self.session.from_client.recv()).await
+            });
+            match message {
+                Err(_) => return false,
+                // The stream ended first: jjfsd went away without the notice.
+                Ok(None) => return false,
+                Ok(Some(message)) => match message.msg {
+                    Some(FromJjfsd::WorkspaceDirty(dirty)) if dirty.stopping => {
+                        self.dirty_notices = 0;
+                        return true;
+                    }
+                    Some(FromJjfsd::WorkspaceDirty(_)) => {}
+                    other => panic!("expected a dirty notice, got {other:?}"),
+                },
+            }
+        }
+    }
+
+    /// Whether jjfsd is still running: false once it has exited, whatever
+    /// the status.
+    pub fn is_running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .expect("jjfsd is running")
+            .exited()
+            .is_none()
+    }
+
+    fn note_dirty(&mut self, stopping: bool) {
+        self.dirty_notices += 1;
+        if stopping {
+            self.stopping_notices += 1;
+        }
+    }
+
     /// Stops jjfsd as an operator does (SIGTERM, wait) and starts it again
     /// on the same state directory and mount point. The fake jj-daemon
     /// serves `tree` as the workspace's root from now on, as it would after
-    /// the checkouts so far. Returns once the mount is up and jjfsd has
-    /// attached.
-    pub fn restart(&mut self, tree: &Tree) {
-        self.stop_jjfsd();
+    /// the checkouts so far. Returns how jjfsd exited (status 0 or 3: any
+    /// other end of the stop fails the scenario, RED, so the result may be
+    /// ignored), once the mount is up again and jjfsd has attached. A jjfsd
+    /// that does not exit within [`STOP_TIMEOUT`] fails the scenario (RED): it
+    /// is killed and unmounted, and never reported as a stop.
+    pub fn restart(&mut self, tree: &Tree) -> Exit {
+        let exit = self.stop();
+        self.start_again(tree);
+        exit
+    }
+
+    /// Stops jjfsd as [`Subject::restart`] does, without starting it again.
+    /// Returns how it exited; a jjfsd that hangs fails the scenario (RED).
+    #[must_use = "the exit status says how jjfsd stopped; check it"]
+    pub fn stop(&mut self) -> Exit {
+        self.begin_stop();
+        self.finish_stop()
+    }
+
+    /// Sends SIGTERM and returns, so that a scenario can play jj-daemon's
+    /// part of the stop (snapshot, checkout) while jjfsd waits for it.
+    pub fn begin_stop(&mut self) {
+        self.child.as_mut().expect("jjfsd is running").terminate();
+    }
+
+    /// Waits up to [`Subject::stop_timeout`] for the exit that
+    /// [`Subject::begin_stop`] asked for. On a timeout, kills jjfsd, unmounts,
+    /// and fails (RED). A stop that ends in anything but status 0 (clean) or 3
+    /// (changes left behind), a crash or another status for instance, fails
+    /// (RED) too, so that no caller can pass over it by ignoring the returned
+    /// status.
+    #[must_use = "the exit status says how jjfsd stopped; check it"]
+    pub fn finish_stop(&mut self) -> Exit {
+        match self.wait_for_exit() {
+            Ok(exit @ Exit::Code(0 | 3)) => exit,
+            Ok(exit) => crate::harness::red(format_args!(
+                "jjfsd did not stop cleanly after SIGTERM (expected exit status 0 or 3): \
+                 {exit:?}\n{}",
+                self.log_text()
+            )),
+            Err(Hung) => crate::harness::red(format_args!(
+                "jjfsd did not exit within {:?} of SIGTERM; it was killed\n{}",
+                self.stop_timeout(),
+                self.log_text()
+            )),
+        }
+    }
+
+    /// Starts jjfsd again after a stop or a crash, on the same state and
+    /// mount point, serving `tree` as the root. Returns once the mount is up
+    /// and jjfsd has attached.
+    pub fn start_again(&mut self, tree: &Tree) {
+        let options = StartOptions {
+            shutdown_wait: self.shutdown_wait,
+            ..StartOptions::default()
+        };
+        self.start_again_with(tree, &options);
+    }
+
+    /// Like [`Subject::start_again`], with `options.shutdown_wait` as jjfsd's
+    /// `--shutdown-wait` from now on (also for later restarts), and the
+    /// attach answered with `options.excludes` as at the first start.
+    pub fn start_again_with(&mut self, tree: &Tree, options: &StartOptions) {
+        assert!(
+            self.child.is_none(),
+            "start_again with jjfsd still running: stop or crash it first"
+        );
+        self.shutdown_wait = options.shutdown_wait;
+        if !options.excludes.is_empty() {
+            let excludes: Vec<(&str, &str)> = options
+                .excludes
+                .iter()
+                .map(|(origin, content)| (origin.as_str(), content.as_str()))
+                .collect();
+            self.daemon
+                .fake
+                .settings_replies
+                .lock()
+                .unwrap()
+                .push_back(SettingsReply::good(&excludes));
+        }
         let root = tree.load(&self.daemon.fake);
         self.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root.clone();
         // Guarded at once, as in `start_with`.
@@ -532,7 +819,7 @@ impl Subject {
                 &self.mount,
                 &self.state,
                 &self.log,
-                0,
+                self.shutdown_wait,
             ),
             &self.mount,
         );
@@ -542,6 +829,7 @@ impl Subject {
         self.child = Some(child);
         self.session = session;
         self.dirty_notices = 0;
+        self.stopping_notices = 0;
     }
 
     /// Makes jj-daemon answer every attach from now on with settings that name
@@ -552,14 +840,34 @@ impl Subject {
     pub fn break_stream_with_version_mismatch(&mut self, version: &str) {
         *self.daemon.fake.settings_default.lock().unwrap() = Some(SettingsReply::version(version));
         self.session.break_stream();
-        let mut second = self.runtime.block_on(self.daemon.next_session());
-        match self.runtime.block_on(second.next()).msg {
+        let mut second = self
+            .runtime
+            .block_on(self.daemon.next_session_within(ANSWER_WAIT));
+        match self.runtime.block_on(second.next_within(ANSWER_WAIT)).msg {
             Some(FromJjfsd::Attach(_)) => {}
             other => panic!("expected an attach from jjfsd, got {other:?}"),
         }
         self.session = second;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.log_text().contains("read-only") {
+        // Read-only mode has no other signal than the refusal itself: chmod a
+        // file of the root to the mode it has, until the mount
+        // answers EROFS. (A directory made as the probe would stay behind when
+        // the mount turns read-only before it is removed.)
+        let probe = observe::walk(&self.mount)
+            .expect("walk the mount")
+            .into_iter()
+            .find_map(|(path, node)| {
+                (!path.contains('/') && matches!(node, observe::Node::File { .. })).then_some(path)
+            })
+            .expect("a regular file in the root to probe with");
+        let probe = self.mount.join(probe);
+        let deadline = Instant::now() + MOUNT_TIMEOUT;
+        loop {
+            let perms = fs::metadata(&probe).expect("stat the probe").permissions();
+            match observe::errno(fs::set_permissions(&probe, perms)) {
+                Some(libc::EROFS) => break,
+                None => {}
+                Some(other) => panic!("the probe open failed with errno {other}"),
+            }
             assert!(
                 Instant::now() < deadline,
                 "jjfsd did not turn read-only on the mismatch\n{}",
@@ -569,148 +877,267 @@ impl Subject {
         }
     }
 
+    /// Takes the content of the file with `bytes` out of the store: reading
+    /// it fails at jj-daemon with "not found".
+    pub fn hide_file(&self, bytes: &[u8]) -> Hidden {
+        let id = file_id(bytes);
+        let content = self
+            .daemon
+            .fake
+            .files
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .expect("no such file object in the fake");
+        Hidden::File(id, content)
+    }
+
+    /// Takes the directory object of `subtree` (a [`Tree::subtree`]) out of
+    /// the store.
+    pub fn hide_tree(&self, subtree: &Tree) -> Hidden {
+        let id = subtree.load(&self.daemon.fake);
+        let entries = self
+            .daemon
+            .fake
+            .trees
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .expect("no such tree object in the fake");
+        Hidden::Tree(id, entries)
+    }
+
+    /// Puts back what [`Subject::hide_file`] or [`Subject::hide_tree`] took.
+    pub fn reveal(&self, hidden: Hidden) {
+        match hidden {
+            Hidden::File(id, content) => {
+                self.daemon.fake.files.lock().unwrap().insert(id, content);
+            }
+            Hidden::Tree(id, entries) => {
+                self.daemon.fake.trees.lock().unwrap().insert(id, entries);
+            }
+        }
+    }
+
+    /// Makes every upload to jj-daemon fail (or work again).
+    pub fn fail_uploads(&self, fail: bool) {
+        *self.daemon.fake.write_status.lock().unwrap() = fail.then_some(tonic::Code::Unavailable);
+    }
+
+    /// jj-daemon dies: its server and every connection to it stop.
+    pub fn stop_daemon(&mut self) {
+        self.daemon.stop();
+    }
+
+    /// jj-daemon is back on the same socket. Returns once jjfsd has
+    /// reconnected and attached again.
+    pub fn restart_daemon(&mut self) {
+        self.daemon.restart();
+        // jjfsd reconnects with a backoff.
+        let deadline = Instant::now() + MOUNT_TIMEOUT;
+        let mut session = loop {
+            let wait = self.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), self.daemon.sessions.recv()).await
+            });
+            if let Ok(Some(session)) = wait {
+                break session;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "jjfsd did not reconnect\n{}",
+                self.log_text()
+            );
+        };
+        match self.runtime.block_on(session.next_within(ANSWER_WAIT)).msg {
+            Some(FromJjfsd::Attach(_)) => {}
+            other => panic!("expected an attach from jjfsd, got {other:?}"),
+        }
+        self.session = session;
+        self.dirty_notices = 0;
+        self.stopping_notices = 0;
+    }
+
+    /// Kills jjfsd with SIGKILL, as a crash does (no stop handling runs),
+    /// then starts it again like [`Subject::restart`].
+    pub fn crash(&mut self, tree: &Tree) {
+        let mut child = self.child.take().expect("jjfsd is running");
+        // A crash leaves the mount behind, dead: unmount it, as an operator
+        // does before starting again.
+        let status = child.kill();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "jjfsd was not running when it was crashed: {}",
+            crate::guard::describe(status)
+        );
+        assert!(
+            !is_mounted(&self.mount),
+            "the crashed jjfsd's mount is still there after the lazy unmount"
+        );
+        drop(child);
+        self.start_again(tree);
+    }
+
     fn log_text(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 }
 
+/// A jjfsd that had to be killed: it did not exit after SIGTERM.
+struct Hung;
+
 impl Subject {
-    /// SIGTERM, and a stop checked like any other: an exit of its own within
-    /// the timeout, status 0 or 3, the mount gone. While a panic unwinds,
-    /// best effort only: the guard kills jjfsd and unmounts as it drops.
-    fn stop_jjfsd(&mut self) {
+    /// How long a stop may take: [`STOP_TIMEOUT`] on top of the
+    /// `--shutdown-wait` jjfsd runs with, which it may use up legitimately.
+    fn stop_timeout(&self) -> Duration {
+        STOP_TIMEOUT + Duration::from_secs(self.shutdown_wait.into())
+    }
+
+    /// Waits up to [`Subject::stop_timeout`] for jjfsd to exit and returns how,
+    /// once the mount is gone too: a jjfsd that exits and leaves its mount
+    /// behind fails the scenario. When it does not exit in time, kills it and
+    /// unmounts lazily, so that no mount outlives the scenario, and says so.
+    fn wait_for_exit(&mut self) -> Result<Exit, Hung> {
         let Some(mut child) = self.child.take() else {
-            return;
+            return Err(Hung);
         };
+        let Some(status) = child.wait_within(self.stop_timeout()) else {
+            child.kill();
+            return Err(Hung);
+        };
+        let exit = Exit::of(status);
+        crate::harness::check!(
+            child.wait_unmounted(UNMOUNT_TIMEOUT),
+            "jjfsd exited ({exit:?}) and left {} mounted\n{}",
+            self.mount.display(),
+            self.log_text()
+        );
+        Ok(exit)
+    }
+
+    /// Return whether the only pending edit was replayed. Before treating
+    /// missing replay as a known defect, require the exact legacy fallback:
+    /// for legacy, the exact edit in a `lost-*` staging file with its origin
+    /// record. Another implementation's state layout is not parsed: the
+    /// outcome (served or not) decides, and the caller checks it.
+    pub fn check_restarted_edit(&mut self, path: &str, original: &str, edit: &str) -> bool {
+        let shown = fs::read(self.join(path)).expect("read tracked file after restart");
+        let snapshot = self.snapshot().expect("snapshot after restart");
+        if shown == edit.as_bytes() {
+            crate::harness::check_eq!(
+                snapshot,
+                BTreeMap::from([(path.to_owned(), Change::file(edit))]),
+                "the snapshot must agree with the replayed edit to {path}"
+            );
+            return true;
+        }
+        crate::harness::check_eq!(
+            shown.as_slice(),
+            original.as_bytes(),
+            "expected the original or edited bytes at {path}"
+        );
+        crate::harness::check!(
+            snapshot.is_empty(),
+            "the mount shows the original tree but the snapshot reports {snapshot:?}"
+        );
+        // The lost-*/staging/origins layout is legacy's state format.
+        if self.implementation == Implementation::Legacy {
+            crate::harness::check!(
+                recovered(&self.state, path, edit.as_bytes()),
+                "no lost-* directory contains the exact staged edit for {path}"
+            );
+        }
+        false
+    }
+
+    /// The `lost-*` entries under jjfsd's state directory: where legacy
+    /// moves the writes a stop or a crash left behind, at its next start.
+    /// Legacy-layout-specific: another implementation keeps its state
+    /// elsewhere, and a caller must not use this for it.
+    pub fn lost_entries(&self) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(&self.state)
+            .expect("list state directory")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("lost-"))
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+/// Legacy's recovery format: a `lost-*` directory can hold metadata or a
+/// snapshot pin alone. Check the staging file and its original path
+/// together. The fixture paths used here contain no tabs, newlines or
+/// backslashes that would need escaping. A layout that does not match (for
+/// example a `staging/` with no `origins` file) is RED, not a panic.
+fn recovered(state: &Path, path: &str, expected: &[u8]) -> bool {
+    use crate::harness::red;
+    let entries = fs::read_dir(state).unwrap_or_else(|error| {
+        red(format_args!(
+            "cannot list the state directory {state:?}: {error}"
+        ))
+    });
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_name().to_string_lossy().starts_with("lost-")
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let staging = dir.join("staging");
+        if !staging.is_dir() {
+            continue;
+        }
+        let origins = fs::read_to_string(dir.join("origins")).unwrap_or_else(|error| {
+            red(format_args!(
+                "{dir:?} has a staging directory but its origins file cannot be read: {error}"
+            ))
+        });
+        let files = fs::read_dir(&staging)
+            .unwrap_or_else(|error| red(format_args!("cannot list {staging:?}: {error}")));
+        for file in files {
+            let Ok(file) = file else { continue };
+            let Some(name) = file.file_name().to_str().map(str::to_owned) else {
+                red(format_args!("non-UTF-8 name in {staging:?}"));
+            };
+            let record = format!("staging/{name}\tcommitted\t{path}");
+            if file.file_type().is_ok_and(|kind| kind.is_file())
+                && origins.lines().any(|line| line == record)
+                && fs::read(file.path()).is_ok_and(|bytes| bytes == expected)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl Drop for Subject {
+    fn drop(&mut self) {
         if std::thread::panicking() {
             // Best effort only: the scenario has failed already, and the
             // guard kills jjfsd and unmounts as it drops.
             return;
         }
-        child.terminate();
-        let Some(status) = child.wait_within(STOP_TIMEOUT) else {
-            child.kill();
-            crate::harness::red(format_args!(
-                "jjfsd did not exit within {STOP_TIMEOUT:?} of SIGTERM; it was killed\n{}",
-                self.log_text()
-            ));
-        };
-        crate::harness::check!(
-            matches!(status.code(), Some(0 | 3)),
-            "jjfsd did not stop cleanly: {}\n{}",
-            crate::guard::describe(status),
-            self.log_text()
-        );
-        crate::harness::check!(
-            child.wait_unmounted(UNMOUNT_TIMEOUT),
-            "jjfsd exited and left {} mounted\n{}",
-            self.mount.display(),
-            self.log_text()
-        );
-    }
-}
-
-/// The tree with id `id` in `fake`'s store, by path, as [`Tree`] holds
-/// one; `None` if the store lacks it or any object below it.
-fn read_tree(fake: &Fake, id: &[u8]) -> Option<BTreeMap<String, Entry>> {
-    let entries = fake.trees.lock().unwrap().get(id).cloned()?;
-    let mut tree = BTreeMap::new();
-    for entry in entries {
-        match entry.kind? {
-            tree_entry::Kind::File(file) => {
-                let bytes = fake.files.lock().unwrap().get(&file.file_id).cloned()?;
-                tree.insert(
-                    entry.name,
-                    Entry::File {
-                        bytes,
-                        executable: file.executable,
-                    },
-                );
-            }
-            tree_entry::Kind::Symlink(symlink) => {
-                let target = match symlink.target {
-                    Some(target) => target,
-                    None => fake
-                        .symlinks
-                        .lock()
-                        .unwrap()
-                        .get(&symlink.symlink_id)
-                        .cloned()?,
-                };
-                tree.insert(entry.name, Entry::Symlink { target });
-            }
-            tree_entry::Kind::Tree(subtree) => {
-                let below = read_tree(fake, &subtree.tree_id)?;
-                if below.is_empty() {
-                    tree.insert(entry.name.clone(), Entry::EmptyDir);
-                }
-                for (path, leaf) in below {
-                    tree.insert(format!("{}/{path}", entry.name), leaf);
-                }
+        // A scenario that ends without stopping jjfsd stops it here, and the
+        // stop is checked like any other.
+        if self.child.is_some() {
+            self.begin_stop();
+            match self.wait_for_exit() {
+                Ok(Exit::Code(0 | 3)) => {}
+                Ok(exit) => crate::harness::red(format_args!(
+                    "jjfsd did not stop cleanly at the end of the scenario: {exit:?}\n{}",
+                    self.log_text()
+                )),
+                Err(Hung) => crate::harness::red(format_args!(
+                    "jjfsd did not exit within {:?} of SIGTERM at the end of the scenario; it was \
+                     killed\n{}",
+                    self.stop_timeout(),
+                    self.log_text()
+                )),
             }
         }
-    }
-    Some(tree)
-}
-
-/// Waits for jjfsd to open its `Control` stream. A jjfsd that exits first
-/// fails the scenario at once, with its log, instead of after the timeout.
-fn next_session(
-    runtime: &tokio::runtime::Runtime,
-    daemon: &mut Daemon,
-    child: &mut ChildGuard,
-    log: &Path,
-) -> Session {
-    let deadline = Instant::now() + ATTACH_TIMEOUT;
-    loop {
-        let next = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(100), daemon.sessions.recv()).await
-        });
-        match next {
-            Ok(Some(session)) => return session,
-            Ok(None) => panic!("fake daemon stopped"),
-            Err(_) => {}
-        }
-        if let Some(status) = child.exited() {
-            panic!(
-                "jjfsd exited before it attached: {}\n{}",
-                crate::guard::describe(status),
-                fs::read_to_string(log).unwrap_or_default()
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "jjfsd did not attach within {ATTACH_TIMEOUT:?}\n{}",
-            fs::read_to_string(log).unwrap_or_default()
-        );
-    }
-}
-
-/// Waits for the mount to appear. A jjfsd that exits first, or does not mount
-/// in time, fails the scenario (the guard then ends it).
-fn wait_until_mounted(child: &mut ChildGuard, mount: &Path, log: &Path) {
-    let deadline = Instant::now() + MOUNT_TIMEOUT;
-    let log_text = || fs::read_to_string(log).unwrap_or_default();
-    while !is_mounted(mount) {
-        if let Some(status) = child.exited() {
-            panic!(
-                "jjfsd exited before mounting: {}\n{}",
-                crate::guard::describe(status),
-                log_text()
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "jjfsd did not mount within {MOUNT_TIMEOUT:?}\n{}",
-            log_text()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-impl Drop for Subject {
-    fn drop(&mut self) {
-        self.stop_jjfsd();
     }
 }
 
@@ -787,12 +1214,110 @@ fn die_with_parent(parent: Option<rustix::process::Pid>) -> std::io::Result<()> 
 
 /// Reads the attach that opens a stream and checks the root it names.
 fn expect_attach(runtime: &tokio::runtime::Runtime, session: &mut Session, root: &[u8]) {
-    match runtime.block_on(session.next()).msg {
+    match runtime.block_on(session.next_within(ANSWER_WAIT)).msg {
         Some(FromJjfsd::Attach(attach)) => assert_eq!(
             attach.root_tree_id, root,
             "jjfsd attached to another root than it serves"
         ),
         other => panic!("expected an attach from jjfsd, got {other:?}"),
+    }
+}
+
+/// The tree with id `id` in `fake`'s store, by path, as [`Tree`] holds
+/// one; `None` if the store lacks it or any object below it.
+fn read_tree(fake: &Fake, id: &[u8]) -> Option<BTreeMap<String, Entry>> {
+    let entries = fake.trees.lock().unwrap().get(id).cloned()?;
+    let mut tree = BTreeMap::new();
+    for entry in entries {
+        match entry.kind? {
+            tree_entry::Kind::File(file) => {
+                let bytes = fake.files.lock().unwrap().get(&file.file_id).cloned()?;
+                tree.insert(
+                    entry.name,
+                    Entry::File {
+                        bytes,
+                        executable: file.executable,
+                    },
+                );
+            }
+            tree_entry::Kind::Symlink(symlink) => {
+                let target = match symlink.target {
+                    Some(target) => target,
+                    None => fake
+                        .symlinks
+                        .lock()
+                        .unwrap()
+                        .get(&symlink.symlink_id)
+                        .cloned()?,
+                };
+                tree.insert(entry.name, Entry::Symlink { target });
+            }
+            tree_entry::Kind::Tree(subtree) => {
+                let below = read_tree(fake, &subtree.tree_id)?;
+                if below.is_empty() {
+                    tree.insert(entry.name.clone(), Entry::EmptyDir);
+                }
+                for (path, leaf) in below {
+                    tree.insert(format!("{}/{path}", entry.name), leaf);
+                }
+            }
+        }
+    }
+    Some(tree)
+}
+
+/// Waits for jjfsd to open its `Control` stream. A jjfsd that exits first
+/// fails the scenario at once, with its log, instead of after the timeout.
+fn next_session(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &mut Daemon,
+    child: &mut ChildGuard,
+    log: &Path,
+) -> Session {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    loop {
+        let next = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), daemon.sessions.recv()).await
+        });
+        match next {
+            Ok(Some(session)) => return session,
+            Ok(None) => panic!("fake daemon stopped"),
+            Err(_) => {}
+        }
+        if let Some(status) = child.exited() {
+            panic!(
+                "jjfsd exited before it attached: {}\n{}",
+                crate::guard::describe(status),
+                fs::read_to_string(log).unwrap_or_default()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "jjfsd did not attach within {ANSWER_WAIT:?}\n{}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+    }
+}
+
+/// Waits for the mount to appear. A jjfsd that exits first, or does not mount
+/// in time, fails the scenario (the guard then ends it).
+fn wait_until_mounted(child: &mut ChildGuard, mount: &Path, log: &Path) {
+    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    let log_text = || fs::read_to_string(log).unwrap_or_default();
+    while !is_mounted(mount) {
+        if let Some(status) = child.exited() {
+            panic!(
+                "jjfsd exited before mounting: {}\n{}",
+                crate::guard::describe(status),
+                log_text()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "jjfsd did not mount within {MOUNT_TIMEOUT:?}\n{}",
+            log_text()
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

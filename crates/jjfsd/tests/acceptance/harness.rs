@@ -172,7 +172,6 @@ pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
 /// check: a failure is a failure, and a pass is a pass. Delete the wrapper
 /// (keep the body) once the defect is fixed; a passing body of a named
 /// implementation fails with `FIXED:`.
-#[allow(dead_code)]
 pub fn expect_red_for(
     implementations: &[Implementation],
     reason: &str,

@@ -60,7 +60,9 @@ directory. On a signal or an unmount from outside, jjfsd asks jj-daemon to
 snapshot them and waits for that (`--shutdown-wait`); what is still not
 snapshotted when it exits, or after a crash, leaves the workspace: the next
 start moves its bytes to `lost-<unix seconds>` in the state directory, from
-where they can be copied back by hand. Staging files have numbers, not names:
+where they can be copied back by hand. This is a known limitation: the acceptance suite asserts
+that such a write is kept, and records the current behavior as a known red (see
+"Acceptance Scenarios"). Staging files have numbers, not names:
 next to them, `manifest` lists every change the last snapshot walk (or the
 count at a stop) saw, with the staging file of each written file, and
 `origins` names the path each staging file was made for, including those made
@@ -268,3 +270,24 @@ JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon JJ_VFS_REQUIRE_DAEMON=1 \
 
 `JJ_BIN` names the fork's `jj`; by default, the `jj` next to `JJ_DAEMON_BIN`.
 Without `JJ_DAEMON_BIN`, the test passes without checking anything.
+
+## Acceptance Scenarios
+
+The scenarios in `crates/jjfsd/tests/acceptance` drive the jjfsd binary through
+a FUSE mount and, over the control protocol, a fake jj-daemon. They use no
+implementation types.
+
+```sh
+JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
+```
+
+* **`JJ_VFS_REQUIRE_E2E=1`:** a missing FUSE prerequisite fails the scenario.
+  Without it, the scenario prints SKIPPED on stderr.
+* **`JJFSD_ACCEPTANCE_IMPL`:** unset or `legacy`. Any other value fails the run.
+
+Each scenario prints one outcome:
+
+* **GREEN:** every check held.
+* **KNOWN RED:** a recorded defect failed as expected.
+* **FIXED:** a known red passed, so its `expect_red_for` wrapper has to go.
+* **SKIPPED:** a prerequisite is missing.

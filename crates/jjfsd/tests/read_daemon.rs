@@ -18,6 +18,8 @@
 
 #[path = "grpc_common/mod.rs"]
 mod grpc_common;
+#[path = "jjfsd_guard/mod.rs"]
+mod jjfsd_guard;
 mod read_support;
 
 use std::fs;
@@ -29,12 +31,12 @@ use std::time::Duration;
 use std::time::Instant;
 
 use grpc_common::Daemon;
+use jjfsd_guard::Jjfsd;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
-use read_support::Jjfsd;
 use read_support::can_mount;
 
 fn start_daemon(runtime: &tokio::runtime::Runtime) -> Daemon {
@@ -306,8 +308,6 @@ fn expect_attach(
 fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
     use std::io::Read as _;
     use std::io::Seek as _;
-    #[cfg(target_os = "linux")]
-    use std::os::fd::AsRawFd as _;
     if !can_mount() {
         return;
     }
@@ -321,19 +321,19 @@ fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
     let _session = runtime.block_on(daemon.next_session());
     // A file open across the outage keeps serving what it read.
     let mut open = fs::File::open(mount.join("a.txt")).unwrap();
-    // `wait_until_served` left "hello" in the page cache, so this handle's read
-    // would never reach jjfsd, which keeps a file's content only from a read
-    // through the handle until its release. Drop those pages first, so the read
-    // below is jjfsd's and a page evicted during the outage is served again.
-    // Apple targets have no posix_fadvise; there the read may come from the
-    // page cache.
-    // SAFETY: `open` is an open descriptor; posix_fadvise has no other
-    // preconditions.
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        unsafe { libc::posix_fadvise(open.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) },
-        0
-    );
+    // `wait_until_served` left "hello" in the page cache, so a read through
+    // this handle would never reach jjfsd, which keeps a file's content only
+    // from a read until the file's last release. Drop those pages before each
+    // read, so both reads below are jjfsd's: the second one checks that jjfsd
+    // still serves the content during the outage. Apple targets have no
+    // posix_fadvise; there the reads may come from the page cache.
+    let drop_cached_pages = |file: &fs::File| {
+        #[cfg(target_os = "linux")]
+        rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+    };
+    drop_cached_pages(&open);
     let mut content = String::new();
     open.read_to_string(&mut content).unwrap();
     assert_eq!(content, "hello");
@@ -349,6 +349,7 @@ fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
         .collect();
     assert!(names.iter().any(|name| name == "a.txt"), "{names:?}");
     open.rewind().unwrap();
+    drop_cached_pages(&open);
     content.clear();
     open.read_to_string(&mut content).unwrap();
     assert_eq!(content, "hello");

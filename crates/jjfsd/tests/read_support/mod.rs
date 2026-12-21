@@ -20,15 +20,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::ops::Deref;
-use std::ops::DerefMut;
-use std::path::Path;
-use std::path::PathBuf;
-use std::process::Child;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use core_vfs_reimpl::backends::DirectoryBackend;
 use core_vfs_reimpl::backends::FileBackend;
@@ -382,70 +375,4 @@ pub fn can_mount() -> bool {
     );
     eprintln!("skipping: FUSE is unavailable");
     false
-}
-
-/// A spawned `jjfsd` that is stopped, and its mount removed, however the test
-/// ends: a failed assertion must not leave the process and its FUSE mount
-/// behind. Derefs to the `Child`, so the test drives it as before.
-pub struct Jjfsd {
-    child: Child,
-    mount: PathBuf,
-}
-
-impl Jjfsd {
-    /// Spawns `command`, a jjfsd that mounts on `mount`.
-    pub fn spawn(command: &mut Command, mount: &Path) -> Jjfsd {
-        Jjfsd {
-            child: command.spawn().unwrap(),
-            mount: mount.to_owned(),
-        }
-    }
-}
-
-impl Deref for Jjfsd {
-    type Target = Child;
-
-    fn deref(&self) -> &Child {
-        &self.child
-    }
-}
-
-impl DerefMut for Jjfsd {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.child
-    }
-}
-
-impl Drop for Jjfsd {
-    fn drop(&mut self) {
-        // `try_wait` keeps the status of a reaped child, so a jjfsd the test
-        // already waited for is never signalled again (its pid may be reused).
-        if let Ok(None) = self.child.try_wait() {
-            // SAFETY: kill has no memory-safety preconditions.
-            unsafe {
-                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        // A killed or crashed jjfsd leaves its mount behind; a clean exit
-        // removed it already, and this fails quietly. `fusermount` runs only
-        // when `fusermount3` is missing: `status()` is `Ok` whatever the exit
-        // code.
-        for fusermount in ["fusermount3", "fusermount"] {
-            let status = Command::new(fusermount)
-                .arg("-uz")
-                .arg(&self.mount)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            if status.is_ok() {
-                break;
-            }
-        }
-    }
 }

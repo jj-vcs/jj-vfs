@@ -18,6 +18,8 @@
 //! (with a notice) when FUSE is unavailable, unless `JJ_VFS_REQUIRE_E2E=1`.
 
 mod grpc_common;
+#[path = "jjfsd_guard/mod.rs"]
+mod jjfsd_guard;
 mod read_support;
 
 use std::fs;
@@ -32,12 +34,12 @@ use std::time::Instant;
 use grpc_common::Daemon;
 use grpc_common::SettingsReply;
 use jjfsd::settings::JJ_LIB_VERSION;
+use jjfsd_guard::Jjfsd;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
-use read_support::Jjfsd;
 use read_support::can_mount;
 
 fn runtime() -> tokio::runtime::Runtime {

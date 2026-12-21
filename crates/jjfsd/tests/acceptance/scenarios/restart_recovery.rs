@@ -14,16 +14,12 @@
 
 //! Restart and recovery: after jjfsd is stopped and started again on the
 //! same state, ignored files that were written are served again with their
-//! bytes, and the workspace attaches clean. What a restart does to tracked
-//! changes that no snapshot took is recorded below as a note, not asserted:
-//! the contract only promises the overlay (ignored files).
+//! bytes, and the workspace attaches clean. A closed write to a tracked path
+//! that no snapshot took must be replayed.
 //!
-//! Note (observed in legacy, not an expectation): a closed write to a
-//! tracked path that no snapshot took is not served after a restart (the file
-//! shows the tree's bytes again and the snapshot is empty). jjfsd is started
-//! with `--shutdown-wait 0`, so no snapshot runs at the stop. The attach
-//! protocol allows this (a restart draws a new instance id), so nothing here
-//! depends on it.
+//! KNOWN DEFECT (legacy, `expect_red_for`): jjfsd exits with status 3,
+//! serves the original tree and reports an empty snapshot. The exact edit
+//! must still be recoverable from its staging file under `lost-*`.
 
 use std::fs;
 use std::fs::OpenOptions;
@@ -31,9 +27,11 @@ use std::io::Write as _;
 
 use crate::fixture::workspace_tree;
 use crate::harness;
+use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::observe;
+use crate::subject::Exit;
 use crate::subject::Subject;
 
 #[test]
@@ -53,8 +51,14 @@ fn restart_recovery() {
         synced.sync_all().unwrap();
         drop(synced);
         fs::write(subject.join("src/extra.env"), "TOKEN=1").unwrap();
+        // A closed write to a tracked path, which no snapshot takes.
+        fs::write(subject.join("a.txt"), "unsaved").unwrap();
 
-        subject.restart(&tree);
+        let exit = subject.restart(&tree);
+        check!(
+            matches!(exit, Exit::Code(0 | 3)),
+            "jjfsd stops on its own, not killed: {exit:?}"
+        );
 
         check_eq!(
             fs::read(subject.join("target/debug/app.o")).ok(),
@@ -71,11 +75,20 @@ fn restart_recovery() {
             ["debug"],
             "the ignored directory after a restart"
         );
-        let after = subject.snapshot_full().expect("snapshot after a restart");
-        check!(
-            after.changes.is_empty(),
-            "ignored files in a snapshot: {:?}",
-            after.changes
+        let served = subject.check_restarted_edit("a.txt", "alpha", "unsaved");
+        if !served {
+            check_eq!(exit, Exit::Code(3), "jjfsd must report changes left behind");
+        }
+        harness::expect_red_for(
+            &[Implementation::Legacy],
+            "legacy drops a closed tracked write at a stop with no wait (visibly, in lost-*)",
+            "write not kept",
+            || {
+                check!(
+                    served,
+                    "write not kept: a.txt was set aside instead of replayed"
+                );
+            },
         );
 
         // And it can restart again, and be written.

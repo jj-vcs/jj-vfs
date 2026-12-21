@@ -394,6 +394,12 @@ fn a_write_while_a_descriptor_is_asked_for_drops_it() {
     let (big, fh) = open(&m, "big", libc::O_RDONLY);
     let reader = read_on_thread(&m, big, fh);
     assert!(gate.wait_held(1));
+    // The waiting request holds the one slot.
+    m.env.overlay.set_max_held_files(1);
+    assert!(
+        !m.env.overlay.take_hold_slot(),
+        "the request gave its slot back early"
+    );
 
     let writer = Arc::clone(&m);
     finishes("a write of big", move || writer.write("big", b"new"));
@@ -459,4 +465,172 @@ fn a_read_of_another_file_goes_on_while_a_file_without_a_descriptor_is_read() {
     assert_eq!(reader.join().unwrap(), content);
     let calls = m.env.cas.calls();
     assert_eq!((calls.open_content, calls.read_file), (1, 2));
+}
+
+/// Two first reads of one file over 512 KiB, at ranges no window shares, both
+/// without a descriptor: each makes its `ReadFile` without the lock, and both
+/// replies are kept, so nothing is fetched again under the lock.
+#[test]
+fn two_first_reads_without_a_descriptor_keep_both_read_files() {
+    let cas = Arc::new(FakeCas::new());
+    let size = (5 << 20) + 1;
+    let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let root = cas.insert_tree(vec![sized(&cas, "big", &content)]);
+    cas.serve_content(Box::new(|_| None));
+    let gate = cas.hold_read_file("big");
+    let m = Arc::new(Mount::new(cas, root));
+    let (big, first) = open(&m, "big", libc::O_RDONLY);
+    let (_, second) = open(&m, "big", libc::O_RDONLY);
+    let head = read_on_thread(&m, big, first);
+    let tail = {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || m.fs.read(owner(), big, second, 5 << 20, 4096).unwrap())
+    };
+    assert!(gate.wait_held(2));
+    gate.open();
+    assert_eq!(head.join().unwrap(), content[..1 << 20]);
+    assert_eq!(tail.join().unwrap(), content[5 << 20..]);
+    assert_eq!(m.env.cas.calls().read_file, 2);
+}
+
+/// A read without a slot whose `ReadFile` fails, while another read of the
+/// same file waits for a descriptor: the failure does not settle the file on
+/// `ReadFile`, so the descriptor is kept and serves the other read.
+#[test]
+fn a_failed_read_without_a_descriptor_keeps_another_reads_descriptor() {
+    let content = vec![7; (512 << 10) + 1];
+    let (m, gate) = held_descriptor_mount(&content);
+    m.env.overlay.set_max_held_files(1);
+    let (big, first) = open(&m, "big", libc::O_RDONLY);
+    let (_, second) = open(&m, "big", libc::O_RDONLY);
+    let reader = read_on_thread(&m, big, first);
+    assert!(gate.wait_held(1));
+
+    m.env
+        .cas
+        .inject_error(Rpc::ReadFile, VfsError::unavailable("jj-daemon is down"));
+    let other = Arc::clone(&m);
+    let failed = finishes("a read of big without a slot", move || {
+        other.fs.read(owner(), big, second, 0, 4096)
+    });
+    assert!(failed.is_err());
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), content);
+    assert_eq!(m.env.cas.calls().read_file, 1);
+    m.env.overlay.set_max_held_files(1 << 20);
+}
+
+/// A `ReadFile` asked for at a path a checkout then moved the file away
+/// from (same file id and size): jj-daemon may answer by path, so its
+/// reply is not kept and the read runs again at the new path.
+#[test]
+fn a_read_file_for_a_path_a_checkout_moved_the_file_from_is_not_kept() {
+    let cas = Arc::new(FakeCas::new());
+    let id = cas.insert_file(b"alpha");
+    let entry = |name: &str| TreeEntry {
+        name: name.to_owned(),
+        kind: TreeEntryKind::File {
+            file_id: id.clone(),
+            executable: false,
+            size: Some(5),
+        },
+    };
+    let root = cas.insert_tree(vec![entry("old")]);
+    let other = cas.insert_tree(vec![entry("new")]);
+    let gate = cas.hold_read_file("old");
+    let m = Arc::new(Mount::new(cas, root));
+    let (ino, fh) = open(&m, "old", libc::O_RDONLY);
+    let reader = read_on_thread(&m, ino, fh);
+    assert!(gate.wait_held(1));
+
+    m.env.cas.inject_error_at(
+        Rpc::ReadFile,
+        "old",
+        VfsError::permission_denied("no access to old"),
+    );
+    let moved = Arc::clone(&m);
+    finishes("a rename, a snapshot and a checkout", move || {
+        moved.rename("old", "new");
+        let snapshot = moved.handler().snapshot().unwrap();
+        moved
+            .handler()
+            .checkout(&other, Some(snapshot.snapshot_gen))
+            .unwrap();
+    });
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), b"alpha");
+}
+
+/// A `ReadFile` reply dropped for its path does not settle the file on
+/// `ReadFile`: the read after the checkout asks for the descriptor again.
+#[test]
+fn a_read_file_not_kept_for_its_path_leaves_the_descriptor_unasked() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let cas = Arc::new(FakeCas::new());
+    let content: Vec<u8> = (0..(5usize << 20) + 1).map(|i| (i % 251) as u8).collect();
+    let id = cas.insert_file(&content);
+    let entry = |name: &str| TreeEntry {
+        name: name.to_owned(),
+        kind: TreeEntryKind::File {
+            file_id: id.clone(),
+            executable: false,
+            size: Some(content.len() as u64),
+        },
+    };
+    let root = cas.insert_tree(vec![entry("old")]);
+    let other = cas.insert_tree(vec![entry("new")]);
+    // No descriptor for the first request, one after the checkout.
+    let serve = Arc::new(AtomicBool::new(false));
+    {
+        let serve = Arc::clone(&serve);
+        cas.serve_content(Box::new(move |content| {
+            serve.load(Ordering::SeqCst).then(|| cached(content))
+        }));
+    }
+    let gate = cas.hold_read_file("old");
+    let m = Arc::new(Mount::new(cas, root));
+    let (ino, fh) = open(&m, "old", libc::O_RDONLY);
+    let reader = read_on_thread(&m, ino, fh);
+    assert!(gate.wait_held(1));
+    let moved = Arc::clone(&m);
+    finishes("a rename, a snapshot and a checkout", move || {
+        moved.rename("old", "new");
+        let snapshot = moved.handler().snapshot().unwrap();
+        moved
+            .handler()
+            .checkout(&other, Some(snapshot.snapshot_gen))
+            .unwrap();
+    });
+    serve.store(true, Ordering::SeqCst);
+    gate.open();
+    assert_eq!(reader.join().unwrap(), content[..1 << 20]);
+    assert_eq!(m.env.cas.calls().open_content, 2);
+}
+
+/// A read without a slot whose `ReadFile` reply is too short fails, and does
+/// not settle the file on `ReadFile`: another read's descriptor is kept.
+#[test]
+fn a_short_read_without_a_descriptor_keeps_another_reads_descriptor() {
+    let content = vec![7; (512 << 10) + 1];
+    let (m, gate) = held_descriptor_mount(&content);
+    m.env.overlay.set_max_held_files(1);
+    let (big, first) = open(&m, "big", libc::O_RDONLY);
+    let (_, second) = open(&m, "big", libc::O_RDONLY);
+    let reader = read_on_thread(&m, big, first);
+    assert!(gate.wait_held(1));
+
+    m.env.cas.cap_read_file(Some(100));
+    let other = Arc::clone(&m);
+    let failed = finishes("a read of big without a slot", move || {
+        other.fs.read(owner(), big, second, 0, 4096)
+    });
+    assert!(failed.is_err());
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), content);
+    assert_eq!(m.env.cas.calls().read_file, 1);
+    m.env.overlay.set_max_held_files(1 << 20);
 }

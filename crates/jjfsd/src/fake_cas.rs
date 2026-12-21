@@ -419,13 +419,20 @@ impl CasClient for FakeCas {
         workspace: &WorkspaceRef,
         repo_path: &str,
         file_id: &FileId,
-    ) -> Option<std::fs::File> {
-        self.state().serve_content.as_ref()?;
-        let state = self
-            .begin(Rpc::OpenContent, Some(workspace), Some(repo_path))
-            .ok()?;
-        let content = state.files.get(file_id.as_bytes(), "file").ok()?;
-        (state.serve_content.as_ref()?)(content)
+        _size: u64,
+    ) -> VfsResult<Option<std::fs::File>> {
+        if self.state().serve_content.is_none() {
+            return Ok(None);
+        }
+        // An injected error stands for content jj-daemon could not fetch.
+        let state = self.begin(Rpc::OpenContent, Some(workspace), Some(repo_path))?;
+        let Ok(content) = state.files.get(file_id.as_bytes(), "file") else {
+            return Ok(None);
+        };
+        Ok(state
+            .serve_content
+            .as_ref()
+            .and_then(|serve| serve(content)))
     }
 
     async fn write_file(

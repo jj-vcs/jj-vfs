@@ -42,11 +42,11 @@
 //!   `pread` on it, no `ReadFile`, no window. The descriptor must be a regular
 //!   file of the known size opened read-only. Without a slot, a descriptor or a
 //!   check, the file reads through windows until the answer is dropped; a
-//!   failed `pread` fails that read with `EIO` and the file reads through
-//!   windows after it. The answer is dropped, and the slot given back, wherever
-//!   the window is. The descriptor keeps the bytes readable after jj-daemon
-//!   evicts them, so they take disk outside jj-daemon's cache budget until it
-//!   closes.
+//!   failed `pread`, or content jj-daemon could not fetch, fails that read with
+//!   `EIO` and the file reads through windows after it. The answer is dropped,
+//!   and the slot given back, wherever the window is. The descriptor keeps the
+//!   bytes readable after jj-daemon evicts them, so they take disk outside
+//!   jj-daemon's cache budget until it closes.
 //! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
 //!   overlay entry (see `checkout`): same inode, so open handles go on.
 //! * On the first write, truncate or change of the executable bit, the content
@@ -513,9 +513,11 @@ fn read_content(
         *content = Content::ReadFile;
         let slot = HoldSlot::take(context)?;
         let (cas, workspace) = cas_and_workspace(context).ok()?;
-        let file = context
-            .block_on(cas.open_content(workspace, origin_path, file_id))
-            .filter(|file| usable(file, size))?;
+        let file = match context.block_on(cas.open_content(workspace, origin_path, file_id, size)) {
+            Ok(file) => file.filter(|file| usable(file, size))?,
+            // Not fetched: no second wait for it through `ReadFile`.
+            Err(error) => return Some(Err(error)),
+        };
         *content = Content::File { file, _slot: slot };
     }
     let Content::File { file, .. } = content else {

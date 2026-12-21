@@ -342,12 +342,20 @@ message WriteSymlinkResponse {
 // (private directory, peer UID) on every connection.
 //
 // One connection per handoff: jjfsd connects, sends one OpenContentRequest,
-// and reads OpenContentResponses until `file` or `use_read_file`; then both
-// sides close. A frame is a little-endian u32 length followed by that many
-// bytes of the message: at most jjfsd_proto::content::MAX_REQUEST_BYTES for
-// the request and MAX_RESPONSE_BYTES for a response. Each read and write has
-// the call deadline (10 s); a `pending` response restarts jjfsd's. A frame
-// over its bound, a missed deadline or a broken frame closes the connection.
+// and reads OpenContentResponses until `file`, `use_read_file` or `error`;
+// then both sides close. A frame is a little-endian u32 length followed by
+// that many bytes of the message: at most
+// jjfsd_proto::content::MAX_REQUEST_BYTES for the request and
+// MAX_RESPONSE_BYTES for a response. Each read and write has the call
+// deadline (10 s). A `pending` response restarts jjfsd's deadline for the
+// next response, within an overall deadline for the replies, from the end
+// of the request: 2 min plus 1 s per MiB of the file's size (about 19 min for
+// 1 GiB), as for a ReadFile stream, so a download slower than about 1 MiB/s
+// fails the read rather than hold it. A frame over its bound or a broken frame
+// closes the connection, and jjfsd reads the file with ReadFile, as it does
+// when connecting or sending the request misses its deadline. A missed
+// deadline for a response, or the overall one, fails the read with EIO: the
+// content is not coming, and ReadFile would wait for it again.
 // A descriptor travels as SCM_RIGHTS ancillary data of the response frame.
 // ===========================================================================
 
@@ -362,16 +370,27 @@ message OpenContentRequest {
 message OpenContentResponse {
   oneof reply {
     // jj-daemon is still fetching the content; another response follows.
-    // Sent every few seconds while it waits.
+    // Sent within a tick (250 ms) of any progress of the download, and only
+    // then: a download that sends nothing for a call deadline fails the read,
+    // as a ReadFile stream with no chunk for its idle deadline does.
     OpenContentPending pending = 1;
     // Carries exactly one descriptor: the content, open read-only, a regular
     // file of `size` bytes. jj-daemon keeps nothing for it: the content stays
     // readable through the descriptor after jj-daemon evicts it, until jjfsd
     // closes it. Every other response carries no descriptor.
     OpenContentFile file = 2;
-    // No descriptor for this file, for any reason, errors included: read it
+    // No descriptor for this file, for a reason ReadFile can get past: no
+    // cache route for it, an open or a check of the cached file that failed
+    // (jj-daemon out of descriptors, say), or, for a file of a local Git
+    // store, any failure of the cache, which ReadFile reads from Git. Read it
     // with ReadFile, which serves it or reports the error.
     OpenContentUseReadFile use_read_file = 3;
+    // The content of a jj-server file could not be fetched into jj-daemon's
+    // cache (jj-server failed or stalled, or the cache could not store it):
+    // ReadFile would fail with the same status, after waiting for a second
+    // fetch. The read fails with the errno ReadFile gives the status, and
+    // jjfsd does not ask again through ReadFile.
+    OpenContentError error = 4;
   }
 }
 
@@ -382,6 +401,17 @@ message OpenContentFile {
 }
 
 message OpenContentUseReadFile {}
+
+// Why the content could not be fetched, as the status ReadFile would have
+// failed with: `code` is a google.rpc.Code (for example 14, UNAVAILABLE,
+// when jj-server stalled or failed, which is EIO, or 5, NOT_FOUND, when it
+// has no such file, which is ENOENT), and `message` says what happened, in
+// at most
+// jjfsd_proto::content::MAX_ERROR_MESSAGE_BYTES (1 KiB).
+message OpenContentError {
+  int32 code = 1;
+  string message = 2;
+}
 
 // ===========================================================================
 // VfsControl

@@ -48,8 +48,13 @@ use tokio::net::UnixStream;
 /// The largest `OpenContentRequest` frame body jj-daemon reads.
 pub const MAX_REQUEST_BYTES: usize = 64 << 10;
 
-/// The largest `OpenContentResponse` frame body jjfsd reads.
-pub const MAX_RESPONSE_BYTES: usize = 64;
+/// The largest `OpenContentResponse` frame body jjfsd reads: room for an
+/// `error` reply's message.
+pub const MAX_RESPONSE_BYTES: usize = 4 << 10;
+
+/// The longest `OpenContentError.message` jj-daemon sends; it cuts a longer
+/// one.
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 1 << 10;
 
 /// What jj-daemon appends to its socket's path, symlinks resolved, for the
 /// content socket.

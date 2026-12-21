@@ -165,6 +165,28 @@ fn an_unusable_descriptor_falls_back_to_read_file() {
     }
 }
 
+/// Content jj-daemon could not fetch fails the read with `EIO`, without a
+/// second wait through `ReadFile`, and the slot goes back.
+#[test]
+fn content_that_could_not_be_fetched_fails_without_read_file() {
+    let env = env();
+    serve_cached(&env);
+    env.cas.inject_error(
+        Rpc::OpenContent,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: jj-server sent nothing"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+
+    let mut buffer = vec![0; 10];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert_eq!(env.cas.calls().open_content, 1);
+    assert_eq!(env.cas.calls().read_file, 0);
+    assert!(slots_all_free(&env));
+}
+
 /// A cached file cut short behind the descriptor: the read past its new end
 /// fails with `EIO` (never padded), and the next one reads with `ReadFile`.
 #[test]

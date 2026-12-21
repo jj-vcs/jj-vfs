@@ -312,18 +312,20 @@ pub struct OpenContentRequest {
     pub file_id: ::prost::alloc::vec::Vec<u8>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OpenContentResponse {
-    #[prost(oneof = "open_content_response::Reply", tags = "1, 2, 3")]
+    #[prost(oneof = "open_content_response::Reply", tags = "1, 2, 3, 4")]
     pub reply: ::core::option::Option<open_content_response::Reply>,
 }
 /// Nested message and enum types in `OpenContentResponse`.
 pub mod open_content_response {
     #[allow(clippy::all)]
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Reply {
         /// jj-daemon is still fetching the content; another response follows.
-        /// Sent every few seconds while it waits.
+        /// Sent within a tick (250 ms) of any progress of the download, and only
+        /// then: a download that sends nothing for a call deadline fails the read,
+        /// as a ReadFile stream with no chunk for its idle deadline does.
         #[prost(message, tag = "1")]
         Pending(super::OpenContentPending),
         /// Carries exactly one descriptor: the content, open read-only, a regular
@@ -332,10 +334,20 @@ pub mod open_content_response {
         /// closes it. Every other response carries no descriptor.
         #[prost(message, tag = "2")]
         File(super::OpenContentFile),
-        /// No descriptor for this file, for any reason, errors included: read it
+        /// No descriptor for this file, for a reason ReadFile can get past: no
+        /// cache route for it, an open or a check of the cached file that failed
+        /// (jj-daemon out of descriptors, say), or, for a file of a local Git
+        /// store, any failure of the cache, which ReadFile reads from Git. Read it
         /// with ReadFile, which serves it or reports the error.
         #[prost(message, tag = "3")]
         UseReadFile(super::OpenContentUseReadFile),
+        /// The content of a jj-server file could not be fetched into jj-daemon's
+        /// cache (jj-server failed or stalled, or the cache could not store it):
+        /// ReadFile would fail with the same status, after waiting for a second
+        /// fetch. The read fails with the errno ReadFile gives the status, and
+        /// jjfsd does not ask again through ReadFile.
+        #[prost(message, tag = "4")]
+        Error(super::OpenContentError),
     }
 }
 #[allow(clippy::all)]
@@ -350,6 +362,20 @@ pub struct OpenContentFile {
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OpenContentUseReadFile {}
+/// Why the content could not be fetched, as the status ReadFile would have
+/// failed with: `code` is a google.rpc.Code (for example 14, UNAVAILABLE,
+/// when jj-server stalled or failed, which is EIO, or 5, NOT_FOUND, when it
+/// has no such file, which is ENOENT), and `message` says what happened, in
+/// at most
+/// jjfsd_proto::content::MAX_ERROR_MESSAGE_BYTES (1 KiB).
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenContentError {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlFromJjfsd {

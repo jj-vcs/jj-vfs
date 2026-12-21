@@ -25,12 +25,14 @@ use std::os::unix::fs::FileExt as _;
 use std::time::Duration;
 use std::time::Instant;
 
+use core_vfs_reimpl::error::VfsResult;
 use grpc_common::Daemon;
 use jjfsd::cas::CasClient as _;
 use jjfsd::cas::FileId;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::cas_grpc::GrpcCasClient;
 use jjfsd_proto::content;
+use jjfsd_proto::v1alpha::OpenContentError;
 use jjfsd_proto::v1alpha::OpenContentFile;
 use jjfsd_proto::v1alpha::OpenContentPending;
 use jjfsd_proto::v1alpha::OpenContentRequest;
@@ -129,10 +131,21 @@ fn send_with(stream: &UnixStream, reply: &OpenContentResponse, fds: &[BorrowedFd
     assert_eq!(sent, frame.len());
 }
 
-async fn open(client: &GrpcCasClient) -> Option<std::fs::File> {
+/// The size every handoff here is for, unless a test gives its own.
+const SIZE: u64 = 1 << 20;
+
+async fn open_sized(client: &GrpcCasClient, size: u64) -> VfsResult<Option<std::fs::File>> {
     client
-        .open_content(&ws(), "dir/big", &FileId::new(b"id".to_vec()))
+        .open_content(&ws(), "dir/big", &FileId::new(b"id".to_vec()), size)
         .await
+}
+
+async fn open_result(client: &GrpcCasClient) -> VfsResult<Option<std::fs::File>> {
+    open_sized(client, SIZE).await
+}
+
+async fn open(client: &GrpcCasClient) -> Option<std::fs::File> {
+    open_result(client).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -186,8 +199,12 @@ async fn pending_replies_restart_the_deadline() {
     assert!(opened.is_some());
 }
 
+/// A jj-daemon that sends nothing for a whole deadline after the request
+/// has a download that doesn't move (it sends `pending` within a tick of
+/// any progress): the handoff fails with `EIO`, as `ReadFile` would after
+/// the same silence, rather than wait for it again through `ReadFile`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn silence_past_the_deadline_gives_none() {
+async fn silence_past_the_deadline_is_an_eio_error() {
     let (_daemon, listener, client) = rig().await;
     let started = Instant::now();
     let (_, opened) = tokio::join!(
@@ -198,12 +215,100 @@ async fn silence_past_the_deadline_gives_none() {
             drop(stream);
         },
         async {
-            let opened = open(&client).await;
+            let opened = open_result(&client).await;
             assert!(started.elapsed() < TIMEOUT * 2, "{:?}", started.elapsed());
             opened
         }
     );
-    assert!(opened.is_none());
+    let error = opened.unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+}
+
+/// Content jj-daemon could not fetch is an `EIO` error with its status, not
+/// `None`: the caller doesn't wait for it again through `ReadFile`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_reply_is_an_eio_error() {
+    let (_daemon, listener, client) = rig().await;
+    let error = OpenContentResponse {
+        reply: Some(Reply::Error(OpenContentError {
+            code: tonic::Code::Unavailable as i32,
+            message: "jj-server sent nothing for 60 s".to_owned(),
+        })),
+    };
+    let script = vec![
+        (Duration::ZERO, pending(), vec![]),
+        (Duration::ZERO, error, vec![]),
+    ];
+    let ((_, closed), opened) = tokio::join!(answer(&listener, script), open_result(&client));
+    let error = opened.unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert!(error.to_string().contains("sent nothing"), "{error}");
+    assert!(closed);
+}
+
+/// An `error` reply gets the errno `ReadFile` would have failed with for
+/// its status: `NOT_FOUND` is `ENOENT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_reply_gets_the_errno_of_its_status() {
+    let (_daemon, listener, client) = rig().await;
+    let error = OpenContentResponse {
+        reply: Some(Reply::Error(OpenContentError {
+            code: tonic::Code::NotFound as i32,
+            message: "no such file in the store".to_owned(),
+        })),
+    };
+    let script = vec![(Duration::ZERO, error, vec![])];
+    let (_, opened) = tokio::join!(answer(&listener, script), open_result(&client));
+    let error = opened.unwrap_err();
+    assert_eq!(error.errno(), libc::ENOENT, "{error}");
+}
+
+/// `pending` replies restart the deadline of each frame, but not past the
+/// handoff's own deadline (`fetch_deadline` of the size): then the handoff
+/// fails with `EIO`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_replies_end_at_the_handoff_deadline() {
+    let (_daemon, listener, client) = rig().await;
+    let overall = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(SIZE));
+    let started = Instant::now();
+    let (_, opened) = tokio::join!(
+        async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let deadline = started + overall * 2;
+            while Instant::now() < deadline {
+                tokio::time::sleep(TIMEOUT / 4).await;
+                let body = pending().encode_to_vec();
+                let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+                frame.extend_from_slice(&body);
+                if stream.try_write(&frame).is_err() {
+                    break;
+                }
+            }
+        },
+        async {
+            let opened = open_result(&client).await;
+            let elapsed = started.elapsed();
+            assert!(elapsed < overall + TIMEOUT, "{elapsed:?}");
+            opened
+        }
+    );
+    let error = opened.unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+}
+
+/// The handoff's deadline grows with the size: a download of 4 MiB that
+/// keeps moving past the deadline of 1 MiB still hands over its file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_handoff_deadline_grows_with_the_size() {
+    let (_daemon, listener, client) = rig().await;
+    let cached = temp_file(b"late");
+    let small = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(SIZE));
+    let tick = TIMEOUT / 2;
+    let ticks = (small + TIMEOUT).as_millis() / tick.as_millis() + 1;
+    let mut script: Vec<_> = (0..ticks).map(|_| (tick, pending(), vec![])).collect();
+    script.push((Duration::ZERO, file(4), vec![cached.as_fd()]));
+    let (_, opened) = tokio::join!(answer(&listener, script), open_sized(&client, 4 * SIZE));
+    assert!(opened.unwrap().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -37,6 +37,7 @@ use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
+use read_support::Jjfsd;
 use read_support::can_mount;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -79,19 +80,20 @@ fn start_daemon(runtime: &tokio::runtime::Runtime) -> Daemon {
     daemon
 }
 
-fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_jjfsd"))
-        .arg("--daemon-socket")
-        .arg(socket)
-        .args(["--workspace", "repo/ws", "--mount"])
-        .arg(mount)
-        .arg("--state-dir")
-        .arg(state)
-        .args(["--shutdown-wait", "0"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
+    Jjfsd::spawn(
+        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+            .arg("--daemon-socket")
+            .arg(socket)
+            .args(["--workspace", "repo/ws", "--mount"])
+            .arg(mount)
+            .arg("--state-dir")
+            .arg(state)
+            .args(["--shutdown-wait", "0"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped()),
+        mount,
+    )
 }
 
 fn is_mounted(mount: &Path) -> bool {

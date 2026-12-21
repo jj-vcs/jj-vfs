@@ -430,3 +430,33 @@ fn a_checkout_while_a_descriptor_is_asked_for_never_serves_the_old_content() {
         vec![b'n'; size]
     );
 }
+
+#[test]
+fn a_read_of_another_file_goes_on_while_a_file_without_a_descriptor_is_read() {
+    let cas = Arc::new(FakeCas::new());
+    let content = vec![7; (512 << 10) + 1];
+    let root = cas.insert_tree(vec![
+        sized(&cas, "a.txt", b"alpha"),
+        sized(&cas, "big", &content),
+    ]);
+    // jj-daemon hands over no descriptor (as when it answers "use
+    // ReadFile"): the read's ReadFile follows, still without the lock.
+    cas.serve_content(Box::new(|_| None));
+    let gate = cas.hold_read_file("big");
+    let m = Arc::new(Mount::new(cas, root));
+    let (big, big_fh) = open(&m, "big", libc::O_RDONLY);
+    let (a, a_fh) = open(&m, "a.txt", libc::O_RDONLY);
+    let reader = read_on_thread(&m, big, big_fh);
+    assert!(gate.wait_held(1));
+
+    let other = Arc::clone(&m);
+    let a_content = finishes("a read of a.txt", move || {
+        other.fs.read(owner(), a, a_fh, 0, 1 << 20).unwrap()
+    });
+    assert_eq!(a_content, b"alpha");
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), content);
+    let calls = m.env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 2));
+}

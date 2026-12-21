@@ -46,10 +46,13 @@ use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::changed_entry;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
 use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use jjfsd_proto::v1alpha::tree_entry;
 
 use crate::changes;
+use crate::fixture::Entry;
 use crate::fixture::Tree;
 use crate::grpc_common::Daemon;
+use crate::grpc_common::Fake;
 use crate::grpc_common::Session;
 use crate::guard::ChildGuard;
 use crate::harness::Implementation;
@@ -115,6 +118,13 @@ impl Change {
         }
     }
 
+    pub fn executable(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::File {
+            bytes: bytes.into(),
+            executable: true,
+        }
+    }
+
     pub fn symlink(target: &str) -> Self {
         Self::Symlink {
             target: target.to_owned(),
@@ -132,6 +142,19 @@ impl Change {
 pub struct Refused {
     pub code: i32,
     pub message: String,
+}
+
+/// What a snapshot reported: its changes, in order and by path, and the
+/// root tree they apply to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The root tree id the changes apply to.
+    pub base_root: Vec<u8>,
+    /// The entries in the order jjfsd sent them, which follows the
+    /// protocol's ordering rules (see [`changes`]). A path may repeat.
+    pub entries: Vec<(String, Change)>,
+    /// What `entries` leave at each path they name.
+    pub changes: BTreeMap<String, Change>,
 }
 
 /// A mounted workspace.
@@ -226,6 +249,11 @@ impl Subject {
         }
     }
 
+    /// The fake jj-daemon, for the knobs it has (answer delays, counters).
+    pub fn fake(&self) -> &Fake {
+        &self.daemon.fake
+    }
+
     /// The mount's root.
     pub fn path(&self) -> &Path {
         &self.mount
@@ -240,6 +268,12 @@ impl Subject {
     /// returns its changes with the bytes jjfsd uploaded. Does not check out
     /// the snapshot's tree afterwards.
     pub fn snapshot(&mut self) -> Result<BTreeMap<String, Change>, Refused> {
+        self.snapshot_full().map(|snapshot| snapshot.changes)
+    }
+
+    /// Like [`Subject::snapshot`], with the entries in order and the base
+    /// root.
+    pub fn snapshot_full(&mut self) -> Result<Snapshot, Refused> {
         let request_id = self.next_request;
         self.next_request += 1;
         self.session.send(ControlFromDaemon {
@@ -295,7 +329,44 @@ impl Subject {
                  {entries:?}"
             ));
         }
-        Ok(changes::by_path(&entries))
+        Ok(Snapshot {
+            base_root: result.base_root_tree_id,
+            changes: changes::by_path(&entries),
+            entries,
+        })
+    }
+    /// The tree that `snapshot`'s entries make of its base root, as
+    /// jj-daemon would commit it: every subtree it names is read from the
+    /// fake's store, which must hold them all (put back what a scenario hid
+    /// first). Fails (RED) when the entries cannot apply to the base.
+    pub fn applied(&self, snapshot: &Snapshot) -> Tree {
+        let read = |id: &[u8]| read_tree(&self.daemon.fake, id);
+        let base = read(&snapshot.base_root).expect("the base root is in the fake's store");
+        let applied = changes::apply(base, &snapshot.entries, read).unwrap_or_else(|broken| {
+            crate::harness::red(format_args!(
+                "the snapshot does not apply to its base: {broken}\n  entries: {:?}",
+                snapshot.entries
+            ))
+        });
+        applied
+            .into_iter()
+            .fold(Tree::new(), |tree, (path, entry)| match entry {
+                Entry::File {
+                    bytes,
+                    executable: false,
+                } => tree.file(&path, bytes),
+                Entry::File {
+                    bytes,
+                    executable: true,
+                } => tree.executable(&path, bytes),
+                Entry::Symlink { target } => tree.symlink(&path, &target),
+                Entry::EmptyDir => tree.empty_dir(&path),
+            })
+    }
+
+    /// The root tree id the fake serves for `tree`.
+    pub fn root_id(&self, tree: &Tree) -> Vec<u8> {
+        tree.load(&self.daemon.fake)
     }
 
     fn log_text(&self) -> String {
@@ -337,6 +408,49 @@ impl Drop for Subject {
             self.log_text()
         );
     }
+}
+
+/// The tree with id `id` in `fake`'s store, by path, as [`Tree`] holds
+/// one; `None` if the store lacks it or any object below it.
+fn read_tree(fake: &Fake, id: &[u8]) -> Option<BTreeMap<String, Entry>> {
+    let entries = fake.trees.lock().unwrap().get(id).cloned()?;
+    let mut tree = BTreeMap::new();
+    for entry in entries {
+        match entry.kind? {
+            tree_entry::Kind::File(file) => {
+                let bytes = fake.files.lock().unwrap().get(&file.file_id).cloned()?;
+                tree.insert(
+                    entry.name,
+                    Entry::File {
+                        bytes,
+                        executable: file.executable,
+                    },
+                );
+            }
+            tree_entry::Kind::Symlink(symlink) => {
+                let target = match symlink.target {
+                    Some(target) => target,
+                    None => fake
+                        .symlinks
+                        .lock()
+                        .unwrap()
+                        .get(&symlink.symlink_id)
+                        .cloned()?,
+                };
+                tree.insert(entry.name, Entry::Symlink { target });
+            }
+            tree_entry::Kind::Tree(subtree) => {
+                let below = read_tree(fake, &subtree.tree_id)?;
+                if below.is_empty() {
+                    tree.insert(entry.name.clone(), Entry::EmptyDir);
+                }
+                for (path, leaf) in below {
+                    tree.insert(format!("{}/{path}", entry.name), leaf);
+                }
+            }
+        }
+    }
+    Some(tree)
 }
 
 /// Waits for jjfsd to open its `Control` stream. A jjfsd that exits first

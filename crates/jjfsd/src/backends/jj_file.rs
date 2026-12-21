@@ -368,8 +368,14 @@ impl JjFile {
         } else {
             want
         };
-        let bytes =
-            context.block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))?;
+        let bytes = context.block_on(cas.read_file_sized(
+            workspace,
+            origin_path,
+            file_id,
+            start,
+            Some(ask),
+            Some(size),
+        ))?;
         if bytes.len() as u64 != want {
             return Err(Self::reply_error(
                 origin_path,

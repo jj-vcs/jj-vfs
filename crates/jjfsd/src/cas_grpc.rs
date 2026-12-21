@@ -24,15 +24,18 @@
 //!   mount's trees and receive its writes. The connection fails with
 //!   `PermissionDenied`, which callers treat like any failed connection.
 //! * Every call has a 10 s deadline; for `read_file` it is an idle deadline (10
-//!   s for the response and 10 s for each chunk). `write_file` has 10 s for
-//!   each chunk it sends, and then for the answer 10 s plus one second per
-//!   [`ANSWER_BYTES_PER_SECOND`] sent, because jj-daemon answers only once it
-//!   stored the whole content. Status codes map to `VfsError` as the proto
-//!   documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
-//!   `InvalidArgument`, and everything else to an error with errno `EIO`. Its
-//!   kind tells transient failures apart, so callers can retry them:
-//!   `Unavailable` for `UNAVAILABLE` and for any status tonic built from a
-//!   local transport error (a broken connection, whatever its code),
+//!   s for the response and 10 s for each chunk, empty ones included) within
+//!   the [`fetch_deadline`] of the file's size (2 min plus 1 s per MiB, or 1 h
+//!   when the size is unknown), so a jj-daemon that keeps sending empty chunks
+//!   can't hold the read, and the store lock, forever. Both fail with errno
+//!   `EIO`. `write_file` has 10 s for each chunk it sends, and then for the
+//!   answer 10 s plus one second per [`ANSWER_BYTES_PER_SECOND`] sent, because
+//!   jj-daemon answers only once it stored the whole content. Status codes map
+//!   to `VfsError` as the proto documents: `NOT_FOUND` to `NotFound`,
+//!   `INVALID_ARGUMENT` to `InvalidArgument`, and everything else to an error
+//!   with errno `EIO`. Its kind tells transient failures apart, so callers can
+//!   retry them: `Unavailable` for `UNAVAILABLE` and for any status tonic built
+//!   from a local transport error (a broken connection, whatever its code),
 //!   `DeadlineExceeded` for a deadline, `Internal` for the rest.
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through and fails with
@@ -98,6 +101,32 @@ use crate::telemetry::TraceContextInterceptor;
 
 /// The deadline of every call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The base of [`fetch_deadline`], in call deadlines (2 min with
+/// [`CALL_TIMEOUT`]).
+pub const FETCH_TIMEOUTS: u32 = 12;
+
+/// The slowest rate [`fetch_deadline`] allows for a file of known size.
+pub const FETCH_BYTES_PER_SECOND: u64 = 1 << 20;
+
+/// [`fetch_deadline`] for a file of unknown size.
+pub const UNKNOWN_SIZE_FETCH_DEADLINE: Duration = Duration::from_secs(60 * 60);
+
+/// The overall deadline of fetching a file's content, `read_file` or a
+/// content handoff, for a file of `size` bytes: [`FETCH_TIMEOUTS`] call
+/// deadlines plus one second per MiB (2 min plus about 17 min for 1 GiB),
+/// or [`UNKNOWN_SIZE_FETCH_DEADLINE`] without a size. Empty chunks and
+/// `pending` replies restart the deadline of each message, but not this one,
+/// which grows with the file so that a download that moves is not cut off.
+pub fn fetch_deadline(timeout: Duration, size: Option<u64>) -> Duration {
+    match size {
+        Some(size) => {
+            timeout * FETCH_TIMEOUTS
+                + Duration::from_secs_f64(size as f64 / FETCH_BYTES_PER_SECOND as f64)
+        }
+        None => UNKNOWN_SIZE_FETCH_DEADLINE,
+    }
+}
 
 /// The slowest rate at which `write_file` expects jj-daemon to store what
 /// it received before answering: the wait for the answer is the call
@@ -464,6 +493,19 @@ impl CasClient for GrpcCasClient {
         offset: u64,
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
+        self.read_file_sized(workspace, repo_path, file_id, offset, length, None)
+            .await
+    }
+
+    async fn read_file_sized(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        size: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
         let request = self.request(v1alpha::ReadFileRequest {
             workspace: proto_workspace(workspace),
             repo_path: repo_path.to_owned(),
@@ -474,34 +516,41 @@ impl CasClient for GrpcCasClient {
         let mut client = self.objects();
         // An idle deadline: one for the response to arrive and one for each
         // chunk, so a big file, or one that jj-daemon fetches lazily, can take
-        // longer than the deadline as long as it keeps coming.
-        let mut stream = self.call(client.read_file(request)).await?.into_inner();
-        let mut data = Vec::new();
-        loop {
-            let chunk = match tokio::time::timeout(self.timeout, stream.message()).await {
-                Err(_) => return Err(deadline_error()),
-                Ok(Err(status)) => return Err(status_to_vfs_error(&status)),
-                Ok(Ok(None)) => return Ok(data),
-                Ok(Ok(Some(chunk))) => chunk.data,
-            };
-            // Both checks bound the buffer: a server that sends too much, or
-            // never ends the stream, gets an error, not all of our memory.
-            if chunk.len() > MAX_CHUNK_BYTES {
-                return Err(VfsError::internal(format!(
-                    "jj-daemon sent a ReadFile chunk of {} bytes for {repo_path}, over the \
-                     {MAX_CHUNK_BYTES}-byte limit",
-                    chunk.len()
-                )));
+        // longer than the deadline as long as it keeps coming; within the
+        // fetch deadline, which empty chunks don't restart.
+        let fetch = async {
+            let mut stream = self.call(client.read_file(request)).await?.into_inner();
+            let mut data = Vec::new();
+            loop {
+                let chunk = match tokio::time::timeout(self.timeout, stream.message()).await {
+                    Err(_) => return Err(deadline_error()),
+                    Ok(Err(status)) => return Err(status_to_vfs_error(&status)),
+                    Ok(Ok(None)) => return Ok(data),
+                    Ok(Ok(Some(chunk))) => chunk.data,
+                };
+                // Both checks bound the buffer: a server that sends too much,
+                // or never ends the stream, gets an error, not all of our
+                // memory.
+                if chunk.len() > MAX_CHUNK_BYTES {
+                    return Err(VfsError::internal(format!(
+                        "jj-daemon sent a ReadFile chunk of {} bytes for {repo_path}, over the \
+                         {MAX_CHUNK_BYTES}-byte limit",
+                        chunk.len()
+                    )));
+                }
+                if let Some(length) = length
+                    && (data.len() + chunk.len()) as u64 > length
+                {
+                    return Err(VfsError::internal(format!(
+                        "jj-daemon sent more than the {length} bytes asked for of {repo_path}"
+                    )));
+                }
+                data.extend_from_slice(&chunk);
             }
-            if let Some(length) = length
-                && (data.len() + chunk.len()) as u64 > length
-            {
-                return Err(VfsError::internal(format!(
-                    "jj-daemon sent more than the {length} bytes asked for of {repo_path}"
-                )));
-            }
-            data.extend_from_slice(&chunk);
-        }
+        };
+        tokio::time::timeout(fetch_deadline(self.timeout, size), fetch)
+            .await
+            .unwrap_or_else(|_| Err(deadline_error()))
     }
 
     async fn write_file(

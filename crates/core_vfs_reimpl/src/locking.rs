@@ -49,22 +49,22 @@
 //!   - Outside the lock: a read's fetch that the file backend offers
 //!     (`FileBackend::read_fetch`; in jjfsd, for a clean file whose size is
 //!     known, the first request for jj-daemon's descriptor of a file larger
-//!     than 512 KiB, during which jj-daemon may download the whole file, and a
-//!     `ReadFile` outside its window and not served by that descriptor).
-//!     `VfsCore::read` takes the lock to ask for the fetch, releases it while
-//!     the fetch runs, and takes it again to hand the result to
-//!     `FileBackend::read_fetched`; only for the first byte of a reply, so a
-//!     reply never joins bytes from before and after a change. In between the
-//!     inode may change in any way. `read` first checks that the handle is
-//!     still open and fails with `EBADF` if not (defensive: the kernel sends no
-//!     release for a handle with a read in flight). The backend then keeps the
-//!     result only if the file is still what the fetch read (jjfsd: clean, with
-//!     the same file id, which names the content, and the same size; for the
-//!     descriptor, also only if no other read's descriptor was kept first);
-//!     otherwise it drops the result, an error included (a dropped descriptor
-//!     closes and gives its overlay slot back), and `read` runs under the lock
-//!     as below. The fetch itself holds no lock of the store and reaches no
-//!     inode.
+//!     than 512 KiB, during which jj-daemon may download the whole file (and
+//!     the read's `ReadFile` if no usable descriptor comes), and a `ReadFile`
+//!     outside its window and not served by that descriptor). `VfsCore::read`
+//!     takes the lock to ask for the fetch, releases it while the fetch runs,
+//!     and takes it again to hand the result to `FileBackend::read_fetched`;
+//!     only for the first byte of a reply, so a reply never joins bytes from
+//!     before and after a change. In between the inode may change in any way.
+//!     `read` first checks that the handle is still open and fails with `EBADF`
+//!     if not (defensive: the kernel sends no release for a handle with a read
+//!     in flight). The backend then keeps the result only if the file is still
+//!     what the fetch read (jjfsd: clean, with the same file id, which names
+//!     the content, and the same size; for the descriptor, also only if no
+//!     other read's descriptor was kept first); otherwise it drops the result,
+//!     an error included (a dropped descriptor closes and gives its overlay
+//!     slot back), and `read` runs under the lock as below. The fetch itself
+//!     holds no lock of the store and reaches no inode.
 //!   - Allowed under the lock: a hydration (`ReadTree`) and the other reads of
 //!     a clean file (in jjfsd, a `StatFile` the first time when its size is not
 //!     known, jj-daemon's descriptor for a file larger than 512 KiB when the

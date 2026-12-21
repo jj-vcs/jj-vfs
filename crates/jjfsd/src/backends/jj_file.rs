@@ -53,15 +53,16 @@
 //!   kept under the lock only if the file is still clean with the same file id
 //!   and size and no other read answered first; otherwise the descriptor
 //!   closes, the slot is given back, and the read runs under the lock as
-//!   before. Two readers asking at once hold two slots until one answer is
-//!   dropped. The descriptor must be a regular file of the known size opened
-//!   read-only. Without a slot, a descriptor or a check, the file reads through
-//!   windows until the answer is dropped; a failed `pread`, or content
-//!   jj-daemon could not fetch, fails that read with `EIO` and the file reads
-//!   through windows after it. The answer is dropped, and the slot given back,
-//!   wherever the window is. The descriptor keeps the
-//!   bytes readable after jj-daemon evicts them, so they take disk outside
-//!   jj-daemon's cache budget until it closes.
+//!   before. Without a usable descriptor, the same unlocked fetch makes the
+//!   read's `ReadFile` too, kept under the same rule. Two readers asking at
+//!   once hold two slots until one answer is dropped. The descriptor must be a
+//!   regular file of the known size opened read-only. Without a slot, a
+//!   descriptor or a check, the file reads through windows until the answer is
+//!   dropped; a failed `pread`, or content jj-daemon could not fetch, fails
+//!   that read with `EIO` and the file reads through windows after it. The
+//!   answer is dropped, and the slot given back, wherever the window is. The
+//!   descriptor keeps the bytes readable after jj-daemon evicts them, so they
+//!   take disk outside jj-daemon's cache budget until it closes.
 //! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
 //!   overlay entry (see `checkout`): same inode, so open handles go on.
 //! * On the first write, truncate or change of the executable bit, the content
@@ -531,56 +532,70 @@ impl JjFile {
         let (cas, workspace) = cas_and_workspace(context).ok()?;
         let (cas, workspace) = (Arc::clone(cas), workspace.clone());
         let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
+        let (start, want, ask, windowed) = self.fetch_range(offset, len, size);
+        let read_file = {
+            let (cas, workspace) = (Arc::clone(&cas), workspace.clone());
+            let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
+            move |context: &FsContext<'_>| {
+                let bytes = context.block_on(cas.read_file_sized(
+                    &workspace,
+                    &origin_path,
+                    &file_id,
+                    start,
+                    Some(ask),
+                    Some(size),
+                ));
+                Fetched {
+                    file_id,
+                    size,
+                    start,
+                    want,
+                    windowed,
+                    bytes,
+                }
+            }
+        };
         if size > HANDOFF_MIN_BYTES {
             match self.content {
                 Content::ReadFile => {}
                 Content::File { .. } => return None,
                 // The slot is taken without the lock too: a result dropped
-                // under it gives the slot back.
+                // under it gives the slot back. Without a descriptor, the
+                // `ReadFile` the read then needs runs here as well.
                 Content::Unasked => {
                     return Some(ReadFetch::new(move |context| {
-                        let file = match HoldSlot::take(context) {
-                            None => Ok(None),
-                            Some(slot) => context
-                                .block_on(cas.open_content(
-                                    &workspace,
-                                    &origin_path,
-                                    &file_id,
-                                    size,
-                                ))
-                                .map(|file| {
-                                    file.filter(|file| usable(file, size))
-                                        .map(|file| (file, slot))
-                                }),
+                        let opened = HoldSlot::take(context).map(|slot| {
+                            let file = context.block_on(cas.open_content(
+                                &workspace,
+                                &origin_path,
+                                &file_id,
+                                size,
+                            ));
+                            (file, slot)
+                        });
+                        let answer = match opened {
+                            Some((Ok(Some(file)), slot)) if usable(&file, size) => {
+                                Ok(Ok((file, slot)))
+                            }
+                            // Not fetched: no second wait for it through
+                            // `ReadFile`.
+                            Some((Err(error), _)) => Err(error),
+                            // The slot goes back before the `ReadFile`.
+                            other => {
+                                drop(other);
+                                Ok(Err(read_file(context)))
+                            }
                         };
                         Box::new(HandedOver {
                             file_id,
                             size,
-                            file,
+                            answer,
                         })
                     }));
                 }
             }
         }
-        let (start, want, ask, windowed) = self.fetch_range(offset, len, size);
-        Some(ReadFetch::new(move |context| {
-            let bytes = context.block_on(cas.read_file_sized(
-                &workspace,
-                &origin_path,
-                &file_id,
-                start,
-                Some(ask),
-                Some(size),
-            ));
-            Box::new(Fetched {
-                file_id,
-                size,
-                start,
-                want,
-                windowed,
-                bytes,
-            })
-        }))
+        Some(ReadFetch::new(move |context| Box::new(read_file(context))))
     }
 
     /// Serves a read from an unlocked fetch if the file is still the clean
@@ -626,9 +641,10 @@ impl JjFile {
 
     /// Keeps jj-daemon's answer for the descriptor, asked without the lock,
     /// if the file is still the clean content it was asked for (same file id
-    /// and size) and no other read answered first, then serves the read as
-    /// `read` would; `None` otherwise, and the descriptor closes and its slot
-    /// is given back (see the module docs).
+    /// and size) and no other read answered first, then serves the read from
+    /// the descriptor or from the `ReadFile` made instead; `None` otherwise,
+    /// and a descriptor closes and its slot is given back (see the module
+    /// docs).
     fn read_clean_handed_over(
         &mut self,
         context: &FsContext<'_>,
@@ -645,16 +661,21 @@ impl JjFile {
         {
             return Ok(None);
         }
-        self.content = match handed_over.file {
-            Ok(Some((file, slot))) => Content::File { file, _slot: slot },
-            Ok(None) => Content::ReadFile,
+        match handed_over.answer {
+            Ok(Ok((file, slot))) => {
+                self.content = Content::File { file, _slot: slot };
+                self.read_clean(context, offset, buffer).map(Some)
+            }
+            Ok(Err(fetched)) => {
+                self.content = Content::ReadFile;
+                self.read_clean_fetched(fetched, offset, buffer)
+            }
             // Not fetched: no second wait for it through `ReadFile`.
             Err(error) => {
                 self.content = Content::ReadFile;
-                return Err(error);
+                Err(error)
             }
-        };
-        self.read_clean(context, offset, buffer).map(Some)
+        }
     }
 
     /// Forgets the window, where the last read ended, and the answer about
@@ -688,12 +709,13 @@ struct Fetched {
 }
 
 /// jj-daemon's answer for a clean file's descriptor, asked without the store
-/// lock: the descriptor and its slot, if it handed over a usable one, or the
-/// error if jj-daemon could not fetch the content.
+/// lock: the descriptor and its slot, if it handed over a usable one, else
+/// the `ReadFile` made instead; an error if jj-daemon could not fetch the
+/// content.
 struct HandedOver {
     file_id: FileId,
     size: u64,
-    file: VfsResult<Option<(std::fs::File, HoldSlot)>>,
+    answer: VfsResult<Result<(std::fs::File, HoldSlot), Fetched>>,
 }
 
 /// Fails a `ReadFile` reply that is not the `want` bytes asked for.

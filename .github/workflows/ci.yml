@@ -76,6 +76,10 @@ jobs:
       - name: Install protoc and FUSE 3
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
 
+      - name: Record the FUSE mounts
+        id: fuse-mounts
+        run: ci/fuse-mounts.sh record "$RUNNER_TEMP/fuse-mounts"
+
       - name: Run Tests
         env:
           # Fail, rather than skip, the check that the generated protobuf
@@ -84,6 +88,10 @@ jobs:
           # Fail, rather than skip, the FUSE mount tests of core_vfs_reimpl.
           JJ_VFS_REQUIRE_E2E: "1"
         run: cargo test --workspace --all-targets --all-features
+
+      - name: Check that the tests left no FUSE mount behind
+        if: ${{ !cancelled() && steps.fuse-mounts.outcome == 'success' }}
+        run: ci/fuse-mounts.sh check "$RUNNER_TEMP/fuse-mounts"
 
   conformance:
     # The conformance test (crates/jjfsd/tests/conformance.rs) against a real
@@ -195,6 +203,10 @@ jobs:
           cargo build -p jj-cli -p jj-daemon
           --config "patch.'https://github.com/jj-vcs/jj-vfs'.jjfsd-proto.path='$GITHUB_WORKSPACE/crates/jjfsd-proto'"
 
+      - name: Record the FUSE mounts
+        id: fuse-mounts
+        run: ci/fuse-mounts.sh record "$RUNNER_TEMP/fuse-mounts"
+
       - name: Run the conformance test
         env:
           JJ_DAEMON_BIN: ${{ github.workspace }}/jj-fork/target/debug/jj-daemon
@@ -204,3 +216,7 @@ jobs:
           # Fail, rather than skip, the FUSE mount test.
           JJ_VFS_REQUIRE_E2E: "1"
         run: cargo test -p jjfsd --test conformance
+
+      - name: Check that the tests left no FUSE mount behind
+        if: ${{ !cancelled() && steps.fuse-mounts.outcome == 'success' }}
+        run: ci/fuse-mounts.sh check "$RUNNER_TEMP/fuse-mounts"

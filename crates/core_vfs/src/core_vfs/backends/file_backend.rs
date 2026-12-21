@@ -126,11 +126,6 @@ pub trait FileBackend: Any + Send {
         Err(VfsError::unimplemented("Not supported"))
     }
 
-    /// Computes or retrieves the content digest string for this file.
-    fn get_digest(&mut self, _context: &FsContext<'_>) -> VfsResult<String> {
-        Err(VfsError::unimplemented("Not supported"))
-    }
-
     /// Returns the value of extended attribute `name`, or `ENODATA` if the
     /// attribute is not present.
     fn getxattr(&mut self, _context: &FsContext<'_>, _name: &OsStr) -> VfsResult<Vec<u8>> {

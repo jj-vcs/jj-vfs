@@ -59,9 +59,12 @@
 //!     `read` first checks that the handle is still open and fails with `EBADF`
 //!     if not (defensive: the kernel sends no release for a handle with a read
 //!     in flight). The backend then keeps the result only if the file is still
-//!     what the fetch read (jjfsd: clean, with the same file id, which names
-//!     the content, and the same size; for the descriptor, also only if no
-//!     other read's descriptor was kept first); otherwise it drops the result,
+//!     what the fetch read (jjfsd: a `ReadFile` reply if the file is clean with
+//!     the same file id, which names the content, the same size and the same
+//!     origin path, since jj-daemon may answer by path, and no other read kept
+//!     a descriptor meanwhile; a descriptor if the file is clean with the same
+//!     file id and size and no other read answered first, with a descriptor or
+//!     with a kept `ReadFile` reply and none); otherwise it drops the result,
 //!     an error included (a dropped descriptor closes and gives its overlay
 //!     slot back), and `read` runs under the lock as below. The fetch itself
 //!     holds no lock of the store and reaches no inode.

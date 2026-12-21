@@ -93,6 +93,15 @@ impl Tree {
         self
     }
 
+    /// The tree without `path` (a file, a symlink, or a directory and
+    /// everything below it).
+    pub fn without(mut self, path: &str) -> Self {
+        let below = format!("{path}/");
+        self.entries
+            .retain(|name, _| name != path && !name.starts_with(&below));
+        self
+    }
+
     /// The entries below `path`, as a tree of their own: loading it gives
     /// the id the fake serves for that directory.
     pub fn subtree(&self, path: &str) -> Tree {
@@ -198,4 +207,21 @@ fn id(kind: &str, bytes: &[u8]) -> Vec<u8> {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{kind}-{hash:016x}-{}", bytes.len()).into_bytes()
+}
+
+/// The committed `.gitignore` of [`workspace_tree`].
+pub const IGNORE_RULES: &str = "target/\n*.env\n";
+
+/// The tree the workspace operation scenarios start from: a `.gitignore`
+/// that ignores `target/` and `*.env`, a tracked file that the rules ignore
+/// (`src/local.env`), and ordinary files, a symlink and a nested directory.
+pub fn workspace_tree() -> Tree {
+    Tree::new()
+        .file(".gitignore", IGNORE_RULES)
+        .file("a.txt", "alpha")
+        .file("src/lib.rs", "lib")
+        .file("src/main.rs", "main")
+        .file("src/deep/x", "x")
+        .file("src/local.env", "SECRET")
+        .symlink("link", "a.txt")
 }

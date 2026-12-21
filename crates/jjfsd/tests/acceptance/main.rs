@@ -56,14 +56,25 @@ mod observe;
 mod subject;
 
 mod scenarios {
+    pub mod checkout_local_edits;
     pub mod clean_read;
+    pub mod concurrent_write_capture;
+    pub mod dirty_state;
     pub mod file_content;
     pub mod file_handles;
     pub mod file_modes;
+    pub mod generation_ack;
+    pub mod ignored_files;
     pub mod large_file;
     pub mod links;
     pub mod namespace_errnos;
     pub mod namespace_listing;
+    pub mod overlay_promotion;
+    pub mod read_only_on_mismatch;
     pub mod rename;
+    pub mod rename_during_capture;
     pub mod reserved_names;
+    pub mod restart_recovery;
+    pub mod snapshot_contents;
+    pub mod untrack_keep;
 }

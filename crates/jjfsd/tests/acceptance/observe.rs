@@ -133,18 +133,155 @@ pub fn errno<T>(result: io::Result<T>) -> Option<i32> {
 }
 
 /// The inode a path names, by `lstat`. Valid only within one run.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
 }
 
-#[allow(dead_code)]
 pub fn identity(path: &Path) -> io::Result<Identity> {
     let metadata = fs::symlink_metadata(path)?;
     Ok(Identity {
         dev: metadata.dev(),
         ino: metadata.ino(),
     })
+}
+
+/// The inode an open file is, by `fstat`. Valid only within one run.
+pub fn handle_identity(file: &fs::File) -> io::Result<Identity> {
+    let metadata = file.metadata()?;
+    Ok(Identity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+/// The umask of this process, read from `/proc/self/status` so that it is
+/// not changed to look at it (libtest runs scenarios on parallel threads and
+/// the umask is process-wide).
+pub fn process_umask() -> u32 {
+    let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .expect("a Umask line in /proc/self/status");
+    u32::from_str_radix(value.trim(), 8).expect("an octal umask")
+}
+
+/// The permission bits a new file gets (`create` asks for 0666) or a new
+/// directory gets (`mkdir` asks for 0777) under `umask`.
+pub fn mode_under_umask(requested: u32, umask: u32) -> u32 {
+    requested & !umask
+}
+
+/// How long a helper program (`touch`, `mkdir`, `fusermount3`) may run. Far
+/// above what it takes on a loaded machine: it ends a hang.
+pub const HELPER_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs `command` for at most `limit` and returns how it ended and what it
+/// wrote to stderr; its stdout is discarded. One that takes longer is killed
+/// and gives `TimedOut`. A child that SIGKILL cannot end (blocked in a request
+/// that its file system took and never answers) is left unreaped rather than
+/// waited for.
+pub fn output_within(
+    command: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> io::Result<(std::process::ExitStatus, String)> {
+    use std::io::Read as _;
+    use std::io::Seek as _;
+
+    // A file, not a pipe: no reading that could block, whoever else holds it.
+    let mut said = tempfile::tempfile()?;
+    let mut child = command
+        .stdout(std::process::Stdio::null())
+        .stderr(said.try_clone()?)
+        .spawn()?;
+    let program = command.get_program().to_owned();
+    let mut deadline = std::time::Instant::now() + limit;
+    let mut killed = false;
+    loop {
+        match child.try_wait()? {
+            Some(status) if !killed => {
+                said.rewind()?;
+                let mut bytes = Vec::new();
+                said.read_to_end(&mut bytes)?;
+                return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            Some(_) => break,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None if !killed => {
+                // A failed kill shows as a child that does not end.
+                let _ = child.kill();
+                killed = true;
+                deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            }
+            None => break,
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("{program:?} did not end within {limit:?}"),
+    ))
+}
+
+/// What a child process creates at a path.
+#[derive(Clone, Copy, Debug)]
+pub enum Make {
+    /// An empty file, by `touch` (`open` with mode 0666).
+    File,
+    /// A directory, by `mkdir` (mode 0777).
+    Dir,
+}
+
+/// Creates `path` in a child process whose umask is `umask`, so that the
+/// umask in effect for the creating call is known and this process's own is
+/// left alone. Returns the child's failure as an error.
+pub fn make_under_umask(umask: u32, make: Make, path: &Path) -> io::Result<()> {
+    let program = match make {
+        Make::File => "touch",
+        Make::Dir => "mkdir",
+    };
+    // `sh` sets the umask and replaces itself with the program. The umask and
+    // the path are positional arguments, never part of the script text.
+    let mut command = std::process::Command::new("sh");
+    command
+        .args(["-c", "umask \"$1\"; exec \"$2\" -- \"$3\"", "sh"])
+        .arg(format!("{umask:04o}"))
+        .arg(program)
+        .arg(path);
+    let (status, said) = output_within(&mut command, HELPER_LIMIT)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{program} {path:?} under umask {umask:04o}: {said}"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    /// A helper that does not end is killed and reported, and one that does
+    /// gives its status and what it said.
+    #[test]
+    fn a_helper_has_a_deadline() {
+        let run = |script: &'static str, limit: std::time::Duration| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut command = std::process::Command::new("sh");
+                let _ = sender.send(output_within(command.args(["-c", script]), limit));
+            });
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("output_within did not return")
+        };
+        let hung = run("exec sleep 30", std::time::Duration::from_millis(300)).unwrap_err();
+        assert_eq!(hung.kind(), io::ErrorKind::TimedOut, "{hung}");
+        let (status, said) = run("echo why >&2; exit 7", HELPER_LIMIT).unwrap();
+        assert_eq!((status.code(), said.as_str()), (Some(7), "why\n"));
+    }
 }

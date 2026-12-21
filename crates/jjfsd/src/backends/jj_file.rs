@@ -37,22 +37,29 @@
 //!   0 that covers the whole file.
 //! * A `ReadFile` of a clean file whose size is known runs without the store
 //!   lock (`read_fetch`, see `core_vfs_reimpl::locking`), except while the
-//!   descriptor below is unasked or held. Its bytes are kept, as the window or
-//!   for the one read, only if the file is still clean with the same file id
-//!   and size when the lock is taken again; otherwise the read runs under the
-//!   lock as before (a write made the file dirty, a checkout gave it other
-//!   content). Two readers of one file may fetch the same window; the last one
-//!   kept wins.
+//!   descriptor below is held or unasked (then asking for it runs without the
+//!   lock instead). Its bytes are kept, as the window or for the one read, only
+//!   if the file is still clean with the same file id and size when the lock is
+//!   taken again; otherwise the read runs under the lock as before (a write
+//!   made the file dirty, a checkout gave it other content). Two readers of one
+//!   file may fetch the same window; the last one kept wins.
 //! * Clean and larger than `HANDOFF_MIN_BYTES`: the first read asks jj-daemon
 //!   once for an open, read-only descriptor of the file in its content cache
 //!   (`CasClient::open_content`), holding one of the overlay's slots for open
 //!   files (see `Overlay::take_hold_slot`), and then serves every read with
-//!   `pread` on it, no `ReadFile`, no window. The descriptor must be a regular
-//!   file of the known size opened read-only. Without a slot, a descriptor or a
-//!   check, the file reads through windows until the answer is dropped; a
-//!   failed `pread`, or content jj-daemon could not fetch, fails that read with
-//!   `EIO` and the file reads through windows after it. The answer is dropped,
-//!   and the slot given back, wherever the window is. The descriptor keeps the
+//!   `pread` on it, no `ReadFile`, no window. When the size is known, the slot
+//!   and the descriptor are asked for without the store lock, as the `ReadFile`
+//!   above (jj-daemon may download the whole file first), and the answer is
+//!   kept under the lock only if the file is still clean with the same file id
+//!   and size and no other read answered first; otherwise the descriptor
+//!   closes, the slot is given back, and the read runs under the lock as
+//!   before. Two readers asking at once hold two slots until one answer is
+//!   dropped. The descriptor must be a regular file of the known size opened
+//!   read-only. Without a slot, a descriptor or a check, the file reads through
+//!   windows until the answer is dropped; a failed `pread`, or content
+//!   jj-daemon could not fetch, fails that read with `EIO` and the file reads
+//!   through windows after it. The answer is dropped, and the slot given back,
+//!   wherever the window is. The descriptor keeps the
 //!   bytes readable after jj-daemon evicts them, so they take disk outside
 //!   jj-daemon's cache budget until it closes.
 //! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
@@ -501,9 +508,10 @@ impl JjFile {
         n
     }
 
-    /// The `ReadFile` of a clean file's read that vfs_core may make without
-    /// the store lock (see the module docs): only for a known size, a window
-    /// miss before the end, and not while a descriptor is unasked or held.
+    /// The call to jj-daemon of a clean file's read that vfs_core may make
+    /// without the store lock (see the module docs): only for a known size
+    /// and a window miss before the end; the descriptor while it is unasked,
+    /// else a `ReadFile` unless the descriptor is held.
     fn fetch_clean(&self, context: &FsContext<'_>, offset: u64, len: usize) -> Option<ReadFetch> {
         let JjFileState::Clean {
             file_id,
@@ -520,13 +528,41 @@ impl JjFile {
         if len == 0 || offset >= size || in_window {
             return None;
         }
-        if size > HANDOFF_MIN_BYTES && !matches!(self.content, Content::ReadFile) {
-            return None;
-        }
-        let (start, want, ask, windowed) = self.fetch_range(offset, len, size);
         let (cas, workspace) = cas_and_workspace(context).ok()?;
         let (cas, workspace) = (Arc::clone(cas), workspace.clone());
         let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
+        if size > HANDOFF_MIN_BYTES {
+            match self.content {
+                Content::ReadFile => {}
+                Content::File { .. } => return None,
+                // The slot is taken without the lock too: a result dropped
+                // under it gives the slot back.
+                Content::Unasked => {
+                    return Some(ReadFetch::new(move |context| {
+                        let file = match HoldSlot::take(context) {
+                            None => Ok(None),
+                            Some(slot) => context
+                                .block_on(cas.open_content(
+                                    &workspace,
+                                    &origin_path,
+                                    &file_id,
+                                    size,
+                                ))
+                                .map(|file| {
+                                    file.filter(|file| usable(file, size))
+                                        .map(|file| (file, slot))
+                                }),
+                        };
+                        Box::new(HandedOver {
+                            file_id,
+                            size,
+                            file,
+                        })
+                    }));
+                }
+            }
+        }
+        let (start, want, ask, windowed) = self.fetch_range(offset, len, size);
         Some(ReadFetch::new(move |context| {
             let bytes = context.block_on(cas.read_file_sized(
                 &workspace,
@@ -588,6 +624,39 @@ impl JjFile {
         )))
     }
 
+    /// Keeps jj-daemon's answer for the descriptor, asked without the lock,
+    /// if the file is still the clean content it was asked for (same file id
+    /// and size) and no other read answered first, then serves the read as
+    /// `read` would; `None` otherwise, and the descriptor closes and its slot
+    /// is given back (see the module docs).
+    fn read_clean_handed_over(
+        &mut self,
+        context: &FsContext<'_>,
+        handed_over: HandedOver,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let JjFileState::Clean { file_id, .. } = &self.state else {
+            return Ok(None);
+        };
+        if *file_id != handed_over.file_id
+            || self.size != Some(handed_over.size)
+            || !matches!(self.content, Content::Unasked)
+        {
+            return Ok(None);
+        }
+        self.content = match handed_over.file {
+            Ok(Some((file, slot))) => Content::File { file, _slot: slot },
+            Ok(None) => Content::ReadFile,
+            // Not fetched: no second wait for it through `ReadFile`.
+            Err(error) => {
+                self.content = Content::ReadFile;
+                return Err(error);
+            }
+        };
+        self.read_clean(context, offset, buffer).map(Some)
+    }
+
     /// Forgets the window, where the last read ended, and the answer about
     /// jj-daemon's descriptor (closing it and giving its slot back).
     fn drop_window(&mut self) {
@@ -616,6 +685,15 @@ struct Fetched {
     want: u64,
     windowed: bool,
     bytes: VfsResult<Vec<u8>>,
+}
+
+/// jj-daemon's answer for a clean file's descriptor, asked without the store
+/// lock: the descriptor and its slot, if it handed over a usable one, or the
+/// error if jj-daemon could not fetch the content.
+struct HandedOver {
+    file_id: FileId,
+    size: u64,
+    file: VfsResult<Option<(std::fs::File, HoldSlot)>>,
 }
 
 /// Fails a `ReadFile` reply that is not the `want` bytes asked for.
@@ -699,16 +777,23 @@ impl FileBackend for JjFile {
 
     fn read_fetched(
         &mut self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         fetched: Box<dyn Any>,
         offset: i64,
         buffer: &mut [u8],
     ) -> VfsResult<Option<usize>> {
-        let (Ok(fetched), Ok(offset)) = (fetched.downcast::<Fetched>(), u64::try_from(offset))
-        else {
+        let Ok(offset) = u64::try_from(offset) else {
             return Ok(None);
         };
-        self.read_clean_fetched(*fetched, offset, buffer)
+        match fetched.downcast::<Fetched>() {
+            Ok(fetched) => self.read_clean_fetched(*fetched, offset, buffer),
+            Err(fetched) => match fetched.downcast::<HandedOver>() {
+                Ok(handed_over) => {
+                    self.read_clean_handed_over(context, *handed_over, offset, buffer)
+                }
+                Err(_) => Ok(None),
+            },
+        }
     }
 
     fn write(

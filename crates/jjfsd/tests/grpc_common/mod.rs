@@ -299,8 +299,11 @@ impl VfsObjects for Objects {
 
     async fn list_workspaces(
         &self,
-        _: Request<ListWorkspacesRequest>,
+        request: Request<ListWorkspacesRequest>,
     ) -> Result<Response<ListWorkspacesResponse>, Status> {
+        // Lists every workspace, as a jj-daemon from before the filter.
+        self.0
+            .note("list_workspaces", &request.into_inner().workspace, "");
         Ok(Response::new(ListWorkspacesResponse {
             workspaces: self.0.workspaces.lock().unwrap().clone(),
         }))

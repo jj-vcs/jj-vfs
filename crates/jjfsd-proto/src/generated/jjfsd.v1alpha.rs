@@ -55,8 +55,15 @@ pub struct HelloResponse {
     pub features: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ListWorkspacesRequest {}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListWorkspacesRequest {
+    /// If set, only this workspace is listed (none if jj-daemon doesn't serve
+    /// it), and jj-daemon loads no other. Unset lists every workspace. A
+    /// jj-daemon from before this field ignores it and lists every workspace,
+    /// so a client looks for its own workspace in the answer either way.
+    #[prost(message, optional, tag = "1")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListWorkspacesResponse {

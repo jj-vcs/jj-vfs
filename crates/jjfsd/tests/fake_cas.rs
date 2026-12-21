@@ -84,6 +84,17 @@ async fn list_workspaces_returns_added_workspaces() {
 }
 
 #[tokio::test]
+async fn workspace_info_finds_the_workspace() {
+    let cas = FakeCas::new();
+    let root = cas.insert_tree(vec![]);
+    cas.add_workspace(ws(), root.clone(), vec![7]);
+    let info = cas.workspace_info(&ws()).await.unwrap().unwrap();
+    assert_eq!(info.root_tree_id, root);
+    let missing = WorkspaceRef::new("repo", "missing");
+    assert_eq!(cas.workspace_info(&missing).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn read_tree_sorts_entries_by_name() {
     let cas = FakeCas::new();
     let id = cas.insert_file(b"x");

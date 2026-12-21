@@ -229,9 +229,7 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
         )));
     }
     let root_tree_id = handle
-        .block_on(cas.list_workspaces())?
-        .into_iter()
-        .find(|info| info.workspace == args.workspace)
+        .block_on(cas.workspace_info(&args.workspace))?
         .map(|info| info.root_tree_id)
         .ok_or_else(|| {
             VfsError::not_found_with_message(format!(

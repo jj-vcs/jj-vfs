@@ -203,7 +203,7 @@ async fn unimplemented_rpcs_report_unimplemented() {
     let (_dir, channel) = serve().await;
     let mut objects = VfsObjectsClient::new(channel.clone());
     let status = objects
-        .list_workspaces(ListWorkspacesRequest {})
+        .list_workspaces(ListWorkspacesRequest::default())
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::Unimplemented);

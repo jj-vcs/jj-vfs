@@ -23,8 +23,9 @@
 //! RPC, with their workspace and path, so tests can assert that an operation
 //! made no call (for example, that `stat` reads no file content) or which
 //! origin path it read, and it can fail one RPC on demand
-//! ([`FakeCas::inject_error`]) or hold the `ReadFile` calls of one path until
-//! a test lets them go ([`FakeCas::hold_read_file`]).
+//! ([`FakeCas::inject_error`]) or hold the `ReadFile` or `open_content` calls
+//! of one path until a test lets them go ([`FakeCas::hold_read_file`],
+//! [`FakeCas::hold_open_content`]).
 //!
 //! Workspace and path arguments are logged but do not change the result, as
 //! with a content store.
@@ -171,9 +172,11 @@ struct State {
     serve_content: Option<ServeContent>,
     /// Gates that hold the `ReadFile` calls of a repo path.
     read_gates: HashMap<String, ReadGate>,
+    /// Gates that hold the `open_content` calls of a repo path.
+    content_gates: HashMap<String, ReadGate>,
 }
 
-/// Holds `ReadFile` calls until opened; see [`FakeCas::hold_read_file`].
+/// Holds calls until opened; see [`FakeCas::hold_read_file`].
 #[derive(Clone, Default)]
 pub struct ReadGate(Arc<(Mutex<GateState>, Condvar)>);
 
@@ -211,10 +214,7 @@ impl ReadGate {
         let mut state = state.lock().unwrap();
         state.open = true;
         changed.notify_all();
-        assert!(
-            !state.expired,
-            "a held ReadFile stopped waiting at the gate"
-        );
+        assert!(!state.expired, "a held call stopped waiting at the gate");
     }
 
     /// Counts a call and blocks its thread until the gate opens, at most
@@ -262,6 +262,7 @@ impl FakeCas {
                 read_ranges: Vec::new(),
                 serve_content: None,
                 read_gates: HashMap::new(),
+                content_gates: HashMap::new(),
             }),
         }
     }
@@ -345,6 +346,17 @@ impl FakeCas {
         let gate = ReadGate::default();
         self.state()
             .read_gates
+            .insert(repo_path.to_owned(), gate.clone());
+        gate
+    }
+
+    /// Holds every later `open_content` at `repo_path` that
+    /// [`Self::serve_content`] answers until the returned gate opens, as
+    /// [`Self::hold_read_file`] does.
+    pub fn hold_open_content(&self, repo_path: &str) -> ReadGate {
+        let gate = ReadGate::default();
+        self.state()
+            .content_gates
             .insert(repo_path.to_owned(), gate.clone());
         gate
     }
@@ -503,6 +515,10 @@ impl CasClient for FakeCas {
     ) -> VfsResult<Option<std::fs::File>> {
         if self.state().serve_content.is_none() {
             return Ok(None);
+        }
+        let gate = self.state().content_gates.get(repo_path).cloned();
+        if let Some(gate) = gate {
+            gate.pass();
         }
         // An injected error stands for content jj-daemon could not fetch.
         let state = self.begin(Rpc::OpenContent, Some(workspace), Some(repo_path))?;

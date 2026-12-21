@@ -47,30 +47,35 @@
 //!   Bogdan). C-C's "I/O happens outside the store lock" is read as "nothing
 //!   that waits on jj-daemon's command flow under the lock". So:
 //!   - Outside the lock: a read's fetch that the file backend offers
-//!     (`FileBackend::read_fetch`; in jjfsd, the `ReadFile` of a clean file
-//!     whose size is known, outside its window and not served by jj-daemon's
-//!     descriptor). `VfsCore::read` takes the lock to ask for the fetch,
-//!     releases it while the fetch runs, and takes it again to hand the result
-//!     to `FileBackend::read_fetched`; only for the first byte of a reply, so a
+//!     (`FileBackend::read_fetch`; in jjfsd, for a clean file whose size is
+//!     known, the first request for jj-daemon's descriptor of a file larger
+//!     than 512 KiB, during which jj-daemon may download the whole file, and a
+//!     `ReadFile` outside its window and not served by that descriptor).
+//!     `VfsCore::read` takes the lock to ask for the fetch, releases it while
+//!     the fetch runs, and takes it again to hand the result to
+//!     `FileBackend::read_fetched`; only for the first byte of a reply, so a
 //!     reply never joins bytes from before and after a change. In between the
 //!     inode may change in any way. `read` first checks that the handle is
 //!     still open and fails with `EBADF` if not (defensive: the kernel sends no
 //!     release for a handle with a read in flight). The backend then keeps the
 //!     result only if the file is still what the fetch read (jjfsd: clean, with
-//!     the same file id, which names the content, and the same size); otherwise
-//!     it drops the result, an error included, and `read` runs under the lock
+//!     the same file id, which names the content, and the same size; for the
+//!     descriptor, also only if no other read's descriptor was kept first);
+//!     otherwise it drops the result, an error included (a dropped descriptor
+//!     closes and gives its overlay slot back), and `read` runs under the lock
 //!     as below. The fetch itself holds no lock of the store and reaches no
 //!     inode.
 //!   - Allowed under the lock: a hydration (`ReadTree`) and the other reads of
 //!     a clean file (in jjfsd, a `StatFile` the first time when its size is not
-//!     known, jj-daemon's descriptor for a file larger than 512 KiB, and a
-//!     `ReadFile` the backend did not offer as a fetch), done inside backend
-//!     methods through `FsContext::block_on` (README,
-//!     `HydratingDirectoryBackend`). jj-daemon's `VfsObjects` never waits on
-//!     its workspace lock. Every call has a 10 s deadline, but for `ReadFile`
-//!     it applies to each chunk and for the descriptor to each frame (a
-//!     `pending` frame restarts it), so a large file's download can hold the
-//!     lock longer. The provisional decision above covers these calls.
+//!     known, jj-daemon's descriptor for a file larger than 512 KiB when the
+//!     unlocked answer was dropped or the size was not known, and a `ReadFile`
+//!     the backend did not offer as a fetch), done inside backend methods
+//!     through `FsContext::block_on` (README, `HydratingDirectoryBackend`).
+//!     jj-daemon's `VfsObjects` never waits on its workspace lock. Every call
+//!     has a 10 s deadline, but for `ReadFile` it applies to each chunk and for
+//!     the descriptor to each frame (a `pending` frame restarts it), so a large
+//!     file's download can hold the lock longer. The provisional decision above
+//!     covers these calls.
 //!   - Also allowed under the lock: a disk `fsync` for an application's `fsync`
 //!     or `fdatasync` (`FileBackend::fsync`; jjfsd syncs a dirty file's staging
 //!     file, the staging directory and, after the file's first change,

@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A clean file's `ReadFile` runs without the store lock: other requests go
-//! on while it waits, and what it fetched is kept only if the file is still
-//! the content it read. Driven through vfs_core from several threads, as
-//! FUSE request threads would, with `FakeCas` holding the `ReadFile`.
+//! A clean file's `ReadFile`, and the first request for jj-daemon's
+//! descriptor of a file over 512 KiB, run without the store lock: other
+//! requests go on while they wait, and what they got is kept only if the file
+//! is still the content asked for. Driven through vfs_core from several
+//! threads, as FUSE request threads would, with `FakeCas` holding the call.
 
 mod write_support;
 mod write_support_control;
@@ -62,7 +63,7 @@ fn read_on_thread(
 }
 
 /// Runs `f` on another thread and returns its result; fails if it takes
-/// longer than 5 s, as it would waiting for a held `ReadFile`.
+/// longer than 5 s, as it would waiting for a held call to jj-daemon.
 fn finishes<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -70,7 +71,7 @@ fn finishes<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'stati
     });
     receiver
         .recv_timeout(Duration::from_secs(5))
-        .unwrap_or_else(|_| panic!("{what} waited for another file's ReadFile"))
+        .unwrap_or_else(|_| panic!("{what} waited for another file's call to jj-daemon"))
 }
 
 /// A tree entry for a file of `content` whose size the tree gives.
@@ -282,6 +283,23 @@ fn a_file_over_512_kib_asks_for_the_descriptor_not_a_fetch() {
     assert_eq!((calls.open_content, calls.read_file), (1, 0));
 }
 
+/// Content jj-daemon could not fetch fails the read, asked without the store
+/// lock too, without a second wait through `ReadFile`.
+#[test]
+fn content_that_could_not_be_fetched_fails_the_read_without_read_file() {
+    let cas = Arc::new(FakeCas::new());
+    let content = vec![7; (512 << 10) + 1];
+    let root = cas.insert_tree(vec![sized(&cas, "big", &content)]);
+    cas.serve_content(Box::new(|content| Some(cached(content))));
+    cas.inject_error(Rpc::OpenContent, VfsError::eio("jj-server sent nothing"));
+    let m = Mount::new(cas, root);
+    let (ino, fh) = open(&m, "big", libc::O_RDONLY);
+    let error = m.fs.read(owner(), ino, fh, 0, 1 << 20).unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    let calls = m.env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 0));
+}
+
 #[test]
 fn a_read_crossing_windows_is_wholly_old_or_wholly_new() {
     const WINDOW: usize = 4 << 20;
@@ -319,5 +337,96 @@ fn a_read_crossing_windows_is_wholly_old_or_wholly_new() {
     assert!(
         reply.iter().all(|byte| *byte == reply[0]),
         "the reply mixes the old and the new content"
+    );
+}
+
+/// A mount of a clean `big` file over 512 KiB whose content jj-daemon hands
+/// over as a descriptor, and of `a.txt`, with a gate holding every request
+/// for `big`'s descriptor.
+fn held_descriptor_mount(content: &[u8]) -> (Arc<Mount>, ReadGate) {
+    let cas = Arc::new(FakeCas::new());
+    let root = cas.insert_tree(vec![
+        sized(&cas, "a.txt", b"alpha"),
+        sized(&cas, "big", content),
+    ]);
+    cas.serve_content(Box::new(|content| Some(cached(content))));
+    let gate = cas.hold_open_content("big");
+    (Arc::new(Mount::new(cas, root)), gate)
+}
+
+/// Whether no slot for open files is taken: with one slot in all, it can
+/// be taken.
+fn slots_all_free(m: &Mount) -> bool {
+    let overlay = &m.env.overlay;
+    overlay.set_max_held_files(1);
+    let free = overlay.take_hold_slot();
+    if free {
+        overlay.give_back_hold_slot();
+    }
+    overlay.set_max_held_files(1 << 20);
+    free
+}
+
+#[test]
+fn a_read_of_another_file_goes_on_while_a_descriptor_is_asked_for() {
+    let content = vec![7; (512 << 10) + 1];
+    let (m, gate) = held_descriptor_mount(&content);
+    let (big, big_fh) = open(&m, "big", libc::O_RDONLY);
+    let (a, a_fh) = open(&m, "a.txt", libc::O_RDONLY);
+    let reader = read_on_thread(&m, big, big_fh);
+    assert!(gate.wait_held(1));
+
+    let other = Arc::clone(&m);
+    let a_content = finishes("a read of a.txt", move || {
+        other.fs.read(owner(), a, a_fh, 0, 1 << 20).unwrap()
+    });
+    assert_eq!(a_content, b"alpha");
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), content);
+    let calls = m.env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 1));
+}
+
+#[test]
+fn a_write_while_a_descriptor_is_asked_for_drops_it() {
+    let (m, gate) = held_descriptor_mount(&vec![7; (512 << 10) + 1]);
+    let (big, fh) = open(&m, "big", libc::O_RDONLY);
+    let reader = read_on_thread(&m, big, fh);
+    assert!(gate.wait_held(1));
+
+    let writer = Arc::clone(&m);
+    finishes("a write of big", move || writer.write("big", b"new"));
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), b"new");
+    assert!(slots_all_free(&m), "the dropped descriptor kept its slot");
+}
+
+#[test]
+fn a_checkout_while_a_descriptor_is_asked_for_never_serves_the_old_content() {
+    let size = (512 << 10) + 1;
+    let (m, gate) = held_descriptor_mount(&vec![b'o'; size]);
+    let (big, fh) = open(&m, "big", libc::O_RDONLY);
+    let reader = read_on_thread(&m, big, fh);
+    assert!(gate.wait_held(1));
+
+    // Same size: only the file id tells the two contents apart.
+    let cas = &m.env.cas;
+    let other = cas.insert_tree(vec![
+        sized(cas, "a.txt", b"alpha"),
+        sized(cas, "big", &vec![b'n'; size]),
+    ]);
+    let checkout = Arc::clone(&m);
+    finishes("a checkout", move || {
+        checkout.handler().checkout(&other, None).unwrap()
+    });
+
+    gate.open();
+    // The read ends after the checkout, so it reads the new content.
+    assert_eq!(reader.join().unwrap(), vec![b'n'; size]);
+    assert_eq!(
+        m.fs.read(owner(), big, fh, 0, 1 << 20).unwrap(),
+        vec![b'n'; size]
     );
 }

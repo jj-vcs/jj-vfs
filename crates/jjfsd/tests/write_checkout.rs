@@ -988,3 +988,16 @@ fn a_snapshot_keeps_a_written_files_mode() {
         "after a checkout"
     );
 }
+
+/// The count at a stop must not ask jj-daemon: here for the target of a
+/// renamed symlink that no lookup loaded (the kernel looks up first, so on a
+/// mount this needs a rename through a name cached from before a checkout).
+#[test]
+fn the_count_at_a_stop_reads_no_symlink_target() {
+    let m = Mount::fixture();
+    m.list("");
+    m.rename("link", "moved");
+    let before = m.env.cas.calls().read_symlink;
+    m.handler().changes_left().unwrap();
+    assert_eq!(m.env.cas.calls().read_symlink, before);
+}

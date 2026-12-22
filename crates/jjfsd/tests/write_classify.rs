@@ -1403,3 +1403,222 @@ fn a_tracked_file_in_a_renamed_directory_edited_under_a_new_rule_stays_tracked()
     assert_eq!(m.read("src2/lib.rs"), b"edited lib");
     assert_eq!(overlay_files(&m), 0, "nothing moved into the overlay");
 }
+
+/// Once a stop gave up on jj-daemon, a snapshot asks it for nothing more under
+/// the store lock, neither rule files nor trees: one that needs any fails, and
+/// reports nothing.
+#[test]
+fn a_snapshot_reads_nothing_once_fetching_is_closed() {
+    let m = mount_with_rules("*.o\n");
+    m.write("src/x.o", b"object");
+    m.write("src/deep/y.o", b"object");
+    let root = committed_root(&m, "*.tmp\n", &[]);
+    // Restarted, nothing is hydrated: neither the rules nor the directories
+    // that hold the ignored files.
+    let m = m.restart(root);
+    m.env.overlay.close_fetching();
+    let before = m.env.cas.calls();
+    m.handler().snapshot().unwrap_err();
+    let after = m.env.cas.calls();
+    assert_eq!(after.read_tree, before.read_tree);
+    assert_eq!(after.read_file, before.read_file);
+    assert!(m.handler().has_dirty_entries(), "nobody could tell");
+    // A user's call right after reads what the snapshot was refused.
+    assert_eq!(m.list("src"), ["deep", "lib.rs", "main.rs", "x.o"]);
+    assert!(!m.env.overlay.nothing_to_snapshot(), "nobody could tell");
+
+    // Nor the tree that tells whether a path is tracked.
+    let m = mount_with_rules("*.o\n");
+    m.write("src/x.o", b"object");
+    let (_, generation) = snap(&m);
+    let root = committed_root(&m, "*.o\n", &[]);
+    m.handler().checkout(&root, Some(generation)).unwrap();
+    m.env.overlay.close_fetching();
+    let before = m.env.cas.calls().read_tree;
+    m.handler().snapshot().unwrap_err();
+    assert_eq!(m.env.cas.calls().read_tree, before);
+    assert!(!m.env.overlay.nothing_to_snapshot(), "nobody could tell");
+
+    // Refused before the walk, it makes no pin: nothing touches the directory.
+    let m = mount_with_rules("*.o\n");
+    m.write("src/x.o", b"object");
+    m.write("a.txt", b"edited");
+    let root = committed_root(&m, "*.o\n", &[]);
+    m.handler().checkout(&root, Some(0)).unwrap();
+    m.env.overlay.close_fetching();
+    let pins = m.env.state_dir.path().join("pins");
+    let touched = || std::fs::metadata(&pins).unwrap().modified().unwrap();
+    let before = touched();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    m.handler().snapshot().unwrap_err();
+    assert_eq!(touched(), before, "a pin was made");
+    assert_eq!(m.read("a.txt"), b"edited");
+    assert!(m.handler().changes_left().unwrap().count > 0);
+
+    // Refused in the walk, by the content of a renamed file, it leaves none,
+    // and sends no notice that would bring the next snapshot at once.
+    let mut m = mount_with_rules("*.log\n");
+    m.list("src");
+    m.rename("src/main.rs", "src/main.log");
+    snapshot_paths(&m);
+    m.rename("src/lib.rs", "src/lib.log");
+    m.env.overlay.close_fetching();
+    m.env.drain_signals();
+    m.handler().snapshot().unwrap_err();
+    assert_eq!(m.env.drain_signals(), 0);
+    let pins = std::fs::read_dir(m.env.state_dir.path().join("pins")).unwrap();
+    assert_eq!(pins.count(), 0);
+}
+
+/// Ignored files in a directory that cannot be read are not checked by a
+/// snapshot, and the next one that can read it checks them.
+#[test]
+fn ignored_files_in_an_unreadable_directory_stay_unchecked() {
+    use jjfsd::fake_cas::Rpc;
+    let m = mount_with_rules("*.o\n");
+    m.write("src/x.o", b"object");
+    let root = committed_root(&m, "*.tmp\n", &[]);
+    let m = m.restart(root);
+    let gone = core_vfs_reimpl::error::VfsError::unavailable("no jj-daemon");
+    m.env.cas.inject_error_at(Rpc::ReadTree, "src", gone);
+    assert_eq!(snapshot_paths(&m), Vec::<String>::new());
+    assert!(!m.env.overlay.nothing_to_snapshot(), "nobody could tell");
+    m.env.cas.clear_error(Rpc::ReadTree);
+    // A directory that failed is not asked for again at once (`RETRY_PAUSE`).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(snapshot_paths(&m), ["src/x.o"]);
+}
+
+/// Ignored files in a directory that the tree no longer has do not stay
+/// unchecked: else no stop would end early again.
+#[test]
+fn ignored_files_in_a_removed_directory_are_not_unchecked() {
+    use write_support_dirs::file;
+    for deep_only in [false, true] {
+        let m = mount_with_rules("*.o\n");
+        m.write("src/deep/x.o", b"object");
+        let cas = m.env.cas.clone();
+        let mut entries = vec![file(".gitignore", cas.insert_file(b"*.o\n"))];
+        if deep_only {
+            let src = cas.insert_tree(vec![file("lib.rs", cas.insert_file(b"lib"))]);
+            entries.push(write_support_dirs::tree("src", src));
+        }
+        let m = m.restart(cas.insert_tree(entries));
+        snapshot_paths(&m);
+        assert!(m.env.overlay.nothing_to_snapshot(), "{deep_only}");
+    }
+}
+
+/// New excludes can make a change of an ignored file as a checkout can.
+#[test]
+fn new_excludes_leave_ignored_files_to_be_checked() {
+    let m = mount_with_rules("# nothing\n");
+    let excludes = |rules: &[u8]| jjfsd::settings::Settings {
+        excludes: vec![jjfsd::settings::IgnoreFile {
+            origin: "global".to_owned(),
+            content: rules.to_vec(),
+        }],
+        jj_lib_version: jjfsd::settings::JJ_LIB_VERSION.to_owned(),
+    };
+    m.env.overlay.apply_settings(&excludes(b"*.o\n"));
+    m.write("x.o", b"object");
+    snapshot_paths(&m);
+    let asked = m.env.overlay.classifier().examinations_asked();
+    m.env.overlay.apply_settings(&excludes(b"*.tmp\n"));
+    assert_ne!(m.env.overlay.classifier().examinations_asked(), asked);
+    assert!(m.env.overlay.classifier().examination_due());
+    assert!(snapshot_paths(&m).contains(&"x.o".to_owned()));
+}
+
+/// The names of a hard link are in doubt while the rules cannot be read.
+#[test]
+fn a_link_whose_rules_cannot_be_read_stays_unchecked() {
+    use jjfsd::fake_cas::Rpc;
+    let m = mount_with_rules("*.o\n");
+    m.write("a.o", b"object");
+    m.link("a.o", "b.o").unwrap();
+    let (_, generation) = snap(&m);
+    let root = committed_root(&m, "a.o\n", &[]);
+    m.handler().checkout(&root, Some(generation)).unwrap();
+    let gone = core_vfs_reimpl::error::VfsError::unavailable("no jj-daemon");
+    m.env.cas.inject_error(Rpc::ReadFile, gone);
+    snapshot_paths(&m);
+    assert!(m.env.overlay.classifier().examination_due());
+    m.env.cas.clear_error(Rpc::ReadFile);
+    assert!(snapshot_paths(&m).contains(&"b.o".to_owned()));
+    assert!(!m.env.overlay.classifier().examination_due());
+}
+
+/// The count of what a stop leaves behind, which must not call jj-daemon.
+fn count_without_a_call(m: &Mount) -> usize {
+    let before = m.env.cas.call_log().len();
+    let left = m.handler().changes_left().unwrap();
+    let calls = &m.env.cas.call_log()[before..];
+    assert!(calls.is_empty(), "the count called jj-daemon: {calls:?}");
+    left.count
+}
+
+/// The count asks jj-daemon for nothing, whatever a snapshot would have to read
+/// in its place, and spoils nothing for the snapshot that can.
+#[test]
+fn the_count_at_a_stop_never_calls_jj_daemon() {
+    // Rule files, and the trees that tell whether a path is tracked.
+    let m = mount_with_rules("*.o\n");
+    m.write("src/fresh.txt", b"fresh");
+    m.write("fresh.tmp", b"fresh");
+    let root = committed_root(&m, "*.tmp\n", &[]);
+    m.handler().checkout(&root, Some(0)).unwrap();
+    assert!(count_without_a_call(&m) > 0);
+
+    // The content of a clean file that a rename brought to an ignored name.
+    let m = mount_with_rules("*.log\n");
+    // This one moves, so the rules and the trees' listings are in memory.
+    m.list("src");
+    m.rename("src/main.rs", "src/main.log");
+    snapshot_paths(&m);
+    m.rename("a.txt", "a.log");
+    m.rename("src/lib.rs", "src/lib.log");
+    let index = m.env.state_dir.path().join(OVERLAY_DIR_NAME).join("index");
+    let lines = std::fs::read(&index).unwrap();
+    assert_eq!(count_without_a_call(&m), 6, "with two from before");
+    assert_eq!(std::fs::read(&index).unwrap(), lines, "nothing moved");
+    let mut paths = snapshot_paths(&m);
+    paths.sort();
+    assert_eq!(paths, [".gitignore", "a.txt", "src/lib.rs", "src/main.rs"]);
+    assert_eq!(m.read("a.log"), b"alpha");
+
+    // The target of a clean symlink, at an ignored name and at another one.
+    for name in ["link.log", "moved"] {
+        let m = mount_with_rules("*.log\n");
+        m.list("");
+        m.rename("link", name);
+        assert_eq!(count_without_a_call(&m), 3, "with `.gitignore`");
+    }
+
+    // Directories nobody read, with ignored files below them.
+    let m = mount_with_rules("*.o\n");
+    m.write("src/deep/y.o", b"object");
+    let root = committed_root(&m, "*.o\n", &[]);
+    let m = m.restart(root);
+    m.write("fresh.txt", b"fresh");
+    assert_eq!(count_without_a_call(&m), 1);
+    assert_eq!(m.list("src/deep"), ["x", "y.o"]);
+
+    // A tree entry that an ignored directory of its name displaced: the next
+    // lookup in its directory reads it. The count makes one there for an entry
+    // that nothing looked up: an ignored file that the tree tracks after a
+    // restart.
+    let m = mount_with_rules("*.log\nout/\n");
+    m.write("t.log", b"local");
+    m.mkdir("out");
+    m.write("out/x", b"object");
+    let root = committed_root(&m, "*.log\nout/\n", &[("t.log", b"tracked")]);
+    let m = m.restart(root);
+    m.list("");
+    let entries = [("t.log", &b"tracked"[..]), ("out", b"tracked")];
+    let root = committed_root(&m, "*.log\nout/\n", &entries);
+    m.handler().checkout(&root, Some(0)).unwrap();
+    assert_eq!(count_without_a_call(&m), 1);
+    assert_eq!(m.read("out"), b"tracked");
+    assert_eq!(m.read("t.log"), b"local");
+}

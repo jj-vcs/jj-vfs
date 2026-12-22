@@ -40,8 +40,14 @@
 //! checkout may start retiring entries (`Overlay::close_checkouts`), since
 //! nothing would deliver its answer and staging is all that is left; one
 //! retiring entries, or whose answer has not left, gets a few seconds to
-//! finish. The unmount is lazy, so writes made until the last process lets
-//! go of the mount are settled the same way after it.
+//! finish. An unmount can be lazy (ours always is), so writes made until the
+//! last process lets go of the mount are settled the same way after it.
+//!
+//! A checkout can also make a change of an ignored file, without a write: the
+//! new tree tracks it, or no longer ignores it. Until a snapshot has looked,
+//! the stop treats that like a write: it announces and waits, and a snapshot
+//! that finds nothing ends the wait. If none could tell, the stop says so and
+//! exits with status 3. Those files stay in place.
 //!
 //! Startup order: connect and `Hello`; `ListWorkspaces` for the root tree;
 //! build the root (a `JjDirectory` plus the `.jj` marker) and `VfsCore`; run
@@ -86,6 +92,7 @@ use jjfsd::overlay::Overlay;
 use jjfsd::overlay::create_state_dir;
 use jjfsd::read_only::GatedFilesystem;
 use jjfsd::settings::SettingsHandle;
+use jjfsd::snapshot::ChangesLeft;
 use tokio::signal::unix::Signal;
 use tokio::signal::unix::SignalKind;
 
@@ -140,11 +147,17 @@ fn adapter_config(passthrough: bool, fuse_threads: u16) -> AdapterConfig {
     }
 }
 
-/// The exit status of a stop that left changes no snapshot has seen; they go
-/// to `lost-*` on the next start.
+/// The exit status of a stop that left changes behind: ones that no checkout
+/// has retired, whether jj-daemon did not snapshot them, or did but its
+/// checkout did not come; ones whose checkout's answer was lost; or ignored
+/// files that a checkout may have made changes and no snapshot could check.
+/// The next start moves changes to `lost-*`, and shows ignored files in place.
+///
+/// Status 0 means that none of these is left: every change is in a commit that
+/// a checkout brought back, or was undone, and that checkout's answer has left.
 const EXIT_CHANGES_LEFT: u8 = 3;
 
-/// How serving ended, when it ended without an error.
+/// How serving ended, when it ended without an error or left changes behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stopped {
     Clean,
@@ -354,25 +367,57 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
         }))
     };
     let settle = |signals: &mut Signals| settle_because(signals, NOT_ATTACHED);
-    // Settled: every write snapshotted, and the checkout's answer gone.
     let settled_now = || is_settled(&overlay, &attach_state);
     // An unmount from outside (`fusermount -u`) is a stop like a signal: the
     // store still holds the writes, so jj-daemon can still snapshot them.
     let mut settled = !matches!(exit, Exit::Signal | Exit::Unmounted) || settle(&mut signals);
+    // Either unmount can be lazy (`fusermount -uz`, and always ours): a process
+    // with its cwd or an open file in the mount wrote until it let go, and the
+    // end of the session waits for that, however long. Settle those writes too,
+    // unless the first settle was cut short or timed out (it has warned).
+    //
+    // Nothing can write once the session ended, so there is no third settle.
+    //
+    // Bound of the whole stop, not counting how long a process keeps the
+    // mount in use, and with W for `--shutdown-wait`:
+    // * one settle: 3 W (W if jj-daemon is not busy with a request), plus
+    //   APPLY_WAIT and FINAL_COUNT_WAIT if it gives up;
+    // * a second one only if the first settled everything;
+    // * the unmount: one CALL_TIMEOUT, for a snapshot's read from jj-daemon
+    //   that began before the wait gave up and holds the store lock. Later ones
+    //   are refused (`Overlay::close_fetching`), so it is not one per ignored
+    //   file;
+    // * the end: APPLY_WAIT, FINAL_COUNT_WAIT, ANSWER_GRACE and 2 s for the
+    //   runtime.
+    // So 3 W + 24.2 s with one settle, and 6 W + 30.2 s with two, also with a
+    // frozen jj-daemon and a busy mount.
+    //
+    // Not covered, as they hold the store lock for longer: a checkout that is
+    // still reading trees (one CALL_TIMEOUT for each), and a rule file that
+    // trickles in, whose read is limited by `fetch_deadline`, not CALL_TIMEOUT.
+    // Nor are the reads of a process that goes on using the mount. And what is
+    // refused is a read, not a call: one that began before can take several
+    // calls (`StatFile` and `ReadFile`, or the pages of `ReadTree`). With a
+    // frozen jj-daemon the first one fails; a slow one can answer each just in
+    // time.
+    let settle_late = |settled: bool, signals: &mut Signals| {
+        if settled && !settled_now() {
+            settle(signals)
+        } else {
+            settled
+        }
+    };
     let result = match exit {
         Exit::Unmounted => {
             tracing::info!("unmounted from outside");
-            session.join()
+            let result = session.join();
+            settled = settle_late(settled, &mut signals);
+            result
         }
         Exit::Signal => {
             tracing::info!("shutting down");
             let result = session.unmount();
-            // The unmount is lazy: a process with its cwd or an open file in
-            // the mount wrote until it let go. Settle those writes too, unless
-            // the first settle was cut short or timed out (it has warned).
-            if settled && !settled_now() {
-                settled = settle(&mut signals);
-            }
+            settled = settle_late(settled, &mut signals);
             result
         }
         Exit::ControlEnded(error) => {
@@ -389,26 +434,14 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
             result.and(Err(error))
         }
     };
-    // Nothing waits for jj-daemon from here on: a checkout that retired
-    // entries now would delete their staging files while its answer, and so
-    // the operation that records them, is dropped with the stream.
-    match handle.block_on(close_checkouts(&overlay, &attach_state, &mut signals)) {
-        Closed::Settled => {}
-        // The transport took the answer only just now: let it reach the
-        // socket before the abort below drops the connection.
-        Closed::Answered => handle.block_on(tokio::time::sleep(ANSWER_GRACE)),
-        // A settle that gave up has said so already.
-        Closed::Pending if !settled => {}
-        Closed::Pending => {
-            tracing::error!(
-                "stopping while jj-daemon's checkout of {tree} retires writes, or before its \
-                 answer left: jj-daemon publishes that operation only on the answer and drops it \
-                 on the next attach, so those writes may be lost",
-                tree = checkout_tree(&overlay),
-            );
-            settled = false;
-        }
-    }
+    settled = handle.block_on(close_for_good(
+        &handler,
+        &overlay,
+        &attach_state,
+        &state_dir,
+        settled,
+        &mut signals,
+    ));
     // Only after unmounting, which gives the connection time to write out an
     // answer the transport took. A snapshot handler may still be running on a
     // blocking thread, so do not wait for the task: abort it and bound the
@@ -418,13 +451,20 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     // A thread that outlived the shutdown above may keep the overlay, and its
     // last chance to repair the index on drop, alive past exit.
     overlay.repair_index_at_shutdown();
-    result.map(|()| {
-        if settled {
-            Stopped::Clean
-        } else {
-            Stopped::ChangesLeft
-        }
-    })
+    stopped(result, settled)
+}
+
+/// How a stop ended whose session ended with `result`. Changes left behind
+/// decide the exit status, as the user can still put them back; an error is
+/// then only printed.
+fn stopped(result: VfsResult<()>, settled: bool) -> VfsResult<Stopped> {
+    if settled {
+        return result.map(|()| Stopped::Clean);
+    }
+    if let Err(error) = result {
+        eprintln!("jjfsd: {error}");
+    }
+    Ok(Stopped::ChangesLeft)
 }
 
 /// Why the daemon stops serving.
@@ -586,14 +626,20 @@ const NOT_ATTACHED: &str = "jj-daemon is not attached";
 const CONTROL_ENDED: &str = "the Control stream ended";
 
 /// After a shutdown signal, gives jj-daemon a bounded chance to snapshot the
-/// writes no snapshot has seen, so they reach a commit instead of `lost-*`.
+/// writes no checkout has retired, so they reach a commit instead of `lost-*`.
 /// The mount keeps serving meanwhile. Returns at once when there are none,
 /// when no `Control` stream is attached or it detaches, or on a second
 /// signal. The wait ends after `wait`, but not while jj-daemon's request is
 /// unanswered or a snapshot it answered still waits for its checkout (jj-daemon
 /// publishes on the checkout's answer); that extension stops at three times
-/// `wait`. Returns whether every write was snapshotted and answered; otherwise
-/// it has closed checkouts (see [`give_up`]) and warned.
+/// `wait`. Returns whether nothing is left to snapshot (see [`is_settled`]);
+/// otherwise it has closed checkouts (see [`give_up`]) and warned.
+///
+/// The writes are not all: a checkout can turn an ignored file into a change
+/// without a write. Whether it did is for a snapshot to find out, as only
+/// that may read rule files from jj-daemon under the store lock. So the stop
+/// asks jj-daemon for one, as for a write, at the start and once after each
+/// checkout that raises the question. One that finds no change ends the wait.
 async fn settle_before_unmount(settle: Settle<'_>) -> bool {
     let Settle {
         handler,
@@ -635,6 +681,9 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
     if overlay.checkouts_closed() {
         return give_up(None, "an earlier wait already gave up", signals).await;
     }
+    // The reasons to look at the ignored files that the first notice below
+    // covers. A checkout may add one from here on.
+    let mut announced = overlay.classifier().examinations_asked();
     let started = tokio::time::Instant::now();
     let deadline = started + wait;
     let hard_deadline = started + wait * 3;
@@ -655,7 +704,14 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
     }
     // On stderr whatever the log filter: a user who stopped jjfsd sees why
     // it has not exited yet, and how to stop it at once.
-    if known == Some(0) {
+    if known.is_some_and(|left| left.count == 0) && overlay.classifier().examination_due() {
+        overlay.reannounce();
+        eprintln!(
+            "jjfsd: waiting up to {}s for jj-daemon to check whether ignored files are still \
+             ignored; signal again to unmount at once",
+            wait.as_secs_f64(),
+        );
+    } else if known.is_some_and(|left| left.count == 0) {
         // Every write is in a snapshot already; jj-daemon is still busy with
         // it, or its checkout's answer has not left.
         eprintln!(
@@ -669,10 +725,10 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
         // and it covers one lost with a broken stream.
         overlay.reannounce();
         eprintln!(
-            "jjfsd: waiting up to {}s for jj-daemon to snapshot the {} that no snapshot has seen; \
-             signal again to unmount at once",
+            "jjfsd: waiting up to {}s for jj-daemon to snapshot and check out {}; signal again to \
+             unmount at once",
             wait.as_secs_f64(),
-            changes(known),
+            changes(known.map(|left| left.count)),
         );
     }
     // jj-daemon is busy with this workspace: a request unanswered, or a
@@ -699,8 +755,18 @@ async fn settle_before_unmount(settle: Settle<'_>) -> bool {
                 if checkout_answer_lost(overlay, attach_state) {
                     break ANSWER_LOST;
                 }
+                // No write announces what a checkout made a change. Once per
+                // reason, when the checkout is over: a snapshot that cannot tell
+                // would not do better at once.
+                let asked = overlay.classifier().examinations_asked();
+                if asked != announced && is_recorded(overlay, attach_state) {
+                    announced = asked;
+                    if overlay.classifier().examination_due() {
+                        overlay.reannounce();
+                    }
+                }
                 if settled() {
-                    tracing::info!("jj-daemon snapshotted every write; unmounting");
+                    tracing::info!("nothing is left to snapshot; unmounting");
                     return true;
                 }
             }
@@ -718,10 +784,14 @@ async fn give_up(
     overlay: &Overlay,
     attach_state: &DirtySignal,
     state_dir: &Path,
-    known: Option<usize>,
+    known: Option<ChangesLeft>,
     reason: &str,
     signals: &mut Signals,
 ) -> bool {
+    // A snapshot that waits for a frozen jj-daemon once per ignored file fails
+    // after the read it is in, and lets go of the store, which the unmount
+    // needs. Its changes stay, and are told below.
+    overlay.close_fetching();
     if close_checkouts(overlay, attach_state, signals).await == Closed::Pending {
         // At error level: jjfsd's default log filter shows nothing less.
         tracing::error!(
@@ -737,32 +807,71 @@ async fn give_up(
         return false;
     }
     if is_settled(overlay, attach_state) {
-        tracing::info!("jj-daemon snapshotted every write; unmounting");
+        tracing::info!("nothing is left to snapshot; unmounting");
         return true;
     }
-    // A second signal asks for a stop at once: no new count then.
-    let known = if reason == SECOND_SIGNAL {
-        known
-    } else {
-        tokio::select! {
-            counted = count_changes(handler) => counted,
-            () = tokio::time::sleep(FINAL_COUNT_WAIT) => None,
-        }
+    // A second signal asks for a stop at once: no new count then. An earlier
+    // count of none is worth nothing once something was written since.
+    if reason == SECOND_SIGNAL {
+        let known = known.filter(|left| left.count > 0 || overlay.writes_retired());
+        return report_left(overlay, state_dir, known, reason);
+    }
+    say_what_is_left(handler, overlay, state_dir, reason).await
+}
+
+/// Counts what is left, for at most [`FINAL_COUNT_WAIT`], and says so.
+/// Returns whether nothing is.
+async fn say_what_is_left(
+    handler: &Arc<JjControlHandler>,
+    overlay: &Overlay,
+    state_dir: &Path,
+    reason: &str,
+) -> bool {
+    let left = tokio::select! {
+        counted = count_changes(handler) => counted,
+        () = tokio::time::sleep(FINAL_COUNT_WAIT) => None,
     };
-    if known == Some(0) {
+    report_left(overlay, state_dir, left, reason)
+}
+
+/// Warns about what a stop leaves behind, if anything; returns whether nothing
+/// is left. The count says nothing of ignored files that no snapshot could
+/// check, so those are never "nothing".
+fn report_left(
+    overlay: &Overlay,
+    state_dir: &Path,
+    left: Option<ChangesLeft>,
+    reason: &str,
+) -> bool {
+    let unchecked = overlay.classifier().examination_due();
+    if left.is_some_and(|left| left.count == 0) && !unchecked {
         return true;
     }
-    warn_left_behind(known, reason, state_dir);
+    warn_left_behind(left, unchecked, reason, state_dir);
     false
 }
 
-/// Every write snapshotted and recorded: the overlay is clean, no request is
-/// unanswered, and a checkout that retired entries had its answer taken by
-/// the transport, on this stream or not at all.
+/// Nothing is left to snapshot, and what was is recorded: every mutation is
+/// retired, no ignored file waits for a check whether a checkout made it a
+/// change, no request is unanswered, and a checkout that retired entries had
+/// its answer taken by the transport, on this stream or not at all.
+///
+/// Retired is not always snapshotted: a walk that found nothing to report
+/// retires a file that was made and deleted again. And a file no longer
+/// ignored that the kernel writes to directly stays out of sight, with its
+/// bytes where a restart finds them, until its last handle closes: then it is
+/// announced as a change.
+///
+/// It does not ask [`Overlay::is_known_clean`]: that is also `false` while
+/// such a file is open, and while files that a checkout displaced wait to be
+/// cleaned up, neither of which is a change to save.
 fn is_settled(overlay: &Overlay, attach_state: &DirtySignal) -> bool {
-    overlay.is_known_clean()
-        && attach_state.unanswered_requests() == 0
-        && checkout_answered(overlay, attach_state)
+    overlay.nothing_to_snapshot() && is_recorded(overlay, attach_state)
+}
+
+/// No request is unanswered, and the last checkout's answer has left.
+fn is_recorded(overlay: &Overlay, attach_state: &DirtySignal) -> bool {
+    attach_state.unanswered_requests() == 0 && checkout_answered(overlay, attach_state)
 }
 
 /// Whether the latest checkout's retired entries are recorded, as far as
@@ -846,8 +955,53 @@ async fn close_checkouts(
     }
 }
 
+/// The last look, after the unmount: nothing waits for jj-daemon from here on,
+/// so a checkout that retired entries now would delete their staging files
+/// while its answer, and so the operation that records them, is dropped with
+/// the stream. Returns whether everything is `settled`, as it was before, and
+/// says what is not.
+async fn close_for_good(
+    handler: &Arc<JjControlHandler>,
+    overlay: &Overlay,
+    attach_state: &DirtySignal,
+    state_dir: &Path,
+    settled: bool,
+    signals: &mut Signals,
+) -> bool {
+    match close_checkouts(overlay, attach_state, signals).await {
+        // The transport may have taken the answer only just now (the wait
+        // ends as soon as it has): see `ANSWER_GRACE`.
+        Closed::Settled if overlay.checkout_phase() == CheckoutPhase::Retired => {
+            tokio::time::sleep(ANSWER_GRACE).await;
+        }
+        Closed::Answered => tokio::time::sleep(ANSWER_GRACE).await,
+        Closed::Settled => {}
+        // A settle that gave up has said so already.
+        Closed::Pending if !settled => {}
+        Closed::Pending => {
+            tracing::error!(
+                "stopping while jj-daemon's checkout of {tree} retires writes, or before its \
+                 answer left: jj-daemon publishes that operation only on the answer and drops it \
+                 on the next attach, so those writes may be lost",
+                tree = checkout_tree(overlay),
+            );
+            return false;
+        }
+    }
+    // A checkout may have come between the settle's last look and the close
+    // above, and have made a change of an ignored file.
+    if settled && !overlay.nothing_to_snapshot() {
+        return say_what_is_left(handler, overlay, state_dir, CHECKOUT_AT_THE_END).await;
+    }
+    settled
+}
+
 /// How long the stop lets an answer the transport just took reach the socket
-/// before it drops the connection.
+/// before it drops the connection. A precaution: "taken" means that the
+/// connection's tasks hold the answer, not that they wrote it, and dropping
+/// them first would lose it. No test shows such a loss (they all pass without
+/// this), and a jj-daemon that does not read is not covered: a full socket
+/// can hold the answer back for longer.
 const ANSWER_GRACE: Duration = Duration::from_millis(200);
 
 /// How long a stop waits for a checkout that is retiring entries, or for its
@@ -856,6 +1010,7 @@ const APPLY_WAIT: Duration = Duration::from_secs(5);
 
 const SECOND_SIGNAL: &str = "a second signal cut the wait short";
 const TIMED_OUT: &str = "jj-daemon did not snapshot them in time";
+const CHECKOUT_AT_THE_END: &str = "a checkout came when the wait was over";
 
 /// How long the count after an unsuccessful wait may take.
 const FINAL_COUNT_WAIT: Duration = Duration::from_secs(1);
@@ -869,18 +1024,39 @@ fn changes(count: Option<usize>) -> String {
     }
 }
 
-/// Says how many changes leave the workspace, and where their bytes go.
-fn warn_left_behind(count: Option<usize>, reason: &str, state_dir: &Path) {
-    let count = match count {
+/// Says how many changes leave the workspace, and where their bytes go, and
+/// whether ignored files are `unchecked`. One message, whatever is left.
+fn warn_left_behind(left: Option<ChangesLeft>, unchecked: bool, reason: &str, state_dir: &Path) {
+    const MAYBE: &str = "a checkout may have made some of them changes, and no snapshot could \
+                         tell. They stay in place, and the next jjfsd start shows them there";
+    if unchecked && left.is_some_and(|left| left.count == 0) {
+        tracing::error!("unmounting, but ignored files could not be checked ({reason}): {MAYBE}.");
+        return;
+    }
+    let count = match left {
         None => "an unknown number of changes".to_owned(),
-        known => changes(known),
+        Some(left) => changes(Some(left.count)),
     };
+    let mut also = match left {
+        Some(left) if left.kept_in_place > 0 => format!(
+            " Except {kept} of them, in files that were ignored until the last checkout: those \
+             stay in place, and the next jjfsd start shows them there.",
+            kept = left.kept_in_place,
+        ),
+        _ => String::new(),
+    };
+    if unchecked {
+        also.push_str(&format!(
+            " Also, ignored files could not be checked: {MAYBE}."
+        ));
+    }
     // At error level: jjfsd's default log filter shows nothing less.
     tracing::error!(
-        "unmounting with {count} that no snapshot has seen ({reason}); they leave the workspace. \
-         The written bytes stay in {staging}, and the next jjfsd start moves them to {lost} where \
-         they can be put back by hand: `{manifest}` there lists the changes with their paths, \
-         deletions and renames included, and `{origins}` the path of each staging file.",
+        "unmounting with {count} that jj-daemon has not snapshotted and checked out ({reason}); \
+         they leave the workspace. The written bytes stay in {staging}, and the next jjfsd start \
+         moves them to {lost} where they can be put back by hand: `{manifest}` there lists the \
+         changes with their paths, deletions and renames included, and `{origins}` the path of \
+         each staging file.{also}",
         staging = state_dir.join("staging").display(),
         lost = state_dir.join("lost-<unix seconds>").display(),
         manifest = jjfsd::manifest::MANIFEST,
@@ -888,19 +1064,19 @@ fn warn_left_behind(count: Option<usize>, reason: &str, state_dir: &Path) {
     );
 }
 
-/// The number of changes a snapshot would report now, or `None` if the walk
-/// failed. The walk keeps its blocking thread if the caller stops waiting.
-async fn count_changes(handler: &Arc<JjControlHandler>) -> Option<usize> {
+/// The changes a snapshot would report now, or `None` if the walk failed.
+/// The walk keeps its blocking thread if the caller stops waiting.
+async fn count_changes(handler: &Arc<JjControlHandler>) -> Option<ChangesLeft> {
     let handler = Arc::clone(handler);
     // The walk locks the inode store, so it leaves the runtime threads.
-    match tokio::task::spawn_blocking(move || handler.changed_entry_count()).await {
-        Ok(Ok(count)) => Some(count),
+    match tokio::task::spawn_blocking(move || handler.changes_left()).await {
+        Ok(Ok(left)) => Some(left),
         Ok(Err(error)) => {
-            tracing::error!(%error, "cannot count the changes no snapshot has seen");
+            tracing::error!(%error, "cannot count the changes left");
             None
         }
         Err(error) => {
-            tracing::error!(%error, "cannot count the changes no snapshot has seen");
+            tracing::error!(%error, "cannot count the changes left");
             None
         }
     }
@@ -915,6 +1091,151 @@ mod tests {
         assert!(adapter_config(true, 1).passthrough);
         assert!(!adapter_config(false, 1).passthrough);
         assert!(!adapter_config(true, 1).readdirplus);
+    }
+
+    /// What a stop works on, with no mount and no jj-daemon.
+    struct Stop {
+        runtime: tokio::runtime::Runtime,
+        state_dir: tempfile::TempDir,
+        attach_state: DirtySignal,
+        receiver: jjfsd::control::DirtyReceiver,
+        overlay: Arc<Overlay>,
+        handler: Arc<JjControlHandler>,
+        signals: Signals,
+    }
+
+    impl Stop {
+        fn new() -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
+            let cas = Arc::new(jjfsd::fake_cas::FakeCas::new());
+            let root = cas.insert_tree(vec![]);
+            let workspace = WorkspaceRef::new("repo", "default");
+            let client: Arc<dyn CasClient> = cas;
+            let (attach_state, receiver) = DirtySignal::new();
+            let overlay = Arc::new(
+                Overlay::new(state_dir.path(), root.clone(), attach_state.clone()).unwrap(),
+            );
+            let mut extensions = root_extensions(client.clone(), workspace.clone(), None);
+            extensions.insert(Arc::clone(&overlay));
+            let core = Arc::new(VfsCore::new(
+                Box::new(root_directory(root)),
+                UserContext::new(1000, 1000),
+                extensions,
+                Arc::new(RealClock),
+                runtime.handle().clone(),
+            ));
+            let handler = Arc::new(JjControlHandler::new(
+                core,
+                Arc::clone(&overlay),
+                client,
+                workspace,
+            ));
+            let signals = {
+                let _guard = runtime.enter();
+                Signals::install().unwrap()
+            };
+            Self {
+                runtime,
+                state_dir,
+                attach_state,
+                receiver,
+                overlay,
+                handler,
+                signals,
+            }
+        }
+
+        /// An ignored file that nothing raised a question about.
+        fn add_ignored_file(&self) {
+            self.overlay.classifier().mark_ignored(
+                core_vfs_reimpl::types::INodeNo::from(100),
+                core_vfs_reimpl::types::INodeNo::ROOT,
+                "build.log".into(),
+                jjfsd::overlay_index::Persist {
+                    kind: jjfsd::overlay_index::PersistKind::Symlink,
+                    data: "elsewhere".to_owned(),
+                    perm: None,
+                },
+            );
+        }
+    }
+
+    /// A checkout that slips in after the settle's last look can leave an
+    /// ignored file that no snapshot has checked: the stop is not clean.
+    #[test]
+    fn a_checkout_after_the_last_look_is_not_overlooked() {
+        let stop = Stop::new();
+        stop.add_ignored_file();
+        let mut signals = stop.signals;
+        let mut close = || {
+            stop.runtime.block_on(close_for_good(
+                &stop.handler,
+                &stop.overlay,
+                &stop.attach_state,
+                stop.state_dir.path(),
+                true,
+                &mut signals,
+            ))
+        };
+        assert!(close());
+        // What a checkout does that brings other rules.
+        stop.overlay.classifier().mark_rules_changed();
+        assert!(!close());
+    }
+
+    /// A checkout during the wait that raises the question about ignored files
+    /// is told to jj-daemon only once its answer has left: a notice before that
+    /// would ask for a snapshot in the middle of it.
+    #[test]
+    fn a_notice_after_a_checkout_waits_for_its_answer() {
+        let stop = Stop::new();
+        stop.add_ignored_file();
+        let (overlay, attach_state) = (&*stop.overlay, &stop.attach_state);
+        let (mut receiver, mut signals) = (stop.receiver, stop.signals);
+        // The question is there from the start, and a request is running.
+        overlay.classifier().mark_rules_changed();
+        attach_state.attach_for_tests(1);
+        let settle = settle_before_unmount(Settle {
+            handler: &stop.handler,
+            overlay,
+            attach_state,
+            state_dir: stop.state_dir.path(),
+            wait: Duration::from_secs(60),
+            detached: NOT_ATTACHED,
+            signals: &mut signals,
+        });
+        let script = async {
+            // The first notice: the wait has begun.
+            assert!(receiver.recv().await);
+            // The checkout has raised the question again, its answer is out not
+            // before `attach_for_tests(0)`.
+            overlay.classifier().mark_rules_changed();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(receiver.try_recv(), None, "a notice before the answer");
+            attach_state.attach_for_tests(0);
+            let notice = tokio::time::timeout(Duration::from_secs(30), receiver.recv());
+            assert_eq!(notice.await, Ok(true), "no notice after the answer");
+        };
+        stop.runtime.block_on(async {
+            // Biased, so that the wait has seen every tick of the sleep first.
+            tokio::select! {
+                biased;
+                settled = settle => panic!("the wait ended: {settled}"),
+                () = script => {}
+            }
+        });
+    }
+
+    /// Status 3 tells the user that there are changes to put back: an unmount
+    /// that failed as well must not hide it.
+    #[test]
+    fn changes_left_win_over_an_unmount_error() {
+        let failed = || Err(VfsError::eio("cannot unmount"));
+        assert_eq!(stopped(failed(), false).unwrap(), Stopped::ChangesLeft);
+        assert_eq!(stopped(Ok(()), false).unwrap(), Stopped::ChangesLeft);
+        assert!(stopped(failed(), true).is_err());
+        assert_eq!(stopped(Ok(()), true).unwrap(), Stopped::Clean);
     }
 
     #[test]

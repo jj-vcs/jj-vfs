@@ -55,14 +55,12 @@ use crate::subject::Subject;
 /// since the scenario waits it out.
 const SHUTDOWN_WAIT: u32 = 2;
 
-/// jjfsd's `--shutdown-wait` in the handshake half, in seconds. The half is
-/// meant to end by the protocol (snapshot, checkout), but legacy sits out the
-/// whole wait even after the checkout retired every write (recorded: the stop
-/// takes about this long). So the wait is what bounds the delay the scenario
-/// tolerates between SIGTERM and the snapshot request: with the short wait of
-/// the half below, a loaded machine (more than 2 s in between) made jjfsd give
-/// up and fail the scenario for the wrong reason. `Subject` allows a stop its
-/// configured wait on top of its own timeout.
+/// jjfsd's `--shutdown-wait` in the handshake half, in seconds. The half ends
+/// by the protocol (snapshot, checkout), so the wait only bounds the delay the
+/// scenario tolerates between SIGTERM and the snapshot request: with the short
+/// wait of the half below, a loaded machine (more than 2 s in between) made
+/// jjfsd give up and fail the scenario for the wrong reason. `Subject` allows a
+/// stop its configured wait on top of its own timeout.
 const HANDSHAKE_WAIT: u32 = 15;
 
 /// How long the fake waits for the notice that carries `stopping`: generous,

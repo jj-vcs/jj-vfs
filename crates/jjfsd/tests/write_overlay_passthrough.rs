@@ -2009,3 +2009,47 @@ fn untracking_the_names_of_a_hard_linked_lent_file_keeps_their_bytes() {
     assert_eq!(overlay_files(&m), 2);
     assert!(lost_bytes(&m).is_empty(), "{:?}", lost_bytes(&m));
 }
+
+/// What a stop asks ([`jjfsd::overlay::Overlay::nothing_to_snapshot`]): a file
+/// no longer ignored that waits for its handle is no open question. Its release
+/// announces it, and only then is there something to snapshot.
+#[test]
+fn a_held_file_no_longer_ignored_holds_a_stop_only_once_released() {
+    let mut m = mount_with_rules("*.o\n");
+    m.write("x.o", b"object");
+    let held = hold(&m, "x.o");
+    let root = root_with(&m, "*.tmp\n", &[]);
+    m.handler().checkout(&root, None).unwrap();
+    assert!(!m.env.overlay.nothing_to_snapshot(), "nobody looked yet");
+    assert_eq!(snapshot_paths(&m), Vec::<String>::new());
+    assert!(
+        m.env.overlay.nothing_to_snapshot(),
+        "it waits for its handle"
+    );
+    m.env.drain_signals();
+    held.release(&m);
+    assert!(!m.env.overlay.nothing_to_snapshot(), "it is a change now");
+    assert_eq!(m.env.drain_signals(), 1);
+    assert_eq!(snapshot_paths(&m), ["x.o"]);
+}
+
+/// The same for one name of a hard link: its split waits for the handle.
+#[test]
+fn a_held_link_no_longer_ignored_holds_a_stop_only_once_released() {
+    let mut m = mount_with_rules("*.o\n");
+    m.write("a.o", b"object");
+    m.link("a.o", "b.o").unwrap();
+    let held = hold(&m, "a.o");
+    let root = root_with(&m, "a.o\n", &[]);
+    m.handler().checkout(&root, None).unwrap();
+    assert_eq!(snapshot_paths(&m), Vec::<String>::new());
+    assert!(
+        m.env.overlay.nothing_to_snapshot(),
+        "it waits for its handle"
+    );
+    m.env.drain_signals();
+    held.release(&m);
+    assert!(!m.env.overlay.nothing_to_snapshot(), "it is a change now");
+    assert_eq!(m.env.drain_signals(), 1);
+    assert_eq!(snapshot_paths(&m), ["b.o"]);
+}

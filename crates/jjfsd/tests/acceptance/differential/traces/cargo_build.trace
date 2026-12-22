@@ -1,0 +1,45 @@
+jjfsd differential trace 1
+# A build as cargo runs it: artifacts in the ignored target/, hard links from
+# deps/ into debug/, fingerprints with set times, an incremental directory
+# renamed when it is complete; then an edit, a second build that replaces the
+# artifacts, and a restart after which a build must find them unchanged.
+name cargo-build
+mode every-step
+steps
+mkdir target 0755
+write target/CACHEDIR.TAG 177 1
+mkdir target/debug 0755
+create target/debug/.cargo-lock 0644
+mkdir target/debug/deps 0755
+mkdir target/debug/.fingerprint 0755
+mkdir target/debug/incremental 0755
+mkdir target/debug/incremental/s-1-working 0755
+write target/debug/incremental/s-1-working/dep-graph.bin 140000 2
+rename target/debug/incremental/s-1-working target/debug/incremental/s-1-done plain
+create target/debug/deps/app 0755
+open s0 target/debug/deps/app rw
+write-at s0 0 140000 3
+write-at s0 131072 20000 4
+resize s0 150000
+close s0
+link target/debug/deps/app target/debug/app
+write target/debug/.fingerprint/dep-app 100 5
+utimes target/debug/.fingerprint/dep-app 1000000000.0 1000000000.123456789
+snapshot
+stat src/main.rs
+write src/main.rs 5000 6
+commit
+unlink target/debug/app
+unlink target/debug/deps/app
+create target/debug/deps/app 0755
+append target/debug/deps/app 140000 7
+link target/debug/deps/app target/debug/app
+utimes target/debug/.fingerprint/dep-app 1600000000.0 1600000000.999999999
+snapshot
+restart
+stat src/main.rs
+stat target/debug/.fingerprint/dep-app
+stat target/debug/app
+read target/debug/app
+append target/debug/app 10 8
+read target/debug/deps/app

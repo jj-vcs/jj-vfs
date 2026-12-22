@@ -23,7 +23,11 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clap::CommandFactory as _;
+use clap::FromArgMatches as _;
+
 use crate::cas::WorkspaceRef;
+use crate::settings::JJ_LIB_VERSION;
 
 /// Serves one jj workspace from jj-daemon as a FUSE mount.
 #[derive(Debug, clap::Parser)]
@@ -86,7 +90,32 @@ pub const DEFAULT_FUSE_THREADS: u16 = if cfg!(target_os = "linux") { 8 } else { 
 /// The environment variable that turns FUSE passthrough off or on.
 pub const PASSTHROUGH_ENV: &str = "JJFSD_PASSTHROUGH";
 
+/// What `--version` prints after the binary's name, for a binary that serves
+/// with the dispatcher `D`: the version, then the crate `D` comes from and the
+/// jj-lib that is linked, one `name: value` line each. A test that is given
+/// a binary reads from it which implementation it runs. `-V` prints the first
+/// line alone.
+pub fn version_report<D>() -> String {
+    let path = std::any::type_name::<D>();
+    let dispatcher = path.split("::").next().unwrap_or(path);
+    format!(
+        "{}\ndispatcher: {dispatcher}\njj-lib: {JJ_LIB_VERSION}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 impl Args {
+    /// Parses the command line of a binary that serves with the dispatcher
+    /// `D`, the type the binary constructs, so that `--version` cannot name
+    /// another one. Exits on `--help`, `--version` and errors, as
+    /// `clap::Parser::parse` does.
+    pub fn parse_for<D>() -> Args {
+        // clap keeps a `&'static str`; this runs once per process.
+        let command = Args::command().long_version(&*version_report::<D>().leak());
+        let mut matches = command.get_matches();
+        Args::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
+    }
+
     /// Whether to ask the kernel for FUSE passthrough, given the value of
     /// [`PASSTHROUGH_ENV`]. `--no-passthrough` wins over the variable, but a
     /// value the variable does not accept is an error either way.

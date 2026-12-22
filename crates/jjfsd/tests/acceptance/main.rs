@@ -32,26 +32,33 @@
 //! The implementation under test is chosen explicitly by
 //! `JJFSD_ACCEPTANCE_IMPL` (see [`harness::Implementation`]); an unknown
 //! value fails the run instead of falling back to another implementation.
+//! `JJFSD_ACCEPTANCE_BIN` names its binary, which has to say itself that it is
+//! that implementation (see [`binary::Binary`]).
 //!
 //! Every scenario needs FUSE. Without it a scenario is reported as skipped
 //! (`SKIPPED <scenario>: <reason>` on stderr); with `JJ_VFS_REQUIRE_E2E=1`
 //! it fails instead. A known defect is marked with `harness::expect_red_for`.
 //!
 //! Layout: `harness` (implementation choice, prerequisites, outcomes),
+//! `binary` (the jjfsd that runs, and what proves it), `manifest` (the
+//! record of a run),
 //! `fixture` (trees the fake jj-daemon serves), `subject` (the mounted
 //! system under test and its workspace operations), `changes` (a
 //! snapshot's entries checked against the protocol's paths and order),
 //! `guard` (ownership of the spawned jjfsd and its mount), `observe` (what a
-//! scenario reads from the mount), and one file per scenario under
-//! `scenarios/`.
+//! scenario reads from the mount), one file per scenario under `scenarios/`,
+//! and `differential` (the same operations on two binaries, compared).
 
 #[path = "../grpc_common/mod.rs"]
 mod grpc_common;
 
+mod binary;
 mod changes;
+mod differential;
 mod fixture;
 mod guard;
 mod harness;
+mod manifest;
 mod observe;
 mod subject;
 

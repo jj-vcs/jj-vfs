@@ -351,6 +351,7 @@ dependencies = [
 name = "core_vfs_reimpl"
 version = "0.1.0"
 dependencies = [
+ "core_vfs",
  "fuser",
  "libc",
  "sha2 0.10.9",

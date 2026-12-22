@@ -11,7 +11,7 @@ on Linux. One worker is a comparison setting. Every contract must hold for both.
 
 | Review question | Recommended choice | Alternative and cost |
 | --- | --- | --- |
-| Who owns inode identity? | One store with locked backend access and weak references for extra symlink state | A second owning map introduces a second retirement policy |
+| Who owns inode identity? | One store, and weak references to the state that each backend owns | A second owning map introduces a second retirement policy |
 | Where does Linux integration live? | A standalone adapter with session, reply and backing loan ownership | Keeping it inside jjfsd couples every new transport to the daemon |
 | Which CAS interface serves the workspace? | Preserve workspace-aware requests and origin paths | A blob-only client cannot convey tree paging or workspace routing |
 | How do we expose mutations? | Stage edits in consumer code and require recovery evidence before enabling writes | Eager per-parent changes can lose names on failure |
@@ -75,7 +75,7 @@ Keep future native adapters separate from Linux session and cache policy.
 | File release follows the last close in the legacy dispatcher | Target release runs per logical handle | Separate per-handle cleanup from final cache eviction and backing return |
 | File fsync and directory fsyncdir callbacks | Target exposes dispatcher sync operations without matching backend hooks | Verify persistence before reporting success, including failed sync |
 | backing_file and backing_file_unused | No corresponding target FileBackend callbacks | Track kernel loans in the consumer and test refusal and revocation |
-| as_any and as_any_mut helpers | File and directory backends extend Any, symlink has a different bound | Borrow locked backends, with a weak index for extra symlink state |
+| as_any and as_any_mut helpers | File and directory backends extend Any, symlink has a different bound | Find typed state through weak references by inode number, without the inode lock |
 | snapshot_local_file takes no context | Target passes FsContext | Capture a generation and preserve a later write across acknowledgement |
 | Legacy filesystem trait covers adapter operations | Target exposes concrete methods and observers | Keep Linux types outside workspace code and avoid a second dispatcher |
 | Clean reads can split into `read_fetch` and `read_fetched` | Target file reads use a single callback, called with the inode locked | Fetch before the dispatch, as in [Slow fetches](#slow-fetches) |

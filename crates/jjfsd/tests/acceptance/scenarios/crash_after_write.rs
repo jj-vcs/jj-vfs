@@ -62,5 +62,8 @@ fn crash_after_write() {
                 );
             },
         );
+        if served {
+            subject.leaves_unretired_changes("the replayed write, which no checkout accepted");
+        }
     });
 }

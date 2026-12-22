@@ -75,5 +75,6 @@ fn snapshot_contents() {
             Some(b"new alpha".to_vec()),
             "the mount still shows the write"
         );
+        subject.leaves_unretired_changes("the changes of the snapshot, which no checkout accepted");
     });
 }

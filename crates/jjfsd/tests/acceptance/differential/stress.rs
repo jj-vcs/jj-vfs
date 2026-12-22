@@ -83,7 +83,7 @@ pub fn compare(pair: &Pair) {
 /// on another.
 fn one_side(binary: &Binary, fuse_threads: u16) -> BTreeMap<String, String> {
     let options = StartOptions {
-        fuse_threads: Some(fuse_threads),
+        fuse_threads,
         ..StartOptions::default()
     };
     let mut subject = Subject::start_binary(binary, &workspace_tree(), &options);
@@ -148,6 +148,9 @@ fn one_side(binary: &Binary, fuse_threads: u16) -> BTreeMap<String, String> {
         "the last snapshot is not what the mount shows\n  entries: {:?}",
         snapshot.changes.keys()
     );
+
+    subject
+        .leaves_unretired_changes("the changes of the last snapshot, which no checkout accepted");
 
     let mut facts = BTreeMap::new();
     for (thread, one) in done {

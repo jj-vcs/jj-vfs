@@ -104,6 +104,9 @@ fn interrupted_operations() {
         // A checkout stops while jjfsd reads the new tree. A fresh mount
         // starts it, so that what phase one left (a replayed edit, or none)
         // cannot decide whether this checkout is strict-clean.
+        if served {
+            subject.leaves_unretired_changes("the replayed edit, which no checkout accepted");
+        }
         drop(subject);
         let mut subject = Subject::start(implementation, &tree);
         fs::create_dir_all(subject.join("target")).unwrap();
@@ -159,7 +162,11 @@ fn interrupted_operations() {
         );
 
         // The same, restarted on the new root: all of it.
-        subject.restart(&other);
+        check_eq!(
+            subject.restart(&other),
+            Exit::Code(0),
+            "a stop with nothing to save"
+        );
         check_eq!(
             fs::read(subject.join("a.txt")).ok(),
             Some(b"other".to_vec()),
@@ -170,5 +177,6 @@ fn interrupted_operations() {
             Some(b"new".to_vec()),
             "new.rs"
         );
+        subject.restart_unchecked(&other, "the restart above, with target/out.o ignored");
     });
 }

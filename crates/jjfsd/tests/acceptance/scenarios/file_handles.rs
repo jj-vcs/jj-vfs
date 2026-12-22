@@ -219,5 +219,6 @@ fn file_handles() {
             ]),
             "the snapshot"
         );
+        subject.leaves_unretired_changes("the changes of the snapshot, which no checkout accepted");
     });
 }

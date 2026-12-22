@@ -41,11 +41,12 @@
 //!
 //! Layout: `harness` (implementation choice, prerequisites, outcomes),
 //! `binary` (the jjfsd that runs, and what proves it), `manifest` (the
-//! record of a run),
+//! record of a run), `passthrough` (whether the kernel does it here),
 //! `fixture` (trees the fake jj-daemon serves), `subject` (the mounted
 //! system under test and its workspace operations), `changes` (a
 //! snapshot's entries checked against the protocol's paths and order),
-//! `guard` (ownership of the spawned jjfsd and its mount), `observe` (what a
+//! `guard` (ownership of the spawned jjfsd and its mount), `watch` (the
+//! watchdog that ends a scenario that hangs), `observe` (what a
 //! scenario reads from the mount), one file per scenario under `scenarios/`,
 //! and `differential` (the same operations on two binaries, compared).
 
@@ -60,7 +61,9 @@ mod guard;
 mod harness;
 mod manifest;
 mod observe;
+mod passthrough;
 mod subject;
+mod watch;
 
 mod scenarios {
     pub mod checkout_local_edits;

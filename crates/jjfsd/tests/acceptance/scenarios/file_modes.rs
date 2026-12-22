@@ -124,5 +124,6 @@ fn file_modes() {
         ]);
         expected.extend(touched);
         check_eq!(snapshot.changes, expected, "the snapshot");
+        subject.leaves_unretired_changes("the changes of the snapshot, which no checkout accepted");
     });
 }

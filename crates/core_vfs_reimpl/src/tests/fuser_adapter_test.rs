@@ -19,12 +19,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use core_vfs_fuse::reply_errno as errno;
+
 use crate::error::VfsError;
 use crate::error::VfsErrorKind;
 use crate::fuser_adapter::AdapterConfig;
-use crate::fuser_adapter::errno;
-use crate::fuser_adapter::readdirplus_ttl;
-use crate::fuser_adapter::session_end;
 
 fn config(entry: u64, attr: u64) -> AdapterConfig {
     AdapterConfig {
@@ -32,6 +31,10 @@ fn config(entry: u64, attr: u64) -> AdapterConfig {
         attr_ttl: Duration::from_secs(attr),
         ..AdapterConfig::default()
     }
+}
+
+fn readdirplus_ttl(config: &AdapterConfig) -> Duration {
+    config.ttls().listed_entry()
 }
 
 #[test]
@@ -122,6 +125,18 @@ fn a_failed_fetch_is_a_warning_and_an_absent_name_is_not() {
     );
 }
 
+/// The rule fuser applies itself since 0.19: `ECONNABORTED` ends a session
+/// cleanly. A copy of the workaround the adapter carried for fuser 0.18; the
+/// next two tests check this copy only. The behavior is covered by
+/// `a_session_aborted_by_the_kernel_after_a_lazy_unmount_ends_cleanly` in
+/// `tests/mount.rs`.
+fn session_end(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::ECONNABORTED) => Ok(()),
+        other => other,
+    }
+}
+
 #[test]
 fn a_session_the_kernel_aborted_at_unmount_ends_cleanly() {
     let aborted = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
@@ -137,6 +152,14 @@ fn any_other_end_of_session_error_is_kept() {
     }
     let no_errno = session_end(Err(std::io::Error::other("no errno"))).unwrap_err();
     assert_eq!(no_errno.raw_os_error(), None);
+}
+
+/// Ordinary answers of a read-only daemon, and of a file that is in use.
+#[test]
+fn a_refused_change_is_no_warning() {
+    for errno in [libc::EROFS, libc::EBUSY] {
+        assert_eq!(warnings_for(&VfsError::from_errno(errno)), (0, errno));
+    }
 }
 
 #[test]

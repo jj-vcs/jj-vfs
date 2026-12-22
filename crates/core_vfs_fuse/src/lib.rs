@@ -1,0 +1,85 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Linux FUSE transport for a core VFS: it mounts a file system, runs its
+//! session, and turns requests into calls of [`Operations`] and their results
+//! into replies.
+//!
+//! * **Dependencies:** `fuser` and `core_vfs` (its types), never jjfsd, an
+//!   object store client or protobuf. The legacy dispatcher (`core_vfs_reimpl`)
+//!   depends on this crate, not the other way round.
+//! * **No dispatcher here:** what a name or an inode means is up to the
+//!   [`Operations`].
+//! * **Replies are owned:** a worker may hand a request on and take the next.
+//! * **References:** this crate alone counts what the kernel holds. A failed or
+//!   unsent reply, and an entry that did not fit, count nothing.
+//! * **Unmounting is lazy and patient:** [`Session::unmount`] takes the mount
+//!   out of the tree at once, then serves the processes that still use it until
+//!   the last one lets go. Their writes are acknowledged, so a caller must
+//!   settle its state after `unmount` returns, not before. Mounts of others
+//!   inside ours leave the tree with it.
+//! * **End of session:** an unmount, from here or from outside, and an abort of
+//!   the connection by the kernel are clean ends. It comes after the last
+//!   reply, wherever that is sent from. The mount of an aborted connection is
+//!   removed then, but never one that someone else put in its place.
+//! * **Failed setup:** [`Session::mount`] leaves no mount behind, and drops the
+//!   file system before it returns.
+//! * **Panics** of the file system fail the request and spare the worker.
+//! * **Invalidation:** requests only record into the [`Invalidator`]; one that
+//!   is sent while serving a request could wait for that request.
+//! * **Locks:** the reference counts, the open requests and the invalidation
+//!   queue have one each. None is held while taking another or in the kernel.
+
+#![deny(clippy::use_debug, clippy::result_unit_err, clippy::map_err_ignore)]
+
+// For the mount tests that run as unit tests, too.
+#[cfg(test)]
+extern crate self as core_vfs_fuse;
+
+mod config;
+mod convert;
+mod dispatch;
+mod error;
+mod invalidate;
+mod lookups;
+mod operations;
+#[cfg_attr(not(target_os = "linux"), path = "own_mount_off_linux.rs")]
+mod own_mount;
+mod reply;
+mod session;
+
+pub use config::CacheTtls;
+pub use config::KernelOptions;
+pub use config::SessionConfig;
+pub use error::TransportError;
+pub use error::reply_errno;
+pub use invalidate::Invalidator;
+pub use invalidate::KernelCache;
+pub use operations::AttrChanges;
+pub use operations::Granted;
+pub use operations::Operations;
+pub use reply::AttrReply;
+pub use reply::Backing;
+pub use reply::CreateReply;
+pub use reply::DataReply;
+pub use reply::DirectoryPlusReply;
+pub use reply::DirectoryReply;
+pub use reply::EmptyReply;
+pub use reply::EntryReply;
+pub use reply::OpenReply;
+pub use reply::Statfs;
+pub use reply::StatfsReply;
+pub use reply::WriteReply;
+pub use reply::fopen_flags;
+pub use session::Session;

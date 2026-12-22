@@ -1,0 +1,242 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A mounted file system and the threads that serve it.
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use fuser::MountOption;
+use fuser::SessionACL;
+
+use crate::config::SessionConfig;
+use crate::dispatch::Dispatch;
+use crate::error::TransportError;
+use crate::invalidate::Invalidator;
+use crate::invalidate::KernelCache;
+use crate::operations::Operations;
+use crate::own_mount::OwnMount;
+use crate::reply::Replies;
+
+/// How long dropping a [`Session`] waits for the request threads.
+const DROP_WAIT: Duration = Duration::from_secs(5);
+
+/// A running mount. Dropping it unmounts, and waits up to 5 s for processes
+/// that still use the mount; [`Session::unmount`] waits for them all. Neither
+/// may run on a request thread: it would wait for itself.
+///
+/// If fusermount is stuck, a drop gives up after about 11 s and leaves the
+/// mount. If the unmount succeeds only just in time, the 5 s come on top.
+#[derive(Debug)]
+pub struct Session {
+    kernel_cache: KernelCache,
+    /// Until it is known to be gone.
+    mount: Option<OwnMount>,
+    /// Gets the result once every request thread has finished and `destroy`
+    /// has run. Disconnected without one if a thread panicked.
+    finished: mpsc::Receiver<io::Result<()>>,
+    /// The kernel refused the unmount, so the session goes on.
+    unmount_refused: bool,
+}
+
+/// Detaches the invalidator when the session thread ends, also by a panic.
+/// Otherwise it would refuse every later mount.
+struct Attached(Invalidator);
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.0.detach();
+    }
+}
+
+impl Session {
+    /// Mounts on `mountpoint` and serves `operations` on background threads.
+    /// `invalidator` delivers to this mount from now on; it serves one mount.
+    ///
+    /// The kernel checks permissions (`default_permissions`), and only the user
+    /// who mounts may use the mount (no `allow_other`).
+    pub fn mount(
+        operations: Arc<dyn Operations>,
+        mountpoint: &Path,
+        config: &SessionConfig,
+        invalidator: &Invalidator,
+    ) -> Result<Self, TransportError> {
+        let dispatch = Dispatch {
+            operations,
+            options: config.kernel,
+            origin: invalidator.origin(),
+            replies: Arc::new(Replies {
+                ttls: config.cache,
+                ..Replies::default()
+            }),
+        };
+        let mut options = fuser::Config::default();
+        options.mount_options = vec![
+            MountOption::FSName(config.fs_name.clone()),
+            MountOption::DefaultPermissions,
+        ];
+        options.acl = SessionACL::Owner;
+        options.n_threads = Some(config.workers.get());
+        let path = mountpoint.canonicalize().map_err(TransportError::Mount)?;
+        let mut session =
+            fuser::Session::new(dispatch, &path, &options).map_err(TransportError::Mount)?;
+        let (device, mount) = OwnMount::of(&mut session, path).map_err(TransportError::Mount)?;
+        let kernel_cache = KernelCache::new(session.notifier());
+        invalidator
+            .attach(kernel_cache.clone())
+            .map_err(TransportError::Mount)?;
+        // Not `fuser::Session::spawn`: its handle gives up with `EBUSY` on a
+        // mount that is in use for 5 s after the unmount. Nor fuser's
+        // unmounter: it has no deadline (see `own_mount`). It still runs, when
+        // fuser's session is dropped, if this function fails after fuser
+        // mounted, or if `run` ends while the connection lives.
+        let (done, finished) = mpsc::channel();
+        let running = Attached(invalidator.clone());
+        std::thread::Builder::new()
+            .name("fuse-session".to_owned())
+            .spawn(move || {
+                let result = session.run();
+                drop(device);
+                drop(running);
+                // Nobody listens if the session outlives `DROP_WAIT`.
+                let _ = done.send(result);
+            })
+            .map_err(|error| {
+                invalidator.detach();
+                TransportError::Mount(error)
+            })?;
+        Ok(Self {
+            kernel_cache,
+            mount: Some(mount),
+            finished,
+            unmount_refused: false,
+        })
+    }
+
+    /// Invalidates the kernel's caches of this mount on the calling thread.
+    pub fn kernel_cache(&self) -> KernelCache {
+        self.kernel_cache.clone()
+    }
+
+    /// Waits until the file system is unmounted from outside (for example with
+    /// `fusermount3 -u`) and the last process has let go of it.
+    ///
+    /// An abort of the connection ends the session, too. The mount is removed
+    /// then; [`TransportError::LeftBehind`] says that it could not be.
+    pub fn join(mut self) -> Result<(), TransportError> {
+        let ended = self
+            .finished
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the FUSE session thread panicked")))
+            .map_err(TransportError::Session);
+        let removed = self.remove_dead_mount();
+        if let (Err(_), Err(left)) = (&ended, &removed) {
+            tracing::warn!(error = %left, "after a session that failed");
+        }
+        ended.and(removed)
+    }
+
+    /// Takes the mount out of the tree, if nobody else has. If the connection
+    /// is dead, the rest is up to `remove_dead_mount`.
+    fn detach(&mut self) -> Result<(), TransportError> {
+        let Some(mount) = &self.mount else {
+            return Ok(());
+        };
+        let mut taken_out = false;
+        let refused = match mount.is_on_top() {
+            Ok(true) => {
+                let result = mount.take_out();
+                taken_out = result.is_ok();
+                result.err().map(TransportError::Unmount)
+            }
+            Ok(false) => None,
+            Err(source) => Some(TransportError::LeftBehind {
+                path: mount.path().to_owned(),
+                source,
+            }),
+        };
+        // Someone else may have been faster, and then a refusal is no error:
+        // whoever still uses the mount is waited for all the same. And what
+        // comes to this path from now on is not ours, whatever its numbers.
+        let still_there = mount.is_still_on_top(taken_out);
+        if let Ok(false) = still_there {
+            self.mount = None;
+            return Ok(());
+        }
+        // A helper can report a success that was none. Waiting for the session
+        // would then never end.
+        let refused = match (refused, still_there) {
+            (None, Ok(true)) => Some(TransportError::Unmount(io::Error::other(
+                "the unmount reported success, but the mount is still there",
+            ))),
+            (refused, _) => refused,
+        };
+        match refused {
+            Some(error) if mount.connection().is_alive() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn remove_dead_mount(&mut self) -> Result<(), TransportError> {
+        let Some(mount) = self.mount.take() else {
+            return Ok(());
+        };
+        mount.remove().map_err(|source| TransportError::LeftBehind {
+            path: mount.path().to_owned(),
+            source,
+        })
+    }
+
+    /// Unmounts and waits for the request threads to finish.
+    ///
+    /// The unmount is lazy: the mount leaves the tree at once, but a process
+    /// with an open file or its working directory in it is served until it
+    /// lets go, and this waits for that, however long it takes: the daemon
+    /// must not exit under a process that still writes. It is served in full,
+    /// also where an answer has to wait.
+    ///
+    /// Mounts of others inside this one leave the tree with it.
+    pub fn unmount(mut self) -> Result<(), TransportError> {
+        if let Err(error) = self.detach() {
+            self.unmount_refused = true;
+            return Err(error);
+        }
+        self.join()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.unmount_refused {
+            return;
+        }
+        match self.detach() {
+            Ok(()) => {
+                // Nothing to wait for after `join`, which has looked, too.
+                let _ = self.finished.recv_timeout(DROP_WAIT);
+                if let Err(error) = self.remove_dead_mount() {
+                    tracing::warn!(%error, "cannot clean up");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot unmount"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/session_test.rs"]
+mod session_test;

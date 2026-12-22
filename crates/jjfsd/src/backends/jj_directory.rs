@@ -54,6 +54,8 @@ use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 use crate::backends::jj_file::JjFile;
 use crate::backends::jj_symlink::JjSymlink;
 use crate::cas::CasClient;
+use crate::cas::NextPage;
+use crate::cas::PageTokens;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
@@ -108,14 +110,14 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                     NewChild::Directory(Box::new(marker_directory(config))),
                 )?;
             }
-            let mut page_token = String::new();
+            let mut tokens = PageTokens::default();
             loop {
                 let page = cas
                     .read_tree(
                         workspace,
                         &state.origin_path,
                         &state.tree_id,
-                        &page_token,
+                        tokens.current(),
                         0,
                     )
                     .await?;
@@ -133,18 +135,16 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                         child,
                     )?;
                 }
-                match page.next_page_token {
-                    // A server that hands back the token it was given would
-                    // make this loop forever.
-                    Some(token) if !token.is_empty() && token == page_token => {
+                match tokens.advance(page.next_page_token) {
+                    NextPage::Read => {}
+                    NextPage::End => break,
+                    NextPage::Repeated(token) => {
                         return Err(VfsError::internal(format!(
                             "ReadTree of {} repeated page token {token:?}",
                             state.origin_path
                         ))
                         .with_errno(libc::EIO));
                     }
-                    Some(token) if !token.is_empty() => page_token = token,
-                    _ => break,
                 }
             }
             Ok(directory)

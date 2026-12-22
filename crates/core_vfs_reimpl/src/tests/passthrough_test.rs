@@ -20,9 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use core_vfs_fuse::fopen_flags;
+
 use crate::filesystem::BackingFile;
 use crate::filesystem::BackingScope;
-use crate::fuser_adapter::fopen_flags;
 use crate::passthrough::OpenRefused;
 use crate::passthrough::OpenSink;
 use crate::passthrough::Passthrough;

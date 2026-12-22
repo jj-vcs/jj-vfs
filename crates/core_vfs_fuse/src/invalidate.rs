@@ -1,0 +1,361 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Dropping what the kernel cached about entries and inodes.
+//!
+//! * An invalidation can wait in the kernel for a request in progress on the
+//!   same directory or file. Sent from the callback that serves that request,
+//!   it waits for itself. So requests only record, and a thread of its own
+//!   sends.
+//! * Recording takes no lock but the queue's own and never waits for the
+//!   kernel, so it is allowed under inode locks.
+//! * The queue holds each pending invalidation once, so a blocked sender costs
+//!   memory for what changed, not for how often.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::op_context::OpOrigin;
+use core_vfs::core_vfs::types::InodeId;
+
+use crate::convert::fuser_inode;
+
+thread_local! {
+    static SERVING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the current thread as one that serves a request.
+pub(crate) struct Serving(());
+
+impl Serving {
+    pub(crate) fn start() -> Self {
+        SERVING.set(true);
+        Self(())
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        SERVING.set(false);
+    }
+}
+
+fn refuse_while_serving() -> VfsResult<()> {
+    if SERVING.get() {
+        return Err(VfsError::failed_precondition(
+            "a request cannot wait for a kernel cache invalidation",
+        )
+        .with_errno(libc::EDEADLK));
+    }
+    Ok(())
+}
+
+/// The kernel's caches of one mount, invalidated on the calling thread.
+///
+/// Each call can wait for a request in progress, so hold no lock a request
+/// needs. On a thread that serves a request, calls fail with `EDEADLK`.
+#[derive(Clone, Debug)]
+pub struct KernelCache(fuser::Notifier);
+
+impl KernelCache {
+    pub(crate) fn new(notifier: fuser::Notifier) -> Self {
+        Self(notifier)
+    }
+
+    /// Drops the entry `name` of `parent`, also a negative one.
+    pub fn invalidate_entry(&self, parent: InodeId, name: &OsStr) -> VfsResult<()> {
+        refuse_while_serving()?;
+        Ok(self.0.inval_entry(fuser_inode(parent), name)?)
+    }
+
+    /// Drops the attributes of `ino` and its cached data from `offset` on, for
+    /// `len` bytes, or to the end if `len` is not positive. A negative
+    /// `offset` keeps the data.
+    pub fn invalidate_inode(&self, ino: InodeId, offset: i64, len: i64) -> VfsResult<()> {
+        refuse_while_serving()?;
+        Ok(self.0.inval_inode(fuser_inode(ino), offset, len)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Invalidation {
+    Entry(InodeId, OsString),
+    Attributes(InodeId),
+    /// Attributes and data. For a directory, its cached listing.
+    Inode(InodeId),
+}
+
+/// Where the sender delivers to. A trait so that tests need no mount.
+pub(crate) trait Target: Send + 'static {
+    fn entry(&self, parent: InodeId, name: &OsStr) -> VfsResult<()>;
+    fn inode(&self, ino: InodeId, offset: i64, len: i64) -> VfsResult<()>;
+}
+
+impl Target for KernelCache {
+    fn entry(&self, parent: InodeId, name: &OsStr) -> VfsResult<()> {
+        self.invalidate_entry(parent, name)
+    }
+
+    fn inode(&self, ino: InodeId, offset: i64, len: i64) -> VfsResult<()> {
+        self.invalidate_inode(ino, offset, len)
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Whether a mount is there. Without one the kernel caches nothing, so
+    /// nothing is recorded.
+    attached: bool,
+    /// Counts the mounts, so that the sender of an earlier one ends even if it
+    /// was still in the kernel when the next one came.
+    mounts: u64,
+    pending: VecDeque<Invalidation>,
+    /// The content of `pending`.
+    known: HashSet<Invalidation>,
+    /// Invalidations ever queued and ever delivered. The sender works in
+    /// order, so the first `delivered` ones are done.
+    queued: u64,
+    delivered: u64,
+    /// The number of the last delivery that was refused, and why. Earlier ones
+    /// need no memory: whoever has not heard of them has not heard of this one.
+    refused: Option<(u64, VfsError)>,
+}
+
+struct Shared {
+    origin: OpOrigin,
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+/// Records what the kernel must forget, and has it sent from another thread.
+///
+/// Made before the mount, so that whoever changes files other than through the
+/// mount can have it. The kernel already knows the changes that came through
+/// the mount, whose requests carry [`Self::origin`].
+///
+/// **One value is one caller.** Each hears of every refusal at its next
+/// [`Self::flush`], also if another one flushed first. So give each caller a
+/// clone, once, and do not share one between callers. A clone has heard of what
+/// the original had.
+pub struct Invalidator {
+    shared: Arc<Shared>,
+    /// The caller has heard of refusals up to this delivery.
+    told: AtomicU64,
+}
+
+impl Clone for Invalidator {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            told: AtomicU64::new(self.told.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+impl Default for Invalidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Invalidator {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                origin: OpOrigin::next(),
+                queue: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+            told: AtomicU64::new(0),
+        }
+    }
+
+    /// The origin of the requests of the mount.
+    pub fn origin(&self) -> OpOrigin {
+        self.shared.origin
+    }
+
+    /// Records that `name` in `parent` appeared, vanished or changed inode.
+    pub fn entry(&self, parent: InodeId, name: &OsStr) {
+        self.record(Invalidation::Entry(parent, name.to_owned()));
+    }
+
+    /// Records that attributes of `ino` changed, and its data did not.
+    pub fn attributes(&self, ino: InodeId) {
+        self.record(Invalidation::Attributes(ino));
+    }
+
+    /// Records that attributes and data of `ino` changed, or for a directory
+    /// its entries.
+    pub fn inode(&self, ino: InodeId) {
+        self.record(Invalidation::Inode(ino));
+    }
+
+    /// Waits until the kernel took everything recorded before this call.
+    ///
+    /// Fails if the kernel refused one since the last flush of this caller, or
+    /// with `ETIMEDOUT`; the kernel may then go on answering from stale caches.
+    /// One for what the kernel does not have (`ENOENT`) is done, not refused.
+    /// Who recorded the refused one is not known, so it fails a flush of every
+    /// caller. One that comes while this returns can fail the next flush, too.
+    ///
+    /// Hold no lock a request needs. On a thread that serves a request it fails
+    /// with `EDEADLK` at once.
+    pub fn flush(&self, timeout: Duration) -> VfsResult<()> {
+        refuse_while_serving()?;
+        let deadline = Instant::now() + timeout;
+        // Read before the wait: flushes of one caller at the same time all hear
+        // of a refusal.
+        let told = self.told.load(Ordering::SeqCst);
+        let mut queue = self.queue();
+        let target = queue.queued;
+        while queue.attached && queue.delivered < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            queue = self
+                .shared
+                .changed
+                .wait_timeout(queue, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let reached = queue.delivered.min(target);
+        let refused = queue.refused.clone();
+        drop(queue);
+        self.told.fetch_max(reached, Ordering::SeqCst);
+        if let Some((number, error)) = refused
+            && number > told
+        {
+            return Err(error);
+        }
+        if reached < target {
+            return Err(VfsError::deadline_exceeded(
+                "the kernel did not take every cache invalidation in time",
+            ));
+        }
+        Ok(())
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record(&self, invalidation: Invalidation) {
+        let mut queue = self.queue();
+        if queue.attached && queue.known.insert(invalidation.clone()) {
+            queue.pending.push_back(invalidation);
+            queue.queued += 1;
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// Starts sending to `target`, until [`Self::detach`]. Fails if there is a
+    /// mount already: its kernel caches would no longer be invalidated.
+    pub(crate) fn attach(&self, target: impl Target) -> std::io::Result<()> {
+        let mount = {
+            let mut queue = self.queue();
+            if queue.attached {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "the invalidator serves another mount",
+                ));
+            }
+            queue.attached = true;
+            queue.mounts += 1;
+            queue.mounts
+        };
+        let this = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("fuse-invalidate".to_owned())
+            .spawn(move || this.send_to(&target, mount));
+        if spawned.is_err() {
+            self.detach();
+        }
+        spawned.map(|_| ())
+    }
+
+    /// The mount is gone, and with it what the kernel cached.
+    pub(crate) fn detach(&self) {
+        let mut queue = self.queue();
+        *queue = Queue {
+            queued: queue.queued,
+            delivered: queue.queued,
+            mounts: queue.mounts,
+            ..Queue::default()
+        };
+        self.shared.changed.notify_all();
+    }
+
+    fn send_to(&self, target: &impl Target, mount: u64) {
+        let ended = |queue: &Queue| !queue.attached || queue.mounts != mount;
+        let mut queue = self.queue();
+        loop {
+            if ended(&queue) {
+                return;
+            }
+            let Some(next) = queue.pending.pop_front() else {
+                queue = self
+                    .shared
+                    .changed
+                    .wait(queue)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            // A change from now on needs another invalidation.
+            queue.known.remove(&next);
+            drop(queue);
+            let result = match &next {
+                Invalidation::Entry(parent, name) => target.entry(*parent, name),
+                Invalidation::Attributes(ino) => target.inode(*ino, -1, 0),
+                Invalidation::Inode(ino) => target.inode(*ino, 0, -1),
+            };
+            queue = self.queue();
+            if ended(&queue) {
+                return;
+            }
+            queue.delivered += 1;
+            match result {
+                Ok(()) => {}
+                // Usual for a file that was unlinked and closed meanwhile.
+                Err(error) if error.errno() == libc::ENOENT => {
+                    tracing::debug!(?next, "the kernel has nothing cached to drop");
+                }
+                Err(error) => {
+                    tracing::warn!(?next, %error, "the kernel refused a cache invalidation");
+                    queue.refused = Some((queue.delivered, error));
+                }
+            }
+            self.shared.changed.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/invalidate_test.rs"]
+mod tests;

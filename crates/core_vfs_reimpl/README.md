@@ -176,8 +176,8 @@ A generic lazy-loading wrapper `HydratingDirectoryBackend<NotHydrated, Hydrated,
 
 ### FuserAdapter
 
-Kernel-facing `fuser::Filesystem` implementation that bridges `fuser` callbacks to `Arc<dyn Filesystem>`:
-- **Request translation**: Extracts `UserContext` (`uid`, `gid`, `pid`) from `fuser::Request`, invokes the corresponding `Filesystem` method, and converts errors into `fuser::Errno` replies while logging unexpected errnos.
+Kernel-facing bridge from [core_vfs_fuse](../core_vfs_fuse/src/lib.rs) to `Arc<dyn Filesystem>`. That crate mounts, converts requests, sends replies, counts the kernel's references and logs unexpected errnos; the adapter implements its `Operations`:
+- **Request translation**: Takes the `UserContext` (`uid`, `gid`, `pid`) of the caller, invokes the corresponding `Filesystem` method, and answers with its result.
 - **Cache invalidation**: Triggers `notify_inval_inode` on parent directories after mutating operations (`link`, `rename`, etc.) when `enable_readdir_caching` is enabled.
 
 ### Filesystem

@@ -41,8 +41,8 @@ maintainers to an API before a consumer demonstrates the need.
 ## Current implementation
 
 The [package manifest](../crates/jjfsd/Cargo.toml) depends on fuser and
-[core_vfs_reimpl](../crates/core_vfs_reimpl/README.md), which also depends on
-fuser. The [adapter](../crates/core_vfs_reimpl/src/fuser_adapter.rs) calls
+[core_vfs_reimpl](../crates/core_vfs_reimpl/README.md), which mounts through
+[core_vfs_fuse](../crates/core_vfs_fuse/src/lib.rs). The [adapter](../crates/core_vfs_reimpl/src/fuser_adapter.rs) calls
 the [Filesystem trait](../crates/core_vfs_reimpl/src/filesystem.rs) through
 the [read-only gate](../crates/jjfsd/src/read_only.rs). The
 [dispatcher](../crates/core_vfs_reimpl/src/vfs_core.rs) resolves nodes and handles.

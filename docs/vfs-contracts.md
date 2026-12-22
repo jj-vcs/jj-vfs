@@ -31,7 +31,8 @@ consumer requirements and acceptance checks describe proposed changes.
 
 * The [binary](../crates/jjfsd/src/main.rs) owns startup and composition.
   The [manifest](../crates/jjfsd/Cargo.toml) selects the legacy library.
-* A Linux request enters [FuserAdapter](../crates/core_vfs_reimpl/src/fuser_adapter.rs).
+* A Linux request enters `Dispatch` in [core_vfs_fuse](../crates/core_vfs_fuse/src/dispatch.rs),
+  which calls the [adapter](../crates/core_vfs_reimpl/src/fuser_adapter.rs) of the legacy library.
   It converts kernel flags and replies into the [filesystem contract](../crates/core_vfs_reimpl/src/filesystem.rs).
   The [read-only gate](../crates/jjfsd/src/read_only.rs) controls mutation.
   The [legacy dispatcher](../crates/core_vfs_reimpl/src/vfs_core.rs) resolves handles and nodes.
@@ -185,7 +186,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [Hydrator](../crates/core_vfs_reimpl/src/hydrating_directory_backend.rs)
   * [Closure blanket implementation in hydrating_directory_backend.rs](../crates/core_vfs_reimpl/src/hydrating_directory_backend.rs)
 * [InvalidationNotifier](../crates/core_vfs_reimpl/src/filesystem.rs)
-  * [FuserNotifier in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
+  * [KernelNotifier in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
 * [OpenSink](../crates/core_vfs_reimpl/src/passthrough.rs)
   * [OpenReply in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
   * [CreateReply in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)

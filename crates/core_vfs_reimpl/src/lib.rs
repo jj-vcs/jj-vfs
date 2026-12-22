@@ -17,8 +17,9 @@
 //! See `README.md` at the root of this crate for the target layering.
 //!
 //! * **Transport boundary:** nothing here except [`fuser_adapter`] depends on
-//!   `fuser`. Inode numbers, file handles, flags, and attributes are pure-Rust
-//!   types in [`types`] so backends can be unit tested without a kernel mount.
+//!   `core_vfs_fuse`, which owns the mount and the kernel protocol. Inode
+//!   numbers, file handles, flags, and attributes are pure-Rust types in
+//!   [`types`] so backends can be unit tested without a kernel mount.
 //! * **Shared with `core_vfs`:** the leaf types that mean the same in both
 //!   dispatchers are `core_vfs`'s, re-exported under this crate's paths. Where
 //!   they differ, this crate keeps its own type and `convert.rs` converts.

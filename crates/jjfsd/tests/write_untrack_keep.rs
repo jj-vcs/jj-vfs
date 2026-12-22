@@ -995,3 +995,85 @@ fn a_checkout_leaves_a_commit_whose_tree_is_lost() {
         }
     }
 }
+
+/// A tree read that failed once with NOT_FOUND is cached as failed; once the
+/// tree is back, `jj file untrack` below it must work, as after any other
+/// failed read ("asking again works").
+#[test]
+fn untrack_works_once_a_lost_tree_is_back() {
+    use jjfsd::fake_cas::Rpc;
+    let (m, _root) = mount();
+    let untracked = tree_of(&m.env.cas, None, vec![]);
+    m.ino("src");
+    m.env.cas.inject_error_at(
+        Rpc::ReadTree,
+        "src",
+        jjfsd::cas_grpc::status_to_vfs_error(&tonic::Status::not_found("not yet")),
+    );
+    m.try_ino("src/lib.rs").unwrap_err();
+    m.env.cas.clear_error(Rpc::ReadTree);
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+
+    let mut last = None;
+    for _ in 0..2 {
+        last = m
+            .handler()
+            .checkout_keeping(&untracked, Some(0), &keep(&["src/local.env"]))
+            .err();
+        if last.is_none() {
+            break;
+        }
+    }
+    assert!(last.is_none(), "untrack still fails: {last:?}");
+    assert_kept(&m, "src/local.env", b"SECRET");
+}
+
+/// While the tree above a kept file is missing, the untrack fails and changes
+/// nothing: it never answers without having kept the file. The next one asks
+/// for the tree again, at once.
+#[test]
+fn untrack_fails_while_the_tree_above_a_kept_file_is_missing() {
+    for code in [tonic::Code::NotFound, tonic::Code::Unavailable] {
+        let (m, root) = mount();
+        let untracked = tree_of(&m.env.cas, None, vec![]);
+        m.ino("src");
+        lose_tree(&m, "src", code);
+        for attempt in 0..2 {
+            m.handler()
+                .checkout_keeping(&untracked, Some(0), &keep(&["src/local.env"]))
+                .expect_err(&format!(
+                    "{code:?}, attempt {attempt}: the file was not kept"
+                ));
+            assert_eq!(m.handler().current_root(), root, "nothing changed");
+        }
+        m.env.cas.clear_error(jjfsd::fake_cas::Rpc::ReadTree);
+        m.handler()
+            .checkout_keeping(&untracked, Some(0), &keep(&["src/local.env"]))
+            .unwrap();
+        assert_kept(&m, "src/local.env", b"SECRET");
+    }
+}
+
+/// A checkout to the tree already served retries a directory whose read
+/// failed for good, at any depth below directories it has no reason to read.
+#[test]
+fn a_checkout_to_the_same_tree_retries_a_lost_directory() {
+    let cas = std::sync::Arc::new(jjfsd::fake_cas::FakeCas::new());
+    let deep = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let root = tree_of(&cas, None, vec![tree("deep", deep)]);
+    let m = Mount::new(cas, root.clone());
+    lose_tree(&m, "src/deep", tonic::Code::NotFound);
+    m.try_ino("src/deep/x").unwrap_err();
+    m.env.cas.clear_error(jjfsd::fake_cas::Rpc::ReadTree);
+    let error = m.try_ino("src/deep/x").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "the failure is cached");
+    let reads = m.env.cas.calls().read_tree;
+
+    m.handler().checkout(&root, None).unwrap();
+    assert_eq!(
+        m.env.cas.calls().read_tree,
+        reads,
+        "the checkout reads none"
+    );
+    assert_eq!(m.read("src/deep/x"), b"x");
+}

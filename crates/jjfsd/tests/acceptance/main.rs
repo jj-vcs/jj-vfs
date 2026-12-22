@@ -72,6 +72,7 @@ mod scenarios {
     pub mod interrupted_operations;
     pub mod large_file;
     pub mod links;
+    pub mod lost_symlink_checkout;
     pub mod missing_object;
     pub mod namespace_errnos;
     pub mod namespace_listing;

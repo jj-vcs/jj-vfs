@@ -38,8 +38,12 @@
 //! * **Panics** of the file system fail the request and spare the worker.
 //! * **Invalidation:** requests only record into the [`Invalidator`]; one that
 //!   is sent while serving a request could wait for that request.
-//! * **Locks:** the reference counts, the open requests and the invalidation
-//!   queue have one each. None is held while taking another or in the kernel.
+//! * **Passthrough:** only for the [`BackingFiles`] a file system offers. This
+//!   crate registers them, keeps an inode on one path, and falls back.
+//! * **Locks:** the passthrough state is locked while an open is registered and
+//!   answered, and the reference counts under it. These, the open requests and
+//!   the invalidation queue are otherwise never held while taking another lock
+//!   or in the kernel.
 
 #![deny(clippy::use_debug, clippy::result_unit_err, clippy::map_err_ignore)]
 
@@ -56,6 +60,7 @@ mod lookups;
 mod operations;
 #[cfg_attr(not(target_os = "linux"), path = "own_mount_off_linux.rs")]
 mod own_mount;
+mod passthrough;
 mod reply;
 mod session;
 
@@ -67,10 +72,9 @@ pub use error::reply_errno;
 pub use invalidate::Invalidator;
 pub use invalidate::KernelCache;
 pub use operations::AttrChanges;
-pub use operations::Granted;
 pub use operations::Operations;
+pub use passthrough::BackingFiles;
 pub use reply::AttrReply;
-pub use reply::Backing;
 pub use reply::CreateReply;
 pub use reply::DataReply;
 pub use reply::DirectoryPlusReply;
@@ -81,5 +85,4 @@ pub use reply::OpenReply;
 pub use reply::Statfs;
 pub use reply::StatfsReply;
 pub use reply::WriteReply;
-pub use reply::fopen_flags;
 pub use session::Session;

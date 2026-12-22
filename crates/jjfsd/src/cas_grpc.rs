@@ -24,32 +24,36 @@
 //!   mount's trees and receive its writes. The connection fails with
 //!   `PermissionDenied`, which callers treat like any failed connection.
 //! * Every call has a 10 s deadline; for `read_file` it is an idle deadline (10
-//!   s for the response and 10 s for each chunk, empty ones included), with no
-//!   deadline for the whole stream: jj-daemon sends an empty chunk only while
-//!   the download moves, so a download that stops fails within 10 s, and one
-//!   that moves is never cut off (a cut-off download would stop in jj-daemon
-//!   and start again from zero on the next read). A missed deadline fails with
-//!   errno `EIO`. `write_file` has 10 s for each chunk it sends, and then for
-//!   the answer 10 s plus one second per [`ANSWER_BYTES_PER_SECOND`] sent,
-//!   because jj-daemon answers only once it stored the whole content. Status
-//!   codes map to `VfsError` as the proto documents: `NOT_FOUND` to `NotFound`,
-//!   `INVALID_ARGUMENT` to `InvalidArgument`, and everything else to an error
-//!   with errno `EIO`. Its kind tells transient failures apart, so callers can
-//!   retry them: `Unavailable` for `UNAVAILABLE` and for any status tonic built
-//!   from a local transport error (a broken connection, whatever its code),
+//!   s for the response and 10 s for each chunk, empty ones included) within
+//!   the [`fetch_deadline`] of the file's size (2 min plus 1 s per 64 KiB, or 1
+//!   h when the size is unknown). jj-daemon sends an empty chunk only while the
+//!   download moves, so a download that stops fails within 10 s; the overall
+//!   deadline only bounds a jj-daemon that keeps sending them without progress,
+//!   and is generous so that a slow download that moves is not cut off
+//!   (jj-daemon would stop it, and the next read start it from zero). A missed
+//!   deadline fails with errno `EIO`. `write_file` has 10 s for each chunk it
+//!   sends, and then for the answer 10 s plus one second per
+//!   [`ANSWER_BYTES_PER_SECOND`] sent, because jj-daemon answers only once it
+//!   stored the whole content. Status codes map to `VfsError` as the proto
+//!   documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
+//!   `InvalidArgument`, and everything else to an error with errno `EIO`. Its
+//!   kind tells transient failures apart, so callers can retry them:
+//!   `Unavailable` for `UNAVAILABLE` and for any status tonic built from a
+//!   local transport error (a broken connection, whatever its code),
 //!   `DeadlineExceeded` for a deadline, `Internal` for the rest.
 //! * `open_content` makes one handoff on the content socket (see the proto): it
 //!   connects to jj-daemon's socket path, symlinks resolved, with `.content`
 //!   appended, with the same trust checks, and gives each frame the call
 //!   deadline (a `pending` reply, which jj-daemon sends only while the download
-//!   moves, restarts it), as `read_file` does its chunks. The content could not
-//!   be fetched, and `ReadFile` would wait for it again, on an `error` reply,
-//!   which fails with the errno `ReadFile` gives its status, and on a missed
-//!   deadline of a reply, which fails with errno `EIO`. A reply with a
-//!   descriptor other than `file`, `file` without exactly one, a descriptor
-//!   whose length is not the reply's size, or any other failure closes the
-//!   connection and gives `None`, as `use_read_file` does: the caller reads
-//!   with `ReadFile`.
+//!   moves, restarts it) and the whole handoff the [`fetch_deadline`] of the
+//!   file's size, as `read_file` does its chunks and stream. The content could
+//!   not be fetched, and `ReadFile` would wait for it again, on an `error`
+//!   reply, which fails with the errno `ReadFile` gives its status, and on a
+//!   missed deadline of a reply or of the handoff, which fails with errno
+//!   `EIO`. A reply with a descriptor other than `file`, `file` without exactly
+//!   one, a descriptor whose length is not the reply's size, or any other
+//!   failure closes the connection and gives `None`, as `use_read_file` does:
+//!   the caller reads with `ReadFile`.
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through and fails with
 //!   `Internal` (EIO) on an entry name that is not one path component;
@@ -115,6 +119,35 @@ use crate::telemetry::TraceContextInterceptor;
 
 /// The deadline of every call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The base of [`fetch_deadline`], in call deadlines (2 min with
+/// [`CALL_TIMEOUT`]).
+pub const FETCH_TIMEOUTS: u32 = 12;
+
+/// The slowest rate [`fetch_deadline`] allows for a file of known size: low,
+/// so that only a jj-daemon that keeps sending empty chunks or `pending`
+/// replies without progress hits it, not a slow link or several downloads
+/// sharing one.
+pub const FETCH_BYTES_PER_SECOND: u64 = 64 << 10;
+
+/// [`fetch_deadline`] for a file of unknown size.
+pub const UNKNOWN_SIZE_FETCH_DEADLINE: Duration = Duration::from_secs(60 * 60);
+
+/// The overall deadline of fetching a file's content, `read_file` or a
+/// content handoff, for a file of `size` bytes: [`FETCH_TIMEOUTS`] call
+/// deadlines plus one second per [`FETCH_BYTES_PER_SECOND`] (2 min plus
+/// about 4.5 h for 1 GiB), or [`UNKNOWN_SIZE_FETCH_DEADLINE`] without a
+/// size. Empty chunks and `pending` replies restart the idle deadline of
+/// each message, but not this one.
+pub fn fetch_deadline(timeout: Duration, size: Option<u64>) -> Duration {
+    match size {
+        Some(size) => {
+            timeout * FETCH_TIMEOUTS
+                + Duration::from_secs_f64(size as f64 / FETCH_BYTES_PER_SECOND as f64)
+        }
+        None => UNKNOWN_SIZE_FETCH_DEADLINE,
+    }
+}
 
 /// The slowest rate at which `write_file` expects jj-daemon to store what
 /// it received before answering: the wait for the answer is the call
@@ -301,7 +334,8 @@ impl GrpcCasClient {
     /// One handoff on the content socket (see the proto). `Ok(Ok(None))`
     /// when jj-daemon answers `use_read_file`; `Ok(Err)` when it answers
     /// `error` (with the errno of its status) or sends nothing for a whole
-    /// call deadline after the request or a `pending` (`EIO`).
+    /// call deadline after the request or a `pending` (`EIO`). The caller
+    /// bounds the whole handoff with [`fetch_deadline`].
     async fn handoff(
         &self,
         workspace: &WorkspaceRef,
@@ -569,6 +603,19 @@ impl CasClient for GrpcCasClient {
         offset: u64,
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
+        self.read_file_sized(workspace, repo_path, file_id, offset, length, None)
+            .await
+    }
+
+    async fn read_file_sized(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        size: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
         let request = self.request(v1alpha::ReadFileRequest {
             workspace: proto_workspace(workspace),
             repo_path: repo_path.to_owned(),
@@ -579,7 +626,8 @@ impl CasClient for GrpcCasClient {
         let mut client = self.objects();
         // An idle deadline: one for the response to arrive and one for each
         // chunk, so a big file, or one that jj-daemon fetches lazily, can take
-        // longer than the deadline as long as it keeps coming.
+        // longer than the deadline as long as it keeps coming; within the
+        // fetch deadline, which empty chunks don't restart.
         let fetch = async {
             let mut stream = self.call(client.read_file(request)).await?.into_inner();
             let mut data = Vec::new();
@@ -610,7 +658,9 @@ impl CasClient for GrpcCasClient {
                 data.extend_from_slice(&chunk);
             }
         };
-        fetch.await
+        tokio::time::timeout(fetch_deadline(self.timeout, size), fetch)
+            .await
+            .unwrap_or_else(|_| Err(deadline_error()))
     }
 
     async fn open_content(
@@ -618,8 +668,13 @@ impl CasClient for GrpcCasClient {
         workspace: &WorkspaceRef,
         repo_path: &str,
         file_id: &FileId,
+        size: u64,
     ) -> VfsResult<Option<std::fs::File>> {
-        match self.handoff(workspace, repo_path, file_id).await {
+        let handoff = tokio::time::timeout(
+            fetch_deadline(self.timeout, Some(size)),
+            self.handoff(workspace, repo_path, file_id),
+        );
+        match handoff.await.unwrap_or_else(|_| Ok(Err(deadline_error()))) {
             Ok(result) => result,
             Err(error) => {
                 tracing::debug!(

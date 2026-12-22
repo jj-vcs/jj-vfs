@@ -508,7 +508,14 @@ impl JjFile {
         }
         let (start, want, ask, windowed) = self.fetch_range(offset, buffer.len(), size);
         let bytes = context
-            .block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))
+            .block_on(cas.read_file_sized(
+                workspace,
+                origin_path,
+                file_id,
+                start,
+                Some(ask),
+                Some(size),
+            ))
             .map_err(|error| remember(&mut self.failed, error))?;
         check_reply(origin_path, &bytes, want)?;
         // Asked and answered without a descriptor (see `read_content`).
@@ -591,12 +598,13 @@ impl JjFile {
             let (cas, workspace) = (Arc::clone(&cas), workspace.clone());
             let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
             move |context: &FsContext<'_>| {
-                let bytes = context.block_on(cas.read_file(
+                let bytes = context.block_on(cas.read_file_sized(
                     &workspace,
                     &origin_path,
                     &file_id,
                     start,
                     Some(ask),
+                    Some(size),
                 ));
                 Fetched {
                     file_id,
@@ -623,6 +631,7 @@ impl JjFile {
                                 &workspace,
                                 &origin_path,
                                 &file_id,
+                                size,
                             ));
                             (file, slot)
                         });
@@ -838,7 +847,7 @@ fn read_content(
             return None;
         };
         let (cas, workspace) = cas_and_workspace(context).ok()?;
-        let file = match context.block_on(cas.open_content(workspace, origin_path, file_id)) {
+        let file = match context.block_on(cas.open_content(workspace, origin_path, file_id, size)) {
             // No usable descriptor: `Unasked` until a `ReadFile` succeeds
             // (`read_clean` settles it then), so a jj-daemon that was away
             // is asked again.

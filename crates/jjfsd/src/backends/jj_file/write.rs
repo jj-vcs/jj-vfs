@@ -331,7 +331,14 @@ impl JjFile {
             (_, Some(size)) => Some(size.saturating_add(1)),
             (length, None) => length,
         };
-        let bytes = context.block_on(cas.read_file(workspace, origin_path, file_id, 0, ask))?;
+        let bytes = context.block_on(cas.read_file_sized(
+            workspace,
+            origin_path,
+            file_id,
+            0,
+            ask,
+            self.size,
+        ))?;
         let got = bytes.len() as u64;
         if let Some(ask) = ask
             && got > ask

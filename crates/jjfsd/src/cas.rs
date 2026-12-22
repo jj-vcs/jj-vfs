@@ -254,6 +254,22 @@ pub trait CasClient: Send + Sync {
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>>;
 
+    /// [`Self::read_file`] of a file of `size` bytes, when known: a client
+    /// may give the whole fetch a deadline that grows with it.
+    async fn read_file_sized(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        size: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        let _ = size;
+        self.read_file(workspace, repo_path, file_id, offset, length)
+            .await
+    }
+
     /// Stores everything `content` yields and returns its id. The same bytes
     /// always get the same id. Implementations stream in chunks of at most
     /// `jjfsd_proto::MAX_CHUNK_BYTES`. `length`, when known, is the number of
@@ -272,7 +288,8 @@ pub trait CasClient: Send + Sync {
     /// cache, over the content socket (see the proto), or `None` when there
     /// is none for this file: then read it with [`Self::read_file`]. An
     /// error when jj-daemon could not fetch the content: the read fails,
-    /// without a second wait through `read_file`. Not an RPC of
+    /// without a second wait through `read_file`. `size` is the file's size,
+    /// which sets the deadline of the whole handoff. Not an RPC of
     /// `VfsObjects`; implementations without a content socket keep the
     /// default.
     async fn open_content(
@@ -280,8 +297,9 @@ pub trait CasClient: Send + Sync {
         workspace: &WorkspaceRef,
         repo_path: &str,
         file_id: &FileId,
+        size: u64,
     ) -> VfsResult<Option<std::fs::File>> {
-        let _ = (workspace, repo_path, file_id);
+        let _ = (workspace, repo_path, file_id, size);
         Ok(None)
     }
 

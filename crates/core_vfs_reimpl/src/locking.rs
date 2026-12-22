@@ -77,12 +77,14 @@
 //!     through `FsContext::block_on` (README, `HydratingDirectoryBackend`).
 //!     jj-daemon's `VfsObjects` never waits on its workspace lock. Every call
 //!     has a 10 s deadline, but for `ReadFile` it is an idle deadline that each
-//!     chunk restarts, and for the descriptor one that each frame restarts,
-//!     with no deadline for the whole fetch: jj-daemon sends an empty chunk or
-//!     a `pending` frame only while the download moves, so a download that
-//!     stops fails within 10 s, and one that moves holds the lock until it
-//!     ends, however long a large file on a slow link takes. The provisional
-//!     decision above covers these calls.
+//!     chunk restarts, and for the descriptor one that each frame restarts:
+//!     jj-daemon sends an empty chunk or a `pending` frame only while the
+//!     download moves, so a download that stops fails within 10 s, and one that
+//!     moves holds the lock until it ends, within jjfsd's `fetch_deadline` for
+//!     the whole fetch (2 min plus 1 s per 64 KiB of the file, 1 h when its
+//!     size is unknown), which only a jj-daemon that keeps sending them without
+//!     progress should reach. The provisional decision above covers these
+//!     calls.
 //!   - Also allowed under the lock: a disk `fsync` for an application's `fsync`
 //!     or `fdatasync` (`FileBackend::fsync`; jjfsd syncs a dirty file's staging
 //!     file, the staging directory and, after the file's first change,

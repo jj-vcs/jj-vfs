@@ -65,15 +65,20 @@ pub struct Args {
     #[arg(long)]
     pub no_passthrough: bool,
 
-    /// Threads that serve FUSE requests, 1 to 64. More than 1 only on Linux:
-    /// elsewhere the FUSE session refuses them.
+    /// Threads that serve FUSE requests, 1 to 64; 8 by default on Linux, so a
+    /// read waiting on jj-daemon leaves the others to serve the mount. More
+    /// than 1 only on Linux: elsewhere the FUSE session refuses them (1 by
+    /// default there).
     #[arg(long, value_name = "N", default_value_t = DEFAULT_FUSE_THREADS,
           value_parser = parse_fuse_threads)]
     pub fuse_threads: u16,
 }
 
-/// The default of `--fuse-threads`.
-pub const DEFAULT_FUSE_THREADS: u16 = 1;
+/// The default of `--fuse-threads`: 8 on Linux, where a read fetches its
+/// content from jj-daemon without the store lock, so other requests go on
+/// meanwhile on the other threads; 1 elsewhere, where fuser fails a session
+/// with more.
+pub const DEFAULT_FUSE_THREADS: u16 = if cfg!(target_os = "linux") { 8 } else { 1 };
 
 /// The environment variable that turns FUSE passthrough off or on.
 pub const PASSTHROUGH_ENV: &str = "JJFSD_PASSTHROUGH";
@@ -181,7 +186,8 @@ mod tests {
 
     #[test]
     fn fuse_threads_above_one_need_linux() {
-        assert_eq!(args(&[]).fuse_threads, 1);
+        let default = if cfg!(target_os = "linux") { 8 } else { 1 };
+        assert_eq!(args(&[]).fuse_threads, default);
         let parse = |n: &str| {
             Args::try_parse_from([
                 "jjfsd",

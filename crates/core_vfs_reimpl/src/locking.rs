@@ -61,13 +61,14 @@
 //!     in flight). The backend then keeps the result only if the file is still
 //!     what the fetch read (jjfsd: a `ReadFile` reply if the file is clean with
 //!     the same file id, which names the content, the same size and the same
-//!     origin path, since jj-daemon may answer by path, and no other read kept
-//!     a descriptor meanwhile; a descriptor if the file is clean with the same
-//!     file id and size and no other read answered first, with a descriptor or
-//!     with a kept `ReadFile` reply and none); otherwise it drops the result,
-//!     an error included (a dropped descriptor closes and gives its overlay
-//!     slot back), and `read` runs under the lock as below. The fetch itself
-//!     holds no lock of the store and reaches no inode.
+//!     origin path, since jj-daemon may answer by path, a failure only if no
+//!     other read kept a descriptor or filled the window meanwhile; a
+//!     descriptor if the file is clean with the same file id, size and origin
+//!     path and no other read answered first, with a descriptor or with a kept
+//!     `ReadFile` reply and none); otherwise it drops the result, an error
+//!     included (a dropped descriptor closes and gives its overlay slot back),
+//!     and `read` runs under the lock as below. The fetch itself holds no lock
+//!     of the store and reaches no inode.
 //!   - Allowed under the lock: a hydration (`ReadTree`) and the other reads of
 //!     a clean file (in jjfsd, a `StatFile` the first time when its size is not
 //!     known, jj-daemon's descriptor for a file larger than 512 KiB when the

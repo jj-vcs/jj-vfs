@@ -649,6 +649,147 @@ fn a_read_file_for_a_size_a_checkout_changed_is_not_kept() {
     assert_eq!(m.env.cas.read_ranges(), [(0, Some(6)), (0, Some(4))]);
 }
 
+/// A plain `ReadFile` that fails while another read kept a descriptor
+/// (a checkout that set the executable bit, same file id, reset the answer
+/// meanwhile) does not fail its read: the descriptor serves it.
+#[test]
+fn a_failed_read_file_is_served_by_a_descriptor_kept_meanwhile() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let cas = Arc::new(FakeCas::new());
+    let content: Vec<u8> = (0..(5usize << 20) + 1).map(|i| (i % 251) as u8).collect();
+    let id = cas.insert_file(&content);
+    let entry = |executable: bool| TreeEntry {
+        name: "big".to_owned(),
+        kind: TreeEntryKind::File {
+            file_id: id.clone(),
+            executable,
+            size: Some(content.len() as u64),
+        },
+    };
+    let root = cas.insert_tree(vec![entry(false)]);
+    let other = cas.insert_tree(vec![entry(true)]);
+    // No descriptor at first: the file settles on `ReadFile`.
+    let serve = Arc::new(AtomicBool::new(false));
+    {
+        let serve = Arc::clone(&serve);
+        cas.serve_content(Box::new(move |content| {
+            serve.load(Ordering::SeqCst).then(|| cached(content))
+        }));
+    }
+    let m = Arc::new(Mount::new(cas, root));
+    let (ino, fh) = open(&m, "big", libc::O_RDONLY);
+    assert_eq!(
+        m.fs.read(owner(), ino, fh, 0, 4096).unwrap(),
+        content[..4096]
+    );
+
+    let gate = m.env.cas.hold_read_file("big");
+    let far = 4 << 20;
+    let reader = {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || m.fs.read(owner(), ino, fh, far as u64, 4096))
+    };
+    assert!(gate.wait_held(1));
+    let changed = Arc::clone(&m);
+    finishes("a checkout", move || {
+        let snapshot = changed.handler().snapshot().unwrap();
+        changed
+            .handler()
+            .checkout(&other, Some(snapshot.snapshot_gen))
+            .unwrap();
+    });
+    serve.store(true, Ordering::SeqCst);
+    let other = Arc::clone(&m);
+    let first = finishes("a read that keeps a descriptor", move || {
+        other.fs.read(owner(), ino, fh, 0, 10).unwrap()
+    });
+    assert_eq!(first, content[..10]);
+
+    m.env
+        .cas
+        .inject_error(Rpc::ReadFile, VfsError::eio("jj-server sent nothing"));
+    gate.open();
+    assert_eq!(reader.join().unwrap().unwrap(), content[far..far + 4096]);
+}
+
+/// A handoff that fails while another read, without a slot, filled the
+/// window does not fail its read: the window serves it.
+#[test]
+fn a_failed_handoff_is_dropped_when_another_reader_filled_the_window() {
+    let content = vec![7; (512 << 10) + 1];
+    let (m, gate) = held_descriptor_mount(&content);
+    m.env.overlay.set_max_held_files(1);
+    let (big, first) = open(&m, "big", libc::O_RDONLY);
+    let (_, second) = open(&m, "big", libc::O_RDONLY);
+    let reader = {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || m.fs.read(owner(), big, first, 0, 1 << 20))
+    };
+    assert!(gate.wait_held(1));
+
+    let other = Arc::clone(&m);
+    let read = finishes("a read of big without a slot", move || {
+        other.fs.read(owner(), big, second, 0, 4096).unwrap()
+    });
+    assert_eq!(read, content[..4096]);
+
+    m.env
+        .cas
+        .inject_error(Rpc::OpenContent, VfsError::eio("jj-server sent nothing"));
+    gate.open();
+    assert_eq!(reader.join().unwrap().unwrap(), content);
+    m.env.overlay.set_max_held_files(1 << 20);
+}
+
+/// A descriptor asked for at a path a checkout then moved the file away
+/// from (same file id and size) is not kept: jj-daemon may answer by path,
+/// so the read asks again at the new path.
+#[test]
+fn a_descriptor_for_a_path_a_checkout_moved_the_file_from_is_not_kept() {
+    let cas = Arc::new(FakeCas::new());
+    let content = vec![7; (512 << 10) + 1];
+    let id = cas.insert_file(&content);
+    let entry = |name: &str| TreeEntry {
+        name: name.to_owned(),
+        kind: TreeEntryKind::File {
+            file_id: id.clone(),
+            executable: false,
+            size: Some(content.len() as u64),
+        },
+    };
+    let root = cas.insert_tree(vec![entry("old")]);
+    let other = cas.insert_tree(vec![entry("new")]);
+    cas.serve_content(Box::new(|content| Some(cached(content))));
+    let gate = cas.hold_open_content("old");
+    let m = Arc::new(Mount::new(cas, root));
+    let (ino, fh) = open(&m, "old", libc::O_RDONLY);
+    let reader = read_on_thread(&m, ino, fh);
+    assert!(gate.wait_held(1));
+
+    let moved = Arc::clone(&m);
+    finishes("a rename, a snapshot and a checkout", move || {
+        moved.rename("old", "new");
+        let snapshot = moved.handler().snapshot().unwrap();
+        moved
+            .handler()
+            .checkout(&other, Some(snapshot.snapshot_gen))
+            .unwrap();
+    });
+
+    gate.open();
+    assert_eq!(reader.join().unwrap(), content);
+    let asked: Vec<_> = m
+        .env
+        .cas
+        .call_log()
+        .into_iter()
+        .filter(|call| call.rpc == Rpc::OpenContent)
+        .map(|call| call.repo_path)
+        .collect();
+    assert_eq!(asked, [Some("old".to_owned()), Some("new".to_owned())]);
+}
+
 /// A `ReadFile` reply dropped for its path does not settle the file on
 /// `ReadFile`: the read after the checkout asks for the descriptor again.
 #[test]

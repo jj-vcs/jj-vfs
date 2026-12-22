@@ -76,6 +76,13 @@ jobs:
       - name: Install protoc and FUSE 3
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
 
+      # Tests of core_vfs_fuse mount over a FUSE mount, as root of a user
+      # namespace of their own. Ubuntu lets only listed programs make one.
+      - name: Allow user namespaces
+        run: |
+          restricted=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$restricted" ]; then echo 0 | sudo tee "$restricted"; fi
+
       - name: Run Tests
         env:
           # Fail, rather than skip, the check that the generated protobuf

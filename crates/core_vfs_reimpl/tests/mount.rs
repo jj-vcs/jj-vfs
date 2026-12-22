@@ -799,8 +799,35 @@ struct Offering {
     core: Arc<VfsCore>,
     backing_path: std::path::PathBuf,
     offers: std::sync::atomic::AtomicUsize,
+    /// Offers that the adapter gave back.
+    unused: std::sync::atomic::AtomicUsize,
+    readlinks: std::sync::atomic::AtomicUsize,
     /// Whether `backing_file` returns the file; off, it only counts the call.
     offer_file: std::sync::atomic::AtomicBool,
+    reads: ReadGauge,
+}
+
+/// Counts `read` calls and how many ran at the same time.
+#[derive(Default)]
+struct ReadGauge {
+    /// How long each `read` takes, so that reads sent together overlap.
+    delay: std::time::Duration,
+    total: std::sync::atomic::AtomicUsize,
+    running: std::sync::atomic::AtomicUsize,
+    most_running: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadGauge {
+    fn during<T>(&self, read: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.total.fetch_add(1, SeqCst);
+        let running = self.running.fetch_add(1, SeqCst) + 1;
+        self.most_running.fetch_max(running, SeqCst);
+        std::thread::sleep(self.delay);
+        let result = read();
+        self.running.fetch_sub(1, SeqCst);
+        result
+    }
 }
 
 macro_rules! delegate {
@@ -843,8 +870,6 @@ impl Filesystem for Offering {
         create(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, mode: u32, umask: u32,
             flags: OpenFlags) -> core_vfs_reimpl::error::VfsResult<(
                 core_vfs_reimpl::filesystem::FileAttr, core_vfs_reimpl::filesystem::Opened)>;
-        read(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle, offset: u64,
-            size: u32) -> core_vfs_reimpl::error::VfsResult<Vec<u8>>;
         write(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
             offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
         append(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
@@ -862,8 +887,6 @@ impl Filesystem for Offering {
             -> core_vfs_reimpl::error::VfsResult<()>;
         releasedir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
             -> core_vfs_reimpl::error::VfsResult<()>;
-        readlink(user: UserContext, ino: INodeNo)
-            -> core_vfs_reimpl::error::VfsResult<std::ffi::OsString>;
         fallocate(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
             offset: u64, length: u64, mode: i32) -> core_vfs_reimpl::error::VfsResult<()>;
         fsyncdir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
@@ -883,8 +906,35 @@ impl Filesystem for Offering {
         self.core.rt()
     }
 
+    fn read(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+        fh: core_vfs_reimpl::types::FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> core_vfs_reimpl::error::VfsResult<Vec<u8>> {
+        self.reads
+            .during(|| self.core.read(user, ino, fh, offset, size))
+    }
+
+    fn readlink(
+        &self,
+        user: UserContext,
+        ino: INodeNo,
+    ) -> core_vfs_reimpl::error::VfsResult<std::ffi::OsString> {
+        self.readlinks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.core.readlink(user, ino)
+    }
+
     fn supports_passthrough(&self) -> bool {
         true
+    }
+
+    fn backing_file_unused(&self, _user: UserContext, _ino: INodeNo) {
+        self.unused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn backing_file(
@@ -913,7 +963,10 @@ fn mount_offering(m: &mut Mounted) -> Option<(Arc<Offering>, MountSession, std::
         core: m.core.clone(),
         backing_path,
         offers: Default::default(),
+        unused: Default::default(),
+        readlinks: Default::default(),
         offer_file: std::sync::atomic::AtomicBool::new(true),
+        reads: ReadGauge::default(),
     });
     let mnt = m._tempdir.path().join("mnt2");
     fs::create_dir(&mnt).unwrap();
@@ -967,6 +1020,9 @@ fn passthrough_falls_back_to_the_normal_path_when_the_kernel_refuses() {
         assert_eq!(m.daemon_content("f"), b"written");
         // After the first refusal the adapter stops asking the backend.
         assert_eq!(offers(&offering), usize::from(offered_at_mount));
+        // The backend holds something for an offer until it hears of this.
+        let unused = offering.unused.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(unused, usize::from(offered_at_mount));
     }
     session.unmount().unwrap();
 }
@@ -1093,4 +1149,182 @@ fn end_session_with_many_open_directories(end: impl FnOnce(MountSession) -> Resu
 #[test]
 fn a_session_aborted_by_the_kernel_after_a_lazy_unmount_ends_cleanly() {
     end_session_with_many_open_directories(|session| session.join().map_err(|e| e.to_string()));
+}
+
+/// The unmount is lazy, so a process that still has a file open can write
+/// after it. `unmount` must keep serving that process until it lets go: jjfsd
+/// settles those writes only then, and exits after. fuser's own
+/// `umount_and_join` gives up after 5 s with `EBUSY`.
+#[test]
+fn unmount_waits_for_an_open_file_and_its_late_write_arrives() {
+    let Some(mut m) = Mounted::new_with_tree(AdapterConfig::default(), &["f"], &[]) else {
+        return;
+    };
+    let mut held = fs::OpenOptions::new()
+        .write(true)
+        .open(m.mnt.join("f"))
+        .unwrap();
+    let session = m.session.take().unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    let unmounter = std::thread::spawn(move || {
+        done.send(session.unmount().map_err(|e| e.to_string()))
+            .unwrap();
+    });
+    assert_eq!(
+        result.recv_timeout(std::time::Duration::from_secs(7)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "unmount returned while a file was open"
+    );
+    assert!(!is_mounted(&m.mnt), "the unmount is not lazy");
+    held.write_all(b"late!").unwrap();
+    drop(held);
+    assert_eq!(
+        result.recv_timeout(std::time::Duration::from_secs(30)),
+        Ok(Ok(()))
+    );
+    unmounter.join().unwrap();
+    assert_eq!(m.daemon_content("f"), b"late!");
+}
+
+/// The kernel splits a large direct read into several requests. Without
+/// `FUSE_ASYNC_DIO` it sends them one after another, in order, even with free
+/// workers. fuser 0.19 does not ask for the flag, so the adapter has nothing
+/// to switch off; fuser asks for it by default since 0.22, and this test then
+/// fails until the adapter calls `KernelConfig::remove_capabilities`.
+#[test]
+fn the_parts_of_a_direct_read_arrive_one_at_a_time() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let Some(mut m) = Mounted::new(AdapterConfig::default()) else {
+        return;
+    };
+    let content: Vec<u8> = (0..8 << 20).map(|i: u32| (i >> 12) as u8).collect();
+    fs::write(m.mnt.join("big"), &content).unwrap();
+    m.unmount();
+
+    let gauged = Arc::new(Offering {
+        core: m.core.clone(),
+        backing_path: Default::default(),
+        offers: Default::default(),
+        unused: Default::default(),
+        readlinks: Default::default(),
+        offer_file: Default::default(),
+        reads: ReadGauge {
+            delay: std::time::Duration::from_millis(50),
+            ..ReadGauge::default()
+        },
+    });
+    let config = AdapterConfig {
+        n_threads: 4,
+        ..AdapterConfig::default()
+    };
+    let mnt = m._tempdir.path().join("mnt2");
+    fs::create_dir(&mnt).unwrap();
+    let session = FuserAdapter::new(gauged.clone(), config)
+        .mount(&mnt)
+        .unwrap();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(mnt.join("big"))
+        .unwrap();
+    let mut read = vec![0; content.len()];
+    file.read_exact(&mut read).unwrap();
+    drop(file);
+    session.unmount().unwrap();
+    assert!(read == content, "the direct read returned other bytes");
+    let total = gauged.reads.total.load(SeqCst);
+    assert!(
+        total > 1,
+        "the kernel did not split the read: {total} request"
+    );
+    assert_eq!(gauged.reads.most_running.load(SeqCst), 1);
+}
+
+/// Everything below changes behind the kernel's back and without an
+/// invalidation, so what the mount shows is what the kernel has cached. Without
+/// these caches jjfsd is correct, only slow, so nothing else would notice.
+#[test]
+fn the_kernel_caches_pages_attributes_and_absent_names() {
+    let config = AdapterConfig {
+        // So that a slow machine does not end it before the second look.
+        negative_ttl: std::time::Duration::from_secs(3600),
+        ..AdapterConfig::default()
+    };
+    let Some(mut m) = Mounted::new_with_tree(config, &["read", "seen"], &[]) else {
+        return;
+    };
+    let name = std::ffi::OsStr::new;
+    // Not `fs::read`, which asks for the size, and gets new attributes: a read
+    // makes the access time uncertain. New attributes drop the pages.
+    let read = || {
+        let mut bytes = [0; 5];
+        let mut file = fs::File::open(m.mnt.join("read")).unwrap();
+        file.read_exact(&mut bytes).unwrap();
+        bytes
+    };
+    let size = || fs::metadata(m.mnt.join("seen")).unwrap().len();
+    assert_eq!((&read(), size()), (b"12345", 5));
+    let absent = fs::metadata(m.mnt.join("new")).unwrap_err();
+    assert_eq!(absent.kind(), ErrorKind::NotFound);
+
+    let (core, user) = (m.core.clone(), m.user());
+    let flags = OpenFlags::new(libc::O_RDWR);
+    for (file, content) in [("read", "54321"), ("seen", "longer")] {
+        let ino = core.lookup(user, INodeNo::ROOT, name(file)).unwrap().ino;
+        let fh = core.open(user, ino, flags).unwrap().fh;
+        core.write(user, ino, fh, 0, content.as_bytes()).unwrap();
+        core.release(user, ino, fh).unwrap();
+        core.forget(ino, 1);
+    }
+    let (attr, opened) = core
+        .create(user, INodeNo::ROOT, name("new"), 0o100644, 0o022, flags)
+        .unwrap();
+    core.release(user, attr.ino, opened.fh).unwrap();
+    core.forget(attr.ino, 1);
+
+    assert_eq!(&read(), b"12345", "pages");
+    assert_eq!(size(), 5, "attributes");
+    assert!(!m.mnt.join("new").exists(), "absent names");
+    m.unmount();
+}
+
+#[test]
+fn the_kernel_caches_the_target_of_a_symlink() {
+    let Some(mut m) = Mounted::new(AdapterConfig::default()) else {
+        return;
+    };
+    let name = std::ffi::OsStr::new;
+    let link = m
+        .core
+        .symlink(m.user(), INodeNo::ROOT, name("link"), name("target"))
+        .unwrap();
+    m.core.forget(link.ino, 1);
+    let Some((offering, session, mnt)) = mount_offering(&mut m) else {
+        return;
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            fs::read_link(mnt.join("link")).unwrap(),
+            Path::new("target")
+        );
+    }
+    let asked = offering
+        .readlinks
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(asked, 1);
+    session.unmount().unwrap();
+}
+
+/// The kernel's own limit of 12 or 16 starves the reads ahead of a build.
+#[test]
+fn the_kernel_gets_the_configured_background_limit() {
+    let Some(mut m) = Mounted::new(AdapterConfig::default()) else {
+        return;
+    };
+    let connection = libc::minor(fs::metadata(&m.mnt).unwrap().dev());
+    let path = format!("/sys/fs/fuse/connections/{connection}/max_background");
+    assert_eq!(fs::read_to_string(path).unwrap().trim(), "64");
+    m.unmount();
 }

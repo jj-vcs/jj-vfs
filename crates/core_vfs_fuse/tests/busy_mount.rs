@@ -1,0 +1,111 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A stop next to a FUSE mount that does not answer. A test binary of its own,
+//! because every process that it starts gets stuck, too.
+//!
+//! A new process has copies of the descriptors of this one until it runs its
+//! program. Closing one that is on a FUSE mount asks that mount, and waits.
+
+mod common;
+
+use std::fs::File;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use common::FlatFs;
+use common::MountPoint;
+use common::PATIENCE;
+use common::can_mount;
+use common::config;
+use common::eventually;
+use common::fusermount;
+use common::mount_entry;
+use core_vfs_fuse::Session;
+use core_vfs_fuse::TransportError;
+
+/// Longer than the wait for a helper in `own_mount`.
+const STOP: Duration = Duration::from_secs(15);
+
+fn mount() -> (MountPoint, Arc<FlatFs>, Session) {
+    let at = MountPoint::new();
+    let fs = Arc::new(FlatFs::new(at.owner, ["file".to_owned()]));
+    let session = fs.mount(&at, &config(1));
+    (at, fs, session)
+}
+
+fn stop(session: Session) -> mpsc::Receiver<Result<(), TransportError>> {
+    let (done, ended) = mpsc::channel();
+    thread::spawn(move || done.send(session.unmount()));
+    ended
+}
+
+#[test]
+fn a_stop_next_to_a_busy_mount_has_a_deadline() {
+    if !can_mount() {
+        return;
+    }
+    for has_file in [false, true] {
+        for stops_itself in [false, true] {
+            let what = format!("has_file {has_file}, stops_itself {stops_itself}");
+            let (busy_at, busy, busy_session) = mount();
+            let (other_at, _other, other_session) = mount();
+            let file = has_file.then(|| File::open(busy_at.path.join("file")).unwrap());
+            busy.update(|state| state.busy = true);
+            let mut stat = Command::new("stat")
+                .arg("-f")
+                .arg(&busy_at.path)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            drop(busy.wait("statfs", |state| state.calls.contains_key("statfs")));
+            let (at, stopped, rest) = if stops_itself {
+                (&busy_at.path, busy_session, other_session)
+            } else {
+                (&other_at.path, other_session, busy_session)
+            };
+            let start = Instant::now();
+            let ended = stop(stopped);
+            // Root needs no helper.
+            let needs_helper = busy_at.owner.0 != 0;
+            if has_file && needs_helper {
+                let refused = ended.recv_timeout(STOP).expect(&what).unwrap_err();
+                assert!(matches!(refused, TransportError::Unmount(_)), "{refused}");
+                let kind = refused.into_io().kind();
+                assert_eq!(kind, std::io::ErrorKind::TimedOut, "{what}");
+            } else {
+                eventually("the unmount", || mount_entry(at).is_none());
+                assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            }
+            busy.update(|state| state.busy = false);
+            assert!(stat.wait().unwrap().success());
+            drop(file);
+            if has_file && needs_helper {
+                // The helper is free now. By this time the path could belong
+                // to someone else, so it must leave the mount alone.
+                thread::sleep(Duration::from_secs(1));
+                assert!(mount_entry(at).is_some(), "{what}: unmounted too late");
+                fusermount("-uz", at);
+            } else {
+                ended.recv_timeout(PATIENCE).unwrap().unwrap();
+            }
+            rest.unmount().unwrap();
+        }
+    }
+}

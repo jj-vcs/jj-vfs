@@ -1,0 +1,310 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The invalidation queue, with a target that stands for the kernel.
+
+use std::ffi::OsStr;
+use std::io;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
+
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::types::InodeId;
+
+use super::Invalidator;
+use super::Serving;
+use super::Target;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+const SHORT: Duration = Duration::from_millis(100);
+const A: InodeId = InodeId::new(10);
+const B: InodeId = InodeId::new(11);
+
+/// Announces each delivery, and finishes it with the next result it is sent.
+struct Kernel {
+    asked: mpsc::Sender<String>,
+    results: mpsc::Receiver<VfsResult<()>>,
+}
+
+impl Kernel {
+    fn deliver(&self, what: String) -> VfsResult<()> {
+        let _ = self.asked.send(what);
+        // A test that has ended takes everything.
+        self.results.recv().unwrap_or(Ok(()))
+    }
+}
+
+impl Target for Kernel {
+    fn entry(&self, parent: InodeId, name: &OsStr) -> VfsResult<()> {
+        self.deliver(format!("entry {parent} {}", name.to_string_lossy()))
+    }
+
+    fn inode(&self, ino: InodeId, offset: i64, _len: i64) -> VfsResult<()> {
+        let what = if offset < 0 { "attributes" } else { "inode" };
+        self.deliver(format!("{what} {ino}"))
+    }
+}
+
+struct Fixture {
+    invalidator: Invalidator,
+    asked: mpsc::Receiver<String>,
+    results: mpsc::Sender<VfsResult<()>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (asked_tx, asked) = mpsc::channel();
+        let (results, results_rx) = mpsc::channel();
+        let invalidator = Invalidator::new();
+        invalidator
+            .attach(Kernel {
+                asked: asked_tx,
+                results: results_rx,
+            })
+            .unwrap();
+        Self {
+            invalidator,
+            asked,
+            results,
+        }
+    }
+
+    fn next(&self) -> String {
+        self.asked.recv_timeout(PATIENCE).unwrap()
+    }
+
+    fn finish(&self, result: VfsResult<()>) {
+        self.results.send(result).unwrap();
+    }
+
+    /// Everything recorded so far, in order.
+    fn drain(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        // The end marker is recorded last and so sent last.
+        self.invalidator.inode(InodeId::INVALID);
+        loop {
+            let next = self.next();
+            self.finish(Ok(()));
+            if next == "inode 0" {
+                return all;
+            }
+            all.push(next);
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.invalidator.detach();
+    }
+}
+
+/// Whoever records may hold inode locks, so a kernel that takes its time must
+/// not hold them up.
+#[test]
+fn recording_does_not_wait_for_a_delivery_and_a_flush_does() {
+    let f = Fixture::new();
+    f.invalidator.entry(A, OsStr::new("x"));
+    assert_eq!(f.next(), "entry 10 x");
+    // The sender is in the kernel now.
+    f.invalidator.attributes(B);
+    let late = f.invalidator.flush(SHORT).unwrap_err();
+    assert_eq!(late.errno(), libc::ETIMEDOUT);
+    f.finish(Ok(()));
+    f.finish(Ok(()));
+    f.invalidator.flush(PATIENCE).unwrap();
+    assert_eq!(f.next(), "attributes 11");
+}
+
+#[test]
+fn a_pending_invalidation_is_sent_once_and_a_later_change_again() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    assert_eq!(f.next(), "inode 10");
+    // `A` changed again while the kernel handles the first: not the same one.
+    for _ in 0..3 {
+        f.invalidator.inode(A);
+        f.invalidator.inode(B);
+    }
+    f.finish(Ok(()));
+    assert_eq!(f.drain(), ["inode 10", "inode 11"]);
+}
+
+#[test]
+fn a_refused_invalidation_fails_the_next_flush_and_only_that() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.invalidator.inode(B);
+    f.finish(Err(VfsError::from_errno(libc::ENOMEM)));
+    f.finish(Ok(()));
+    let error = f.invalidator.flush(PATIENCE).unwrap_err();
+    assert_eq!(error.errno(), libc::ENOMEM);
+    f.invalidator.flush(PATIENCE).unwrap();
+}
+
+#[test]
+fn a_refusal_before_any_flush_fails_the_next_one() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.finish(Err(VfsError::from_errno(libc::ENOMEM)));
+    f.invalidator.inode(B);
+    f.finish(Ok(()));
+    assert_eq!([f.next(), f.next()], ["inode 10", "inode 11"]);
+    // The kernel is asked about `B` only after `A` was dealt with.
+    let error = f.invalidator.flush(PATIENCE).unwrap_err();
+    assert_eq!(error.errno(), libc::ENOMEM);
+    f.invalidator.flush(PATIENCE).unwrap();
+}
+
+/// Two checkouts may flush at the same time. The kernel kept a stale cache for
+/// both, so neither may be told that all is well.
+#[test]
+fn a_refused_invalidation_fails_every_flush_that_waited_for_it() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.next();
+    let flushes = [(); 2].map(|()| {
+        let waiting = f.invalidator.clone();
+        std::thread::spawn(move || waiting.flush(PATIENCE).map_err(|e| e.errno()))
+    });
+    // Both must be waiting before the kernel answers.
+    std::thread::sleep(3 * SHORT);
+    f.finish(Err(VfsError::from_errno(libc::ENOMEM)));
+    let results = flushes.map(|flush| flush.join().unwrap());
+    assert_eq!(results, [Err(libc::ENOMEM); 2]);
+}
+
+#[test]
+fn a_flush_while_serving_a_request_fails_at_once() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    let serving = Serving::start();
+    let error = f.invalidator.flush(PATIENCE).unwrap_err();
+    assert_eq!(error.errno(), libc::EDEADLK);
+    drop(serving);
+    f.finish(Ok(()));
+    f.invalidator.flush(PATIENCE).unwrap();
+}
+
+#[test]
+fn without_a_mount_nothing_is_recorded_and_no_flush_waits() {
+    let unmounted = Invalidator::new();
+    unmounted.inode(A);
+    unmounted.flush(Duration::ZERO).unwrap();
+
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.next();
+    let waiting = f.invalidator.clone();
+    let start = Instant::now();
+    let flush = std::thread::spawn(move || waiting.flush(PATIENCE).map_err(|e| e.errno()));
+    std::thread::sleep(SHORT);
+    f.invalidator.detach();
+    assert_eq!(flush.join().unwrap(), Ok(()));
+    assert!(start.elapsed() < PATIENCE, "the flush was not woken");
+}
+
+/// The sender of the first mount is still in the kernel when the second mount
+/// comes. It must not go on with what is meant for that one.
+#[test]
+fn an_invalidator_serves_one_mount_at_a_time() {
+    let f = Fixture::new();
+    let (asked, second) = mpsc::channel();
+    let (_, results) = mpsc::channel();
+    let kernel = Kernel { asked, results };
+    f.invalidator.inode(A);
+    f.next();
+    let busy = f.invalidator.attach(Kernel {
+        asked: kernel.asked.clone(),
+        results: mpsc::channel().1,
+    });
+    assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+
+    f.invalidator.detach();
+    f.invalidator.attach(kernel).unwrap();
+    f.finish(Ok(()));
+    for ino in 20..40 {
+        f.invalidator.inode(InodeId::new(ino));
+    }
+    f.invalidator.flush(PATIENCE).unwrap();
+    assert_eq!(second.try_iter().count(), 20);
+    assert!(f.asked.try_recv().is_err());
+}
+
+/// The flush of one caller must not take away the failure of another, whose
+/// own invalidation it was.
+#[test]
+fn a_refusal_during_the_flush_of_someone_else_still_fails_mine() {
+    let f = Fixture::new();
+    // Mine. I flush a little later.
+    f.invalidator.inode(A);
+    f.next();
+    let theirs = {
+        let waiting = f.invalidator.clone();
+        std::thread::spawn(move || waiting.flush(PATIENCE).map_err(|e| e.errno()))
+    };
+    std::thread::sleep(3 * SHORT);
+    f.finish(Err(VfsError::from_errno(libc::ENOMEM)));
+    assert_eq!(theirs.join().unwrap(), Err(libc::ENOMEM));
+    let mine = f.invalidator.flush(PATIENCE).map_err(|e| e.errno());
+    assert_eq!(
+        mine,
+        Err(libc::ENOMEM),
+        "the kernel still has my stale cache"
+    );
+}
+
+/// Also if nobody flushed when it was refused, and something else was refused
+/// or taken since.
+#[test]
+fn a_refusal_fails_one_flush_of_every_caller() {
+    let f = Fixture::new();
+    let callers = [(); 3].map(|()| f.invalidator.clone());
+    let results = || {
+        let results = callers.iter().map(|caller| caller.flush(PATIENCE));
+        results
+            .map(|result| result.map_err(|error| error.errno()))
+            .collect::<Vec<_>>()
+    };
+    f.invalidator.inode(A);
+    f.finish(Err(VfsError::from_errno(libc::ENOMEM)));
+    assert_eq!(
+        callers[0].flush(PATIENCE).unwrap_err().errno(),
+        libc::ENOMEM
+    );
+    f.invalidator.inode(B);
+    f.finish(Ok(()));
+    assert_eq!(results(), [Ok(()), Err(libc::ENOMEM), Err(libc::ENOMEM)]);
+    assert_eq!(results(), [Ok(()); 3]);
+    f.invalidator.inode(A);
+    f.finish(Err(VfsError::from_errno(libc::EIO)));
+    assert_eq!(results(), [Err(libc::EIO); 3]);
+    assert_eq!(results(), [Ok(()); 3]);
+}
+
+/// A flush that gave up has heard only of what was delivered by then.
+#[test]
+fn a_refusal_after_a_flush_gave_up_fails_the_next_one() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.next();
+    let late = f.invalidator.flush(SHORT).unwrap_err();
+    assert_eq!(late.errno(), libc::ETIMEDOUT);
+    f.finish(Err(VfsError::from_errno(libc::ENOMEM)));
+    let error = f.invalidator.flush(PATIENCE).unwrap_err();
+    assert_eq!(error.errno(), libc::ENOMEM);
+    f.invalidator.flush(PATIENCE).unwrap();
+}

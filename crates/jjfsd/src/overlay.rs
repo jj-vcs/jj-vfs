@@ -80,6 +80,7 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -431,6 +432,10 @@ pub type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// A new unique `lost-<unix seconds>` directory under `state_dir`.
 fn new_lost_dir(state_dir: &Path) -> io::Result<PathBuf> {
+    #[cfg(feature = "test-hooks")]
+    if FAIL_LOST_DIRS.with(std::cell::Cell::get) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
     let seconds = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -442,6 +447,31 @@ fn new_lost_dir(state_dir: &Path) -> io::Result<PathBuf> {
     }
     fs::create_dir(&target)?;
     Ok(target)
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static FAIL_LOST_DIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes every new `lost-` directory fail, on this thread, as on a full disk.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn fail_lost_dirs(fail: bool) {
+    FAIL_LOST_DIRS.with(|cell| cell.set(fail));
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static FAIL_LOST_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes every copy into a `lost-` directory fail half-way, on this thread, as
+/// on a disk that fills up.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn fail_lost_copies(fail: bool) {
+    FAIL_LOST_COPIES.with(|cell| cell.set(fail));
 }
 
 /// How many tree listings [`Overlay::tree_listing`] keeps before it starts
@@ -482,6 +512,199 @@ fn move_to_lost(
             None
         }
     }
+}
+
+/// Keeps the set-aside record `homeless`, which no mount path can take, in
+/// the run's `lost-` directory, where no snapshot sees it: a file's bytes, a
+/// symlink as a symlink, a directory as an empty one, each with its mode. The
+/// record then leaves `entries`; when it cannot be kept, it stays, for a later
+/// start.
+fn keep_in_lost(
+    state_dir: &Path,
+    data_dir: &Path,
+    lost: &mut Option<PathBuf>,
+    entries: &mut std::collections::BTreeMap<String, Persist>,
+    homeless: &overlay_index::Homeless,
+) {
+    let Some(entry) = entries.get(&homeless.key) else {
+        return;
+    };
+    let origin = if homeless.origin.is_empty() {
+        "an unknown path"
+    } else {
+        &homeless.origin
+    };
+    let result = (|| -> io::Result<PathBuf> {
+        let dir = match lost {
+            Some(dir) => dir.clone(),
+            None => lost.insert(new_lost_dir(state_dir)?).clone(),
+        };
+        let kept = dir.join("overlay");
+        fs::create_dir_all(&kept)?;
+        // Another name of a linked file keeps the bytes where they are.
+        let shared = matches!(entry.kind, PersistKind::File { .. })
+            && entries.iter().any(|(path, other)| {
+                path != &homeless.key
+                    && matches!(other.kind, PersistKind::File { .. })
+                    && other.data == entry.data
+            });
+        let data = data_dir.join(&entry.data);
+        // A file's bytes move once. A copy of them, a symlink or a directory
+        // is made while the record stays, which it does as long as the index
+        // cannot be rewritten: its name tells the next start that it is kept
+        // already.
+        let name = match entry.kind {
+            PersistKind::File { .. } => entry.data.clone(),
+            PersistKind::Dir => format!("dir-{:016x}", name_of(&homeless.key)),
+            PersistKind::Symlink => format!("symlink-{:016x}", name_of(&homeless.key)),
+        };
+        if let Some(made) = already_kept(state_dir, &name, entry, shared.then_some(&data))? {
+            return Ok(made);
+        }
+        let target = std::iter::once(kept.join(&name))
+            .chain((1..).map(|n| kept.join(format!("{name}-{n}"))))
+            .find(|target| target.symlink_metadata().is_err())
+            .expect("fewer files than numbers");
+        let mut linked = false;
+        match entry.kind {
+            PersistKind::File { .. } if shared => {
+                if let Err(error) = copy_to_lost(&data, &target) {
+                    // No room for a second copy, most likely. A link needs
+                    // none; it is the live file itself, so its mode stays.
+                    tracing::warn!(
+                        "cannot copy {} to {}, so it is a hard link to it: {error}",
+                        data.display(),
+                        target.display()
+                    );
+                    fs::hard_link(&data, &target)?;
+                    linked = true;
+                }
+            }
+            PersistKind::File { .. } => fs::rename(&data, &target)?,
+            PersistKind::Dir => fs::create_dir(&target)?,
+            PersistKind::Symlink => std::os::unix::fs::symlink(&entry.data, &target)?,
+        }
+        if let Some(perm) = entry.perm
+            && entry.kind != PersistKind::Symlink
+            && !linked
+            && let Err(error) =
+                fs::set_permissions(&target, fs::Permissions::from_mode(u32::from(perm)))
+        {
+            tracing::warn!("cannot set the mode of {}: {error}", target.display());
+        }
+        // Before the index forgets the record.
+        for synced in [&kept, &dir, &state_dir.to_path_buf()] {
+            if let Err(error) = sync_dir(synced) {
+                tracing::warn!("cannot sync {}: {error}", synced.display());
+            }
+        }
+        Ok(target)
+    })();
+    match result {
+        Ok(target) => {
+            tracing::warn!(
+                "an unfinished rename left the ignored entry that was at {origin} with no path it \
+                 would stay ignored at: it is kept in {}",
+                target.display()
+            );
+            entries.remove(&homeless.key);
+        }
+        Err(error) => tracing::error!(
+            "cannot keep the ignored entry that was at {origin} in a lost- directory, so it stays \
+             recorded for the next start: {error}"
+        ),
+    }
+}
+
+/// Copies the bytes file `data` to `target`, which is there only once it is
+/// whole and on disk.
+fn copy_to_lost(data: &Path, target: &Path) -> io::Result<()> {
+    let mut partial = target.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let copied = (|| {
+        fs::copy(data, &partial)?;
+        #[cfg(feature = "test-hooks")]
+        if FAIL_LOST_COPIES.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        fs::File::open(&partial)?.sync_all()?;
+        fs::rename(&partial, target)
+    })();
+    if copied.is_err()
+        && let Err(error) = remove_if_present(&partial)
+    {
+        tracing::warn!("cannot remove {}: {error}", partial.display());
+    }
+    copied
+}
+
+/// Whether the files `a` and `b` hold the same bytes.
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::io::BufRead as _;
+    let (a, b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (io::BufReader::new(a), io::BufReader::new(b));
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let len = left.len().min(right.len());
+        if len == 0 {
+            return Ok(left.len() == right.len());
+        }
+        if left[..len] != right[..len] {
+            return Ok(false);
+        }
+        a.consume(len);
+        b.consume(len);
+    }
+}
+
+/// A number for the record at `key`, the same at every start (FNV-1a).
+fn name_of(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The symlink, the directory or the copy of the bytes file `shared` that an
+/// earlier start made under `name` for `entry`, in some `lost-` directory. A
+/// file whose bytes move there (`shared` is `None`) is never kept already.
+fn already_kept(
+    state_dir: &Path,
+    name: &str,
+    entry: &Persist,
+    shared: Option<&PathBuf>,
+) -> io::Result<Option<PathBuf>> {
+    for dir in fs::read_dir(state_dir)? {
+        let dir = dir?;
+        if !dir.file_name().as_bytes().starts_with(b"lost-") {
+            continue;
+        }
+        let overlay = dir.path().join("overlay");
+        // As `keep_in_lost` names them: `name`, then `name-1` and so on.
+        let taken = std::iter::once(overlay.join(name))
+            .chain((1..).map(|n| overlay.join(format!("{name}-{n}"))))
+            .take_while(|kept| kept.symlink_metadata().is_ok());
+        for kept in taken {
+            let same = match entry.kind {
+                PersistKind::File { .. } => match shared {
+                    // One that cannot be read (its mode) may be another file.
+                    Some(data) => same_bytes(data, &kept).unwrap_or(false),
+                    None => false,
+                },
+                PersistKind::Dir => kept.symlink_metadata().is_ok_and(|meta| meta.is_dir()),
+                // By bytes: as paths, `file` and `file/` are equal.
+                PersistKind::Symlink => fs::read_link(&kept)
+                    .is_ok_and(|target| target.as_os_str().as_bytes() == entry.data.as_bytes()),
+            };
+            if same {
+                return Ok(Some(kept));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The `lost-` directory of one run of jjfsd, where overlay data files the
@@ -571,12 +794,15 @@ struct LentMarker {
 }
 
 /// Reads the overlay index, drops what cannot come back (a bytes file that is
-/// gone), and moves bytes files that no record names to `lost-`. The live
+/// gone), gives what an unfinished rename left set aside a path again (see
+/// `overlay_index::recover_set_aside`) or keeps it in `lost-`, and moves bytes
+/// files that no record names to `lost-`. The live
 /// entries are stored as the new index only when that is needed: something
 /// was dropped, the file holds garbage or a fragment of a line, or it holds
 /// far more lines than entries. A start never needs free space otherwise, and
 /// when the rewrite fails (a full disk) the index stays as it is, with a
-/// warning: whatever was dropped is dropped again by the next start, and a
+/// warning: whatever was dropped is dropped again by the next start, what was
+/// recovered is recovered again, and a
 /// fragment of a line is cut off, which needs no room, so no line is ever
 /// appended to it.
 fn load_overlay(
@@ -584,14 +810,11 @@ fn load_overlay(
     data_dir: &Path,
     index_path: &Path,
     lost: &mut Option<PathBuf>,
-) -> io::Result<std::collections::BTreeMap<String, Persist>> {
+) -> io::Result<Restored> {
     let loaded = overlay_index::load_checked(index_path)?;
     let (lines, intact) = (loaded.lines, loaded.intact);
     let mut entries = loaded.entries;
     let before = entries.len();
-    // A record set aside in the middle of a rename that a crash cut short has
-    // no path to come back at: its bytes go to `lost-` with the unnamed ones.
-    entries.retain(|path, _| !crate::classify::is_aside(path));
     // A record whose bytes file is missing names nothing: every overlay file
     // has its bytes file from its create on (empty until written), and the
     // line of an operation is written before the operation, so a line with
@@ -601,6 +824,13 @@ fn load_overlay(
         !matches!(entry.kind, PersistKind::File { .. }) || data_dir.join(&entry.data).exists()
     });
     let dropped = entries.len() != before;
+    // What a rename that a crash cut short had set aside gets a path again,
+    // once the records that name nothing are out of the way.
+    let set_aside = overlay_index::recover_set_aside(&mut entries);
+    let recovered = set_aside.any;
+    for homeless in &set_aside.homeless {
+        keep_in_lost(state_dir, data_dir, lost, &mut entries, homeless);
+    }
     let named: std::collections::HashSet<&str> = entries
         .values()
         .filter(|entry| matches!(entry.kind, PersistKind::File { .. }))
@@ -617,8 +847,12 @@ fn load_overlay(
             move_to_lost(state_dir, lost, &stray, "no record of this ignored file");
         }
     }
-    let needed = dropped || !intact || lines > 2 * entries.len() + REWRITE_SLACK;
+    let needed = dropped || recovered || !intact || lines > 2 * entries.len() + REWRITE_SLACK;
+    // Recovered entries are not where the lines of the file put them: no
+    // line may be appended to it until it is rewritten from memory.
+    let mut stale = false;
     if needed && let Err(error) = overlay_index::rewrite(index_path, &entries) {
+        stale = recovered;
         tracing::warn!(
             "cannot rewrite the overlay index, which stays as it is: {error}; free some disk space"
         );
@@ -627,8 +861,27 @@ fn load_overlay(
             // start fails rather than risk a record that names another path.
             return Err(error);
         }
+        // A later start must not give a homeless entry a path, which may by
+        // then be a tracked one. Where even that cannot be stored the start
+        // fails: nothing is served, and the next one finds the same.
+        overlay_index::append_marks(index_path, &set_aside.marks).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot record in the overlay index that an ignored entry has no path: \
+                     {error}; free some disk space"
+                ),
+            )
+        })?;
     }
-    Ok(entries)
+    Ok(Restored { entries, stale })
+}
+
+/// What [`load_overlay`] found.
+struct Restored {
+    entries: std::collections::BTreeMap<String, Persist>,
+    /// The index on disk does not hold `entries`, and could not be rewritten.
+    stale: bool,
 }
 
 /// How many lines more than twice its entries the index may hold at a start
@@ -678,15 +931,13 @@ impl Overlay {
     pub(crate) fn test_point(&self, _point: &str) {}
 
     /// The directories that hold entries of the index no hydration has made
-    /// yet, parents first. Entries set aside in the middle of a rename have no
-    /// directory to hydrate.
+    /// yet, parents first.
     pub fn restored_dirs(&self) -> Vec<String> {
         let mut dirs: Vec<String> = self
             .restored
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
-            .filter(|dir| !crate::classify::is_aside(dir))
             .cloned()
             .collect();
         dirs.sort();
@@ -707,6 +958,13 @@ impl Overlay {
     #[cfg(feature = "test-hooks")]
     pub fn fail_index_appends(&self, count: usize) {
         self.classifier.fail_index_appends(count, false);
+    }
+
+    /// Runs `then` once `count` more appends have reached the overlay index.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn after_index_appends(&self, count: usize, then: Box<dyn FnOnce() + Send>) {
+        self.classifier.after_index_appends(count, then);
     }
 
     /// Makes the index's next open after a rewrite of its own fail, as with
@@ -1372,9 +1630,14 @@ impl Overlay {
         }
         let mut lost = None;
         let index_path = ignored_dir.join("index");
-        let entries = load_overlay(state_dir, &data_dir, &index_path, &mut lost)?;
+        let Restored { entries, stale } =
+            load_overlay(state_dir, &data_dir, &index_path, &mut lost)?;
         let classifier = Arc::new(Classifier::new());
-        classifier.set_journal(Journal::open(&index_path, entries.clone())?);
+        let mut journal = Journal::open(&index_path, entries.clone())?;
+        if stale {
+            journal.mark_broken();
+        }
+        classifier.set_journal(journal);
         classifier.set_index_path(index_path.clone());
         if !entries.is_empty() {
             // The rules may differ from the ones that ignored these entries.
@@ -1384,13 +1647,19 @@ impl Overlay {
         // (hard links): their directories are hydrated at the start, so the
         // names are linked again before anyone looks (`restore_links`).
         let mut counts: HashMap<&str, usize> = HashMap::new();
-        for entry in entries.values() {
+        // A record still set aside (see `keep_in_lost`) has no path in the
+        // mount: it is no name, of a linked file or of anything.
+        let named = || {
+            entries
+                .iter()
+                .filter(|(path, _)| !crate::classify::is_aside(path))
+        };
+        for (_, entry) in named() {
             if matches!(entry.kind, PersistKind::File { .. }) {
                 *counts.entry(entry.data.as_str()).or_insert(0) += 1;
             }
         }
-        let mut link_dirs: Vec<String> = entries
-            .iter()
+        let mut link_dirs: Vec<String> = named()
             .filter(|(_, entry)| {
                 matches!(entry.kind, PersistKind::File { .. })
                     && counts.get(entry.data.as_str()).is_some_and(|n| *n > 1)
@@ -1400,7 +1669,8 @@ impl Overlay {
         link_dirs.sort();
         link_dirs.dedup();
         let mut restored: HashMap<String, Vec<(String, Persist)>> = HashMap::new();
-        for (path, entry) in entries {
+        let set_aside = |(path, _): &(String, Persist)| crate::classify::is_aside(path);
+        for (path, entry) in entries.into_iter().filter(|entry| !set_aside(entry)) {
             let (parent, name) = match path.rsplit_once('/') {
                 Some((parent, name)) => (parent.to_owned(), name.to_owned()),
                 None => (String::new(), path),

@@ -1535,6 +1535,44 @@ impl JjDirectory {
         Ok(())
     }
 
+    /// Before the inode `ino` takes the name `name` here: if another entry
+    /// gives way to it there (an exchange), tells the classifier whether that
+    /// one is ignored where `ino` came from, under the rules of now. In doubt
+    /// it is not, and a start that finds it set aside keeps it in `lost-`.
+    fn judge_partner(
+        &mut self,
+        context: &FsContext<'_>,
+        overlay: &Overlay,
+        name: &OsStr,
+        ino: INodeNo,
+    ) {
+        let (Some(dir), Some(classifier)) = (self.own_ino(), self.classifier.clone()) else {
+            return;
+        };
+        let Some(displaced) = classifier.displaced_by(ino, dir, &name.to_owned()) else {
+            return;
+        };
+        let tracked = base_tracks(context, overlay, &displaced.from, displaced.is_dir);
+        let ignored = tracked == Some(false)
+            && (displaced.is_dir || !classifier.was_reported_as_file(&displaced.from))
+            && displaced.from_name.to_str().is_some_and(|from_name| {
+                classifier.classify_new(
+                    displaced.from_dir,
+                    from_name,
+                    displaced.is_dir,
+                    &clean_reader(context),
+                )
+            });
+        classifier.note_partner(ino, ignored.then_some(displaced.from));
+    }
+
+    /// What [`Self::judge_partner`] said holds for one move only.
+    fn forget_partner(&self, ino: INodeNo) {
+        if let Some(classifier) = &self.classifier {
+            classifier.note_partner(ino, None);
+        }
+    }
+
     /// A name of a linked overlay file moves only where it stays ignored, and
     /// never onto `.gitignore`; so does a directory holding such names, each
     /// at its new path (judged by the rules above the destination, the rule
@@ -1903,7 +1941,9 @@ impl DirectoryBackend for JjDirectory {
         ino: INodeNo,
         kind: FileType,
     ) -> VfsResult<()> {
-        self.add_child_at(context, name, ino, kind, false)
+        let added = self.add_child_at(context, name, ino, kind, false);
+        self.forget_partner(ino);
+        added
     }
 
     fn restore_child(
@@ -1913,7 +1953,9 @@ impl DirectoryBackend for JjDirectory {
         ino: INodeNo,
         kind: FileType,
     ) -> VfsResult<()> {
-        self.add_child_at(context, name, ino, kind, true)
+        let added = self.add_child_at(context, name, ino, kind, true);
+        self.forget_partner(ino);
+        added
     }
 
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
@@ -2553,6 +2595,7 @@ impl JjDirectory {
         // the file's last name) rather than count it as a name of the moved
         // file. A rename that fails after all gives it back.
         let claimed = self.claim_waiting(&overlay, name);
+        self.judge_partner(context, &overlay, name, ino);
         let mut prepared = false;
         if let (Some(parent), Some(classifier)) = (self.own_ino(), self.classifier.clone()) {
             // A directory that keeps overlay entries below it moves out of

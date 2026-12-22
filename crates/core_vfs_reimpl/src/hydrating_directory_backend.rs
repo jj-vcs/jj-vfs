@@ -269,6 +269,17 @@ where
         self.ensure_hydrated(context)?.remove_child(context, name)
     }
 
+    fn remove_child_to_replace(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        by: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<INodeNo> {
+        self.ensure_hydrated(context)?
+            .remove_child_to_replace(context, name, by, kind)
+    }
+
     fn remove_child_to_move(
         &mut self,
         context: &FsContext<'_>,

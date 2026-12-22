@@ -98,11 +98,11 @@ performance target needs matching workloads and contention measurements.
 | --- | --- | --- | --- |
 | Slow fetch | `read` holds the inode lock during the backend's read | [Fetch before dispatch](vfs-integration.md#a-stalled-object-read) | Being tested. Cancelling by checkout is open |
 | Rename | A failure half-way loses names | [One record in the first mutating callback](vfs-integration.md#failure-during-a-rename) | Proven for ignored entries in a prototype. Tracked entries are open |
-| Create and open | Two calls, so a lookup can see the file in between | Hold exclusive workspace access over both. Undo the create if the open fails | The prototype hides the file until it is open. A failed open is to be proven |
-| Sync | Sends an event and flushes nothing | Flush and report the error before the reply | To be proven |
+| Create and open | Two calls, so a lookup can see the file in between | Hold exclusive workspace access over both. Undo the create if the open fails | The prototype hides the file until it is open, and undoes the create if the open fails |
+| Sync | Sends an event and flushes nothing | Flush and report the error before the reply | Proven in a [prototype](../crates/jjfsd/tests/core_file_contract.rs), without power loss |
 | Handle ownership | Finds a handle by its number, for any inode | Check the pair before dispatch, in one place for every transport | The read contract test shows the gap. The check is to be written |
 | Refused backing loan | Does not tell the backend | The adapter learns of the refusal and tells the library, which reaches the backend through the inode store | To be proven. Until then every offered loan stays pinned |
-| Retirement | Removing an inode is documented as safe only before the kernel saw it | [Remove it when nothing refers to it](vfs-integration.md#retiring-an-inode) | To be proven |
+| Retirement | Removing an inode is documented as safe only before the kernel saw it | [Remove it when nothing refers to it](vfs-integration.md#retiring-an-inode) | Proven for files in a [prototype](../crates/jjfsd/tests/core_file_contract.rs). Directories and a mount are open |
 
 An approach fails when it needs private core state, or when another request
 can see a state that it should hide. Then leave the operation out.

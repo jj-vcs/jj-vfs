@@ -161,6 +161,17 @@ fn answer_deadline(timeout: Duration, sent: u64) -> Duration {
     timeout + Duration::from_secs_f64(sent as f64 / ANSWER_BYTES_PER_SECOND as f64)
 }
 
+/// Runs blocking file-system work `work` on the blocking pool, off the
+/// runtime threads; the caller's deadline bounds the wait for it (a missed
+/// one leaves the work to finish there, its result dropped).
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Connects to jj-daemon's `socket`, if only this user controls it: its
 /// directory, symlinks resolved, belongs to this user and is closed to group
 /// and others, and the process at the other end runs as this user. jj-daemon
@@ -169,7 +180,10 @@ async fn connect_trusted(socket: &Path) -> std::io::Result<UnixStream> {
     // The path checked, not `socket` again: a link changed in between
     // can't lead elsewhere. Resolved on every reconnect, so a moved
     // jj-daemon is still found through the link.
-    let real = verify_socket_dir(socket)?;
+    let real = {
+        let socket = socket.to_owned();
+        blocking(move || verify_socket_dir(&socket)).await?
+    };
     let stream = UnixStream::connect(&real).await?;
     let peer_uid = stream.peer_cred()?.uid();
     if peer_uid != euid() {
@@ -346,8 +360,12 @@ impl GrpcCasClient {
     ) -> std::io::Result<VfsResult<Option<std::fs::File>>> {
         use jjfsd_proto::v1alpha::open_content_response::Reply;
 
-        let socket = content::socket_path(&std::fs::canonicalize(&self.socket)?);
-        let stream = within(self.timeout, connect_trusted(&socket)).await?;
+        let socket = self.socket.clone();
+        let stream = within(self.timeout, async {
+            let real = blocking(move || std::fs::canonicalize(socket)).await?;
+            connect_trusted(&content::socket_path(&real)).await
+        })
+        .await?;
         let request = v1alpha::OpenContentRequest {
             workspace: proto_workspace(workspace),
             repo_path: repo_path.to_owned(),
@@ -381,7 +399,12 @@ impl GrpcCasClient {
                 }
                 (Some(Reply::File(reply)), Some(fd), None) => {
                     let file = std::fs::File::from(fd);
-                    let length = file.metadata()?.len();
+                    // Under the handoff's deadline (see `open_content`).
+                    let (file, length) = blocking(move || {
+                        let length = file.metadata()?.len();
+                        Ok((file, length))
+                    })
+                    .await?;
                     if length != reply.size {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,

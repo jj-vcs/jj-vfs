@@ -192,6 +192,17 @@ fn content_that_could_not_be_fetched_fails_without_read_file() {
     assert_eq!(read(&env, &mut file, 0, 10), content[..10]);
 }
 
+/// A clean file's `ReadFile` gives the file's size, which sets the
+/// deadline of the whole fetch.
+#[test]
+fn a_read_file_is_given_the_file_size() {
+    let env = env();
+    let content = pattern(1000);
+    let mut file = clean_file(&env, &content);
+    assert_eq!(read(&env, &mut file, 0, 1000), content);
+    assert_eq!(env.cas.read_sizes(), [Some(1000)]);
+}
+
 /// `FAILURE_HOLD`: how long a failed fetch fails the reads that would ask
 /// again, with a margin.
 const PAST_FAILURE_HOLD: std::time::Duration = std::time::Duration::from_millis(1100);

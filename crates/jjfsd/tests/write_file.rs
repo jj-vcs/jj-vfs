@@ -81,6 +81,16 @@ fn the_first_write_copies_the_content_once_and_dirties_the_file() {
     assert_eq!(env.drain_signals(), 1, "announced once");
 }
 
+/// The whole-content fetch of the first write gives `ReadFile` the file's
+/// size, which sets the deadline of the whole fetch.
+#[test]
+fn the_first_write_fetches_with_the_file_size() {
+    let env = env();
+    let mut file = clean_file(&env, b"hello world");
+    file.write(&env.context(), None, 6, b"WORLD").unwrap();
+    assert_eq!(env.cas.read_sizes(), [Some(11)]);
+}
+
 #[test]
 fn writing_past_the_end_fills_the_gap_with_zeros() {
     let env = env();

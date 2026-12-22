@@ -344,6 +344,14 @@ fn an_unlocked_fetch_failure_fails_the_retry_at_once_then_asks_again() {
     assert_eq!((calls.read_file, calls.open_content), (2, 2));
 }
 
+/// The `ReadFile` made without the store lock gives the file's size too.
+#[test]
+fn an_unlocked_read_file_is_given_the_file_size() {
+    let m = Mount::fixture();
+    assert_eq!(m.read("a.txt"), b"alpha");
+    assert_eq!(m.env.cas.read_sizes(), [Some(5)]);
+}
+
 #[test]
 fn a_read_crossing_windows_is_wholly_old_or_wholly_new() {
     const WINDOW: usize = 4 << 20;

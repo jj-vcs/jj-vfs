@@ -68,6 +68,7 @@ use crate::cas::FileId;
 use crate::classify::OVERLAY_GENERATION;
 use crate::classify::RuleBytes;
 use crate::classify::RuleCell;
+use crate::content::reply_error;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
@@ -344,11 +345,7 @@ impl JjFile {
             && got > ask
         {
             // A CasClient that does not hold to the length it was given.
-            return Err(Self::reply_error(
-                origin_path,
-                got,
-                &format!("at most {ask}"),
-            ));
+            return Err(reply_error(origin_path, got, &format!("at most {ask}")));
         }
         let size = match self.size {
             Some(size) => size,
@@ -361,19 +358,9 @@ impl JjFile {
         };
         let expected = length.map_or(size, |length| length.min(size));
         if got != expected {
-            return Err(Self::reply_error(origin_path, got, &expected.to_string()));
+            return Err(reply_error(origin_path, got, &expected.to_string()));
         }
         Ok(bytes)
-    }
-
-    pub(super) fn reply_error(origin_path: &str, got: u64, expected: &str) -> VfsError {
-        tracing::error!(
-            "ReadFile of {origin_path} returned {got} bytes, not the expected {expected}"
-        );
-        VfsError::data_loss(format!(
-            "jj-daemon returned {got} bytes of {origin_path}, not the expected {expected}"
-        ))
-        .with_errno(libc::EIO)
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless

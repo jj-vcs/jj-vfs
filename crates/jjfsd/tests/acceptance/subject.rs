@@ -43,6 +43,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use jjfsd_proto::v1alpha::CheckoutRequest;
+use jjfsd_proto::v1alpha::ControlAttach;
 use jjfsd_proto::v1alpha::ControlErrorCode;
 use jjfsd_proto::v1alpha::ControlFromDaemon;
 use jjfsd_proto::v1alpha::SnapshotRequest;
@@ -301,6 +302,8 @@ pub struct Subject {
     mount: PathBuf,
     log: PathBuf,
     session: Session,
+    /// The message that opened `session`.
+    attach: ControlAttach,
     next_request: u64,
     /// Dirty notices that arrived while a request was waiting for its
     /// answer, and no `wait_dirty` has taken yet.
@@ -336,24 +339,7 @@ impl Subject {
 
     /// Like [`Subject::start_with`], with `binary` as the jjfsd that runs.
     pub fn start_binary(binary: &Binary, tree: &Tree, options: &StartOptions) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut daemon = {
-            let _guard = runtime.enter();
-            Daemon::start()
-        };
-        let root = tree.load(&daemon.fake);
-        *daemon.fake.workspaces.lock().unwrap() = vec![WorkspaceInfo {
-            workspace: Some(workspace()),
-            root_tree_id: root.clone(),
-            operation_id: b"op".to_vec(),
-        }];
-        *daemon.fake.settings_default.lock().unwrap() =
-            Some(SettingsReply::good_for(&binary.jj_lib_version, &[]));
-
+        let (runtime, mut daemon, root) = serve(binary, tree);
         if !options.excludes.is_empty() {
             let excludes: Vec<(&str, &str)> = options
                 .excludes
@@ -390,13 +376,14 @@ impl Subject {
         );
 
         let mut session = next_session(&runtime, &mut daemon, &mut child, &log);
-        expect_attach(&runtime, &mut session, &root);
+        let attach = expect_attach(&runtime, &mut session, &root);
         wait_until_mounted(&mut child, &mount, &log);
         Subject {
             child: Some(child),
             mount,
             log,
             session,
+            attach,
             next_request: 1,
             dirty_notices: 0,
             stopping_notices: 0,
@@ -410,6 +397,57 @@ impl Subject {
             runtime,
             _dir: dir,
         }
+    }
+
+    /// Starts jjfsd with a fake jj-daemon that `configure` made refuse it.
+    /// Returns how jjfsd exited; fails (RED) if it does not, or mounts.
+    pub fn refused_start(
+        implementation: Implementation,
+        tree: &Tree,
+        configure: impl FnOnce(&Fake),
+    ) -> Exit {
+        let binary = Binary::under_test(implementation);
+        let (_runtime, daemon, _) = serve(binary, tree);
+        configure(&daemon.fake);
+        let dir = tempfile::tempdir().unwrap();
+        let (mount, log) = (dir.path().join("mnt"), dir.path().join("jjfsd.log"));
+        fs::create_dir(&mount).unwrap();
+        let state = dir.path().join("state");
+        let options = StartOptions::default();
+        let mut child = ChildGuard::new(
+            spawn_jjfsd(
+                binary,
+                &daemon.socket,
+                &mount,
+                &state,
+                &log,
+                options.shutdown_wait,
+                options.fuse_threads,
+            ),
+            &mount,
+        );
+        let exit = child.wait_within(MOUNT_TIMEOUT);
+        let log = fs::read_to_string(log).unwrap_or_default();
+        check!(!is_mounted(&mount), "a refused jjfsd mounted\n{log}");
+        exit.map(|status| Exit::of(status, &log))
+            .unwrap_or_else(|| {
+                red(format_args!(
+                    "a refused jjfsd did not exit within {MOUNT_TIMEOUT:?}\n{log}"
+                ))
+            })
+    }
+
+    /// The instance id of the last attach.
+    pub fn instance_id(&self) -> &str {
+        &self.attach.instance_id
+    }
+
+    /// Breaks the control stream; whether no jjfsd attached again for `time`.
+    pub fn stays_detached(&mut self, time: Duration) -> bool {
+        self.session.break_stream();
+        self.runtime
+            .block_on(async { tokio::time::timeout(time, self.daemon.sessions.recv()).await })
+            .is_err()
     }
 
     /// The fake jj-daemon, for the knobs it has (answer delays, counters).
@@ -963,7 +1001,7 @@ impl Subject {
             &self.mount,
         );
         let mut session = next_session(&self.runtime, &mut self.daemon, &mut child, &self.log);
-        expect_attach(&self.runtime, &mut session, &root);
+        self.attach = expect_attach(&self.runtime, &mut session, &root);
         wait_until_mounted(&mut child, &self.mount, &self.log);
         self.child = Some(child);
         self.session = session;
@@ -982,10 +1020,7 @@ impl Subject {
         let mut second = self
             .runtime
             .block_on(self.daemon.next_session_within(ANSWER_WAIT));
-        match self.runtime.block_on(second.next_within(ANSWER_WAIT)).msg {
-            Some(FromJjfsd::Attach(_)) => {}
-            other => red(format_args!("expected an attach from jjfsd, got {other:?}")),
-        }
+        self.attach = read_attach(&self.runtime, &mut second);
         self.session = second;
         // Read-only mode has no other signal than a refusal. The probe asks for
         // a change that a writable mount refuses as well, so it never changes
@@ -1017,6 +1052,33 @@ impl Subject {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Waits for the next attach. jjfsd makes one every 30 s while the
+    /// versions do not match, and jj-daemon answers as it did before.
+    pub fn next_attach(&mut self) {
+        let mut session = self
+            .runtime
+            .block_on(self.daemon.next_session_within(ANSWER_WAIT));
+        self.attach = read_attach(&self.runtime, &mut session);
+        self.session = session;
+    }
+
+    /// Undoes [`Subject::break_stream_with_version_mismatch`] for the next
+    /// attach, and waits for that.
+    pub fn match_versions_again(&mut self) {
+        *self.daemon.fake.settings_default.lock().unwrap() =
+            Some(SettingsReply::good_for(&self.binary.jj_lib_version, &[]));
+        self.next_attach();
+    }
+
+    /// Lets jjfsd open no more files (`EMFILE`), or lifts that. What it has
+    /// open stays open.
+    pub fn limit_open_files(&mut self, limit: bool) {
+        self.child
+            .as_ref()
+            .expect("jjfsd is running")
+            .limit_open_files(limit);
     }
 
     /// Takes the content of the file with `bytes` out of the store: reading
@@ -1090,10 +1152,7 @@ impl Subject {
                 self.log_text()
             );
         };
-        match self.runtime.block_on(session.next_within(ANSWER_WAIT)).msg {
-            Some(FromJjfsd::Attach(_)) => {}
-            other => red(format_args!("expected an attach from jjfsd, got {other:?}")),
-        }
+        self.attach = read_attach(&self.runtime, &mut session);
         self.session = session;
         self.dirty_notices = 0;
         self.stopping_notices = 0;
@@ -1455,16 +1514,50 @@ fn read_snapshot(result: SnapshotResult, files: &HashMap<Vec<u8>, Vec<u8>>) -> S
     }
 }
 
-/// Reads the attach that opens a stream and checks the root it names.
-fn expect_attach(runtime: &tokio::runtime::Runtime, session: &mut Session, root: &[u8]) {
+/// A fake jj-daemon that serves `tree` as the root of the workspace, to a
+/// jjfsd that links the jj-lib of `binary`; its runtime, and the root's id.
+fn serve(binary: &Binary, tree: &Tree) -> (tokio::runtime::Runtime, Daemon, Vec<u8>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = {
+        let _guard = runtime.enter();
+        Daemon::start()
+    };
+    let root = tree.load(&daemon.fake);
+    *daemon.fake.workspaces.lock().unwrap() = vec![WorkspaceInfo {
+        workspace: Some(workspace()),
+        root_tree_id: root.clone(),
+        operation_id: b"op".to_vec(),
+    }];
+    *daemon.fake.settings_default.lock().unwrap() =
+        Some(SettingsReply::good_for(&binary.jj_lib_version, &[]));
+    (runtime, daemon, root)
+}
+
+/// Reads the attach that opens a stream.
+fn read_attach(runtime: &tokio::runtime::Runtime, session: &mut Session) -> ControlAttach {
     match runtime.block_on(session.next_within(ANSWER_WAIT)).msg {
-        Some(FromJjfsd::Attach(attach)) => check_eq!(
-            attach.root_tree_id,
-            root,
-            "jjfsd attached to another root than it serves"
-        ),
+        Some(FromJjfsd::Attach(attach)) => attach,
         other => red(format_args!("expected an attach from jjfsd, got {other:?}")),
     }
+}
+
+/// [`read_attach`], and checks the root it names.
+fn expect_attach(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut Session,
+    root: &[u8],
+) -> ControlAttach {
+    let attach = read_attach(runtime, session);
+    check_eq!(
+        attach.root_tree_id,
+        root,
+        "jjfsd attached to another root than it serves"
+    );
+    attach
 }
 
 /// The tree with id `id` in `fake`'s store, by path, as [`Tree`] holds

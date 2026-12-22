@@ -539,6 +539,35 @@ pub fn fail_lost_dirs(fail: bool) {
     FAIL_LOST_DIRS.with(|cell| cell.set(fail));
 }
 
+/// Every page of the tree `tree_id` at `path`, or an error: a listing cut
+/// short would make a tracked name look untracked.
+fn read_listing(context: &FsContext<'_>, path: &str, tree_id: &TreeId) -> VfsResult<TreeListing> {
+    let (cas, workspace) = jj_daemon(context)?;
+    let mut listing = TreeListing::new();
+    let mut page_token = String::new();
+    loop {
+        let page = context.block_on(cas.read_tree(workspace, path, tree_id, &page_token, 0))?;
+        for entry in page.entries {
+            let sub = match entry.kind {
+                crate::cas::TreeEntryKind::Tree { tree_id } => Some(tree_id),
+                _ => None,
+            };
+            listing.insert(entry.name, sub);
+        }
+        match page.next_page_token {
+            // A server that hands back the token it was given would make this
+            // loop forever, and the rest of the tree is unknown.
+            Some(token) if !token.is_empty() && token == page_token => {
+                return Err(VfsError::eio(format!(
+                    "ReadTree of {path} repeated page token {token:?}"
+                )));
+            }
+            Some(token) if !token.is_empty() => page_token = token,
+            _ => return Ok(listing),
+        }
+    }
+}
+
 /// How many tree listings [`Overlay::tree_listing`] keeps before it starts
 /// over.
 const MAX_CACHED_LISTINGS: usize = 4096;
@@ -1500,7 +1529,9 @@ impl Overlay {
     }
 
     /// The listing of the tree `tree_id` at `path`, read once. `None` when it
-    /// cannot be read.
+    /// cannot be read whole: the caller is in doubt then, and must not take a
+    /// name for untracked. Such a failure is logged and not kept, so the next
+    /// question reads the tree again.
     pub fn tree_listing(
         &self,
         context: &FsContext<'_>,
@@ -1515,26 +1546,17 @@ impl Overlay {
         {
             return Some(Arc::clone(listing));
         }
-        let (cas, workspace) = jj_daemon(context).ok()?;
-        let mut listing = TreeListing::new();
-        let mut page_token = String::new();
-        loop {
-            let page = context
-                .block_on(cas.read_tree(workspace, path, tree_id, &page_token, 0))
-                .ok()?;
-            for entry in page.entries {
-                let sub = match entry.kind {
-                    crate::cas::TreeEntryKind::Tree { tree_id } => Some(tree_id),
-                    _ => None,
-                };
-                listing.insert(entry.name, sub);
+        let listing = match read_listing(context, path, tree_id) {
+            Ok(listing) => Arc::new(listing),
+            Err(error) => {
+                // Not worth a line per directory when the stop refused the
+                // read.
+                if may_fetch(context) {
+                    tracing::warn!("cannot tell what the commit tracks in {path:?}: {error}");
+                }
+                return None;
             }
-            match page.next_page_token {
-                Some(token) if !token.is_empty() && token != page_token => page_token = token,
-                _ => break,
-            }
-        }
-        let listing = Arc::new(listing);
+        };
         let mut listings = self
             .listings
             .lock()

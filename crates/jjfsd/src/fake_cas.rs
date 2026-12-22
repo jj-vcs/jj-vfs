@@ -168,6 +168,8 @@ struct State {
     errors: HashMap<Rpc, VfsError>,
     /// Errors injected for calls at one repo path only.
     path_errors: HashMap<(Rpc, String), VfsError>,
+    /// The repo path whose tree is cut off by a repeated page token.
+    repeat_page_token: Option<String>,
     /// The most bytes one `ReadFile` returns, to fake a short reply.
     read_file_cap: Option<u64>,
     /// Bytes added to every `ReadFile` reply, past what was asked for, to
@@ -266,6 +268,7 @@ impl FakeCas {
                 log: Vec::new(),
                 errors: HashMap::new(),
                 path_errors: HashMap::new(),
+                repeat_page_token: None,
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
                 read_ranges: Vec::new(),
@@ -376,6 +379,13 @@ impl FakeCas {
         gate
     }
 
+    /// Fakes a broken server: every later `ReadTree` at `repo_path` answers
+    /// one entry a page and, for the second page, hands back the token it was
+    /// given, so the rest of the tree can't be had. `None` ends it.
+    pub fn repeat_page_token_at(&self, repo_path: Option<&str>) {
+        self.state().repeat_page_token = repo_path.map(str::to_owned);
+    }
+
     /// Makes every later call to `rpc` fail with `error` (still counted and
     /// logged) until [`Self::clear_error`].
     pub fn inject_error(&self, rpc: Rpc, error: VfsError) {
@@ -468,6 +478,12 @@ impl CasClient for FakeCas {
                 }
             }
         };
+        if state.repeat_page_token.as_deref() == Some(repo_path) {
+            return Ok(TreePage {
+                entries: entries.iter().skip(start).take(1).cloned().collect(),
+                next_page_token: Some("1".to_owned()),
+            });
+        }
         let end = if page_size == 0 {
             entries.len()
         } else {

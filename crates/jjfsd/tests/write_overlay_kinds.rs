@@ -1718,3 +1718,67 @@ fn a_directory_with_only_an_unreadable_entry_goes_with_its_tree() {
     m.handler().checkout(&id, None).unwrap();
     assert_eq!(m.list(""), [".gitignore"]);
 }
+
+/// The tracked file `src/local.env`, which the rules ignore, made again in a
+/// directory made again: whether the commit tracks it is asked of its tree. A
+/// server that repeats a page token gives only a part of that tree, and the
+/// file must not pass for untracked because its name is not in that part:
+/// the snapshot would report it deleted and leave the new bytes out, and go on
+/// doing so once the server works again.
+#[test]
+fn a_cut_off_tree_listing_never_makes_a_tracked_file_untracked() {
+    let edit = |broken: bool| {
+        let (m, _, _) = mount(&[
+            (".gitignore", b"*.env\n"),
+            ("src/a", b"a"),
+            ("src/b", b"b"),
+            ("src/local.env", b"SECRET"),
+        ]);
+        // Read while the server works: only the listing is cut off.
+        assert_eq!(m.read("src/local.env"), b"SECRET");
+        if broken {
+            m.env.cas.repeat_page_token_at(Some("src"));
+        }
+        m.rename("src", "old");
+        m.mkdir("src");
+        m.write("src/local.env", b"EDITED");
+        m
+    };
+    let healthy = edit(false);
+    let expected = healthy.handler().snapshot().unwrap().entries;
+    assert!(
+        expected
+            .iter()
+            .any(|entry| entry.repo_path == "src/local.env"),
+        "{expected:?}"
+    );
+
+    let m = edit(true);
+    let during = m.handler().snapshot().unwrap().entries;
+    m.env.cas.repeat_page_token_at(None);
+    let outcome = m.handler().snapshot().unwrap();
+    assert_eq!(during, expected, "while the listing is cut off");
+    assert_eq!(outcome.entries, expected, "once it is whole again");
+    assert_eq!(m.read("src/local.env"), b"EDITED");
+}
+
+/// A listing that can't be read whole is no listing, and is not kept: the
+/// next question reads the tree again.
+#[test]
+fn a_cut_off_or_failed_tree_listing_is_not_cached() {
+    let (m, _, id) = mount(&[("a", b"a"), ("b", b"b"), ("c", b"c")]);
+    let listing = |m: &Mount| {
+        let listing = m.env.overlay.tree_listing(&m.env.context(), "", &id)?;
+        Some(listing.keys().cloned().collect::<Vec<_>>())
+    };
+    m.env.cas.repeat_page_token_at(Some(""));
+    assert_eq!(listing(&m), None, "cut off");
+    m.env.cas.repeat_page_token_at(None);
+    fail_trees(&m);
+    assert_eq!(listing(&m), None, "failed");
+    trees_are_back(&m);
+    assert_eq!(listing(&m), Some(vec!["a".into(), "b".into(), "c".into()]));
+    let reads = m.env.cas.calls().read_tree;
+    assert!(listing(&m).is_some());
+    assert_eq!(m.env.cas.calls().read_tree, reads, "a whole one is kept");
+}

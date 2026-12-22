@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -393,4 +394,69 @@ fn a_time_is_stored_once() {
     assert!(state.time_to_record().unwrap().is_none());
     let stored = std::fs::read_to_string(dir.path().join(crate::clean_times::FILE_NAME));
     assert_eq!(stored.unwrap().lines().count(), 1);
+}
+
+#[test]
+fn a_cancel_ends_the_wait_for_a_size_and_a_target() {
+    let f = fixture();
+    let hold = f.daemon.hold(|_, _| true);
+    let file = f.add_file(f.tree_file("f", b"hello", false));
+    let link = f.add_symlink(symlink(&f, "l", "f", false));
+    let getattr = start(pending(f.workspace.getattr(&f.op, file)));
+    let readlink = start(pending(f.workspace.readlink(&f.op, link)));
+    hold.wait_for(2);
+    cancel_ends(&f, &getattr);
+    // Once more changes nothing.
+    cancel_ends(&f, &readlink);
+    drop(hold);
+
+    // Whatever comes later fails too, without a call, and is not remembered.
+    let calls = f.daemon.fake.call_log().len();
+    for _ in 0..2 {
+        assert_cancelled(pending(f.workspace.getattr(&f.op, file)).run());
+        assert_cancelled(pending(f.workspace.readlink(&f.op, link)).run());
+    }
+    assert_eq!(f.daemon.fake.call_log().len(), calls);
+}
+
+/// Another operation got what this one lacks. It is still too late for it.
+#[test]
+fn a_pending_answer_that_runs_after_the_cancel_fails_whatever_is_here() {
+    let f = fixture();
+    let file = f.add_file(f.tree_file("f", b"hello", false));
+    let late = pending(f.workspace.getattr(&f.op, file));
+    assert_eq!(size(pending(f.workspace.getattr(&f.op, file)).run()), 5);
+    f.workspace.cancel_pending();
+    assert_cancelled(late.run());
+}
+
+/// Another request brings the size or the target while the first one still
+/// waits for its own call. A cancel ends that one all the same.
+#[test]
+fn a_cancel_ends_a_fetch_whose_result_another_request_has_brought() {
+    /// Holds the first call only.
+    fn first_only(f: &Fixture) -> Hold {
+        let first = AtomicBool::new(true);
+        f.daemon
+            .hold(move |_, _| first.swap(false, Ordering::SeqCst))
+    }
+
+    let f = fixture();
+    let ino = f.add_file(f.tree_file("f", b"hello", false));
+    let hold = first_only(&f);
+    let waits = start(pending(f.workspace.getattr(&f.op, ino)));
+    hold.wait_for(1);
+    assert_eq!(size(pending(f.workspace.getattr(&f.op, ino)).run()), 5);
+    cancel_ends(&f, &waits);
+
+    let f = fixture();
+    let ino = f.add_symlink(symlink(&f, "l", "f", false));
+    let hold = first_only(&f);
+    let waits = start(pending(f.workspace.readlink(&f.op, ino)));
+    hold.wait_for(1);
+    assert_eq!(
+        pending(f.workspace.readlink(&f.op, ino)).run().unwrap(),
+        "f"
+    );
+    cancel_ends(&f, &waits);
 }

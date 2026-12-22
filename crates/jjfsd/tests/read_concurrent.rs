@@ -607,6 +607,48 @@ fn a_read_file_for_a_path_a_checkout_moved_the_file_from_is_not_kept() {
     assert_eq!(reader.join().unwrap(), b"alpha");
 }
 
+/// A `ReadFile` planned for a size that a checkout then changed (same file
+/// id and path, the executable bit set, a tree that lists 3 bytes) is not
+/// kept: the read is planned again for the new size, under the lock. (The
+/// listing is shorter than the content, so that read fails, as any reply
+/// longer than the size does.)
+#[test]
+fn a_read_file_for_a_size_a_checkout_changed_is_not_kept() {
+    let cas = Arc::new(FakeCas::new());
+    let id = cas.insert_file(b"alpha");
+    let entry = |executable: bool, size: u64| TreeEntry {
+        name: "a.txt".to_owned(),
+        kind: TreeEntryKind::File {
+            file_id: id.clone(),
+            executable,
+            size: Some(size),
+        },
+    };
+    let root = cas.insert_tree(vec![entry(false, 5)]);
+    let other = cas.insert_tree(vec![entry(true, 3)]);
+    let gate = cas.hold_read_file("a.txt");
+    let m = Arc::new(Mount::new(cas, root));
+    let (ino, fh) = open(&m, "a.txt", libc::O_RDONLY);
+    let reader = {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || m.fs.read(owner(), ino, fh, 0, 1 << 20))
+    };
+    assert!(gate.wait_held(1));
+
+    let changed = Arc::clone(&m);
+    finishes("a checkout", move || {
+        let snapshot = changed.handler().snapshot().unwrap();
+        changed
+            .handler()
+            .checkout(&other, Some(snapshot.snapshot_gen))
+            .unwrap();
+    });
+
+    gate.open();
+    assert!(reader.join().unwrap().is_err());
+    assert_eq!(m.env.cas.read_ranges(), [(0, Some(6)), (0, Some(4))]);
+}
+
 /// A `ReadFile` reply dropped for its path does not settle the file on
 /// `ReadFile`: the read after the checkout asks for the descriptor again.
 #[test]

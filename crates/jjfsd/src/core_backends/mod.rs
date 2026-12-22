@@ -32,8 +32,10 @@
 //!   other way round. Under a node's state lock there is no I/O but closing a
 //!   file, no call to jj-daemon, no other lock and no call into the core.
 
+mod directory;
 mod file;
 mod inode_states;
+mod marker;
 mod symlink;
 #[cfg(test)]
 mod test_support;
@@ -43,12 +45,15 @@ mod workspace;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::types::InodeId;
+pub use directory::DirectoryState;
+pub use directory::TreeDirectory;
 pub use file::FileState;
 pub use file::TreeFile;
 pub use inode_states::InodeStates;
 pub use inode_states::StagedNode;
 pub use symlink::SymlinkState;
 pub use symlink::TreeSymlink;
+pub use workspace::DirectoryEntry;
 pub use workspace::ObjectSource;
 pub use workspace::Pending;
 pub use workspace::Reply;
@@ -67,6 +72,8 @@ enum Missing {
     Size,
     /// The target of a symlink whose tree entry does not say it.
     Target,
+    /// The entries of a directory.
+    Listing,
     /// Bytes of a file, of a read of `len` bytes.
     Content { offset: u64, len: usize },
 }

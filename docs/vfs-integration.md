@@ -219,9 +219,12 @@ visited. A crawler over a large tree never gives anything back.
   an inode whose count reaches zero. The library checks the other conditions
   under exclusive workspace access and removes the inode. The next lookup
   creates a new one.
-* **Evidence:** still to be proven. Test a lookup that races with the last
-  forget. Until then keep exposed inodes, and measure peak and retained bytes
-  after a crawl. A failed memory budget blocks rollout.
+* **Evidence:** a [directory](../crates/jjfsd/src/core_backends/directory.rs)
+  of jjfsd makes a removed inode again, under a new number. The nodes of the
+  `.jj` marker have no object behind them and must stay. The rest is still to
+  be proven. Test a lookup that races with the last forget. Until then keep
+  exposed inodes, and measure peak and retained bytes after a crawl. A failed
+  memory budget blocks rollout.
 * **What the core could offer:** a documented way to evict an unreferenced
   inode.
 

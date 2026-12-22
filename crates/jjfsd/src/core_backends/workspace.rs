@@ -23,24 +23,26 @@
 //!   the content it was fetched for. Then the operation calls the core again,
 //!   at most [`TRIES`] times.
 //! * **Nothing is left behind.** A [`Pending`] that is dropped has fetched and
-//!   changed nothing. The operations that can be pending change no node in the
-//!   core, so calling one again is safe.
-//! * **Handles** belong to one inode. The core looks at the number of a handle
-//!   alone, so a pair that does not belong together is refused here, with
-//!   `EBADF`.
+//!   changed nothing. The operations that can be pending change nothing that
+//!   shows, so calling one again is safe.
+//! * **Handles** of files belong to one inode. The core looks at the number of
+//!   a handle alone, so a pair that does not belong together is refused here,
+//!   with `EBADF`. All directories have one constant handle, and a request with
+//!   it needs no `opendir` before.
 //! * **Times.** What `lookup` and `getattr` show is stored before they answer,
 //!   outside every lock here, so that a restart shows it again (see
 //!   [`crate::clean_times`]).
-//! * **Waits.** Only one read at a time fetches the content of a file. The
-//!   others wait and then use what it brought, or fail as it did. Besides, only
-//!   a few contents are downloaded at a time, and the next ones wait for their
-//!   turn (see [`super::turns`]). Large files and small ones have turns of
-//!   their own. So a stuck large file delays no size, target or small file.
+//! * **Waits.** Only one request at a time fetches the content of a file, or
+//!   the tree of a directory. The others wait and then use what it brought, or
+//!   fail as it did. Besides, only a few contents are downloaded at a time, and
+//!   the next ones wait for their turn (see [`super::turns`]). Large files and
+//!   small ones have turns of their own. So a stuck large file delays no size,
+//!   target, tree or small file.
 //! * **When jj-daemon stands still,** a failed call ends the operation, so it
-//!   tries again only after an answer. A size or a target fails after one call
-//!   deadline (10 s). A read fails after two, one for its turn and one for its
-//!   download, however many others wait. A few reads of huge files need a
-//!   third.
+//!   tries again only after an answer. A size, a target or a tree fails after
+//!   one call deadline (10 s). A read fails after two, one for its turn and one
+//!   for its download, however many others wait. A few reads of huge files need
+//!   a third.
 //! * **When jj-daemon is slow,** a read waits for the downloads before it. Each
 //!   ends by its [`crate::cas_grpc::fetch_deadline`]. So the file number `n` in
 //!   the queue of its kind has its turn after at most `n / 8 + 1` of those. A
@@ -57,10 +59,12 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
+use core_vfs::core_vfs::backends::OpendirResult;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
+use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::vfs_core::AttrResult;
@@ -70,6 +74,8 @@ use core_vfs::core_vfs::vfs_core::VfsCore;
 
 use super::Missing;
 use super::NotLocal;
+use super::directory::DIRECTORY_HANDLE;
+use super::directory::DirectoryState;
 use super::file::ContentFetch;
 use super::file::FileState;
 use super::file::Piece;
@@ -175,6 +181,16 @@ impl<T> Pending<T> {
     }
 }
 
+/// One entry of a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub ino: InodeId,
+    /// A `readdir` from here goes on with the next entry.
+    pub offset: u64,
+    pub kind: FileType,
+    pub name: OsString,
+}
+
 /// A workspace that is served through one core.
 pub struct Workspace {
     core: VfsCore,
@@ -189,6 +205,7 @@ enum Fetch {
     Size(Arc<FileState>),
     Target(Arc<SymlinkState>),
     Content(Arc<FileState>, ContentFetch),
+    Listing(InodeId, Arc<DirectoryState>),
 }
 
 /// What an operation has fetched and the core has not served yet.
@@ -276,6 +293,52 @@ impl Workspace {
         self.core.release(op, ino, fh)
     }
 
+    /// Reads the tree of the directory, so that `readdir` finds it here.
+    pub fn opendir(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        flags: OpenFlags,
+    ) -> Reply<OpendirResult> {
+        let op = *op;
+        self.serve(move |workspace| workspace.core.opendir(&op, ino, flags))
+    }
+
+    /// The entries after `offset`, at most `limit` of them; none at the end.
+    /// Makes no inodes.
+    pub fn readdir(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        limit: usize,
+    ) -> Reply<Vec<DirectoryEntry>> {
+        let op = *op;
+        self.serve(move |workspace| {
+            check_directory_handle(fh)?;
+            let mut entries = Vec::new();
+            let mut take = |ino, offset, kind, name: &OsStr| {
+                if entries.len() < limit {
+                    entries.push(DirectoryEntry {
+                        ino,
+                        offset,
+                        kind,
+                        name: name.to_owned(),
+                    });
+                }
+                entries.len() >= limit
+            };
+            workspace.core.readdir(&op, ino, fh, offset, &mut take)?;
+            Ok(entries)
+        })
+    }
+
+    pub fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+        check_directory_handle(fh)?;
+        self.core.releasedir(op, ino, fh)
+    }
+
     /// Every change under the lock is one map operation, so a poisoned lock
     /// guards a whole map.
     fn handles(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
@@ -302,6 +365,7 @@ impl Workspace {
             match fetch {
                 Fetch::Size(state) => state.fetch_size(&self.source)?,
                 Fetch::Target(state) => state.fetch_target(&self.source)?,
+                Fetch::Listing(ino, state) => state.load(ino, &self.states, &self.source)?,
                 Fetch::Content(state, plan) => held = state.fetch_content(plan, &self.source)?,
             }
             match self.step(call, &mut held) {
@@ -326,6 +390,11 @@ impl Workspace {
             return match (missing, self.states.node(ino)) {
                 (Missing::Size, Some(Node::File(state))) => Step::Fetch(Fetch::Size(state)),
                 (Missing::Target, Some(Node::Symlink(state))) => Step::Fetch(Fetch::Target(state)),
+                (Missing::Listing, Some(Node::Directory(state))) => match state.needs_listing() {
+                    Ok(true) => Step::Fetch(Fetch::Listing(ino, state)),
+                    Ok(false) => continue,
+                    Err(error) => Step::Done(Err(error)),
+                },
                 (Missing::Content { offset, len }, Some(Node::File(state))) => {
                     match state.plan_read(offset, len) {
                         Ok(ReadPlan::Local(pieces)) => {
@@ -342,6 +411,15 @@ impl Workspace {
             };
         }
         Step::Done(Err(gave_up()))
+    }
+}
+
+/// The core refuses an inode that is no directory.
+fn check_directory_handle(fh: FileHandle) -> VfsResult<()> {
+    if fh == DIRECTORY_HANDLE {
+        Ok(())
+    } else {
+        Err(VfsError::from_errno(libc::EBADF))
     }
 }
 

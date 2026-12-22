@@ -47,3 +47,4 @@ tracing-subscriber = { workspace = true }
 jjfsd = { path = ".", features = ["test-hooks"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rustix = { workspace = true, features = ["fs", "process"] }
+tokio = { workspace = true, features = ["test-util"] }

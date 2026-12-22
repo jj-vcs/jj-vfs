@@ -160,10 +160,13 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [RealClock in clock.rs](../crates/core_vfs/src/core_vfs/clock.rs)
 * [DirectoryBackend](../crates/core_vfs/src/core_vfs/backends/directory_backend.rs)
   * [InMemoryDirectoryBackend in in_memory_directory_backend.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_directory_backend.rs)
+  * [DirectoryBinding in directory.rs](../crates/jjfsd/src/core_backends/directory.rs)
+  * [MarkerDirectory in marker.rs](../crates/jjfsd/src/core_backends/marker.rs)
 * [FileBackend](../crates/core_vfs/src/core_vfs/backends/file_backend.rs)
   * [InMemoryFile in in_memory_file.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_file.rs)
   * [StaticFile in static_file.rs](../crates/core_vfs/src/core_vfs/backends/static_file.rs)
   * [FileBinding in file.rs](../crates/jjfsd/src/core_backends/file.rs)
+  * [MarkerFile in marker.rs](../crates/jjfsd/src/core_backends/marker.rs)
 * [FsObserver](../crates/core_vfs/src/core_vfs/fs_observer.rs)
   * No production implementor yet.
 * [InodeIdAllocator](../crates/core_vfs/src/core_vfs/inode_id_allocator.rs)
@@ -172,6 +175,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [SymlinkBackend](../crates/core_vfs/src/core_vfs/backends/symlink_backend.rs)
   * [InMemorySymlink in in_memory_symlink.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_symlink.rs)
   * [SymlinkBinding in symlink.rs](../crates/jjfsd/src/core_backends/symlink.rs)
+  * [MarkerSymlink in marker.rs](../crates/jjfsd/src/core_backends/marker.rs)
 * [VfsResultExt](../crates/core_vfs/src/core_vfs/error.rs)
   * [Result in error.rs](../crates/core_vfs/src/core_vfs/error.rs)
   * Blanket implementation for Result with an error convertible to VfsError.

@@ -71,3 +71,4 @@ pub mod read_only;
 pub mod settings;
 pub mod snapshot;
 pub mod telemetry;
+mod tree_pages;

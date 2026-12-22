@@ -189,6 +189,10 @@ pub struct Fake {
     pub control_fail: Mutex<Option<Code>>,
     /// Every `Control` call, refused or hung ones too.
     pub control_calls: AtomicUsize,
+    /// When each `Hello` and `Control` call arrived, hung ones too, on the
+    /// clock of the runtime that serves the fake.
+    pub hello_times: Mutex<Vec<tokio::time::Instant>>,
+    pub control_times: Mutex<Vec<tokio::time::Instant>>,
     /// Delay before every `Control` answer, as when jj-daemon reconciles a
     /// re-attach.
     pub control_delay: Mutex<Duration>,
@@ -278,6 +282,11 @@ impl VfsObjects for Objects {
         request: Request<HelloRequest>,
     ) -> Result<Response<HelloResponse>, Status> {
         let _ = request;
+        self.0
+            .hello_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
         if *self.0.hello_hang.lock().unwrap() {
             std::future::pending::<()>().await;
         }
@@ -526,6 +535,11 @@ impl VfsControl for Control {
         request: Request<Streaming<ControlFromJjfsd>>,
     ) -> Result<Response<Self::ControlStream>, Status> {
         self.0.control_calls.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .control_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
         if *self.0.control_hang.lock().unwrap() {
             std::future::pending::<()>().await;
         }
@@ -610,6 +624,35 @@ impl VfsControl for Control {
     }
 }
 
+/// A new fake, and the receiver of the `Control` streams clients open on it.
+fn new_fake() -> (Arc<Fake>, mpsc::UnboundedReceiver<Session>) {
+    let fake = Arc::new(Fake::default());
+    let (session_tx, sessions) = mpsc::unbounded_channel();
+    *fake.sessions.lock().unwrap() = Some(session_tx);
+    (fake, sessions)
+}
+
+/// The tonic server of `fake`'s two services.
+fn server(fake: Arc<Fake>) -> tonic::transport::server::Router {
+    tonic::transport::Server::builder()
+        .add_service(
+            VfsObjectsServer::new(Objects(fake.clone()))
+                .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES),
+        )
+        .add_service(
+            VfsControlServer::new(Control(fake))
+                .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES),
+        )
+}
+
+/// The next `Control` stream a client opens, failing the test after 5 s.
+async fn next_session(sessions: &mut mpsc::UnboundedReceiver<Session>) -> Session {
+    tokio::time::timeout(Duration::from_secs(5), sessions.recv())
+        .await
+        .expect("timed out waiting for a Control stream")
+        .expect("fake daemon stopped")
+}
+
 /// A running fake daemon. It serves on a runtime of its own, so that
 /// stopping it drops every connection, as a dying process would. Dropping it
 /// stops the server.
@@ -623,9 +666,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start() -> Daemon {
-        let fake = Arc::new(Fake::default());
-        let (session_tx, sessions) = mpsc::unbounded_channel();
-        *fake.sessions.lock().unwrap() = Some(session_tx);
+        let (fake, sessions) = new_fake();
         let dir = tempfile::tempdir().unwrap();
         // Private, as jj-daemon makes its socket's directory: jjfsd trusts no
         // other (tempfile's directories follow the umask).
@@ -657,15 +698,7 @@ impl Daemon {
         let fake = self.fake.clone();
         runtime.spawn(async move {
             let listener = UnixListener::from_std(listener).unwrap();
-            let _ = tonic::transport::Server::builder()
-                .add_service(
-                    VfsObjectsServer::new(Objects(fake.clone()))
-                        .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES),
-                )
-                .add_service(
-                    VfsControlServer::new(Control(fake))
-                        .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES),
-                )
+            let _ = server(fake)
                 .serve_with_incoming(UnixListenerStream::new(listener))
                 .await;
         });
@@ -688,16 +721,82 @@ impl Daemon {
 
     /// The next `Control` stream a client opens, failing the test after 5 s.
     pub async fn next_session(&mut self) -> Session {
-        tokio::time::timeout(Duration::from_secs(5), self.sessions.recv())
-            .await
-            .expect("timed out waiting for a Control stream")
-            .expect("fake daemon stopped")
+        next_session(&mut self.sessions).await
     }
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// The same fake as [`Daemon`], served on the caller's runtime over
+/// in-memory pipes, for tests on a paused clock. A paused clock jumps to the
+/// next timer whenever the runtime has nothing to run, and an answer still in
+/// a real socket (or on another runtime) does not count as something to run,
+/// so a call would race its own deadline. Here every message wakes its reader
+/// directly, and time moves only while every task waits on a timer. It cannot
+/// be stopped like a process: dropping it ends the server and closes every
+/// connection.
+pub struct MemoryDaemon {
+    pub fake: Arc<Fake>,
+    sessions: mpsc::UnboundedReceiver<Session>,
+    server: tokio::task::JoinHandle<()>,
+    /// One task per connection, copying between the client's pipe and the
+    /// server's: tonic serves each connection on a task of its own, so ending
+    /// these is what closes both ends.
+    links: Arc<Mutex<tokio::task::JoinSet<()>>>,
+}
+
+impl MemoryDaemon {
+    /// Starts the fake, and returns a channel to it.
+    pub async fn start() -> (MemoryDaemon, tonic::transport::Channel) {
+        let (fake, sessions) = new_fake();
+        let (connections, incoming) = mpsc::unbounded_channel();
+        let served = fake.clone();
+        let server = tokio::spawn(async move {
+            let _ = server(served)
+                .serve_with_incoming(UnboundedReceiverStream::new(incoming))
+                .await;
+        });
+        let links = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
+        let linker = links.clone();
+        // The URI is ignored: each (re)connect gets a new pipe.
+        let channel = tonic::transport::Endpoint::from_static("http://[::]:50051")
+            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                let (client, mut near) = tokio::io::duplex(64 * 1024);
+                let (mut far, server) = tokio::io::duplex(64 * 1024);
+                linker.lock().unwrap().spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                });
+                let sent = connections.send(Ok::<_, std::io::Error>(server));
+                async move {
+                    sent.map_err(|_| std::io::Error::other("fake daemon stopped"))?;
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(client))
+                }
+            }))
+            .await
+            .unwrap();
+        let daemon = MemoryDaemon {
+            fake,
+            sessions,
+            server,
+            links,
+        };
+        (daemon, channel)
+    }
+
+    /// The next `Control` stream a client opens, failing the test after 5 s.
+    pub async fn next_session(&mut self) -> Session {
+        next_session(&mut self.sessions).await
+    }
+}
+
+impl Drop for MemoryDaemon {
+    fn drop(&mut self) {
+        self.server.abort();
+        self.links.lock().unwrap().abort_all();
     }
 }
 

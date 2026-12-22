@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use grpc_common::Daemon;
+use grpc_common::MemoryDaemon;
 use grpc_common::Session;
 use jjfsd::cas::CasClient as _;
 use jjfsd::cas::FileId;
@@ -219,8 +220,8 @@ impl ControlHandler for Handler {
     }
 }
 
-struct Rig {
-    daemon: Daemon,
+struct Rig<D = Daemon> {
+    daemon: D,
     handler: Arc<Handler>,
     signal: DirtySignal,
     task: JoinHandle<core_vfs_reimpl::error::VfsResult<()>>,
@@ -253,6 +254,23 @@ async fn start_on(daemon: Daemon, handler: Handler, options: ControlOptions) -> 
         .await
         .unwrap()
         .channel();
+    rig_on(daemon, channel, handler, options)
+}
+
+/// Like [`start_with_options`], on the in-memory fake: for tests on a paused
+/// clock, which count the waits `run_control` asks for instead of measuring
+/// how long a busy machine took.
+async fn start_paused(handler: Handler, options: ControlOptions) -> Rig<MemoryDaemon> {
+    let (daemon, channel) = MemoryDaemon::start().await;
+    rig_on(daemon, channel, handler, options)
+}
+
+fn rig_on<D>(
+    daemon: D,
+    channel: tonic::transport::Channel,
+    handler: Handler,
+    options: ControlOptions,
+) -> Rig<D> {
     let handler = Arc::new(handler);
     *handler.root.lock().unwrap() = b"root0".to_vec();
     let (signal, receiver): (DirtySignal, DirtyReceiver) = DirtySignal::new();
@@ -273,6 +291,39 @@ async fn start_on(daemon: Daemon, handler: Handler, options: ControlOptions) -> 
 
 async fn start() -> Rig {
     start_with(Handler::default()).await
+}
+
+/// Whether `wait` is the one asked for, `expected` milliseconds. Exactly: the
+/// clock is paused and every wait here starts on a whole millisecond, so
+/// tokio's rounding of timers to milliseconds leaves nothing to absorb.
+fn is_wait(wait: Duration, expected: u64) -> bool {
+    wait == Duration::from_millis(expected)
+}
+
+/// Checks every wait from `start` to the first of `times` and between each
+/// of them and the next: the first ones are `expected`, in milliseconds, and
+/// every later one is `then`.
+fn expect_waits(
+    start: tokio::time::Instant,
+    times: &[tokio::time::Instant],
+    expected: &[u64],
+    then: u64,
+) {
+    let waits: Vec<Duration> = std::iter::once(start)
+        .chain(times.iter().copied())
+        .zip(times)
+        .map(|(from, to)| to.duration_since(from))
+        .collect();
+    let wanted = expected.iter().copied().chain(std::iter::repeat(then));
+    let right = waits.len() >= expected.len()
+        && waits
+            .iter()
+            .zip(wanted)
+            .all(|(wait, wanted)| is_wait(*wait, wanted));
+    assert!(
+        right,
+        "waits {waits:?}, expected {expected:?} ms and then {then} ms"
+    );
 }
 
 fn expect_attach(message: jjfsd_proto::v1alpha::ControlFromJjfsd, root: &[u8]) {
@@ -596,28 +647,29 @@ async fn announcements_after_the_stop_begins_are_marked_stopping() {
     assert!(dirty_stopping(second.next().await));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn the_backoff_starts_over_after_every_stable_stream() {
     // Each stream lasts 400 ms, past `stable_after`, so each reconnect waits
-    // the first 50 ms again; a growing backoff would reach 400 ms by the
-    // fourth.
+    // the first 50 ms again; a growing backoff would wait 100, 200 and 400 ms.
     let options = ControlOptions {
         backoff_initial: Duration::from_millis(50),
         backoff_max: Duration::from_secs(1),
         ..fast()
     };
-    let mut rig = start_with_options(Handler::default(), options).await;
+    let mut rig = start_paused(Handler::default(), options).await;
     let mut session = rig.daemon.next_session().await;
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_millis(400)).await;
         session.break_stream();
-        let broke = std::time::Instant::now();
+        let broke = tokio::time::Instant::now();
         session = rig.daemon.next_session().await;
         let gap = broke.elapsed();
-        assert!(gap < Duration::from_millis(300), "{gap:?}");
+        assert!(is_wait(gap, 50), "{gap:?}");
     }
     expect_attach(session.next().await, b"root0");
     assert!(!rig.task.is_finished());
+    // The fake's connections close with it; stop the client too.
+    rig.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -895,28 +947,32 @@ async fn break_every_stream_for(rig: &mut Rig, window: Duration) -> usize {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn it_keeps_reconnecting_through_a_long_outage_with_a_capped_backoff() {
     // jj-daemon refuses every stream with UNAVAILABLE for 10.5 s: longer than
     // any fixed budget these tests would give (`fast()` once gave up after
     // 10 s), so a budget coming back fails here.
-    let mut rig = start().await;
+    let mut rig = start_paused(Handler::default(), fast()).await;
     let mut first = rig.daemon.next_session().await;
     expect_attach(first.next().await, b"root0");
     tokio::time::sleep(Duration::from_millis(200)).await;
     *rig.daemon.fake.control_fail.lock().unwrap() = Some(Code::Unavailable);
     let before = rig.daemon.fake.control_calls.load(Ordering::SeqCst);
     first.break_stream();
+    let broke = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(10_500)).await;
     assert!(
         !rig.task.is_finished(),
         "run_control gave up during the outage: {:?}",
         (&mut rig.task).await
     );
-    // A backoff from 50 ms doubling to 200 ms: about 50 attempts in 10.5 s,
-    // neither a busy loop nor a stop.
+    // A backoff from 50 ms doubling to 200 ms: attempts at 50, 150, 350 ms and
+    // then every 200 ms, 53 in 10.5 s; neither a busy loop nor a stop, and
+    // an uncapped backoff would make 7.
     let attempts = rig.daemon.fake.control_calls.load(Ordering::SeqCst) - before;
-    assert!((30..=80).contains(&attempts), "{attempts} attempts");
+    assert!((50..=56).contains(&attempts), "{attempts} attempts");
+    let times = rig.daemon.fake.control_times.lock().unwrap()[before..].to_vec();
+    expect_waits(broke, &times, &[50, 100], 200);
 
     // jj-daemon is back: the stream attaches again and serves.
     *rig.daemon.fake.control_fail.lock().unwrap() = None;
@@ -927,6 +983,8 @@ async fn it_keeps_reconnecting_through_a_long_outage_with_a_capped_backoff() {
         Some(FromClient::SnapshotResult(result)) => assert_eq!(result.request_id, 4),
         other => panic!("expected snapshot_result, got {other:?}"),
     }
+    // The fake's connections close with it; stop the client too.
+    rig.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -956,19 +1014,16 @@ async fn a_daemon_stopped_for_long_is_picked_up_when_it_returns() {
     expect_dirty(second.next().await);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_hung_hello_or_open_is_retried_until_the_daemon_answers() {
+    // Different deadlines, so that each wait shows which one ended it.
     let options = ControlOptions {
         open_timeout: Duration::from_millis(300),
-        attach_timeout: Duration::from_millis(300),
+        attach_timeout: Duration::from_millis(700),
         ..fast()
     };
     for hang_hello in [true, false] {
-        let mut daemon = Daemon::start();
-        let channel = GrpcCasClient::connect(&daemon.socket)
-            .await
-            .unwrap()
-            .channel();
+        let (mut daemon, channel) = MemoryDaemon::start().await;
         if hang_hello {
             *daemon.fake.hello_hang.lock().unwrap() = true;
         } else {
@@ -990,10 +1045,18 @@ async fn a_hung_hello_or_open_is_retried_until_the_daemon_answers() {
             "hang_hello {hang_hello}: run_control gave up: {:?}",
             (&mut task).await
         );
-        if !hang_hello {
-            // Each open gave up after its 300 ms deadline and was retried.
+        // The hung call gave up at its own deadline and was retried after
+        // the first backoff: Hello after 300 + 50 ms, the open after
+        // 700 + 50 ms.
+        if hang_hello {
+            let times = daemon.fake.hello_times.lock().unwrap().clone();
+            expect_waits(times[0], &times[1..], &[350, 400], 500);
+        } else {
+            let times = daemon.fake.control_times.lock().unwrap().clone();
+            expect_waits(times[0], &times[1..], &[750, 800], 900);
+            // Calls at 0, 750 and 1550 ms.
             let calls = daemon.fake.control_calls.load(Ordering::SeqCst);
-            assert!(calls >= 3, "{calls} Control calls");
+            assert!((3..=4).contains(&calls), "{calls} Control calls");
         }
         *daemon.fake.hello_hang.lock().unwrap() = false;
         *daemon.fake.control_hang.lock().unwrap() = false;
@@ -1131,14 +1194,14 @@ async fn a_persistent_daemon_error_is_retried_more_slowly() {
     assert!((3..=8).contains(&attempts), "{attempts} attempts");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_refusal_with_unsnapshotted_writes_keeps_retrying_slowly() {
     // FAILED_PRECONDITION is final only for a clean workspace: with writes
     // not yet snapshotted, ending would unmount and lose them, so jjfsd keeps
     // the mount and retries at the slow pace until the refusal clears.
     let handler = Handler::default();
     handler.dirty.store(true, Ordering::SeqCst);
-    let mut rig = start_with(handler).await;
+    let mut rig = start_paused(handler, fast()).await;
     let mut first = rig.daemon.next_session().await;
     expect_attach(first.next().await, b"root0");
     expect_dirty(first.next().await);
@@ -1146,14 +1209,19 @@ async fn a_refusal_with_unsnapshotted_writes_keeps_retrying_slowly() {
     *rig.daemon.fake.control_fail.lock().unwrap() = Some(Code::FailedPrecondition);
     let before = rig.daemon.fake.control_calls.load(Ordering::SeqCst);
     first.break_stream();
+    let broke = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(
         !rig.task.is_finished(),
         "run_control ended with writes unsnapshotted: {:?}",
         (&mut rig.task).await
     );
+    // Attempts at 50 and 1050 ms, `error_backoff_max` apart; retrying at
+    // `backoff_max` would make 8.
     let attempts = rig.daemon.fake.control_calls.load(Ordering::SeqCst) - before;
-    assert!((2..=8).contains(&attempts), "{attempts} attempts");
+    assert!((2..=3).contains(&attempts), "{attempts} attempts");
+    let times = rig.daemon.fake.control_times.lock().unwrap()[before..].to_vec();
+    expect_waits(broke, &times, &[50, 1000], 1000);
 
     // The refusal clears (say, jj-daemon's disk is back): it attaches again
     // and announces the writes.
@@ -1161,6 +1229,8 @@ async fn a_refusal_with_unsnapshotted_writes_keeps_retrying_slowly() {
     let mut second = rig.daemon.next_session().await;
     expect_attach(second.next().await, b"root0");
     expect_dirty(second.next().await);
+    // The fake's connections close with it; stop the client too.
+    rig.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

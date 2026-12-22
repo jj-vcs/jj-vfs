@@ -19,41 +19,18 @@
 use std::any::Any;
 use std::time::SystemTime;
 
+/// Shared with `core_vfs`. In this dispatcher a read served by
+/// [`FileBackend::read_fetched`] skips [`FileBackend::read`], even for
+/// [`FileDescriptor::Stateless`].
+pub use core_vfs::core_vfs::backends::FileDescriptor;
+pub use core_vfs::core_vfs::backends::OpenResult;
+
 use crate::error::VfsError;
 use crate::error::VfsResult;
 use crate::filesystem::BackingFile;
 use crate::fs_context::FsContext;
 use crate::types::BackendAttr;
-use crate::types::FileHandle;
 use crate::types::OpenFlags;
-
-/// Handle returned by [`FileBackend::open`] identifying how subsequent I/O
-/// operations access an opened file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileDescriptor {
-    /// For files without a backing file on the underlying filesystem.
-    /// Callers must invoke [`FileBackend::read`] and [`FileBackend::write`],
-    /// except that a read served by [`FileBackend::read_fetched`] skips
-    /// `read`.
-    Stateless,
-
-    /// For files backed by the underlying filesystem.
-    ///
-    /// Transitional wrapper carrying a platform-native file handle value so
-    /// the transport layer can access or pass through the backing descriptor
-    /// directly without going through [`FileBackend::read`] /
-    /// [`FileBackend::write`].
-    NativeHandle(FileHandle),
-}
-
-/// Result returned by [`FileBackend::open`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenResult {
-    /// Descriptor representing the opened file instance.
-    pub fd: FileDescriptor,
-    /// Whether the kernel may cache this file's contents.
-    pub can_cache: bool,
-}
 
 /// A fetch that a read needs and that vfs_core runs without the store lock
 /// (see `locking`, "I/O under the lock"): made by [`FileBackend::read_fetch`]

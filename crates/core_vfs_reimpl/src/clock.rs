@@ -12,22 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Injectable wall-clock abstraction for filesystem timestamps.
+//! Injectable wall-clock abstraction for filesystem timestamps, shared with
+//! `core_vfs`.
 
-use std::time::SystemTime;
-
-/// Provides the current wall-clock time for filesystem metadata timestamps.
-pub trait Clock: Send + Sync {
-    /// Returns the current wall-clock [`SystemTime`].
-    fn now(&self) -> SystemTime;
-}
-
-/// Production [`Clock`] backed directly by [`SystemTime::now`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealClock;
-
-impl Clock for RealClock {
-    fn now(&self) -> SystemTime {
-        SystemTime::now()
-    }
-}
+pub use core_vfs::core_vfs::clock::Clock;
+pub use core_vfs::core_vfs::clock::RealClock;

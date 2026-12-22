@@ -66,7 +66,9 @@
 //!   and the file reads through windows after it. The answer is dropped, and
 //!   the slot given back, wherever the window is. The descriptor keeps the
 //!   bytes readable after jj-daemon evicts them, so they take disk outside
-//!   jj-daemon's cache budget until it closes.
+//!   jj-daemon's cache budget until it closes: at most the overlay's
+//!   `max_held_files` descriptors (a quarter of the soft limit on open files)
+//!   times the size of the files they hold, since nothing bounds their bytes.
 //! * A fetch from jj-daemon that fails (`ReadFile`, or the descriptor when
 //!   jj-daemon could not fetch the content) fails its read, and for
 //!   `FAILURE_HOLD` (1 s) every read of the file that would ask jj-daemon again

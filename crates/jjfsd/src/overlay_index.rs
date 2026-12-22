@@ -44,7 +44,10 @@
 //!   that is synced, and a rename, so the index never holds a half-written
 //!   state.
 //! * Paths are the mount paths of the entries at the time of the line; a
-//!   restart has no renamed tree directories, so they equal tree paths.
+//!   restart has no renamed tree directories, so they equal tree paths. The
+//!   exception is a record set aside in the middle of an exchange (see
+//!   [`aside_path`]), which a start gives a mount path again, or keeps in
+//!   `lost-` when no path it is ignored at is free ([`recover_set_aside`]).
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -52,6 +55,9 @@ use std::fs;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
+
+use crate::classify::ASIDE_PREFIX;
+use crate::classify::is_aside;
 
 /// The format version of the index, written as its first line by [`rewrite`].
 /// An index without the line is version 1 (the first lines had none); version
@@ -303,6 +309,9 @@ pub struct Journal {
     /// The next open of a rewritten index fails.
     #[cfg(feature = "test-hooks")]
     fail_reopen: bool,
+    /// Runs once that many more appends have reached the file (test hook).
+    #[cfg(feature = "test-hooks")]
+    after_appends: Option<(usize, Box<dyn FnOnce() + Send>)>,
 }
 
 impl Journal {
@@ -348,6 +357,8 @@ impl Journal {
             injected: false,
             #[cfg(feature = "test-hooks")]
             fail_reopen: false,
+            #[cfg(feature = "test-hooks")]
+            after_appends: None,
         })
     }
 
@@ -365,6 +376,13 @@ impl Journal {
     pub fn fail_appends_after(&mut self, pass: usize, count: usize) {
         self.fail_appends = (count, false);
         self.pass_appends = pass;
+    }
+
+    /// Runs `then` as soon as `count` more appends have reached the file, so
+    /// a test can stop the process between two appends of one operation.
+    #[cfg(feature = "test-hooks")]
+    pub fn after_appends(&mut self, count: usize, then: Box<dyn FnOnce() + Send>) {
+        self.after_appends = Some((count, then));
     }
 
     /// Makes the next open of a rewritten index fail, as with too many open
@@ -477,7 +495,16 @@ impl Journal {
             }
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        self.file.write_all(line.as_bytes())
+        self.file.write_all(line.as_bytes())?;
+        #[cfg(feature = "test-hooks")]
+        if let Some((left, then)) = self.after_appends.take() {
+            if left > 1 {
+                self.after_appends = Some((left - 1, then));
+            } else {
+                then();
+            }
+        }
+        Ok(())
     }
 
     /// Writes the queued lines, or, if the file is broken, rewrites it from
@@ -614,9 +641,9 @@ impl Journal {
     /// leaves none of them. The append is not atomic across a crash: each line
     /// replays on its own, so a crash that cuts the append between two lines
     /// keeps the earlier changes without the later ones (and a line cut in
-    /// the middle is dropped). A record left set aside that way is dropped by
-    /// the next start: a file's bytes go to `lost-`, a symlink's target is
-    /// gone. See [`Self::append_ahead`].
+    /// the middle is dropped). An entry such a cut leaves set aside gets a
+    /// path again at the next start ([`recover_set_aside`]). See
+    /// [`Self::append_ahead`].
     pub fn changes_ahead(&mut self, changes: &[Change]) -> io::Result<()> {
         let line = self.lines_of(changes);
         self.append_ahead(&line, |journal| {
@@ -668,6 +695,12 @@ impl Journal {
                 self.unref(replaced);
             }
         }
+    }
+
+    /// The records that are set aside: between renames, those no start could
+    /// put anywhere, which a rewrite of the index must keep.
+    pub fn set_aside(&self) -> impl Iterator<Item = (&String, &Persist)> {
+        self.entries.iter().filter(|(path, _)| is_aside(path))
     }
 
     /// The record at exactly `path`.
@@ -772,6 +805,162 @@ pub enum Change {
     Mv(String, String),
 }
 
+/// A set-aside path of the index, or one below it, taken apart.
+struct Aside<'a> {
+    /// What the paths of one set-aside entry, and of what is below it, start
+    /// with.
+    top: &'a str,
+    /// Where the entry was; empty when not known.
+    from: &'a str,
+    /// Where the entry that took its place came from; empty when not known.
+    partner: &'a str,
+}
+
+/// The index path under which the entry of inode `inode`, at `from`, is set
+/// aside while the entry at `partner` takes its place. It holds both paths,
+/// with `\0`, which no name has, around them, so that a start can put the entry
+/// back even after a rewrite dropped the lines that led here. `partner` is
+/// `None` unless the entry is known to be ignored there, as a start may put it
+/// there. To an older jjfsd it is a set-aside path like any other.
+pub fn aside_path(inode: u64, from: &str, partner: Option<&str>) -> String {
+    // A partner that is set aside itself (a rename's rollback) stands for the
+    // place its own partner left.
+    let partner = match partner {
+        Some(path) if is_aside(path) => split_aside(path).partner,
+        Some(path) => path,
+        None => "",
+    };
+    format!("{ASIDE_PREFIX}{inode}\0{from}\0{partner}\0")
+}
+
+/// Takes apart a set-aside path. A path of the form an older jjfsd wrote
+/// (`/aside-<inode>`) has neither of the two paths.
+fn split_aside(path: &str) -> Aside<'_> {
+    let mut fields = path.splitn(4, '\0');
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(_), Some(from), Some(partner), Some(below)) => Aside {
+            top: &path[..path.len() - below.len()],
+            from,
+            partner,
+        },
+        _ => {
+            // Up to the `/` after the prefix's own, if there is one.
+            let top = path
+                .match_indices('/')
+                .nth(1)
+                .map_or(path, |(end, _)| &path[..end]);
+            Aside {
+                top,
+                from: "",
+                partner: "",
+            }
+        }
+    }
+}
+
+/// Whether a record can be put at `path`: none is there or below it, and no
+/// file or symlink is above it.
+fn is_free(entries: &BTreeMap<String, Persist>, path: &str) -> bool {
+    !entries.contains_key(path)
+        && below(entries, path).is_empty()
+        && path.match_indices('/').all(|(end, _)| {
+            entries
+                .get(&path[..end])
+                .is_none_or(|above| above.kind == PersistKind::Dir)
+        })
+}
+
+/// What [`recover_set_aside`] did.
+#[derive(Debug, Default)]
+pub struct SetAside {
+    /// Some entry was set aside.
+    pub any: bool,
+    /// The records that no mount path can take.
+    pub homeless: Vec<Homeless>,
+    /// The entries found homeless now: the set-aside path each was recorded
+    /// at, and the one it has from here on (see [`append_marks`]).
+    pub marks: Vec<(String, String)>,
+}
+
+/// A set-aside record that no mount path can take.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Homeless {
+    /// The path it is recorded at.
+    pub key: String,
+    /// The mount path it was at, or empty when nothing says.
+    pub origin: String,
+}
+
+/// Gives set-aside entries their mount paths again, for a start: a rename that
+/// jjfsd did not finish left them. An entry goes back where it was, when that
+/// is free; else to where the entry that took its place came from, which
+/// completes the exchange. The index names that second path only when the
+/// entry is known to be ignored there too (see [`aside_path`]), so no entry
+/// gets a path where the next snapshot would see it.
+///
+/// An entry that neither path can take gets none: its records stay set aside,
+/// under a key that names no path, and are returned, for the caller to keep
+/// outside the mount. Once the caller has stored that key, no later start
+/// gives the entry a path either.
+pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
+    let tops: std::collections::BTreeSet<String> = entries
+        .keys()
+        .filter(|path| is_aside(path))
+        .map(|path| split_aside(path).top.to_owned())
+        .collect();
+    let mut result = SetAside {
+        any: !tops.is_empty(),
+        homeless: Vec::new(),
+        marks: Vec::new(),
+    };
+    for top in &tops {
+        let aside = split_aside(top);
+        let known = [aside.from, aside.partner]
+            .into_iter()
+            .find(|path| !path.is_empty() && is_free(entries, path));
+        if let Some(target) = known {
+            tracing::warn!(
+                "an unfinished rename left an ignored entry without a path: it is at {target}"
+            );
+            apply_mv(entries, top, target);
+            continue;
+        }
+        let mut keys = below(entries, top);
+        if entries.contains_key(top) {
+            keys.insert(0, top.clone());
+        }
+        // Once homeless, never a path again: a later start would find one
+        // free that holds newer content, or is no longer ignored. A record
+        // that names no path says so, also after a rewrite of the index. It
+        // takes a key no record has: the same entry's numbers and paths come
+        // back in a later run.
+        let marked = if aside.from.is_empty() && aside.partner.is_empty() {
+            None
+        } else {
+            (0..)
+                .map(|number| aside_path(number, "", None))
+                .find(|key| is_free(entries, key))
+        };
+        if let Some(marked) = &marked {
+            apply_mv(entries, top, marked);
+            result.marks.push((top.clone(), marked.clone()));
+        }
+        result.homeless.extend(keys.into_iter().map(|key| {
+            let rest = &key[top.len()..];
+            let origin = match aside.from {
+                "" => String::new(),
+                from => format!("{from}{rest}"),
+            };
+            let key = match &marked {
+                Some(marked) => format!("{marked}{rest}"),
+                None => key,
+            };
+            Homeless { key, origin }
+        }));
+    }
+    result
+}
+
 /// What replaying the index gave.
 pub struct Loaded {
     pub entries: BTreeMap<String, Persist>,
@@ -803,6 +992,55 @@ pub fn cut_torn_tail(path: &Path) -> io::Result<()> {
             .set_len(whole as u64)?;
     }
     Ok(())
+}
+
+/// Appends to the index at `path` a line for each mark that
+/// [`recover_set_aside`] made, for a start that cannot rewrite the index, so
+/// that no later start gives those entries a path either. Takes the reserve
+/// (see [`fill_reserve`]) if the disk is full. The index must end with a whole
+/// line. On error it holds what it held, perhaps followed by a fragment, which
+/// no replay applies.
+pub fn append_marks(path: &Path, marks: &[(String, String)]) -> io::Result<()> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let lines: String = marks
+        .iter()
+        .map(|(from, to)| format!("mv\t{}\t{}\n", escape(from), escape(to)))
+        .collect();
+    let mut file = fs::OpenOptions::new().append(true).open(path)?;
+    let length = file.metadata()?.len();
+    let mut append = || {
+        #[cfg(feature = "test-hooks")]
+        if let Some(reserve_helps) = FULL_FOR_MARKS.with(std::cell::Cell::get)
+            && !(reserve_helps && !reserve_held(path))
+        {
+            file.write_all(&lines.as_bytes()[..lines.len() / 2])?;
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        file.write_all(lines.as_bytes())?;
+        // A full disk can show only here.
+        file.sync_data()
+    };
+    let mut written = append();
+    if let Err(error) = &written {
+        let full = error.raw_os_error() == Some(libc::ENOSPC);
+        // Without what part of the lines reached the file.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(length)?;
+        if full && release_reserve(path) {
+            written = append();
+            if written.is_err() {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)?
+                    .set_len(length)?;
+            }
+        }
+    }
+    written
 }
 
 /// Replays the index at `path` like [`load`], and tells how clean it was.
@@ -931,6 +1169,20 @@ thread_local! {
 #[cfg(feature = "test-hooks")]
 pub fn fill_disk_for_rewrites(full: bool) {
     FULL_FOR_REWRITES.with(|cell| cell.set(full));
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static FULL_FOR_MARKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`append_marks`] fail on this thread as on a full disk, writing half
+/// of what it was to write: with `Some(true)` only while the reserve is held,
+/// with `Some(false)` for good.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn fill_disk_for_marks(reserve_helps: Option<bool>) {
+    FULL_FOR_MARKS.with(|cell| cell.set(reserve_helps));
 }
 
 /// Replaces the index at `path` with exactly `entries`, through a temporary
@@ -1259,6 +1511,133 @@ mod tests {
             load(&path).unwrap().keys().collect::<Vec<_>>(),
             ["a", "c", "queued"]
         );
+    }
+
+    /// The entries after a start on `index`, and what no path could take.
+    fn recovery(index: &str) -> (Vec<(String, String)>, SetAside) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        fs::write(&path, index).unwrap();
+        let mut entries = load(&path).unwrap();
+        let set_aside = recover_set_aside(&mut entries);
+        let entries = entries
+            .into_iter()
+            .map(|(path, entry)| (path, entry.data))
+            .collect();
+        (entries, set_aside)
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(path, data)| ((*path).to_owned(), (*data).to_owned()))
+            .collect()
+    }
+
+    /// An older jjfsd wrote `/aside-<inode>` alone, which does not say where
+    /// the entry was: it gets no path, however the lines around it look.
+    #[test]
+    fn an_older_index_set_aside_in_an_exchange_gets_no_guessed_path() {
+        let start = "set\ta\tl\tone\nset\tb\tl\ttwo\n";
+        let aside = format!("{start}mv\ta\t/aside-6\n");
+        let moved = format!("{aside}mv\tb\ta\n");
+        for (index, left) in [(aside, ("b", "two")), (moved, ("a", "two"))] {
+            let (entries, set_aside) = recovery(&index);
+            assert_eq!(entries, pairs(&[("/aside-6", "one"), left]));
+            assert_eq!(
+                set_aside.homeless,
+                [Homeless {
+                    key: "/aside-6".to_owned(),
+                    origin: String::new(),
+                }]
+            );
+        }
+    }
+
+    /// The same inode set aside twice: the second time says nothing of the
+    /// first.
+    #[test]
+    fn a_second_older_exchange_of_one_inode_keeps_every_record() {
+        let index = [
+            "set\ta\tl\tone\nset\tb\tl\ttwo\nset\tc\tl\tthree\n",
+            "mv\ta\t/aside-6\nmv\tb\ta\nmv\t/aside-6\tb\n",
+        ]
+        .concat();
+        // `one` is at b now. a is removed, then b and c are exchanged.
+        let second = format!("{index}del\ta\nmv\tb\t/aside-6\n");
+        assert_eq!(
+            recovery(&second).0,
+            pairs(&[("/aside-6", "one"), ("c", "three")])
+        );
+        let moved = format!("{second}mv\tc\tb\n");
+        assert_eq!(
+            recovery(&moved).0,
+            pairs(&[("/aside-6", "one"), ("b", "three")])
+        );
+    }
+
+    /// Records no start can place keep apart, also when the numbers in their
+    /// set-aside paths agree.
+    #[test]
+    fn records_no_start_can_place_never_share_a_key() {
+        let index = [
+            "set\ta\tl\tA\nset\tb\tl\tB\nset\tc\tl\tC\nset\td\tl\tD\n".to_owned(),
+            format!("set\t{}\tl\tone\n", escape(&aside_path(6, "a", Some("b")))),
+            format!("set\t{}\tl\ttwo\n", escape(&aside_path(6, "c", Some("d")))),
+        ]
+        .concat();
+        let (entries, set_aside) = recovery(&index);
+        assert_eq!(set_aside.homeless.len(), 2);
+        let kept: Vec<&str> = entries
+            .iter()
+            .filter(|(path, _)| is_aside(path))
+            .map(|(_, data)| data.as_str())
+            .collect();
+        assert_eq!(kept.len(), 2, "{entries:?}");
+    }
+
+    /// With the lines that set an entry aside gone (a rewrite), the path
+    /// itself says where it can go, and nothing is written over: with no
+    /// such path, the record is left for the caller.
+    #[test]
+    fn a_set_aside_record_never_replaces_another() {
+        let aside = aside_path(6, "a", Some("b"));
+        let index = [
+            &format!("set\t{}\tl\tone\n", escape(&aside)),
+            "set\ta\tl\ttwo\n",
+            "set\tb\tl\tthree\n",
+            "set\t/aside-9\tl\tfour\n",
+        ]
+        .concat();
+        let (entries, set_aside) = recovery(&index);
+        // Its key names no path from here on.
+        let marked = aside_path(0, "", None);
+        assert_eq!(
+            entries,
+            pairs(&[
+                (&marked, "one"),
+                ("/aside-9", "four"),
+                ("a", "two"),
+                ("b", "three")
+            ])
+        );
+        let homeless = |key: &str, origin: &str| Homeless {
+            key: key.to_owned(),
+            origin: origin.to_owned(),
+        };
+        assert_eq!(
+            set_aside.homeless,
+            [homeless(&marked, "a"), homeless("/aside-9", "")]
+        );
+    }
+
+    /// No entry is put below a file.
+    #[test]
+    fn a_set_aside_record_never_goes_below_a_file() {
+        let aside = escape(&aside_path(6, "d/a", None));
+        let index = format!("set\t{aside}\tl\tone\nset\td\tl\ttwo\n");
+        let (_, set_aside) = recovery(&index);
+        assert_eq!(set_aside.homeless.len(), 1);
     }
 
     #[test]

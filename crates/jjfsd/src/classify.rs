@@ -48,7 +48,9 @@
 //! * An entry that is gone for good leaves the index at once. One that a rename
 //!   moves is registered at its records' path for that rename only (at most one
 //!   per path); a rename onto the path of the other entry it moves (an
-//!   exchange) sets that one's records aside ([`ASIDE_PREFIX`]) first.
+//!   exchange) sets that one's records aside ([`ASIDE_PREFIX`]) first; a start
+//!   after a crash in between gives them a path again
+//!   (`overlay_index::recover_set_aside`).
 //! * Hard links: an overlay file or symlink can get further ignored names
 //!   (`link`), each with a record of its own, naming one bytes file; the bytes
 //!   go only once no name, no handle and no record is left. Never promoted
@@ -93,6 +95,7 @@ use crate::overlay_index::Change;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
+use crate::overlay_index::aside_path;
 use crate::settings::IgnoreFile;
 use crate::settings::base_ignores;
 
@@ -320,6 +323,16 @@ impl IgnoredNode {
     }
 }
 
+/// What [`Classifier::displaced_by`] asks about: the name `from_name` in
+/// `from_dir`, at the path `from`, for an entry that is a directory or not.
+#[derive(Debug)]
+pub struct Displaced {
+    pub from_dir: INodeNo,
+    pub from_name: OsString,
+    pub from: String,
+    pub is_dir: bool,
+}
+
 /// A linked name below a directory that may move: its path relative to the
 /// directory, and the `.gitignore` slot of each directory from the moved one
 /// down to the one holding the name, as `(relative path, slot)`.
@@ -435,6 +448,13 @@ struct State {
     moving: HashMap<String, INodeNo>,
     /// The same, by inode.
     moving_paths: HashMap<INodeNo, String>,
+    /// The name each of them was taken out of, last.
+    moving_from: HashMap<INodeNo, (INodeNo, OsString)>,
+    /// For an entry about to take another's path: the path its records are
+    /// at, when the rules of now ignore the other one there too (see
+    /// [`Classifier::displaced_by`]). Judged before every move that can
+    /// displace, and forgotten once it is made or refused.
+    partner_ignored: HashMap<INodeNo, String>,
     /// Moves whose index lines were written before the move was made (see
     /// [`Classifier::record_move`]), until the move is made or abandoned.
     prepared: HashMap<INodeNo, PreparedMove>,
@@ -544,6 +564,8 @@ impl Classifier {
                 orphans: HashSet::new(),
                 moving: HashMap::new(),
                 moving_paths: HashMap::new(),
+                moving_from: HashMap::new(),
+                partner_ignored: HashMap::new(),
                 prepared: HashMap::new(),
                 index_lines: 0,
                 compact_slack: 64,
@@ -1003,6 +1025,13 @@ impl Classifier {
             return;
         };
         let mut entries = pending;
+        // Nothing but the index knows of a record that is still set aside:
+        // under the store lock, no rename is halfway.
+        if let Some(journal) = &state.journal {
+            for (path, entry) in journal.set_aside() {
+                entries.insert(path.clone(), entry.clone());
+            }
+        }
         // The records of files that only stopped being overlay entries.
         for (data, (stored, entry)) in &state.retained {
             entries.insert(Self::retained_path(&state, data, stored), entry.clone());
@@ -1090,6 +1119,14 @@ impl Classifier {
     pub fn fail_index_appends_after(&self, pass: usize, count: usize) {
         if let Some(journal) = &mut self.state().journal {
             journal.fail_appends_after(pass, count);
+        }
+    }
+
+    /// See `Journal::after_appends`.
+    #[cfg(feature = "test-hooks")]
+    pub fn after_index_appends(&self, count: usize, then: Box<dyn FnOnce() + Send>) {
+        if let Some(journal) = &mut self.state().journal {
+            journal.after_appends(count, then);
         }
     }
 
@@ -1301,7 +1338,7 @@ impl Classifier {
                 .into_iter()
                 .collect();
         }
-        let displaced = Self::displace(&mut state, ino, &new);
+        let displaced = Self::displace(&mut state, ino, &new, Some(old));
         if old != new {
             Self::journal_mv(&mut state, old, &new);
         }
@@ -1379,6 +1416,7 @@ impl Classifier {
     fn take_moving(state: &mut State, ino: INodeNo) -> Option<String> {
         let path = state.moving_paths.remove(&ino)?;
         state.moving.remove(&path);
+        state.moving_from.remove(&ino);
         Some(path)
     }
 
@@ -1819,7 +1857,12 @@ impl Classifier {
                 .and_then(|chain| chain.last().map(|(path, _)| path.clone()))
                 .filter(|path| Self::holds_records(&state, path));
             match path {
-                Some(path) if moving => Self::register_moving(&mut state, ino, path),
+                Some(path) if moving => {
+                    if let Some(parent) = parent {
+                        state.moving_from.insert(ino, (parent, name.to_owned()));
+                    }
+                    Self::register_moving(&mut state, ino, path);
+                }
                 // A removed directory is empty; only its kept record is left.
                 path => Self::journal_del(&mut state, path),
             }
@@ -1843,7 +1886,10 @@ impl Classifier {
             kids.remove(&ino);
         }
         match path {
-            Some(path) if moving => Self::register_moving(&mut state, ino, path),
+            Some(path) if moving => {
+                state.moving_from.insert(ino, (parent, name.clone()));
+                Self::register_moving(&mut state, ino, path);
+            }
             path => Self::journal_del(&mut state, path),
         }
         // A directory that stopped being an overlay entry kept its own record
@@ -2149,13 +2195,68 @@ impl Classifier {
 
     /// Like [`Self::displace`], but only finds what is to be set aside: the
     /// lines are written (and the entry registered at its new place) by
-    /// [`Self::prepare_move`], with the move's own.
-    fn plan_displace(state: &State, ino: INodeNo, path: &str) -> Option<(INodeNo, String)> {
+    /// [`Self::prepare_move`], with the move's own. `from` is where the
+    /// records of `ino` are.
+    fn plan_displace(
+        state: &State,
+        ino: INodeNo,
+        path: &str,
+        from: Option<&str>,
+    ) -> Option<(INodeNo, String)> {
         let &other = state.moving.get(path)?;
         if other == ino {
             return None;
         }
-        Some((other, format!("{ASIDE_PREFIX}{}", other.as_u64())))
+        // A `from` that is set aside itself (a rollback) names a partner only
+        // if that one passed this test when the entry was set aside.
+        let from = from.filter(|from| {
+            is_aside(from) || state.partner_ignored.get(&ino).map(String::as_str) == Some(*from)
+        });
+        Some((other, aside_path(other.as_u64(), path, from)))
+    }
+
+    /// The entry that gives way when `mover` takes the name `name` in `dir`
+    /// (see [`Self::displace`]), if a start could put it where `mover` came
+    /// from: the caller asks the rules of now whether it is ignored there, and
+    /// says so with [`Self::note_partner`].
+    pub fn displaced_by(&self, mover: INodeNo, dir: INodeNo, name: &OsString) -> Option<Displaced> {
+        let state = self.state();
+        let path = Self::child_path(&state, dir, name)?;
+        let other = *state.moving.get(&path)?;
+        let (from_dir, from_name) = state.moving_from.get(&mover)?;
+        let from = Self::child_path(&state, *from_dir, from_name)?;
+        if other == mover {
+            return None;
+        }
+        // What moves with no record of its own is a directory.
+        let is_dir = state
+            .ignored
+            .get(&other)
+            .is_none_or(|node| node.entry.kind == PersistKind::Dir);
+        Some(Displaced {
+            from_dir: *from_dir,
+            from_name: from_name.clone(),
+            from,
+            is_dir,
+        })
+    }
+
+    /// The path `mover`'s records are at, if the entry it displaces is ignored
+    /// there, so that a start may put it there (see
+    /// `overlay_index::recover_set_aside`).
+    pub fn note_partner(&self, mover: INodeNo, ignored: Option<String>) {
+        let mut state = self.state();
+        match ignored {
+            Some(path) => state.partner_ignored.insert(mover, path),
+            None => state.partner_ignored.remove(&mover),
+        };
+    }
+
+    /// How many answers of [`Self::note_partner`] are held.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn partners_noted(&self) -> usize {
+        self.state().partner_ignored.len()
     }
 
     /// Writes the lines of a move to `new` before it is made, as one append.
@@ -2173,7 +2274,7 @@ impl Classifier {
         registered: bool,
         queue: bool,
     ) -> io::Result<()> {
-        let other = Self::plan_displace(state, ino, &new);
+        let other = Self::plan_displace(state, ino, &new, old.as_deref());
         let mut changes = Vec::new();
         if let Some((_, aside)) = &other {
             changes.push(Change::Mv(new.clone(), aside.clone()));
@@ -2388,7 +2489,7 @@ impl Classifier {
                 .into_iter()
                 .collect();
         }
-        let displaced = Self::displace(&mut state, ino, &path);
+        let displaced = Self::displace(&mut state, ino, &path, old_path.as_deref());
         let entry = state.ignored.get(&ino).map(|node| node.entry.clone());
         // `leaving`: the entry goes to a name that is not ignored, with no
         // overlay entries below it, so its record just leaves the index (a
@@ -2414,15 +2515,16 @@ impl Classifier {
     /// are set aside, not overwritten, and move on from there when it does.
     /// Only entries halfway through a rename are found, and a path names at
     /// most one. Returns the `(path, aside)` move, which the overlay's pending
-    /// entries follow too.
-    fn displace(state: &mut State, ino: INodeNo, path: &str) -> Vec<(String, String)> {
-        let Some(&other) = state.moving.get(path) else {
+    /// entries follow too. `from` is where the records of `ino` are.
+    fn displace(
+        state: &mut State,
+        ino: INodeNo,
+        path: &str,
+        from: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let Some((other, aside)) = Self::plan_displace(state, ino, path, from) else {
             return Vec::new();
         };
-        if other == ino {
-            return Vec::new();
-        }
-        let aside = format!("{ASIDE_PREFIX}{}", other.as_u64());
         state.index_lines += 1;
         if let Some(journal) = &mut state.journal
             && let Err(error) = journal.mv(path, &aside)

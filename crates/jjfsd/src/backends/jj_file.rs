@@ -59,13 +59,13 @@
 //!   another read kept a descriptor first; only a reply kept by that rule
 //!   settles the file on `ReadFile`. Two readers asking at once hold two slots
 //!   until one answer is dropped. The descriptor must be a regular file of the
-//!   known size opened read-only. Without a slot, or without a descriptor or a
-//!   check once a `ReadFile` succeeded (under the lock too: a failed one leaves
-//!   the descriptor to be asked for again), the file reads through windows
-//!   until the answer is dropped; a failed `pread` fails that read with `EIO`
-//!   and the file reads through windows after it. The answer is dropped, and
-//!   the slot given back, wherever the window is. The descriptor keeps the
-//!   bytes readable after jj-daemon evicts them, so they take disk outside
+//!   known size opened read-only. Without a slot, a descriptor or a check, once
+//!   a `ReadFile` succeeded (under the lock too: a failed one leaves the
+//!   descriptor to be asked for again), the file reads through windows until
+//!   the answer is dropped; a failed `pread` fails that read with `EIO` and the
+//!   file reads through windows after it. The answer is dropped, and the slot
+//!   given back, wherever the window is. The descriptor keeps the bytes
+//!   readable after jj-daemon evicts them, so they take disk outside
 //!   jj-daemon's cache budget until it closes: at most the overlay's
 //!   `max_held_files` descriptors (a quarter of the soft limit on open files)
 //!   times the size of the files they hold, since nothing bounds their bytes.
@@ -901,10 +901,9 @@ fn read_content(
     use std::os::unix::fs::FileExt as _;
 
     if let Content::Unasked = content {
-        let Some(slot) = HoldSlot::take(context) else {
-            *content = Content::ReadFile;
-            return None;
-        };
+        // Without a slot, `Unasked` as without a descriptor: `read_clean`
+        // settles it once a `ReadFile` succeeds.
+        let slot = HoldSlot::take(context)?;
         let (cas, workspace) = cas_and_workspace(context).ok()?;
         let fetch = fetches.start();
         let file = match context.block_on(cas.open_content(workspace, origin_path, file_id, size)) {

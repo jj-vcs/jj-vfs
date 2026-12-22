@@ -290,6 +290,32 @@ fn a_read_while_jj_daemon_is_away_leaves_the_descriptor_unasked() {
     assert_eq!((calls.open_content, calls.read_file), (2, 1));
 }
 
+/// With every slot for open files taken, and jj-daemon away (`ReadFile`
+/// fails), the file is not settled on `ReadFile`: once a slot is free and
+/// jj-daemon is back, the next read asks for the descriptor and reads
+/// through it.
+#[test]
+fn a_read_without_a_slot_that_fails_leaves_the_descriptor_unasked() {
+    let env = env();
+    serve_cached(&env);
+    env.overlay.set_max_held_files(0);
+    env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: connection refused"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+    let mut buffer = vec![0; 10];
+    file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+
+    env.overlay.set_max_held_files(1 << 20);
+    env.cas.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, content.len()), content);
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 1));
+}
+
 /// A cached file cut short behind the descriptor: the read past its new end
 /// fails with `EIO` (never padded), and the next one reads with `ReadFile`.
 #[test]

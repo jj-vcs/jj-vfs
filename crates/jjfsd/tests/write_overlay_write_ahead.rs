@@ -585,6 +585,27 @@ fn an_unlink_of_one_name_on_a_full_disk_keeps_the_other_name() {
     assert!(m.try_ino("b.o").is_err());
 }
 
+/// The first link rewrites the index to add its `version` header. When the
+/// new file cannot be opened, the link is refused, and what is made afterwards
+/// is still there after a restart.
+#[test]
+fn a_link_refused_by_a_failed_index_reopen_loses_nothing_made_later() {
+    let (m, root) = mount();
+    m.write("a.o", b"object");
+    m.env.overlay.fail_next_index_reopen();
+    let error = link(&m, "a.o", "b.o").expect_err("the index could not be opened");
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert!(m.try_ino("b.o").is_err(), "no second name was made");
+    assert_eq!(m.attr("a.o").nlink, 1);
+    m.write("c.o", b"made later");
+    assert!(!m.env.overlay.classifier().index_unwritten());
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"object");
+    assert!(m.try_ino("b.o").is_err());
+    assert_eq!(m.read("c.o"), b"made later");
+    assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
 fn exchange(m: &Mount, a: &str, b: &str) -> core_vfs_reimpl::error::VfsResult<()> {
     let root = core_vfs_reimpl::types::INodeNo::ROOT;
     m.fs.rename(
@@ -598,10 +619,11 @@ fn exchange(m: &Mount, a: &str, b: &str) -> core_vfs_reimpl::error::VfsResult<()
 }
 
 /// The records of an exchange's first move (the other entry set aside, and the
-/// entry moved to its name) are one append, so a refusal or a crash cannot
-/// leave the other entry set aside without the move that follows. The
-/// exchange's appends: a room check for each of the two names, then one line
-/// group for each of the two moves.
+/// entry moved to its name) are one append, so a refusal cannot leave the
+/// other entry set aside without the move that follows (a crash that cuts the
+/// append can; see `Journal::changes_ahead`). The exchange's appends: a room
+/// check for each of the two names, then one line group for each of the two
+/// moves.
 #[test]
 fn an_exchange_writes_each_set_aside_and_its_move_as_one_append() {
     let (m, _root) = mount();

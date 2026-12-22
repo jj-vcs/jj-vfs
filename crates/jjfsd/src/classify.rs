@@ -1093,6 +1093,15 @@ impl Classifier {
         }
     }
 
+    /// Makes the index's next open after a rewrite of its own fail; see
+    /// `Journal::fail_next_reopen`.
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_index_reopen(&self) {
+        if let Some(journal) = &mut self.state().journal {
+            journal.fail_next_reopen();
+        }
+    }
+
     /// Writes the queued lines of the index and syncs it (see
     /// `Journal::sync`).
     pub fn sync_index(&self) -> io::Result<()> {

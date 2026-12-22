@@ -709,6 +709,14 @@ impl Overlay {
         self.classifier.fail_index_appends(count, false);
     }
 
+    /// Makes the index's next open after a rewrite of its own fail, as with
+    /// too many open files.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_index_reopen(&self) {
+        self.classifier.fail_next_index_reopen();
+    }
+
     /// Lets the next `pass` appends to the overlay index succeed, then makes
     /// the `count` after them fail as on a full disk.
     #[doc(hidden)]

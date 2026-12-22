@@ -92,11 +92,6 @@ pub trait DirectoryBackend: Any + Send {
         Ok(0)
     }
 
-    /// Computes or retrieves the SHA256 hash of directory entries.
-    fn get_digest(&mut self, _context: &FsContext<'_>) -> VfsResult<String> {
-        Ok(String::new())
-    }
-
     /// Returns the value of extended attribute `name`, or `ENODATA` if the
     /// attribute is not present.
     fn getxattr(&mut self, _context: &FsContext<'_>, _name: &OsStr) -> VfsResult<Vec<u8>> {

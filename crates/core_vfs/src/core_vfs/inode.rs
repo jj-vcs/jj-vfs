@@ -203,16 +203,6 @@ impl Inode {
         Ok(self.backend_attr_to_attr(backend_attr))
     }
 
-    /// Computes or retrieves the digest string from the underlying backend.
-    /// Returns `ENODATA` for symlinks.
-    pub fn get_digest(&mut self, context: &FsContext<'_>) -> VfsResult<String> {
-        match &mut self.inode_kind {
-            InodeKind::Directory { backend } => backend.get_digest(context),
-            InodeKind::File { backend, .. } => backend.get_digest(context),
-            _ => Err(VfsError::from_errno(libc::ENODATA)),
-        }
-    }
-
     /// Returns the value of extended attribute `name` from the underlying
     /// backend, or `ENODATA` if the attribute is not present.
     pub fn getxattr(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<Vec<u8>> {

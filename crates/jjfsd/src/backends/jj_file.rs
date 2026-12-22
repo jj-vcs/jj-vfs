@@ -50,22 +50,22 @@
 //!   `pread` on it, no `ReadFile`, no window. When the size is known, the slot
 //!   and the descriptor are asked for without the store lock, as the `ReadFile`
 //!   above (jj-daemon may download the whole file first), and the answer is
-//!   kept under the lock only if the file is still clean with the same file id
-//!   and size and no other read answered first (with a descriptor, or with no
-//!   descriptor and a `ReadFile` reply that was kept); otherwise the descriptor
-//!   closes, the slot is given back, and the read runs under the lock as
-//!   before. Without a usable descriptor, the same unlocked fetch makes the
-//!   read's `ReadFile` too, kept under the `ReadFile` rule above unless another
-//!   read kept a descriptor first; only a reply kept by that rule settles the
-//!   file on `ReadFile`. Two readers asking at once hold two slots until one
-//!   answer is dropped. The descriptor must be a regular file of the known size
-//!   opened read-only. Without a slot, or without a descriptor or a check once
-//!   a `ReadFile` succeeded (under the lock too: a failed one leaves the
-//!   descriptor to be asked for again), the file reads through windows until
-//!   the answer is dropped; a failed `pread` fails that read with `EIO` and the
-//!   file reads through windows after it. The answer is dropped, and the slot
-//!   given back, wherever the window is. The descriptor keeps the bytes
-//!   readable after jj-daemon evicts them, so they take disk outside
+//!   kept under the lock only if the file is still clean with the same file id,
+//!   size and origin path and no other read answered first (with a descriptor,
+//!   or with no descriptor and a `ReadFile` reply that was kept); otherwise the
+//!   descriptor closes, the slot is given back, and the read runs under the
+//!   lock as before. Without a usable descriptor, the same unlocked fetch makes
+//!   the read's `ReadFile` too, kept under the `ReadFile` rule above unless
+//!   another read kept a descriptor first; only a reply kept by that rule
+//!   settles the file on `ReadFile`. Two readers asking at once hold two slots
+//!   until one answer is dropped. The descriptor must be a regular file of the
+//!   known size opened read-only. Without a slot, or without a descriptor or a
+//!   check once a `ReadFile` succeeded (under the lock too: a failed one leaves
+//!   the descriptor to be asked for again), the file reads through windows
+//!   until the answer is dropped; a failed `pread` fails that read with `EIO`
+//!   and the file reads through windows after it. The answer is dropped, and
+//!   the slot given back, wherever the window is. The descriptor keeps the
+//!   bytes readable after jj-daemon evicts them, so they take disk outside
 //!   jj-daemon's cache budget until it closes.
 //! * A fetch from jj-daemon that fails (`ReadFile`, or the descriptor when
 //!   jj-daemon could not fetch the content) fails its read, and for
@@ -639,6 +639,7 @@ impl JjFile {
                         };
                         Box::new(HandedOver {
                             file_id,
+                            origin_path,
                             size,
                             answer,
                         })
@@ -673,9 +674,14 @@ impl JjFile {
         }
         let bytes = match fetched.bytes {
             Ok(bytes) => bytes,
-            // Another reader may have filled the window meanwhile; the error
-            // matters only if the read still needs it.
+            // Another reader may have filled the window, or kept a
+            // descriptor (after a checkout that kept the file id reset the
+            // answer), meanwhile; the error matters only if the read still
+            // needs it.
             Err(error) => {
+                if let Content::File { .. } = self.content {
+                    return Ok(None);
+                }
                 let Some(n) = self.read_window(offset, buffer) else {
                     return Err(remember(&mut self.failed, error));
                 };
@@ -694,11 +700,11 @@ impl JjFile {
     }
 
     /// Keeps jj-daemon's answer for the descriptor, asked without the lock,
-    /// if the file is still the clean content it was asked for (same file id
-    /// and size): a descriptor only if no other read answered first, the
-    /// `ReadFile` made instead unless another read kept a descriptor. Then
-    /// serves the read from it; `None` otherwise, and a descriptor closes and
-    /// its slot is given back (see the module docs).
+    /// if the file is still the clean content it was asked for (same file id,
+    /// origin path and size): a descriptor only if no other read answered
+    /// first, the `ReadFile` made instead unless another read kept a
+    /// descriptor. Then serves the read from it; `None` otherwise, and a
+    /// descriptor closes and its slot is given back (see the module docs).
     fn read_clean_handed_over(
         &mut self,
         context: &FsContext<'_>,
@@ -706,10 +712,17 @@ impl JjFile {
         offset: u64,
         buffer: &mut [u8],
     ) -> VfsResult<Option<usize>> {
-        let JjFileState::Clean { file_id, .. } = &self.state else {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
             return Ok(None);
         };
-        if *file_id != handed_over.file_id || self.size != Some(handed_over.size) {
+        if *file_id != handed_over.file_id
+            || *origin_path != handed_over.origin_path
+            || self.size != Some(handed_over.size)
+        {
             return Ok(None);
         }
         match (handed_over.answer, &self.content) {
@@ -732,8 +745,15 @@ impl JjFile {
             }
             // Not fetched: no second wait for it through `ReadFile`, nor
             // through the kernel's retry (`failed`); the descriptor is asked
-            // for again after that.
-            (Err(error), _) => Err(remember(&mut self.failed, error)),
+            // for again after that. Another reader may have filled the
+            // window meanwhile, as for a failed `ReadFile`.
+            (Err(error), _) => {
+                let Some(n) = self.read_window(offset, buffer) else {
+                    return Err(remember(&mut self.failed, error));
+                };
+                self.read_end = offset + n as u64;
+                Ok(Some(n))
+            }
         }
     }
 
@@ -776,6 +796,9 @@ struct Fetched {
 /// content.
 struct HandedOver {
     file_id: FileId,
+    /// The path asked for: jj-daemon may answer by path (access, routing),
+    /// as for `Fetched`.
+    origin_path: String,
     size: u64,
     answer: VfsResult<Result<(std::fs::File, HoldSlot), Fetched>>,
 }

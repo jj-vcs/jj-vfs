@@ -296,7 +296,8 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
 ```
 
 * **`JJ_VFS_REQUIRE_E2E=1`:** a missing FUSE prerequisite fails the scenario.
-  Without it, the scenario prints SKIPPED on stderr.
+  Without it, the scenario prints SKIPPED on stderr. The prerequisite is a real
+  mount, tried once per test process.
 * **`JJFSD_ACCEPTANCE_IMPL`:** `legacy` (the default) or `core_vfs`, the
   implementation the run is about. Any other value fails the run.
 * **`JJFSD_ACCEPTANCE_BIN`:** the jjfsd binary to run, by default the one cargo
@@ -305,10 +306,16 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
   no dispatcher or names another one than the implementation's fails every
   scenario, with or without `JJ_VFS_REQUIRE_E2E`. The fake jj-daemon takes the
   jj-lib version from the binary.
+* **`JJFSD_ACCEPTANCE_PASSTHROUGH`:** `on` (the default) or `off`, what every
+  jjfsd is told about FUSE passthrough. `JJFSD_PASSTHROUGH` in the environment
+  of the tests changes nothing. Every jjfsd gets `--fuse-threads 8` too, unless
+  a scenario needs another number.
 * **`JJFSD_ACCEPTANCE_MANIFEST`:** a file that gets one JSON line per scenario:
-  its name, its outcome (`green`, `known red`, `skipped`, `failed`) and the
-  binary's path, SHA-256 and dispatcher. Lines are appended, so name a new file
-  for each run.
+  its name, its outcome (`green`, `known red`, `skipped`, `failed`), the FUSE
+  threads and the binary's path, SHA-256 and dispatcher. `passthrough` says
+  whether the kernel really served a file without jjfsd (`active` or
+  `inactive`), measured once per binary; `inactive` is usual without
+  `CAP_SYS_ADMIN`. Lines are appended, so name a new file for each run.
 
 Each scenario prints one outcome:
 
@@ -316,6 +323,15 @@ Each scenario prints one outcome:
 * **KNOWN RED:** a recorded defect failed as expected.
 * **FIXED:** a known red passed, so its `expect_red_for` wrapper has to go.
 * **SKIPPED:** a prerequisite is missing.
+* **FAILED:** a message that starts with `RED:` is about jjfsd, any other about
+  the harness. A scenario that takes longer than 10 minutes fails: a watchdog
+  kills the jjfsd it started, so that calls blocked on the mount return.
+
+A scenario ends with a stop, and jjfsd has to exit with status 0 then, or with 3
+if the scenario says that it leaves changes that no checkout has retired.
+Status 3 with only the message that ignored files could not be checked is
+neither: a scenario that expects it also checks, after the next start, that
+nothing is missing and that a snapshot finds no change.
 
 ### Differential Runs
 

@@ -202,5 +202,8 @@ fn links() {
             ]),
             "the snapshot: every changed path with its target or bytes"
         );
+        subject.leaves_unretired_changes(
+            "the links and files of the last snapshot, which no checkout accepted",
+        );
     });
 }

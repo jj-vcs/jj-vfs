@@ -160,20 +160,40 @@ impl SettingsReply {
 
 type Release = tokio::sync::oneshot::Sender<()>;
 
-/// Hold the next matching RPC until the test drops its release handle.
+/// Which request a [`ReplyGate`] holds.
+#[derive(Debug)]
+pub enum Hold {
+    /// The next one, whatever it asks for.
+    Next,
+    /// The next one with this `repo_path`.
+    Path(String),
+    /// The next one for this object: a tree id, or the id of a written file.
+    Id(Vec<u8>),
+}
+
+/// Hold one RPC until the test drops its release handle.
 #[derive(Default)]
-pub struct ReplyGate(Mutex<Option<std::sync::mpsc::Sender<Release>>>);
+pub struct ReplyGate(Mutex<Option<(Hold, std::sync::mpsc::Sender<Release>)>>);
 
 impl ReplyGate {
     pub fn arm(&self) -> std::sync::mpsc::Receiver<Release> {
+        self.arm_for(Hold::Next)
+    }
+
+    /// Holds the next request `hold` describes; others pass meanwhile.
+    pub fn arm_for(&self, hold: Hold) -> std::sync::mpsc::Receiver<Release> {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(self.0.lock().unwrap().replace(tx).is_none());
+        assert!(self.0.lock().unwrap().replace((hold, tx)).is_none());
         rx
     }
 
-    async fn pause(&self) {
-        let pending = self.0.lock().unwrap().take();
-        if let Some(tx) = pending {
+    async fn pause(&self, path: &str, id: &[u8]) {
+        let pending = self.0.lock().unwrap().take_if(|(hold, _)| match hold {
+            Hold::Next => true,
+            Hold::Path(wanted) => wanted == path,
+            Hold::Id(wanted) => wanted == id,
+        });
+        if let Some((_, tx)) = pending {
             let (release, wait) = tokio::sync::oneshot::channel();
             if tx.send(release).is_ok() {
                 let _ = wait.await;
@@ -252,7 +272,8 @@ pub struct Fake {
     pub read_tree_delay: Mutex<Duration>,
     /// Delay before each `ReadFile` chunk.
     pub read_delay: Mutex<Duration>,
-    /// `ReadFile` sends this many chunks and then stalls.
+    /// `ReadFile` answers the call, sends this many chunks and then stalls. 0
+    /// stalls before the first one: the call has its answer, and no data.
     pub read_stall_after: Mutex<Option<usize>>,
     /// `ReadFile` chunk size instead of `FAKE_READ_CHUNK`.
     pub read_chunk: Mutex<Option<usize>>,
@@ -369,7 +390,10 @@ impl VfsObjects for Objects {
         let request = request.into_inner();
         self.0
             .note("read_tree", &request.workspace, &request.repo_path);
-        self.0.tree_reply.pause().await;
+        self.0
+            .tree_reply
+            .pause(&request.repo_path, &request.tree_id)
+            .await;
         let delay = *self.0.read_tree_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         if let Some(code) = *self.0.read_tree_status.lock().unwrap() {
@@ -536,7 +560,7 @@ impl VfsObjects for Objects {
         let id = id_of(&data);
         self.0.files.lock().unwrap().insert(id.clone(), data);
         self.0.write_chunks.lock().unwrap().push(sizes);
-        self.0.write_reply.pause().await;
+        self.0.write_reply.pause(&header.repo_path, &id).await;
         let delay = *self.0.write_answer_delay.lock().unwrap();
         tokio::time::sleep_until(ended + delay).await;
         Ok(Response::new(WriteFileResponse { file_id: id }))

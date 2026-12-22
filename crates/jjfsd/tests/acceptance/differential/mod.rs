@@ -47,8 +47,6 @@ mod stress;
 mod trace;
 
 use std::collections::BTreeSet;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -67,10 +65,12 @@ use crate::binary::path_from;
 use crate::harness;
 use crate::harness::Implementation;
 use crate::manifest;
+use crate::subject::FUSE_THREADS;
+use crate::watch;
 
-/// jjfsd's `--fuse-threads` on both sides, unless `JJFSD_DIFF_FUSE_THREADS`
-/// says otherwise.
-const FUSE_THREADS: u16 = 8;
+/// How long one step may take, on both sides together, before the watchdog
+/// kills their jjfsd. The slowest is the start of two mounts.
+const STEP_LIMIT: Duration = Duration::from_secs(300);
 
 /// The most a mismatch may cost to shrink.
 const SHRINK_RUNS: usize = 60;
@@ -184,19 +184,18 @@ fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
         let binaries = [("baseline", pair.baseline), ("candidate", pair.candidate)];
         manifest::record(&format!("differential/{name}"), outcome, &binaries, details);
     };
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let (result, expired) = watch::watched(STEP_LIMIT, || {
         harness::prerequisites(&format!("differential/{name}"), harness::MOUNT).then(|| body(&pair))
-    }));
-    match result {
+    });
+    match harness::verdict(result, expired) {
         Ok(None) => record("skipped", &[]),
         Ok(Some(details)) => {
             record("agree", &details);
             harness::loud(&format!("AGREE differential/{name}: {details:?}"));
         }
-        Err(payload) => {
-            let error = harness::panic_message(&*payload);
-            record("failed", &[("error", error)]);
-            std::panic::resume_unwind(payload);
+        Err(error) => {
+            record("failed", &[("error", error.clone())]);
+            std::panic::resume_unwind(Box::new(error));
         }
     }
 }
@@ -398,6 +397,8 @@ fn replay_a_trace() {
 }
 
 mod self_test {
+    use std::panic::AssertUnwindSafe;
+
     use super::side::Aspect;
     use super::*;
 
@@ -453,6 +454,7 @@ mod self_test {
     /// the fault it differs again, without it the binaries agree.
     #[test]
     fn a_discrepancy_is_found_shrunk_saved_and_replayed() {
+        let _watch = watch::for_self_test(STEP_LIMIT);
         let Some(faulty) = legacy_twice(Some(hide_executable_bits)) else {
             return;
         };
@@ -473,7 +475,7 @@ mod self_test {
         let report = faulty.run_steps(trace.mode, &trace.steps);
         let mismatch = report.mismatch.as_ref().expect("the fault was not found");
         assert_eq!(mismatch.step, "chmod f1 0755", "{mismatch}");
-        assert_eq!(report.steps.len(), 6, "it goes on after a mismatch");
+        assert_eq!(report.steps.len(), 6, "the run went on after the mismatch");
 
         let finding = investigate(&faulty, &trace, &report, mismatch);
         harness::loud(&format!("SELF TEST {}", finding.message));
@@ -488,17 +490,23 @@ mod self_test {
     }
 
     #[test]
-    #[should_panic(expected = "a step was skipped: read-at s0 0 10")]
     fn a_step_that_cannot_act_fails() {
+        let _watch = watch::for_self_test(STEP_LIMIT);
         let Some(pair) = legacy_twice(None) else {
-            panic!("a step was skipped: read-at s0 0 10 (no FUSE to see it with)");
+            return;
         };
         let trace = Trace {
             name: "self-test-skip".to_owned(),
             mode: Mode::Sparse,
             steps: steps(&["read-at s0 0 10"]),
         };
-        replay(&pair, &trace);
+        let failed = std::panic::catch_unwind(AssertUnwindSafe(|| replay(&pair, &trace)))
+            .expect_err("a step that cannot act passed");
+        let message = harness::panic_message(&*failed);
+        assert!(
+            message.contains("a step was skipped: read-at s0 0 10"),
+            "{message}"
+        );
     }
 
     #[test]

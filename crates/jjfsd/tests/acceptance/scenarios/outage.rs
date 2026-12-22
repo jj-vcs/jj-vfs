@@ -129,5 +129,8 @@ fn outage() {
             "the write made during the outage"
         );
         check_eq!(changes.len(), 1, "nothing else changed: {changes:?}");
+        subject.leaves_unretired_changes(
+            "the write made during the outage, which no checkout accepted",
+        );
     });
 }

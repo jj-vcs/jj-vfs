@@ -15,9 +15,9 @@
 //! call deadline says, never hang.
 //!
 //! Contract, for every implementation: a tree read slower than the call
-//! deadline fails the listing with `EIO`, a file read that stalls after its
-//! start fails with `EIO`, a tree read that is slow but inside the deadline
-//! works, another file still reads, and no call outlasts `BOUND`.
+//! deadline fails the listing with `EIO`, a file read that is answered and
+//! then sends no data fails with `EIO`, a tree read that is slow but inside the
+//! deadline works, another file still reads, and no call outlasts `BOUND`.
 //!
 //! Legacy characterization, checked for legacy only: it waits for a slow
 //! answer (at least 2 s), fails at its 10 s deadline and idle deadline (at
@@ -98,7 +98,7 @@ fn deadlines() {
             );
         }
 
-        // A file read that starts and stalls.
+        // A file read that is answered, and stalls before its first byte.
         *subject.fake().read_stall_after.lock().unwrap() = Some(0);
         let path = subject.join("src/lib.rs");
         let started = Instant::now();

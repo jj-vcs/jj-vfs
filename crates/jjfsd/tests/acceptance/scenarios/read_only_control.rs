@@ -51,5 +51,6 @@ fn read_only_control() {
             Some(b"before".to_vec()),
             "the unsaved write is still read"
         );
+        subject.leaves_unretired_changes("the write from before the mount became read-only");
     });
 }

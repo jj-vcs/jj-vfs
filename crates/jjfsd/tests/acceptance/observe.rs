@@ -21,8 +21,11 @@
 //! other, within one run.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
@@ -70,11 +73,13 @@ pub fn walk(root: &Path) -> io::Result<BTreeMap<String, Node>> {
 }
 
 fn walk_into(dir: &Path, prefix: &str, found: &mut BTreeMap<String, Node>) -> io::Result<()> {
-    for name in listing(dir)? {
+    let mut names = names(dir)?;
+    names.sort();
+    for name in names {
         if prefix.is_empty() && name == MARKER {
             continue;
         }
-        let relative = format!("{prefix}{name}");
+        let relative = format!("{prefix}{}", exact_text(&name));
         let path = dir.join(&name);
         let node = node(&path)?;
         let is_dir = matches!(node, Node::Dir { .. });
@@ -96,7 +101,7 @@ pub fn node(path: &Path) -> io::Result<Node> {
     } else if kind.is_symlink() {
         let target = fs::read_link(path)?;
         Ok(Node::Symlink {
-            target: target.to_string_lossy().into_owned(),
+            target: exact_text(target.as_os_str()),
         })
     } else if kind.is_file() {
         Ok(Node::File {
@@ -110,30 +115,55 @@ pub fn node(path: &Path) -> io::Result<Node> {
     }
 }
 
-/// The names in `dir`, sorted, without `.` and `..`.
+/// The names in `dir`, sorted, without `.` and `..`, as [`exact_text`].
 pub fn listing(dir: &Path) -> io::Result<Vec<String>> {
-    let mut names = fs::read_dir(dir)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut names: Vec<_> = (names(dir)?.iter()).map(|name| exact_text(name)).collect();
     names.sort();
     Ok(names)
+}
+
+fn names(dir: &Path) -> io::Result<Vec<OsString>> {
+    fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+/// A name or a symlink's target as text that is equal for equal bytes only.
+/// Text that is not UTF-8 is escaped behind a NUL, which no name and no
+/// target can hold, so that it equals neither other text nor the usual
+/// replacement characters.
+pub fn exact_text(name: &OsStr) -> String {
+    name.to_str().map_or_else(
+        || format!("\0not UTF-8: {}", name.as_bytes().escape_ascii()),
+        str::to_owned,
+    )
 }
 
 /// The first 4 KiB of `path`, read with `O_DIRECT`: past the page cache, so
 /// a failure carries the file system's own errno, where a buffered read
 /// fails with `EIO` whatever it was.
 pub fn read_direct(path: &Path) -> io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileExt as _;
+    read_block(&open_direct(path)?)
+}
+
+/// `path` opened for reading with `O_DIRECT`.
+pub fn open_direct(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+}
+
+/// The first 4 KiB of `file`.
+pub fn read_block(file: &fs::File) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt as _;
 
     /// `O_DIRECT` may want a buffer aligned to the block size.
     #[repr(C, align(4096))]
     struct Block([u8; 4096]);
 
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)?;
     let mut block = Box::new(Block([0; 4096]));
     let n = file.read_at(&mut block.0, 0)?;
     Ok(block.0[..n].to_vec())
@@ -153,15 +183,15 @@ pub fn dots(dir: &Path) -> io::Result<Vec<(String, u64)>> {
 }
 
 /// The errno of a failed call, or `None` if it succeeded. An error without
-/// an errno is a harness error.
+/// an errno is one `std` makes of an impossible answer (a write of 0 bytes,
+/// say), so it is the file system's fault.
+#[track_caller]
 pub fn errno<T>(result: io::Result<T>) -> Option<i32> {
     match result {
         Ok(_) => None,
-        Err(error) => Some(
-            error
-                .raw_os_error()
-                .unwrap_or_else(|| panic!("an error without an errno: {error}")),
-        ),
+        Err(error) => Some(error.raw_os_error().unwrap_or_else(|| {
+            crate::harness::red(format_args!("an error without an errno: {error}"))
+        })),
     }
 }
 
@@ -339,5 +369,30 @@ mod helper_tests {
         assert_eq!(hung.kind(), io::ErrorKind::TimedOut, "{hung}");
         let (status, said) = run("echo why >&2; exit 7", HELPER_LIMIT).unwrap();
         assert_eq!((status.code(), said.as_str()), (Some(7), "why\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two names that a lossy conversion makes equal stay different, in a
+    /// listing, in a walk (which also has to find them again), in a target.
+    #[test]
+    fn names_that_are_not_utf8_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [&b"n\xfe"[..], b"n\xff", "n\u{fffd}".as_bytes(), b"n\\xff"];
+        for name in names {
+            let name = OsStr::from_bytes(name);
+            std::os::unix::fs::symlink(name, dir.path().join(name)).unwrap();
+        }
+        let mut listed = listing(dir.path()).unwrap();
+        listed.dedup();
+        assert_eq!(listed.len(), names.len(), "{listed:?}");
+        let walked = walk(dir.path()).unwrap();
+        assert_eq!(walked.len(), names.len(), "{walked:?}");
+        for (path, node) in walked {
+            assert_eq!(node, Node::Symlink { target: path });
+        }
     }
 }

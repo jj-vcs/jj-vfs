@@ -149,6 +149,25 @@ impl ChildGuard {
         }
     }
 
+    /// Sets the soft limit of the child's open files to 0, or back to the hard
+    /// one.
+    pub fn limit_open_files(&self, limit: bool) {
+        use rustix::process::Resource;
+        use rustix::process::Rlimit;
+
+        let process = Process::lock(&self.process);
+        assert!(process.status.is_none(), "the child has ended");
+        let pid = Some(rustix::process::Pid::from_child(&process.child));
+        // jjfsd inherited the hard limit of this process and does not change
+        // it; it raises the soft one to it at the start.
+        let hard = rustix::process::getrlimit(Resource::Nofile).maximum;
+        let new = Rlimit {
+            current: if limit { Some(0) } else { hard },
+            maximum: hard,
+        };
+        rustix::process::prlimit(pid, Resource::Nofile, new).expect("prlimit of jjfsd");
+    }
+
     /// Waits up to `timeout` for the child to exit; `None` when it did not.
     pub fn wait_within(&mut self, timeout: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + timeout;

@@ -393,7 +393,7 @@ acceptance tests is complete when these hold:
 
 ```sh
 jq -s -e 'all(.outcome == "green" or .outcome == "known red" or .outcome == "agree")' <file>
-jq -s -e 'map(.name | select(startswith("differential/") | not)) | unique | length == 33' <file>
+jq -s -e 'map(.name | select(startswith("differential/") | not)) | unique | length == 47' <file>
 jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 21' <file>
 ```
 

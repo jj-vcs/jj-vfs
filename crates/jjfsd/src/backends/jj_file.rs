@@ -458,14 +458,8 @@ impl JjFile {
             return read;
         }
         let (start, want, ask, windowed) = self.fetch_range(offset, buffer.len(), size);
-        let bytes = context.block_on(cas.read_file_sized(
-            workspace,
-            origin_path,
-            file_id,
-            start,
-            Some(ask),
-            Some(size),
-        ))?;
+        let bytes =
+            context.block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))?;
         check_reply(origin_path, &bytes, want)?;
         Ok(self.keep_fetched(start, bytes, windowed, offset, buffer))
     }
@@ -540,13 +534,12 @@ impl JjFile {
             let (cas, workspace) = (Arc::clone(&cas), workspace.clone());
             let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
             move |context: &FsContext<'_>| {
-                let bytes = context.block_on(cas.read_file_sized(
+                let bytes = context.block_on(cas.read_file(
                     &workspace,
                     &origin_path,
                     &file_id,
                     start,
                     Some(ask),
-                    Some(size),
                 ));
                 Fetched {
                     file_id,
@@ -573,7 +566,6 @@ impl JjFile {
                                 &workspace,
                                 &origin_path,
                                 &file_id,
-                                size,
                             ));
                             (file, slot)
                         });
@@ -761,7 +753,7 @@ fn read_content(
         *content = Content::ReadFile;
         let slot = HoldSlot::take(context)?;
         let (cas, workspace) = cas_and_workspace(context).ok()?;
-        let file = match context.block_on(cas.open_content(workspace, origin_path, file_id, size)) {
+        let file = match context.block_on(cas.open_content(workspace, origin_path, file_id)) {
             Ok(file) => file.filter(|file| usable(file, size))?,
             // Not fetched: no second wait for it through `ReadFile`.
             Err(error) => return Some(Err(error)),

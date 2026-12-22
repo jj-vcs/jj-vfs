@@ -35,9 +35,7 @@ use jjfsd::cas::SymlinkId;
 use jjfsd::cas::TreeEntryKind;
 use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
-use jjfsd::cas_grpc::CALL_TIMEOUT;
 use jjfsd::cas_grpc::GrpcCasClient;
-use jjfsd::cas_grpc::fetch_deadline;
 use jjfsd::cas_grpc::status_to_vfs_error;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::SymlinkEntry;
@@ -987,77 +985,30 @@ async fn read_file_empty_chunks_restart_the_idle_deadline() {
     assert!(started.elapsed() > Duration::from_millis(300));
 }
 
-/// Empty chunks restart the idle deadline, but not past the fetch deadline:
-/// a jj-daemon that keeps sending them fails the read with `EIO` rather
-/// than hang it.
+/// A download that keeps moving is never cut off: empty chunks, each within
+/// the idle deadline, for longer than the old overall deadline of the fetch
+/// (12 call deadlines plus 1 s per MiB), and then the content. A deadline
+/// for the whole stream would stop jj-daemon's download, and every retry
+/// would start it again from zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_file_empty_chunks_end_at_the_fetch_deadline() {
-    let daemon = Daemon::start();
-    put_file(&daemon, b"f", pattern(10));
-    // 30 s of empty chunks, each well within the idle deadline.
-    *daemon.fake.read_empty_chunks.lock().unwrap() = 1000;
-    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(30);
-    let timeout = Duration::from_millis(100);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, timeout)
-        .await
-        .unwrap();
-    let started = Instant::now();
-    let error = client
-        .read_file_sized(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None, Some(10))
-        .await
-        .map(|data| data.len())
-        .unwrap_err();
-    let elapsed = started.elapsed();
-    let deadline = fetch_deadline(timeout, Some(10));
-    assert!(elapsed < deadline + timeout * 2, "{elapsed:?}");
-    assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
-    assert_eq!(error.errno(), libc::EIO);
-}
-
-/// The fetch deadline grows with the file's size: a file listed at 2 MiB
-/// gets 2 s more than the base, so 1.5 s of empty chunks past the base
-/// still end with the content.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_file_fetch_deadline_grows_with_the_size() {
+async fn read_file_empty_chunks_are_never_cut_off() {
     let daemon = Daemon::start();
     let data = pattern(10);
     put_file(&daemon, b"f", data.clone());
     let timeout = Duration::from_millis(100);
-    // 2.7 s of empty chunks: past the base of 1.2 s, within 1.2 s + 2 s.
-    *daemon.fake.read_empty_chunks.lock().unwrap() = 90;
+    // 2.4 s of empty chunks: twice the old overall deadline of 1.2 s.
+    *daemon.fake.read_empty_chunks.lock().unwrap() = 80;
     *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(30);
     let client = GrpcCasClient::connect_with_timeout(&daemon.socket, timeout)
         .await
         .unwrap();
+    let started = Instant::now();
     let read = client
-        .read_file_sized(
-            &ws(),
-            "f",
-            &FileId::new(b"f".to_vec()),
-            0,
-            None,
-            Some(2 << 20),
-        )
+        .read_file(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None)
         .await
         .unwrap();
     assert_eq!(read, data);
-}
-
-/// 2 min plus 1 s per MiB of the size; 1 h without one.
-#[test]
-fn fetch_deadline_scales_with_the_size() {
-    assert_eq!(
-        fetch_deadline(CALL_TIMEOUT, Some(0)),
-        Duration::from_secs(120)
-    );
-    assert_eq!(
-        fetch_deadline(CALL_TIMEOUT, Some(1 << 30)),
-        Duration::from_secs(120 + 1024)
-    );
-    assert_eq!(
-        fetch_deadline(CALL_TIMEOUT, None),
-        Duration::from_secs(3600)
-    );
+    assert!(started.elapsed() > timeout * 12, "{:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -19,22 +19,37 @@
 //!   everyone else borrows it through [`InodeStates::file`], without the inode
 //!   lock.
 //! * `FileBinding` is the backend: it answers the core from the state and never
-//!   waits for jj-daemon (see [`super`]). It holds no content yet, so a read
-//!   before the end of the file always fails, never with a short read: the
-//!   kernel takes that for the end of the file.
+//!   waits for jj-daemon (see [`super`]). A read of bytes that are not here
+//!   fails, never with a short read: the kernel takes that for the end of the
+//!   file.
+//! * **Content.** The rules are those of the legacy backend (see
+//!   [`crate::content`]): one window for the next reads, or jj-daemon's
+//!   descriptor for a large file. Both are kept while a handle is open and go
+//!   with the last one.
+//! * **One fetch at a time** for each file. The other reads that lack bytes
+//!   wait for it and look again, so they find what it brought, or its failure.
+//!   Most fetches bring all the bytes there are.
+//! * **What a request fetched is its own.** Each fetched [`Piece`] belongs to
+//!   the request, and the file refers to it weakly. So a read finds its bytes
+//!   also when another one replaced the window meanwhile, and a request that
+//!   ends leaves nothing.
 //! * Read-only: every change fails with `EROFS`.
 //!
 //! [`InodeStates::file`]: super::InodeStates::file
 
+use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::Weak;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::FileBackend;
 use core_vfs::core_vfs::backends::FileDescriptor;
 use core_vfs::core_vfs::backends::OpenResult;
 use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::fs_context::FsContext;
 use core_vfs::core_vfs::types::BackendAttr;
@@ -48,6 +63,18 @@ use super::inode_states::Registration;
 use super::read_only;
 use super::workspace::ObjectSource;
 use crate::cas::FileId;
+use crate::content::Content;
+use crate::content::FAILURE_HOLD;
+use crate::content::FetchRange;
+use crate::content::HANDOFF_MIN_BYTES;
+use crate::content::HoldSlot;
+use crate::content::check_reply;
+use crate::content::copy_from_window;
+use crate::content::fetch_range;
+use crate::content::usable;
+
+#[cfg(test)]
+mod tests;
 
 /// A file as its tree entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,15 +99,227 @@ struct Inner {
     version: u64,
     /// Every time field: the clock at the first `getattr`, then fixed.
     time: Option<SystemTime>,
+    /// The time that is stored for after a restart.
+    recorded: Option<SystemTime>,
+    /// Open handles. Without one, no content is kept.
+    opens: usize,
+    /// Every piece that somebody still holds: a running request, or `window`.
+    pieces: Vec<Weak<Piece>>,
+    /// Keeps the window for the next reads.
+    window: Option<Arc<Piece>>,
+    /// The descriptor of a large file. Shared, so that a read from it does not
+    /// hold the lock.
+    content: Arc<Content>,
+    /// Where the last read ended: one that goes on there gets a whole window.
+    read_end: u64,
+    /// The last fetch failed, and that stands until then.
+    failed: Option<(VfsError, Instant)>,
+    /// Held by the one read that fetches bytes of this version.
+    fetching: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Bytes of a file from `start` on.
+pub(super) struct Piece {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+/// What a read needs before the core can serve it.
+pub(super) enum ReadPlan {
+    /// Nothing, for as long as these pieces are held.
+    Local(Vec<Arc<Piece>>),
+    Size,
+    Content(ContentFetch),
+}
+
+/// The bytes that one read lacks, and what they were planned for.
+pub(super) struct ContentFetch {
+    tree: TreeFile,
+    size: u64,
+    version: u64,
+    /// The read.
+    offset: u64,
+    len: usize,
+    /// Whether to ask for the descriptor first.
+    ask_descriptor: bool,
+    ranges: Vec<FetchRange>,
+    /// The bytes that are here.
+    local: Vec<Arc<Piece>>,
+}
+
+/// Whether jj-daemon is asked for a descriptor of a file of `size` bytes.
+pub(super) fn is_large(size: u64) -> bool {
+    size > HANDOFF_MIN_BYTES
+}
+
+enum Fetched {
+    Descriptor(std::fs::File, HoldSlot),
+    /// The ranges, and the last whole window among them.
+    Pieces(Vec<Arc<Piece>>, Option<Arc<Piece>>),
+}
+
+enum FetchError {
+    /// jj-daemon could not fetch the content.
+    Failed(VfsError),
+    /// It answered with something else than what was asked for.
+    WrongReply(VfsError),
+}
+
+impl Inner {
+    fn pieces(&self) -> impl Iterator<Item = Arc<Piece>> + '_ {
+        self.pieces.iter().filter_map(Weak::upgrade)
+    }
+
+    /// Fills `buffer`, all of which is before the end of the file, from the
+    /// pieces. `false` if a byte is missing.
+    fn copy(&self, offset: u64, buffer: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < buffer.len() {
+            let rest = &mut buffer[done..];
+            let at = offset + done as u64;
+            let copied = self
+                .pieces()
+                .find_map(|piece| copy_from_window(piece.start, &piece.bytes, at, rest));
+            match copied {
+                Some(n) => done += n,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Which pieces a read of `len` bytes at `offset` finds here, and what it
+    /// has to fetch.
+    fn find(&self, offset: u64, len: usize, size: u64) -> (Vec<Arc<Piece>>, Vec<FetchRange>) {
+        let (mut local, mut ranges) = (Vec::new(), Vec::new());
+        let end = offset.saturating_add(len as u64).min(size);
+        let sequential = offset == self.read_end;
+        let mut at = offset;
+        while at < end {
+            let here = self
+                .pieces()
+                .find(|piece| at >= piece.start && at - piece.start < piece.bytes.len() as u64);
+            if let Some(piece) = here {
+                at = piece.start + piece.bytes.len() as u64;
+                local.push(piece);
+            } else {
+                let read_end = if sequential { at } else { self.read_end };
+                // At most a request, so it fits.
+                let range = fetch_range(read_end, at, (end - at) as usize, size);
+                at = range.start + range.want;
+                ranges.push(range);
+            }
+        }
+        (local, ranges)
+    }
+
+    fn add(&mut self, pieces: &[Arc<Piece>]) {
+        self.pieces.retain(|piece| piece.strong_count() > 0);
+        self.pieces.extend(pieces.iter().map(Arc::downgrade));
+    }
+
+    fn forget_content(&mut self) {
+        self.window = None;
+        self.content = Arc::new(Content::Unasked);
+        self.failed = None;
+        self.read_end = 0;
+    }
+}
+
+impl ContentFetch {
+    /// Asks jj-daemon, with no lock held and in turn: for the descriptor if
+    /// the read may have it, else for each range.
+    async fn run(&self, source: &ObjectSource) -> Result<Fetched, FetchError> {
+        let turn = source.turns.take(self.size).await;
+        let turn = turn.map_err(FetchError::Failed)?;
+        let fetched = self.download(source).await;
+        turn.end(match &fetched {
+            Err(FetchError::Failed(error)) => Some(error),
+            Ok(_) | Err(FetchError::WrongReply(_)) => None,
+        });
+        fetched
+    }
+
+    async fn download(&self, source: &ObjectSource) -> Result<Fetched, FetchError> {
+        let (workspace, tree) = (&source.workspace, &self.tree);
+        let (path, id) = (&tree.origin_path, &tree.file_id);
+        if self.ask_descriptor
+            && let Some(slot) = source.slots.take()
+        {
+            match source
+                .cas
+                .open_content(workspace, path, id, self.size)
+                .await
+            {
+                Ok(Some(file)) if usable(&file, self.size) => {
+                    return Ok(Fetched::Descriptor(file, slot));
+                }
+                // No second wait for the same content through `ReadFile`.
+                Err(error) => return Err(FetchError::Failed(error)),
+                // The slot goes back here, before `ReadFile`.
+                Ok(_) => {}
+            }
+        }
+        let read = self.read_ranges(source).await;
+        let read = read.map_err(FetchError::Failed)?;
+        self.pieces(read).map_err(FetchError::WrongReply)
+    }
+
+    /// The bytes of each range, one after the other.
+    async fn read_ranges(&self, source: &ObjectSource) -> VfsResult<Vec<Vec<u8>>> {
+        let tree = &self.tree;
+        let mut read = Vec::with_capacity(self.ranges.len());
+        for range in &self.ranges {
+            let bytes = source
+                .cas
+                .read_file_sized(
+                    &source.workspace,
+                    &tree.origin_path,
+                    &tree.file_id,
+                    range.start,
+                    Some(range.ask),
+                    Some(self.size),
+                )
+                .await?;
+            read.push(bytes);
+        }
+        Ok(read)
+    }
+
+    /// What was `read` for the ranges, if it is what was asked for.
+    fn pieces(&self, read: Vec<Vec<u8>>) -> VfsResult<Fetched> {
+        let (mut pieces, mut window) = (Vec::new(), None);
+        for (range, bytes) in self.ranges.iter().zip(read) {
+            check_reply(&self.tree.origin_path, &bytes, range.want)?;
+            let piece = Arc::new(Piece {
+                start: range.start,
+                bytes,
+            });
+            if range.windowed {
+                window = Some(piece.clone());
+            }
+            pieces.push(piece);
+        }
+        Ok(Fetched::Pieces(pieces, window))
+    }
 }
 
 impl FileState {
-    pub(super) fn new(tree: TreeFile) -> Self {
+    /// `time` is the one that the file showed before a restart, if any.
+    pub(super) fn new(tree: TreeFile, time: Option<SystemTime>) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 tree,
                 version: 0,
-                time: None,
+                time,
+                recorded: time,
+                opens: 0,
+                pieces: Vec::new(),
+                window: None,
+                content: Arc::new(Content::Unasked),
+                read_end: 0,
+                failed: None,
+                fetching: Arc::default(),
             }),
         }
     }
@@ -113,12 +352,129 @@ impl FileState {
         Ok(())
     }
 
+    /// What a read of `len` bytes at `offset` needs first. Fails at once while
+    /// the failure of an earlier fetch stands.
+    pub(super) fn plan_read(&self, offset: u64, len: usize) -> VfsResult<ReadPlan> {
+        let inner = self.lock()?;
+        let Some(size) = inner.tree.size else {
+            return Ok(ReadPlan::Size);
+        };
+        let (local, ranges) = inner.find(offset, len, size);
+        if ranges.is_empty() || matches!(*inner.content, Content::File { .. }) {
+            return Ok(ReadPlan::Local(local));
+        }
+        if let Some((error, until)) = &inner.failed
+            && Instant::now() < *until
+        {
+            return Err(error.clone());
+        }
+        Ok(ReadPlan::Content(ContentFetch {
+            tree: inner.tree.clone(),
+            size,
+            version: inner.version,
+            offset,
+            len,
+            ask_descriptor: is_large(size) && matches!(*inner.content, Content::Unasked),
+            ranges,
+            local,
+        }))
+    }
+
+    /// Fetches what the read of `plan` lacks by the time it is its turn, and
+    /// returns the pieces that the read has to hold until the core has served
+    /// it.
+    ///
+    /// The wait for another fetch has no deadline of its own. That fetch has
+    /// (see [`super::workspace`]), and when it misses it, that failure stands
+    /// for all who waited. One that was cancelled or panicked leaves nothing,
+    /// so the next read fetches.
+    ///
+    /// Fetches nothing if the read is not `wanted` any more by then: its handle
+    /// is closed, though others may be open. The core refuses the handle.
+    pub(super) fn fetch_content(
+        &self,
+        plan: ContentFetch,
+        source: &ObjectSource,
+        wanted: impl Fn() -> bool,
+    ) -> VfsResult<Vec<Arc<Piece>>> {
+        let fetching = Arc::clone(&self.lock()?.fetching);
+        let _alone = source.alone(&fetching);
+        if !wanted() {
+            return Ok(Vec::new());
+        }
+        let version = plan.version;
+        let plan = match self.plan_read(plan.offset, plan.len)? {
+            ReadPlan::Local(pieces) => return Ok(pieces),
+            // Of other content, whose fetches wait for each other.
+            ReadPlan::Size => return Ok(Vec::new()),
+            ReadPlan::Content(plan) if plan.version != version => return Ok(Vec::new()),
+            ReadPlan::Content(plan) => plan,
+        };
+        let fetched = source.fetch(plan.run(source));
+        let mut inner = self.lock()?;
+        if inner.version != plan.version {
+            // Of other content, a failure too.
+            return Ok(Vec::new());
+        }
+        let keep = inner.opens > 0;
+        let unasked = matches!(*inner.content, Content::Unasked);
+        let mut local = plan.local;
+        match fetched {
+            Ok(Fetched::Descriptor(file, _slot)) => {
+                if keep && unasked {
+                    inner.content = Arc::new(Content::File { file, _slot });
+                }
+            }
+            Ok(Fetched::Pieces(pieces, window)) => {
+                if keep && window.is_some() {
+                    inner.window = window;
+                }
+                // Asked and answered without a descriptor.
+                if keep && unasked && is_large(plan.size) {
+                    inner.content = Arc::new(Content::ReadFile);
+                }
+                inner.add(&pieces);
+                local.extend(pieces);
+            }
+            Err(FetchError::WrongReply(error)) => return Err(error),
+            Err(FetchError::Failed(error)) => {
+                // A cancelled fetch says nothing about the content.
+                if keep && error.kind() != VfsErrorKind::Cancelled {
+                    inner.failed = Some((error.clone(), Instant::now() + FAILURE_HOLD));
+                }
+                return Err(error);
+            }
+        }
+        Ok(local)
+    }
+
     /// Gives the file other content, as a checkout will.
     #[cfg(test)]
     pub(super) fn replace(&self, tree: TreeFile) {
         let mut inner = self.lock().unwrap();
         inner.tree = tree;
         inner.version += 1;
+        inner.fetching = Arc::default();
+        // Changed now, so never the time of the old one, stored or not.
+        (inner.time, inner.recorded) = (None, None);
+        inner.pieces.clear();
+        inner.forget_content();
+    }
+
+    /// The time that is not stored yet, if any, and the entry it is for. Call
+    /// [`Self::time_recorded`] once it is.
+    pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeFile, SystemTime)>> {
+        let inner = self.lock()?;
+        let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
+            return Ok(None);
+        };
+        Ok(Some((inner.tree.clone(), time)))
+    }
+
+    /// `time` is stored now.
+    pub(super) fn time_recorded(&self, time: SystemTime) -> VfsResult<()> {
+        self.lock()?.recorded = Some(time);
+        Ok(())
     }
 
     /// A panic under the lock may have left half a change, so the file fails
@@ -160,11 +516,44 @@ impl FileBackend for FileBinding {
     ) -> VfsResult<usize> {
         let offset = u64::try_from(offset)
             .map_err(|_negative| VfsError::invalid_argument("negative read offset"))?;
-        let inner = self.state.lock()?;
-        if buffer.is_empty() || inner.tree.size.is_some_and(|size| offset >= size) {
+        let mut inner = self.state.lock()?;
+        if buffer.is_empty() {
             return Ok(0);
         }
-        Err(self.lacks(Missing::Content, &inner.tree))
+        let missing = Missing::Content {
+            offset,
+            len: buffer.len(),
+        };
+        let Some(size) = inner.tree.size else {
+            return Err(self.lacks(missing, &inner.tree));
+        };
+        let Some(rest) = size.checked_sub(offset).filter(|rest| *rest > 0) else {
+            return Ok(0);
+        };
+        // At most the length of the buffer, so it fits.
+        let len = (buffer.len() as u64).min(rest) as usize;
+        let buffer = &mut buffer[..len];
+        if !inner.copy(offset, buffer) {
+            let content = Arc::clone(&inner.content);
+            let Content::File { file, .. } = &*content else {
+                return Err(self.lacks(missing, &inner.tree));
+            };
+            drop(inner);
+            let read = file.read_exact_at(buffer, offset);
+            inner = self.state.lock()?;
+            if let Err(error) = read {
+                // Shortened behind jjfsd's back. Later reads do without it.
+                if Arc::ptr_eq(&inner.content, &content) {
+                    inner.content = Arc::new(Content::ReadFile);
+                }
+                return Err(VfsError::eio(format!(
+                    "cannot read {} from jj-daemon's cached copy: {error}",
+                    inner.tree.origin_path
+                )));
+            }
+        }
+        inner.read_end = offset + len as u64;
+        Ok(len)
     }
 
     fn write(
@@ -211,10 +600,21 @@ impl FileBackend for FileBinding {
         if flags.access_mode() != OpenAccessMode::ReadOnly || flags.contains(libc::O_TRUNC) {
             return Err(read_only());
         }
+        self.state.lock()?.opens += 1;
         Ok(OpenResult {
             fd: FileDescriptor::Stateless,
             // Nothing invalidates the kernel's pages yet.
             can_cache: false,
         })
+    }
+
+    /// The core calls this for each handle.
+    fn release(&mut self, _context: &FsContext<'_>, _fd: FileDescriptor) -> VfsResult<()> {
+        let mut inner = self.state.lock()?;
+        inner.opens = inner.opens.saturating_sub(1);
+        if inner.opens == 0 {
+            inner.forget_content();
+        }
+        Ok(())
     }
 }

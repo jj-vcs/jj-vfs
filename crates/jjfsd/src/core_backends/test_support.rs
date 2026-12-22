@@ -26,6 +26,7 @@ use core_vfs::core_vfs::clock::Clock;
 use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::extensions::Extensions;
+use core_vfs::core_vfs::fs_context::FsContext;
 use core_vfs::core_vfs::fs_observer::FsObservers;
 use core_vfs::core_vfs::inode::Inode;
 use core_vfs::core_vfs::inode::InodeKind;
@@ -48,11 +49,14 @@ use crate::cas::TreeId;
 use crate::cas::TreePage;
 use crate::cas::WorkspaceInfo;
 use crate::cas::WorkspaceRef;
+use crate::cas_grpc::Silent;
+use crate::clean_times::CleanTimes;
+use crate::content::HoldSlots;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 
 /// Far longer than anything takes that does not wait for a held call.
-const SOON: Duration = Duration::from_secs(20);
+pub const SOON: Duration = Duration::from_secs(20);
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
 type Which = Box<dyn Fn(Rpc, &str) -> bool + Send + Sync>;
@@ -62,12 +66,13 @@ type Which = Box<dyn Fn(Rpc, &str) -> bool + Send + Sync>;
 pub struct Daemon {
     pub fake: FakeCas,
     meanwhile: Mutex<Option<Hook>>,
+    stands_still: Mutex<Option<Duration>>,
     held: Mutex<Option<Held>>,
 }
 
 impl Daemon {
-    /// Runs `hook` in every later call that fetches an object, on the thread
-    /// that waits for it.
+    /// Runs `hook` in every later call that fetches an object, on a thread of
+    /// its own, so that it can wait for jj-daemon too.
     pub fn meanwhile(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.meanwhile.lock().unwrap() = Some(Arc::new(hook));
     }
@@ -103,10 +108,15 @@ impl Daemon {
         let _ = opened.changed().await;
     }
 
+    /// Every later `ReadFile` misses its deadline, after `deadline`.
+    pub fn stand_still(&self, deadline: Duration) {
+        *self.stands_still.lock().unwrap() = Some(deadline);
+    }
+
     fn after<T>(&self, answer: T) -> T {
         let hook = self.meanwhile.lock().unwrap().clone();
         if let Some(hook) = hook {
-            hook();
+            std::thread::scope(|scope| scope.spawn(|| hook()).join().unwrap());
         }
         answer
     }
@@ -131,6 +141,11 @@ impl Hold {
         for _ in 0..count {
             self.arrived.recv_timeout(SOON).unwrap();
         }
+    }
+
+    /// Whether no more calls are held within `time`.
+    pub fn none_for(&self, time: Duration) -> bool {
+        self.arrived.recv_timeout(time).is_err()
     }
 }
 
@@ -172,6 +187,28 @@ impl CasClient for Daemon {
         self.before(Rpc::ReadFile, path).await;
         let read = self.fake.read_file(workspace, path, id, offset, length);
         self.after(read.await)
+    }
+
+    async fn read_file_sized(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        size: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        self.before(Rpc::ReadFile, path).await;
+        let fake = &self.fake;
+        let read = fake.read_file_sized(workspace, path, id, offset, length, size);
+        let answer = read.await;
+        let deadline = *self.stands_still.lock().unwrap();
+        if let Some(deadline) = deadline {
+            tokio::time::sleep(deadline).await;
+            let late = VfsError::new(VfsErrorKind::DeadlineExceeded, "late").with_source(Silent);
+            return Err(late.with_errno(libc::EIO));
+        }
+        self.after(answer)
     }
 
     async fn write_file(
@@ -222,14 +259,15 @@ pub struct Fixture {
     pub states: Arc<InodeStates>,
     pub store: Arc<InodeStore>,
     pub op: OpContext,
+    pub slots: Arc<HoldSlots>,
     pub runtime: tokio::runtime::Runtime,
 }
 
 pub fn fixture() -> Fixture {
-    fixture_at(Arc::new(RealClock))
+    fixture_with(Arc::new(RealClock), None)
 }
 
-pub fn fixture_at(clock: Arc<dyn Clock>) -> Fixture {
+pub fn fixture_with(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fixture {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -250,6 +288,7 @@ pub fn fixture_at(clock: Arc<dyn Clock>) -> Fixture {
     let daemon = Arc::new(Daemon {
         fake: FakeCas::new(),
         meanwhile: Mutex::default(),
+        stands_still: Mutex::default(),
         held: Mutex::default(),
     });
     let core = VfsCore::new(
@@ -259,10 +298,12 @@ pub fn fixture_at(clock: Arc<dyn Clock>) -> Fixture {
         Arc::new(Extensions::empty()),
         Arc::new(FsObservers::empty()),
     );
-    let states = InodeStates::new(store.clone());
+    let states = InodeStates::new(store.clone(), times);
+    let slots = HoldSlots::new(4);
     let source = ObjectSource::new(
         daemon.clone(),
         WorkspaceRef::new("repo", "ws"),
+        slots.clone(),
         runtime.handle().clone(),
     );
     Fixture {
@@ -271,16 +312,21 @@ pub fn fixture_at(clock: Arc<dyn Clock>) -> Fixture {
         states,
         store,
         op,
+        slots,
         runtime,
     }
 }
 
 impl Fixture {
-    /// Names a published node in the root.
-    fn name(&self, name: &str, ino: InodeId, kind: FileType) {
+    /// The core's part of a `getattr`, without what the workspace does after.
+    pub fn file_getattr(&self, ino: InodeId) {
+        self.with_inode(ino, |inode, context| inode.getattr(context).unwrap());
+    }
+
+    fn with_inode<T>(&self, ino: InodeId, call: impl FnOnce(&mut Inode, &FsContext<'_>) -> T) -> T {
         let clock = RealClock;
         let extensions = Extensions::empty();
-        let context = core_vfs::core_vfs::fs_context::FsContext {
+        let context = FsContext {
             user_context: self.op.user,
             origin: self.op.origin,
             inode_store: &self.store,
@@ -288,10 +334,17 @@ impl Fixture {
             extensions: &extensions,
             rt: self.runtime.handle(),
         };
-        let root = self.store.get_inode(InodeId::ROOT).unwrap();
-        let mut root = root.lock().unwrap();
-        let root = root.try_as_dir_mut().unwrap();
-        root.add_child(&context, name.into(), ino, kind).unwrap();
+        let inode = self.store.get_inode(ino).unwrap();
+        let mut inode = inode.lock().unwrap();
+        call(&mut inode, &context)
+    }
+
+    /// Names a published node in the root.
+    fn name(&self, name: &str, ino: InodeId, kind: FileType) {
+        self.with_inode(InodeId::ROOT, |root, context| {
+            let root = root.try_as_dir_mut().unwrap();
+            root.add_child(context, name.into(), ino, kind).unwrap();
+        });
     }
 
     pub fn add_file(&self, file: TreeFile) -> InodeId {

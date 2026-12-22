@@ -166,7 +166,8 @@ fn an_unusable_descriptor_falls_back_to_read_file() {
 }
 
 /// Content jj-daemon could not fetch fails the read with `EIO`, without a
-/// second wait through `ReadFile`, and the slot goes back.
+/// second wait through `ReadFile`, and the slot goes back. Once jj-daemon
+/// can fetch it, a read (after `FAILURE_HOLD`) succeeds.
 #[test]
 fn content_that_could_not_be_fetched_fails_without_read_file() {
     let env = env();
@@ -185,6 +186,10 @@ fn content_that_could_not_be_fetched_fails_without_read_file() {
     assert_eq!(env.cas.calls().open_content, 1);
     assert_eq!(env.cas.calls().read_file, 0);
     assert!(slots_all_free(&env));
+
+    env.cas.clear_error(Rpc::OpenContent);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, 10), content[..10]);
 }
 
 /// `FAILURE_HOLD`: how long a failed fetch fails the reads that would ask

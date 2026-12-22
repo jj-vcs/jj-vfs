@@ -44,6 +44,9 @@
 //!   operation; jj-daemon restarting, or gone for good, leaves the mount
 //!   serving what it has.
 
+#[path = "jjfsd_guard/mod.rs"]
+mod jjfsd_guard;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -74,6 +77,7 @@ use jjfsd::control::ControlHandler;
 use jjfsd::control::DirtySignal;
 use jjfsd::control::SnapshotOutcome;
 use jjfsd::control::run_control;
+use jjfsd_guard::Jjfsd;
 use jjfsd_proto::v1alpha::HelloRequest;
 use jjfsd_proto::v1alpha::ProtocolVersion;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
@@ -1220,19 +1224,8 @@ fn can_mount() -> bool {
     false
 }
 
-/// The `jjfsd` binary serving the daemon's workspace. On drop: SIGTERM, then
-/// a lazy unmount and SIGKILL if it does not exit.
-struct Jjfsd {
-    child: Child,
-    mount: PathBuf,
-    /// The debug log, when it goes to a file: printed if the test fails,
-    /// before the temporary directory that holds it is deleted.
-    log: Option<PathBuf>,
-    /// Set once the child is reaped: its pid may then belong to another
-    /// process, so it must not be signalled again.
-    exited: bool,
-}
-
+/// Starting, stopping and checking the `jjfsd` binary serving the daemon's
+/// workspace.
 impl Jjfsd {
     fn start(daemon: &Daemon) -> Jjfsd {
         Jjfsd::start_with_log(daemon, None)
@@ -1249,7 +1242,7 @@ impl Jjfsd {
         } else {
             command.stderr(Stdio::inherit());
         }
-        let child = command
+        command
             .arg("--daemon-socket")
             .arg(&daemon.socket)
             .args(["--workspace", &format!("{REPOSITORY_ID}/{WORKSPACE_NAME}")])
@@ -1257,19 +1250,12 @@ impl Jjfsd {
             .arg(&daemon.mount)
             .arg("--state-dir")
             .arg(daemon.home.join("jjfsd-state"))
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("cannot start jjfsd");
-        let mut jjfsd = Jjfsd {
-            child,
-            mount: daemon.mount.clone(),
-            log: log.map(Path::to_owned),
-            exited: false,
-        };
+            .stdout(Stdio::null());
+        let mut jjfsd = Jjfsd::spawn_with_log(&mut command, &daemon.mount, log);
         let marker = daemon.mount.join(".jj/working_copy/type");
         let deadline = Instant::now() + Duration::from_secs(30);
         while !marker.exists() {
-            if let Some(status) = jjfsd.child.try_wait().unwrap() {
+            if let Some(status) = jjfsd.try_wait().unwrap() {
                 panic!("jjfsd exited early: {status}");
             }
             assert!(Instant::now() < deadline, "jjfsd never mounted");
@@ -1280,59 +1266,16 @@ impl Jjfsd {
 
     /// Sends SIGTERM and waits at most 30 s for jjfsd to exit.
     fn terminate(&mut self) -> std::process::ExitStatus {
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let status = eventually("jjfsd exiting on SIGTERM", || {
-            self.child
-                .try_wait()
+        self.sigterm();
+        eventually("jjfsd exiting on SIGTERM", || {
+            self.try_wait()
                 .unwrap()
                 .ok_or_else(|| "still running".to_owned())
-        });
-        self.exited = true;
-        status
+        })
     }
 
     fn is_running(&mut self) -> bool {
-        self.child.try_wait().unwrap().is_none()
-    }
-}
-
-impl Drop for Jjfsd {
-    fn drop(&mut self) {
-        if std::thread::panicking()
-            && let Some(log) = &self.log
-        {
-            let log = std::fs::read_to_string(log).unwrap_or_default();
-            let tail: Vec<_> = log.lines().rev().take(200).collect();
-            eprintln!("jjfsd log, last {} lines:", tail.len());
-            for line in tail.into_iter().rev() {
-                eprintln!("  {line}");
-            }
-        }
-        // Reaped already (by `terminate`, or by `is_running` after jjfsd
-        // died): its pid may belong to another process now.
-        if self.exited || matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = Command::new("fusermount3")
-            .arg("-uz")
-            .arg(&self.mount)
-            .status();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.try_wait().unwrap().is_none()
     }
 }
 
@@ -1449,17 +1392,14 @@ fn jjfsd_mount_recovers_when_jj_daemon_restarts() {
     let mut daemon = Daemon::start(binaries);
     let jjfsd = Jjfsd::start(&daemon);
     let mount = daemon.mount.clone();
-    assert_eq!(
-        std::fs::read_to_string(mount.join("README.md")).unwrap(),
-        "hello from the fixture\n"
-    );
+    // jjfsd keeps a file's content from a read until the file's last release:
+    // keep a handle open across the kill.
+    let mut readme = std::fs::File::open(mount.join("README.md")).unwrap();
+    assert_eq!(read_through_jjfsd(&mut readme), "hello from the fixture\n");
 
     daemon.kill();
-    // Read before: still served.
-    assert_eq!(
-        std::fs::read_to_string(mount.join("README.md")).unwrap(),
-        "hello from the fixture\n"
-    );
+    // Read before, through a handle still open: still served.
+    assert_eq!(read_through_jjfsd(&mut readme), "hello from the fixture\n");
     // Never read: EIO, not a hang.
     let started = Instant::now();
     let error = std::fs::read_dir(mount.join("src/nested")).unwrap_err();
@@ -1493,7 +1433,21 @@ fn jjfsd_mount_recovers_when_jj_daemon_restarts() {
     let status = eventually("jj status after the restart", || daemon.jj_try(&["status"]));
     assert!(status.contains("A offline.txt"), "{status}");
 
+    drop(readme);
     drop(jjfsd);
+}
+
+/// Reads `file` from its start. On Linux the file's pages are dropped from
+/// the page cache first, so the read reaches jjfsd.
+fn read_through_jjfsd(file: &mut std::fs::File) -> String {
+    use std::io::Read as _;
+    use std::io::Seek as _;
+    file.rewind().unwrap();
+    #[cfg(target_os = "linux")]
+    rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+    let mut content = String::new();
+    file.read_to_string(&mut content).unwrap();
+    content
 }
 
 /// Starts jj-daemon and jjfsd on its workspace, and waits until jj works in

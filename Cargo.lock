@@ -2288,6 +2288,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "prost",
+ "rustix",
  "tempfile",
  "tokio",
  "tokio-stream",

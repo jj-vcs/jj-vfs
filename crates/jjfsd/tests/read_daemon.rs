@@ -18,6 +18,8 @@
 
 #[path = "grpc_common/mod.rs"]
 mod grpc_common;
+#[path = "jjfsd_guard/mod.rs"]
+mod jjfsd_guard;
 mod read_support;
 
 use std::fs;
@@ -29,6 +31,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use grpc_common::Daemon;
+use jjfsd_guard::Jjfsd;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
@@ -75,17 +78,18 @@ fn start_daemon_serving(runtime: &tokio::runtime::Runtime, serves_workspace: boo
     daemon
 }
 
-fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_jjfsd"))
-        .arg("--daemon-socket")
-        .arg(socket)
-        .args(["--workspace", "repo/ws", "--mount"])
-        .arg(mount)
-        .arg("--state-dir")
-        .arg(state)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap()
+fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
+    Jjfsd::spawn(
+        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+            .arg("--daemon-socket")
+            .arg(socket)
+            .args(["--workspace", "repo/ws", "--mount"])
+            .arg(mount)
+            .arg("--state-dir")
+            .arg(state)
+            .stdin(Stdio::null()),
+        mount,
+    )
 }
 
 /// Waits until `mount/a.txt` reads back, or fails if jjfsd exits first.
@@ -230,24 +234,25 @@ fn a_non_empty_mount_directory_is_refused() {
 }
 
 /// Runs jjfsd with stderr captured.
-fn spawn_jjfsd_for_outage(socket: &Path, mount: &Path, state: &Path) -> Child {
+fn spawn_jjfsd_for_outage(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
     spawn_jjfsd_with(socket, mount, state, &[])
 }
 
 /// [`spawn_jjfsd_for_outage`] with more arguments, such as `--shutdown-wait`.
-fn spawn_jjfsd_with(socket: &Path, mount: &Path, state: &Path, extra: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_jjfsd"))
-        .arg("--daemon-socket")
-        .arg(socket)
-        .args(["--workspace", "repo/ws", "--mount"])
-        .arg(mount)
-        .arg("--state-dir")
-        .arg(state)
-        .args(extra)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+fn spawn_jjfsd_with(socket: &Path, mount: &Path, state: &Path, extra: &[&str]) -> Jjfsd {
+    Jjfsd::spawn(
+        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+            .arg("--daemon-socket")
+            .arg(socket)
+            .args(["--workspace", "repo/ws", "--mount"])
+            .arg(mount)
+            .arg("--state-dir")
+            .arg(state)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped()),
+        mount,
+    )
 }
 
 /// A `--shutdown-wait` far longer than any exit takes, so that a test can tell
@@ -316,6 +321,19 @@ fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
     let _session = runtime.block_on(daemon.next_session());
     // A file open across the outage keeps serving what it read.
     let mut open = fs::File::open(mount.join("a.txt")).unwrap();
+    // `wait_until_served` left "hello" in the page cache, so a read through
+    // this handle would never reach jjfsd, which keeps a file's content only
+    // from a read until the file's last release. Drop those pages before each
+    // read, so both reads below are jjfsd's: the second one checks that jjfsd
+    // still serves the content during the outage. Apple targets have no
+    // posix_fadvise; there the reads may come from the page cache.
+    let drop_cached_pages = |file: &fs::File| {
+        #[cfg(target_os = "linux")]
+        rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+    };
+    drop_cached_pages(&open);
     let mut content = String::new();
     open.read_to_string(&mut content).unwrap();
     assert_eq!(content, "hello");
@@ -331,6 +349,7 @@ fn a_long_jj_daemon_outage_keeps_the_mount_serving() {
         .collect();
     assert!(names.iter().any(|name| name == "a.txt"), "{names:?}");
     open.rewind().unwrap();
+    drop_cached_pages(&open);
     content.clear();
     open.read_to_string(&mut content).unwrap();
     assert_eq!(content, "hello");
@@ -825,20 +844,21 @@ fn a_second_signal_cuts_the_wait_short() {
 }
 
 /// Runs jjfsd with stderr captured and its own info logs on.
-fn spawn_jjfsd_logging(socket: &Path, mount: &Path, state: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_jjfsd"))
-        .arg("--daemon-socket")
-        .arg(socket)
-        .args(["--workspace", "repo/ws", "--mount"])
-        .arg(mount)
-        .arg("--state-dir")
-        .arg(state)
-        .args(["--shutdown-wait", LONG_WAIT])
-        .env("RUST_LOG", "jjfsd=info")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+fn spawn_jjfsd_logging(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
+    Jjfsd::spawn(
+        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+            .arg("--daemon-socket")
+            .arg(socket)
+            .args(["--workspace", "repo/ws", "--mount"])
+            .arg(mount)
+            .arg("--state-dir")
+            .arg(state)
+            .args(["--shutdown-wait", LONG_WAIT])
+            .env("RUST_LOG", "jjfsd=info")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped()),
+        mount,
+    )
 }
 
 /// jjfsd's stderr, line by line, as it is written.

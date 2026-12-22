@@ -235,7 +235,7 @@ impl SymlinkBackend for JjSymlink {
         if let Some((times, path, id)) = clean
             && self.recorded != Some(mtime)
         {
-            times.put_symlink(path, id, mtime);
+            times.put_symlink_again(path, id, self.recorded, mtime);
             self.recorded = Some(mtime);
         }
         Ok(BackendAttr {

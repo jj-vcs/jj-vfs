@@ -961,6 +961,56 @@ fn entries_a_checkout_removed_and_a_later_checkout_restored_get_a_later_mtime() 
     }
 }
 
+#[test]
+fn the_end_of_a_removed_file_leaves_the_time_of_the_file_that_took_its_path() {
+    // A program holds `a.txt` open while a checkout removes it and another one
+    // puts it back, with the same content: only the times differ.
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let old = mtime(&m, "a.txt");
+    let (ino, fh) = m.open_write("a.txt");
+    let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+    pause();
+    m.handler().checkout(&empty, None).unwrap();
+    m.handler().checkout(&root, None).unwrap();
+    let new = mtime(&m, "a.txt");
+    assert!(new > old);
+    m.fs.release(owner(), ino, fh).unwrap();
+    pause();
+    let m = m.restart(root);
+    assert_eq!(
+        mtime(&m, "a.txt"),
+        new,
+        "the time of the first file: {old:?}"
+    );
+}
+
+#[test]
+fn a_time_set_on_a_removed_file_ends_with_it() {
+    // As above, but the program sets an old time on the file it holds: that
+    // is recorded for the path, and must not be what the new file shows.
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    mtime(&m, "a.txt");
+    let (ino, fh) = m.open_write("a.txt");
+    let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+    pause();
+    m.handler().checkout(&empty, None).unwrap();
+    m.handler().checkout(&root, None).unwrap();
+    let new = mtime(&m, "a.txt");
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+    let changes = core_vfs_reimpl::filesystem::SetAttrRequest {
+        mtime: Some(old),
+        ..Default::default()
+    };
+    m.fs.setattr(owner(), ino, Some(fh), changes).unwrap();
+    m.fs.getattr(owner(), ino, Some(fh)).unwrap();
+    m.fs.release(owner(), ino, fh).unwrap();
+    let m = m.restart(root);
+    let after = mtime(&m, "a.txt");
+    assert!(after >= new, "after {after:?} < before {new:?}");
+}
+
 /// The root of the untrack tests: a `.gitignore` ignoring `*.env`, and
 /// `src/local.env` with `env` when given.
 fn root_with_env(cas: &FakeCas, env: Option<&[u8]>) -> TreeId {
@@ -1415,4 +1465,62 @@ fn a_restart_that_discards_a_removal_does_not_keep_the_directory_time() {
     let m = m.restart(root);
     assert_eq!(m.list("src"), ["deep", "lib.rs", "main.rs"]);
     assert!(mtime(&m, "src") > shown, "the mtime of a reverted listing");
+}
+
+/// Sets the mtime of `ino` to a time long ago, and has it shown.
+fn set_old_time(m: &Mount, ino: core_vfs_reimpl::types::INodeNo) {
+    let changes = core_vfs_reimpl::filesystem::SetAttrRequest {
+        mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1000)),
+        ..Default::default()
+    };
+    m.fs.setattr(owner(), ino, None, changes).unwrap();
+    m.fs.getattr(owner(), ino, None).unwrap();
+}
+
+/// A program holds `name` while it is removed (by a checkout, or by the user)
+/// and a checkout puts one with the same content there. A time the program
+/// then sets on what it holds is not the new one's: not after a crash either,
+/// which comes before the program lets go. The new one may not have shown a
+/// time yet when that happens.
+fn old_time_of_removed(name: &str) {
+    let mut wrong = Vec::new();
+    for by_user in [false, true] {
+        for shown_first in [false, true] {
+            let (cas, root) = write_support_dirs::fixture();
+            let m = Mount::new(cas.clone(), root.clone());
+            let first = mtime(&m, name);
+            let ino = m.ino(name);
+            let _open = (name == "a.txt").then(|| m.open_write(name));
+            pause();
+            let generation = by_user.then(|| {
+                m.unlink(name);
+                m.handler().snapshot().unwrap().snapshot_gen
+            });
+            let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+            m.handler().checkout(&empty, generation).unwrap();
+            m.handler().checkout(&root, None).unwrap();
+            let shown = shown_first.then(|| mtime(&m, name));
+            set_old_time(&m, ino);
+            let new = shown.unwrap_or_else(|| mtime(&m, name));
+            let m = m.crash(root);
+            let after = mtime(&m, name);
+            if new <= first || after < new {
+                wrong.push(format!(
+                    "by user {by_user}, shown first {shown_first}: {first:?}, {new:?}, after a \
+                     crash {after:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_time_set_on_a_removed_open_file_is_not_recorded_for_its_path() {
+    old_time_of_removed("a.txt");
+}
+
+#[test]
+fn a_time_set_on_a_removed_symlink_is_not_recorded_for_its_path() {
+    old_time_of_removed("link");
 }

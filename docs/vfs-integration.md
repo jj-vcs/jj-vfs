@@ -335,7 +335,9 @@ two, so one stalled call can stop the whole mount at any worker count.
   let the core read the staged bytes. Discard stale results. A callback that
   finds data missing returns to the consumer before any wait. Bound the
   number of retries.
-* **Evidence:** planned, and being tested now with the unchanged core.
+* **Evidence:** the [Workspace](../crates/jjfsd/src/core_backends/workspace.rs)
+  of jjfsd does this with the unchanged core. Its tests hold calls of
+  `FakeCas`, without a mount.
 * **What the core could offer:** a read that fetches outside the inode lock
   and can be cancelled.
 

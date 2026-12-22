@@ -37,6 +37,7 @@ use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::cas_grpc::CALL_TIMEOUT;
 use jjfsd::cas_grpc::GrpcCasClient;
+use jjfsd::cas_grpc::Silent;
 use jjfsd::cas_grpc::fetch_deadline;
 use jjfsd::cas_grpc::status_to_vfs_error;
 use jjfsd_proto::v1alpha::FileEntry;
@@ -1038,6 +1039,7 @@ async fn read_file_empty_chunks_end_at_the_fetch_deadline() {
     let deadline = fetch_deadline(timeout, Some(10));
     assert!(elapsed < deadline + timeout * 2, "{elapsed:?}");
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
+    assert!(!Silent::caused(&error), "it was not silent");
     assert_eq!(error.errno(), libc::EIO);
 }
 
@@ -1075,6 +1077,7 @@ async fn read_file_that_stalls_mid_stream_hits_the_idle_deadline() {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
     assert_eq!(error.errno(), libc::EIO);
+    assert!(Silent::caused(&error), "it was silent");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1307,6 +1310,7 @@ async fn a_call_that_never_answers_hits_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
     assert_eq!(error.errno(), libc::EIO);
+    assert!(Silent::caused(&error), "it was silent");
     // The client still works afterwards.
     *daemon.fake.hang_read_symlink.lock().unwrap() = false;
     assert_eq!(

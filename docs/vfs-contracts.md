@@ -119,7 +119,8 @@ deadlines above bound the wait. Test both settings.
 * **Consumer approach:** fetch before calling the core, with no core lock
   held. Take the lock again and use the bytes if the file still has the same
   object ID, origin path and size. Otherwise discard them.
-* **Evidence:** still to be proven. Two questions are open. Linux keeps the
+* **Evidence:** the first two rows hold in [tests without a mount](../crates/jjfsd/src/core_backends/file/tests.rs).
+  For a checkout, two questions are open. Linux keeps the
   page of a pending read locked, so a checkout that invalidates it waits for
   the read, whatever the core does. A checkout also needs a way to cancel
   the fetch.
@@ -162,6 +163,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [FileBackend](../crates/core_vfs/src/core_vfs/backends/file_backend.rs)
   * [InMemoryFile in in_memory_file.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_file.rs)
   * [StaticFile in static_file.rs](../crates/core_vfs/src/core_vfs/backends/static_file.rs)
+  * [FileBinding in file.rs](../crates/jjfsd/src/core_backends/file.rs)
 * [FsObserver](../crates/core_vfs/src/core_vfs/fs_observer.rs)
   * No production implementor yet.
 * [InodeIdAllocator](../crates/core_vfs/src/core_vfs/inode_id_allocator.rs)
@@ -169,6 +171,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [SequentialInodeIdAllocator in inode_id_allocator.rs](../crates/core_vfs/src/core_vfs/inode_id_allocator.rs)
 * [SymlinkBackend](../crates/core_vfs/src/core_vfs/backends/symlink_backend.rs)
   * [InMemorySymlink in in_memory_symlink.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_symlink.rs)
+  * [SymlinkBinding in symlink.rs](../crates/jjfsd/src/core_backends/symlink.rs)
 * [VfsResultExt](../crates/core_vfs/src/core_vfs/error.rs)
   * [Result in error.rs](../crates/core_vfs/src/core_vfs/error.rs)
   * Blanket implementation for Result with an error convertible to VfsError.
@@ -177,8 +180,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 
 * [BackingFiles](../crates/core_vfs_fuse/src/passthrough.rs)
   * [FilesystemOperations in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
-* [Clock](../crates/core_vfs_reimpl/src/clock.rs)
-  * [RealClock in clock.rs](../crates/core_vfs_reimpl/src/clock.rs)
+* [Clock](../crates/core_vfs_reimpl/src/clock.rs), the one of the target core
 * [DirectoryBackend](../crates/core_vfs_reimpl/src/backends/directory_backend.rs)
   * [HydratingDirectoryBackend in hydrating_directory_backend.rs](../crates/core_vfs_reimpl/src/hydrating_directory_backend.rs)
   * [VirtualDirectory in virtual_dir.rs](../crates/core_vfs_reimpl/src/virtual_dir.rs)

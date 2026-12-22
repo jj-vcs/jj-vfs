@@ -1,5 +1,3 @@
-# PIN: this PR pins the tip of pashadia/jj-vfs-ci-pin, a merge of the head of jj fork PR #101 (pashadia/overlay-untrack).
-# (pin for this PR only: move it to the commit that landed in the fork before this PR merges.)
 # The commit of the jj fork (https://github.com/pashadia/jj) whose jj-daemon
 # and jj the conformance job in .github/workflows/ci.yml builds and tests
 # against. The fork's dependency on jjfsd-proto is patched to this checkout of
@@ -8,13 +6,9 @@
 # The pin must stay reachable in the fork, or the job's checkout fails for
 # every jj-vfs PR once GitHub collects the commit (for example a PR head that
 # was force-pushed away). Normally it is a commit on the fork's main, which
-# keeps it reachable. Today it is the tip of pashadia/jj-vfs-ci-pin: a merge of
-# the head of pashadia/jj#101, which is in review on top of pashadia/jj#99 and
-# #100 and the fork's main (which has pashadia/jj#88, whose jj-daemon fills
-# ControlFromDaemon.trace_context), and the previous pin, so that every earlier
-# pin stays reachable. Its jj-daemon answers the attach with Settings, applies
-# the excludes and untracks files in a VFS workspace. Once the fork's stack
-# merges, pin a commit on the fork's main.
+# keeps it reachable. Today it is a commit on the fork's main with jj-daemon's
+# content cache (pashadia/jj#110 and #111), the minimum jj-daemon for jjfsd's
+# ranged reads.
 #
 # A jjfsd-proto change in jj-vfs and the fork's jj-daemon adaptation to it must
 # be tested together before the fork PR merges. So such a jj-vfs PR pins the
@@ -44,4 +38,4 @@
 #
 # The pin moves the cache key too, so the first run after a bump builds the
 # fork from scratch.
-0a9923c5f37c45da30231482bc9955318d7d54cc
+90a37a95bada76b697d8eddf469608e9a01bdcc2

@@ -300,6 +300,50 @@ fn content_that_could_not_be_fetched_fails_the_read_without_read_file() {
     assert_eq!((calls.open_content, calls.read_file), (1, 0));
 }
 
+/// A failure from a fetch made without the store lock, `ReadFile` or the
+/// descriptor, fails the kernel's immediate retry of the read at once, with
+/// no second call; a read after `FAILURE_HOLD` asks again.
+#[test]
+fn an_unlocked_fetch_failure_fails_the_retry_at_once_then_asks_again() {
+    let cas = Arc::new(FakeCas::new());
+    let content = vec![7; (512 << 10) + 1];
+    let root = cas.insert_tree(vec![
+        sized(&cas, "a.txt", b"alpha"),
+        sized(&cas, "big", &content),
+    ]);
+    cas.serve_content(Box::new(|content| Some(cached(content))));
+    cas.inject_error(Rpc::ReadFile, VfsError::eio("jj-server sent nothing"));
+    cas.inject_error(Rpc::OpenContent, VfsError::eio("jj-server sent nothing"));
+    let m = Mount::new(cas, root);
+    for path in ["a.txt", "big"] {
+        let (ino, fh) = open(&m, path, libc::O_RDONLY);
+        m.fs.read(owner(), ino, fh, 0, 4096).unwrap_err();
+        let retry = m.fs.read(owner(), ino, fh, 0, 4096).unwrap_err();
+        assert_eq!(retry.errno(), libc::EIO, "{path}: {retry}");
+    }
+    let calls = m.env.cas.calls();
+    assert_eq!((calls.read_file, calls.open_content), (1, 1));
+
+    m.env.cas.clear_error(Rpc::ReadFile);
+    m.env.cas.clear_error(Rpc::OpenContent);
+    std::thread::sleep(Duration::from_millis(1100));
+    for (path, want) in [("a.txt", &b"alpha"[..]), ("big", &content[..])] {
+        let ino = m.ino(path);
+        let fh =
+            m.fs.open(owner(), ino, OpenFlags::new(libc::O_RDONLY))
+                .unwrap()
+                .fh;
+        // The handles opened above are still open, so this is no new file.
+        assert_eq!(
+            m.fs.read(owner(), ino, fh, 0, 1 << 20).unwrap(),
+            want,
+            "{path}"
+        );
+    }
+    let calls = m.env.cas.calls();
+    assert_eq!((calls.read_file, calls.open_content), (2, 2));
+}
+
 #[test]
 fn a_read_crossing_windows_is_wholly_old_or_wholly_new() {
     const WINDOW: usize = 4 << 20;

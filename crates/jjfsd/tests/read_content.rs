@@ -187,6 +187,60 @@ fn content_that_could_not_be_fetched_fails_without_read_file() {
     assert!(slots_all_free(&env));
 }
 
+/// `FAILURE_HOLD`: how long a failed fetch fails the reads that would ask
+/// again, with a margin.
+const PAST_FAILURE_HOLD: std::time::Duration = std::time::Duration::from_millis(1100);
+
+/// A failed `ReadFile` fails the kernel's immediate retry of the read at
+/// once, with the same errno and no second call; a read after
+/// `FAILURE_HOLD` asks again and gets the content once jj-daemon is back.
+#[test]
+fn a_failed_read_file_fails_the_retry_at_once_then_asks_again() {
+    let env = env();
+    let content = pattern(1000);
+    let mut file = clean_file(&env, &content);
+    env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: jj-server sent nothing"),
+    );
+    let mut buffer = vec![0; 10];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    let retry = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!((error.errno(), retry.errno()), (libc::EIO, libc::EIO));
+    assert_eq!(env.cas.calls().read_file, 1);
+
+    env.cas.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, 1000), content);
+    assert_eq!(env.cas.calls().read_file, 2);
+}
+
+/// The same for a failed handoff: the retry fails at once without asking
+/// again, and after `FAILURE_HOLD` the file asks jj-daemon again.
+#[test]
+fn a_failed_handoff_fails_the_retry_at_once_then_asks_again() {
+    let env = env();
+    serve_cached(&env);
+    env.cas.inject_error(
+        Rpc::OpenContent,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: jj-server sent nothing"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+    let mut buffer = vec![0; 10];
+    file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    let retry = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(retry.errno(), libc::EIO, "{retry}");
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 0));
+
+    env.cas.clear_error(Rpc::OpenContent);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, content.len()), content);
+    let calls = env.cas.calls();
+    assert_eq!(calls.open_content + calls.read_file, 2);
+}
+
 /// A cached file cut short behind the descriptor: the read past its new end
 /// fails with `EIO` (never padded), and the next one reads with `ReadFile`.
 #[test]

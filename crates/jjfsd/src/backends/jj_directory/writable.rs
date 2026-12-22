@@ -182,6 +182,10 @@ pub struct JjDirectory {
     /// The `.gitignore` child, taken from the hydrated entries to bind its
     /// rule cell before vfs_core has seen it; the next `lookup` returns it.
     stashed: Option<(INodeNo, NewChild)>,
+    /// What a rename over an entry here took away, until the next name the
+    /// directory gets: the same rename's (its source's, or the old entry's
+    /// again when it fails), as the rename holds the directory throughout.
+    replaced: Option<Replaced>,
     /// Whether the time `CleanTimes` remembers for this directory was looked
     /// up (see `load_time`): before any change of its entries.
     times_loaded: bool,
@@ -224,6 +228,25 @@ pub(crate) fn utf8_name(name: &OsStr) -> VfsResult<&str> {
     })
 }
 
+/// The target of a rename over it.
+#[derive(Clone, Copy)]
+struct Replaced {
+    ino: INodeNo,
+    /// Its index record was left for the arriving entry's line to replace.
+    record_left: bool,
+}
+
+/// Why [`JjDirectory::remove_entry`] takes an entry out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// It is unlinked or removed.
+    Gone,
+    /// A rename gives it a name again.
+    Move,
+    /// A rename gives its name to the inode `by`, of `kind`.
+    Replace { by: INodeNo, kind: FileType },
+}
+
 impl JjDirectory {
     /// A directory read lazily from `state`'s tree.
     pub fn new(state: JjNotHydrated, not_hydrated_attr: BackendAttr, hydrator: JjHydrator) -> Self {
@@ -242,6 +265,7 @@ impl JjDirectory {
             missing_error: None,
             gitignore_synced: false,
             stashed: None,
+            replaced: None,
             times_loaded: false,
             recorded: None,
             times_pruned: false,
@@ -265,6 +289,7 @@ impl JjDirectory {
             missing_error: None,
             gitignore_synced: false,
             stashed: None,
+            replaced: None,
             times_loaded: false,
             recorded: None,
             times_pruned: false,
@@ -677,7 +702,9 @@ impl JjDirectory {
                     };
                     // The record stays until the checkout retires the file:
                     // until then its bytes are nowhere else.
-                    overlay.classifier().retain_record(&entry_path, &entry);
+                    overlay
+                        .classifier()
+                        .retain_record(&entry_path, &entry, new_ino);
                 }
             }
         }
@@ -1517,8 +1544,27 @@ impl JjDirectory {
         let Some(classifier) = self.classifier.clone() else {
             return Ok(());
         };
+        if self.records_move(context, &classifier, name, ino, kind, base_kind) {
+            classifier
+                .check_index_room()
+                .map_err(|error| index_error(&error))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a rename that gives the inode `ino` (of `kind`) the name `name`
+    /// here records it in the overlay index (see `add_child_at`).
+    fn records_move(
+        &mut self,
+        context: &FsContext<'_>,
+        classifier: &Classifier,
+        name: &OsStr,
+        ino: INodeNo,
+        kind: FileType,
+        base_kind: Option<FileType>,
+    ) -> bool {
         let is_dir = kind == FileType::Directory;
-        let needs_lines = if classifier.is_ignored_node(ino) {
+        if classifier.is_ignored_node(ino) {
             self.classify_new(context, name, is_dir, base_kind)
                 || (is_dir && classifier.keeps_kids(ino))
         } else {
@@ -1526,13 +1572,7 @@ impl JjDirectory {
                 && classifier
                     .dir_path(ino)
                     .is_some_and(|old| classifier.holds_records_at_or_below(&old))
-        };
-        if needs_lines {
-            classifier
-                .check_index_room()
-                .map_err(|error| index_error(&error))?;
         }
-        Ok(())
     }
 
     /// Before the inode `ino` takes the name `name` here: if another entry
@@ -1760,7 +1800,7 @@ impl JjDirectory {
         &mut self,
         context: &FsContext<'_>,
         name: &OsStr,
-        moving: bool,
+        removal: Removal,
     ) -> VfsResult<INodeNo> {
         let (overlay, base_kind) = self.before_change(context, name)?;
         let ino = self.with_backend(context, |backend| backend.remove_child(context, name))?;
@@ -1778,9 +1818,28 @@ impl JjDirectory {
         // could report, unless the base had an entry there, whose removal
         // must stay reported.
         let ignored = overlay.classifier().is_ignored_node(ino);
-        overlay
-            .classifier()
-            .removed(ino, self.own_ino(), name, moving);
+        let moving = removal == Removal::Move;
+        let classifier = overlay.classifier();
+        let record_left = match removal {
+            // Its record is the only copy of its target: it stays until the
+            // name is given to another (`Classifier::name_replaced`), as a
+            // rename refused before that gives the link its name back.
+            Removal::Replace { .. } if classifier.keeps_link_record(ino) => false,
+            Removal::Replace { by, kind }
+                if self.classifier.clone().is_some_and(|classifier| {
+                    self.records_move(context, &classifier, name, by, kind, base_kind)
+                }) =>
+            {
+                classifier.replaced(ino, self.own_ino(), name)
+            }
+            Removal::Gone | Removal::Move | Removal::Replace { .. } => {
+                classifier.removed(ino, self.own_ino(), name, moving);
+                false
+            }
+        };
+        if let Removal::Replace { .. } = removal {
+            self.replaced = Some(Replaced { ino, record_left });
+        }
         // An ignored entry shows times at its path too, and `record` below
         // runs only for a change a snapshot could report.
         if moving && base_kind.is_some() {
@@ -1959,7 +2018,17 @@ impl DirectoryBackend for JjDirectory {
     }
 
     fn remove_child(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<INodeNo> {
-        self.remove_entry(context, name, false)
+        self.remove_entry(context, name, Removal::Gone)
+    }
+
+    fn remove_child_to_replace(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        by: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<INodeNo> {
+        self.remove_entry(context, name, Removal::Replace { by, kind })
     }
 
     fn remove_child_to_move(
@@ -1973,7 +2042,7 @@ impl DirectoryBackend for JjDirectory {
                 VfsError::internal("a move's removal fails (test hook)").with_errno(libc::EIO)
             );
         }
-        self.remove_entry(context, name, true)
+        self.remove_entry(context, name, Removal::Move)
     }
 
     fn check_move_in(
@@ -2537,6 +2606,9 @@ impl JjDirectory {
         kind: FileType,
         rollback: bool,
     ) -> VfsResult<()> {
+        // Taken before anything can return, so it never outlives its rename.
+        // A rollback gives the old entry its name back: nothing was replaced.
+        let replaced = self.replaced.take().filter(|_| !rollback);
         #[cfg(feature = "test-hooks")]
         if FAIL_ADD_CHILD.with(std::cell::Cell::get) || trips(&FAIL_NTH_ADD_CHILD) {
             return Err(VfsError::internal("add_child fails (test hook)").with_errno(libc::EIO));
@@ -2660,6 +2732,16 @@ impl JjDirectory {
             }
             overlay.restore_waiting(claimed);
             return Err(error);
+        }
+        // The name is replaced for good. The records of the old entry go,
+        // whatever was decided when it was removed: the rules may have changed
+        // since (this rename can take a `.gitignore` away), so a record left
+        // for a line that was not written goes too.
+        if let Some(replaced) = replaced
+            && let (Some(parent), Some(classifier)) = (self.own_ino(), &self.classifier)
+        {
+            let left = replaced.record_left && !prepared;
+            classifier.name_replaced(parent, &name.to_owned(), replaced.ino, left, prepared);
         }
         let mut old_path = None;
         if is_dir && let (Some(parent), Some(classifier)) = (self.own_ino(), &self.classifier) {

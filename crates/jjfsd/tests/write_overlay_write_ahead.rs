@@ -339,17 +339,18 @@ fn a_refused_rename_over_an_ignored_directory_keeps_the_target() {
     assert!(m.try_ino("out2").is_ok());
 }
 
-/// The lines before the rename's own are written, and it is the rename's
-/// that is refused, after the target was taken away: the rollback that gives
-/// the target its name back is never refused (its line is queued), so the
-/// target is where it was, and a snapshot writes the line.
+/// The line before the rename's own is written, and it is the rename's
+/// that is refused, after the target was taken away: the rename's line was
+/// to replace the target's record, so the index still holds it, and the
+/// rollback that gives the target its name back has nothing to write.
 #[test]
 fn a_rename_refused_after_removing_its_target_puts_the_target_back() {
     let (m, root) = mount();
     m.write("a.o", b"source");
     m.write("b.o", b"target");
-    // The room check and the target's removal fit; the rename's line does not.
-    m.env.overlay.fail_index_appends_after(2, 1000);
+    // The room check fits; the rename's line, which also replaces the target's
+    // record, does not.
+    m.env.overlay.fail_index_appends_after(1, 1000);
     assert_enospc(rename(&m, "a.o", "b.o"));
     not_full(&m);
     assert_eq!(m.read("a.o"), b"source");
@@ -359,6 +360,27 @@ fn a_rename_refused_after_removing_its_target_puts_the_target_back() {
     assert_eq!(m.read("a.o"), b"source");
     assert_eq!(m.read("b.o"), b"target");
     assert!(lost(&m).is_empty(), "{:?}", lost(&m));
+}
+
+/// A visible file over an ignored one: the target's removal is written, the
+/// backend refuses the name, and the disk is full. The rollback's line that
+/// records the target again is queued, not refused, and a snapshot writes it.
+#[test]
+fn a_target_removed_from_the_index_is_recorded_again_on_a_full_disk() {
+    let (m, root) = mount();
+    m.write("new.txt", b"source");
+    m.write("b.o", b"target");
+    m.env.overlay.fail_index_appends_after(1, 1000);
+    jjfsd::backends::jj_directory::fail_nth_add_child(0);
+    let refused = rename(&m, "new.txt", "b.o");
+    jjfsd::backends::jj_directory::fail_nth_add_child(-1);
+    assert_eq!(refused.expect_err("the add fails").errno(), libc::EIO);
+    not_full(&m);
+    assert_eq!(m.read("new.txt"), b"source");
+    assert_eq!(m.read("b.o"), b"target");
+    snapshot_paths(&m);
+    let m = m.restart(root);
+    assert_eq!(m.read("b.o"), b"target");
 }
 
 fn mknod_error(m: &Mount, name: &str) -> i32 {

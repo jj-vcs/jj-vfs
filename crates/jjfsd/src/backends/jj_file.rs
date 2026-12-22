@@ -1094,12 +1094,25 @@ impl FileBackend for JjFile {
     /// without a record to set aside. A lent file (see `lent`) is deleted when
     /// the user removed it, and set aside in `lost-` when a checkout did.
     fn gone(&mut self, context: &FsContext<'_>) {
-        // No older time may come back for a path whose file is gone.
-        if let (Some(path), Some(overlay)) = (
-            self.origin_path(),
+        // No older time may come back for a path whose file is gone. If the
+        // file was open for longer than its path stood, a checkout may have
+        // put another one there: the time of that one stays.
+        if let (
+            JjFileState::Clean {
+                file_id,
+                origin_path,
+            },
+            Some(overlay),
+        ) = (
+            &self.state,
             context.extensions.get::<Arc<crate::overlay::Overlay>>(),
         ) {
-            overlay.clean_times().forget(path);
+            (overlay.clean_times()).forget_own(
+                origin_path,
+                file_id,
+                self.executable,
+                self.recorded,
+            );
         }
         self.discard_unreachable_staging();
     }

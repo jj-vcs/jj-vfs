@@ -30,7 +30,10 @@
 //!   time for a path (a first stat, a checkout that retires or replaces a file,
 //!   a file made dirty, created, renamed away or removed) either persists that
 //!   time at once or forgets the path. A forgotten path shows the clock at its
-//!   next stat, which is later than any time shown before.
+//!   next stat, which is later than any time shown before. A file that ends
+//!   late (a checkout removed it while a program held it open) drops only a
+//!   record that can be its own ([`CleanTimes::forget_own`]): by then another
+//!   file can stand at the path, with a time that was shown.
 //! * A directory's record carries its tree id, and its time is the last time
 //!   its own entry list changed (a name added, removed or replaced, through a
 //!   mount or a checkout; not a change deeper down). A change of that list
@@ -606,7 +609,10 @@ impl CleanTimes {
     /// It is not fsynced here: a batch of them is, outside the lock, and
     /// [`Self::sync`] ends a checkout's.
     pub fn forget(&self, path: &str) {
-        let mut inner = self.inner();
+        Self::forget_locked(self.inner(), path);
+    }
+
+    fn forget_locked(mut inner: MutexGuard<'_, Inner>, path: &str) {
         let held = inner.records.remove(path).is_some();
         inner.append(&forget_line(path));
         if held {
@@ -615,6 +621,29 @@ impl CleanTimes {
         let sync = inner.take_sync(false);
         drop(inner);
         Self::sync_file(sync);
+    }
+
+    /// [`Self::forget`] for a file that ended, unless the record is seen to
+    /// be of another file that took `path` meanwhile: it has another content,
+    /// executable bit or time than `recorded`, the time this file recorded
+    /// last. With no `recorded` the time says nothing, and a record of the same
+    /// content goes: a later time costs a build, an older one hides a change.
+    pub fn forget_own(
+        &self,
+        path: &str,
+        file_id: &FileId,
+        executable: bool,
+        recorded: Option<SystemTime>,
+    ) {
+        let inner = self.inner();
+        let is_of_another = inner.records.get(path).is_some_and(|record| {
+            record.id != file_id.as_bytes()
+                || record.executable != executable
+                || recorded.is_some_and(|time| record.time != time)
+        });
+        if !is_of_another {
+            Self::forget_locked(inner, path);
+        }
     }
 
     /// [`Self::forget`] for `path` and everything below it, for a directory
@@ -994,6 +1023,45 @@ mod tests {
         );
         store.forget("p");
         store.forget("q");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("p", &id(1), false), None);
+    }
+
+    /// A record goes with the file that made it, and only with that one. Both
+    /// hold after a restart too.
+    #[test]
+    fn a_file_forgets_its_own_record_only() {
+        let own = (id(1), false, Some(at(5)));
+        let cases = [
+            ("its own", own.clone(), false),
+            ("another time", (id(1), false, Some(at(4))), true),
+            ("another content", (id(2), false, Some(at(5))), true),
+            ("another bit", (id(1), true, Some(at(5))), true),
+            ("a time it never recorded", (id(1), false, None), false),
+        ];
+        for (case, (file_id, executable, recorded), stays) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = CleanTimes::open(dir.path());
+            store.put("p", &own.0, own.1, at(5));
+            store.forget_own("p", &file_id, executable, recorded);
+            let expected = stays.then_some(at(5));
+            assert_eq!(store.get("p", &own.0, own.1), expected, "{case}");
+            drop(store);
+            let store = CleanTimes::open(dir.path());
+            assert_eq!(store.get("p", &own.0, own.1), expected, "{case}, later");
+        }
+    }
+
+    /// A record that eviction dropped from memory is still in the file, so
+    /// the tombstone is written without one in sight.
+    #[test]
+    fn a_file_forgets_its_evicted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(5));
+        store.inner().records.clear();
+        store.forget_own("p", &id(1), false, Some(at(5)));
         drop(store);
         let store = CleanTimes::open(dir.path());
         assert_eq!(store.get("p", &id(1), false), None);

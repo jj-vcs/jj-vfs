@@ -961,6 +961,56 @@ fn entries_a_checkout_removed_and_a_later_checkout_restored_get_a_later_mtime() 
     }
 }
 
+#[test]
+fn the_end_of_a_removed_file_leaves_the_time_of_the_file_that_took_its_path() {
+    // A program holds `a.txt` open while a checkout removes it and another one
+    // puts it back, with the same content: only the times differ.
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    let old = mtime(&m, "a.txt");
+    let (ino, fh) = m.open_write("a.txt");
+    let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+    pause();
+    m.handler().checkout(&empty, None).unwrap();
+    m.handler().checkout(&root, None).unwrap();
+    let new = mtime(&m, "a.txt");
+    assert!(new > old);
+    m.fs.release(owner(), ino, fh).unwrap();
+    pause();
+    let m = m.restart(root);
+    assert_eq!(
+        mtime(&m, "a.txt"),
+        new,
+        "the time of the first file: {old:?}"
+    );
+}
+
+#[test]
+fn a_time_set_on_a_removed_file_ends_with_it() {
+    // As above, but the program sets an old time on the file it holds: that
+    // is recorded for the path, and must not be what the new file shows.
+    let (cas, root) = write_support_dirs::fixture();
+    let m = Mount::new(cas.clone(), root.clone());
+    mtime(&m, "a.txt");
+    let (ino, fh) = m.open_write("a.txt");
+    let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+    pause();
+    m.handler().checkout(&empty, None).unwrap();
+    m.handler().checkout(&root, None).unwrap();
+    let new = mtime(&m, "a.txt");
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+    let changes = core_vfs_reimpl::filesystem::SetAttrRequest {
+        mtime: Some(old),
+        ..Default::default()
+    };
+    m.fs.setattr(owner(), ino, Some(fh), changes).unwrap();
+    m.fs.getattr(owner(), ino, Some(fh)).unwrap();
+    m.fs.release(owner(), ino, fh).unwrap();
+    let m = m.restart(root);
+    let after = mtime(&m, "a.txt");
+    assert!(after >= new, "after {after:?} < before {new:?}");
+}
+
 /// The root of the untrack tests: a `.gitignore` ignoring `*.env`, and
 /// `src/local.env` with `env` when given.
 fn root_with_env(cas: &FakeCas, env: Option<&[u8]>) -> TreeId {

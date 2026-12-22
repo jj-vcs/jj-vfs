@@ -908,3 +908,90 @@ fn a_queued_record_is_written_at_shutdown_and_meets_the_tracked_file_on_the_old_
     assert_eq!(m.read("src/local.env"), b"EDITED");
     assert!(lost_dirs(&m).is_empty(), "{:?}", lost_dirs(&m));
 }
+
+/// Makes jj-daemon answer `code` for the tree of the directory `path`.
+fn lose_tree(m: &Mount, path: &str, code: tonic::Code) {
+    m.env.cas.inject_error_at(
+        jjfsd::fake_cas::Rpc::ReadTree,
+        path,
+        jjfsd::cas_grpc::status_to_vfs_error(&tonic::Status::new(code, "injected")),
+    );
+}
+
+/// An untrack that cannot read the directory of the file to keep fails and
+/// changes nothing. It must not take the lost tree for a file that is not
+/// there: it would then answer without having kept it.
+#[test]
+fn an_untrack_that_meets_a_lost_tree_fails_and_changes_nothing() {
+    let (m, root) = mount();
+    m.write("a.txt", b"EDITED");
+    let snapshot_gen = m.handler().snapshot().unwrap().snapshot_gen;
+    let untracked = tree_of(&m.env.cas, None, vec![]);
+    lose_tree(&m, "src", tonic::Code::NotFound);
+
+    m.handler()
+        .checkout_keeping(&untracked, Some(snapshot_gen), &keep(&["src/local.env"]))
+        .expect_err("the file was not kept");
+
+    let error = m.try_ino("src/local.env").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert_eq!(m.handler().current_root(), root);
+    assert_eq!(m.read("a.txt"), b"EDITED");
+    assert_eq!(snapshot_paths(&m), ["a.txt"], "the edit is still unsaved");
+    assert!(index(&m).is_empty(), "{:?}", index(&m));
+}
+
+/// A directory of the served commit whose tree is lost does not hold the
+/// user there: a checkout of another commit names no path to keep, and needs
+/// only the new trees. That holds after a restart too, whether or not a
+/// program ran into the lost tree since, and with or without the directory
+/// in the new commit. The ignored files below it are never lost.
+#[test]
+fn a_checkout_leaves_a_commit_whose_tree_is_lost() {
+    for touched in [false, true] {
+        for has_src in [true, false] {
+            let what = format!("touched {touched}, src in the new commit {has_src}");
+            let (m, _root) = mount();
+            m.write("src/mine.env", b"MINE");
+            assert_kept(&m, "src/mine.env", b"MINE");
+            let rules = file(".gitignore", m.env.cas.insert_file(RULES.as_bytes()));
+            // The store never had this tree.
+            let lost = m.env.cas.insert_tree(vec![
+                rules.clone(),
+                tree("src", TreeId::new(b"lost".to_vec())),
+            ]);
+            let other = if has_src {
+                let new = file("new.rs", m.env.cas.insert_file(b"new"));
+                tree_of(&m.env.cas, None, vec![new])
+            } else {
+                m.env.cas.insert_tree(vec![rules])
+            };
+
+            let m = m.restart(lost.clone());
+            if touched {
+                // Already its lookup reads a directory with ignored files.
+                let error = m.try_ino("src").unwrap_err();
+                assert_eq!(error.errno(), libc::EIO, "{what}: {error}");
+            }
+            // An untrack below the lost tree can't tell what to keep.
+            m.handler()
+                .checkout_keeping(&other, Some(0), &keep(&["src/local.env"]))
+                .expect_err(&what);
+            assert_eq!(m.handler().current_root(), lost, "{what}");
+
+            // `jj new` and `jj edit`: a snapshot, then a strict checkout.
+            assert!(snapshot_paths(&m).is_empty(), "{what}");
+            m.handler()
+                .checkout(&other, None)
+                .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+
+            assert_eq!(m.handler().current_root(), other, "{what}");
+            assert!(has_record(&m, "src/mine.env"), "{what}: {:?}", index(&m));
+            assert_eq!(m.read("src/mine.env"), b"MINE", "{what}");
+            if has_src {
+                assert_eq!(m.read("src/new.rs"), b"new", "{what}");
+            }
+            assert!(lost_dirs(&m).is_empty(), "{what}: {:?}", lost_dirs(&m));
+        }
+    }
+}

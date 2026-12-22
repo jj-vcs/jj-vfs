@@ -418,3 +418,46 @@ fn staging_files_survive_a_shutdown_and_a_restart_moves_them_aside() {
         2
     );
 }
+
+/// A rename into a directory whose tree the store lost can't tell what the
+/// target name holds: it fails with `EIO`, not as if the name were free, and
+/// both names keep their bytes.
+#[test]
+fn a_rename_whose_target_cannot_be_looked_up_changes_nothing() {
+    use jjfsd::cas_grpc::status_to_vfs_error;
+    use jjfsd::fake_cas::Rpc;
+    for from in ["a.txt", "new.txt"] {
+        let m = Mount::fixture();
+        m.write("new.txt", b"unsaved");
+        let bytes = m.read(from);
+        let root = core_vfs_reimpl::types::INodeNo::ROOT;
+        let src = m.ino("src");
+        m.env.cas.inject_error_at(
+            Rpc::ReadTree,
+            "src",
+            status_to_vfs_error(&tonic::Status::not_found("lost")),
+        );
+
+        for attempt in 0..2 {
+            let error =
+                m.fs.rename(
+                    owner(),
+                    root,
+                    from.as_ref(),
+                    src,
+                    "lib.rs".as_ref(),
+                    core_vfs_reimpl::types::RenameFlags::new(0),
+                )
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::EIO, "{from}, {attempt}: {error}");
+        }
+
+        assert_eq!(m.read(from), bytes, "{from}");
+        assert_eq!(changes(&m, ""), named(&[("new.txt", None)]), "{from}");
+        // A restart forgets the failed read: the target is as it was.
+        m.env.cas.clear_error(Rpc::ReadTree);
+        let served = m.env.overlay.root_tree_id();
+        let m = m.restart(served);
+        assert_eq!(m.read("src/lib.rs"), b"lib", "{from}");
+    }
+}

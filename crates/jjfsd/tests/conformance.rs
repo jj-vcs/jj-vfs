@@ -61,6 +61,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsErrorKind;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
@@ -70,6 +71,7 @@ use jjfsd::cas::TreeId;
 use jjfsd::cas::WorkspaceInfo;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::cas_grpc::GrpcCasClient;
+use jjfsd::cas_grpc::status_to_vfs_error;
 use jjfsd::control::ChangedEntry;
 use jjfsd::control::ChangedEntryKind;
 use jjfsd::control::ControlFailure;
@@ -81,6 +83,44 @@ use jjfsd_guard::Jjfsd;
 use jjfsd_proto::v1alpha::HelloRequest;
 use jjfsd_proto::v1alpha::ProtocolVersion;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
+use tonic::Code;
+use tonic::Status;
+
+/// The status code jj-daemon answered with, from the message
+/// `status_to_vfs_error` builds: `jj-daemon: <code's text>: <its message>`.
+/// The error's kind can't tell: INVALID_ARGUMENT, INTERNAL and UNKNOWN are
+/// all `Internal`. `None` for an error that is not such an answer.
+fn daemon_code(error: &VfsError) -> Option<Code> {
+    let answer = error.message()?.strip_prefix("jj-daemon: ")?;
+    (0..=16)
+        .map(Code::from_i32)
+        .find(|code| answer.starts_with(&format!("{code}: ")))
+}
+
+/// Fails unless jj-daemon answered with one of `codes`.
+#[track_caller]
+fn assert_daemon_code(error: &VfsError, codes: &[Code]) {
+    let code = daemon_code(error);
+    assert!(
+        code.is_some_and(|code| codes.contains(&code)),
+        "jj-daemon answered {code:?}, expected one of {codes:?}: {error:?}"
+    );
+}
+
+/// Needs no jj-daemon: [`daemon_code`] tells every status code apart, so a
+/// jj-daemon that answers INTERNAL fails the assertions below.
+#[test]
+fn the_status_code_of_an_answer_is_read_from_its_error() {
+    for code in (0..=16).map(Code::from_i32) {
+        let error = status_to_vfs_error(&Status::new(code, "not found: invalid argument"));
+        assert_eq!(daemon_code(&error), Some(code), "{error:?}");
+        let refused = [Code::NotFound, Code::InvalidArgument];
+        let check = std::panic::AssertUnwindSafe(|| assert_daemon_code(&error, &refused));
+        let passes = std::panic::catch_unwind(check).is_ok();
+        assert_eq!(passes, refused.contains(&code), "{error:?}");
+    }
+    assert_eq!(daemon_code(&VfsError::internal("no answer")), None);
+}
 
 const REPOSITORY_ID: &str = "conformance";
 const WORKSPACE_NAME: &str = "ws";
@@ -683,15 +723,17 @@ async fn read_tree_returns_a_large_directory_in_one_page() {
     assert!(
         matches!(
             error.kind(),
-            VfsErrorKind::NotFound | VfsErrorKind::InvalidArgument
+            VfsErrorKind::DataLoss | VfsErrorKind::Internal
         ),
         "{error:?}"
     );
+    assert_daemon_code(&error, &[Code::NotFound, Code::InvalidArgument]);
     let error = client
         .read_tree(&ws(), "", &root, "not-a-token", 1)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::InvalidArgument, "{error:?}");
+    assert_eq!(error.kind(), VfsErrorKind::Internal, "{error:?}");
+    assert_daemon_code(&error, &[Code::InvalidArgument]);
     let error = client
         .read_tree(
             &WorkspaceRef::new(REPOSITORY_ID, "no-such-workspace"),
@@ -758,10 +800,11 @@ async fn stat_file_and_ranged_read_file() {
     assert!(
         matches!(
             error.kind(),
-            VfsErrorKind::NotFound | VfsErrorKind::InvalidArgument
+            VfsErrorKind::DataLoss | VfsErrorKind::Internal
         ),
         "{error:?}"
     );
+    assert_daemon_code(&error, &[Code::NotFound, Code::InvalidArgument]);
     let error = client
         .read_file(&ws(), "x", &missing, 0, None)
         .await
@@ -769,10 +812,11 @@ async fn stat_file_and_ranged_read_file() {
     assert!(
         matches!(
             error.kind(),
-            VfsErrorKind::NotFound | VfsErrorKind::InvalidArgument
+            VfsErrorKind::DataLoss | VfsErrorKind::Internal
         ),
         "{error:?}"
     );
+    assert_daemon_code(&error, &[Code::NotFound, Code::InvalidArgument]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -889,10 +933,11 @@ async fn symlink_round_trip() {
     assert!(
         matches!(
             error.kind(),
-            VfsErrorKind::NotFound | VfsErrorKind::InvalidArgument
+            VfsErrorKind::DataLoss | VfsErrorKind::Internal
         ),
         "{error:?}"
     );
+    assert_daemon_code(&error, &[Code::NotFound, Code::InvalidArgument]);
 }
 
 /// A request jj-daemon sent to the scripted handler.

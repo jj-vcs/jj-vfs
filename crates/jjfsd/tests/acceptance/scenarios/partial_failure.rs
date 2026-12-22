@@ -117,7 +117,7 @@ fn partial_failure() {
         );
         check_eq!(
             observe::errno(observe::listing(&subject.join("src/moved"))),
-            Some(libc::ENOENT),
+            Some(libc::EIO),
             "the renamed directory, whose tree is lost"
         );
         let renamed = subject.snapshot_full().unwrap();

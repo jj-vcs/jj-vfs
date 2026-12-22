@@ -130,6 +130,12 @@ impl Mount {
         Self::with_env(env, cas, root_tree_id)
     }
 
+    /// A mount over an existing state directory, as a start of jjfsd there.
+    pub fn over(cas: Arc<FakeCas>, root_tree_id: TreeId, state_dir: tempfile::TempDir) -> Self {
+        let env = Env::new_in(cas.clone(), root_tree_id.clone(), state_dir);
+        Self::with_env(env, cas, root_tree_id)
+    }
+
     /// Stops the mount and starts a new one on `root_tree_id` over the same
     /// state directory, as a restart of jjfsd does.
     pub fn restart(self, root_tree_id: TreeId) -> Self {

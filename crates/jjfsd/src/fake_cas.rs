@@ -168,6 +168,8 @@ struct State {
     read_file_extra: Vec<u8>,
     /// `(offset, length)` of every answered `ReadFile`, in order.
     read_ranges: Vec<(u64, Option<u64>)>,
+    /// The file size every `read_file_sized` was given, in order.
+    read_sizes: Vec<Option<u64>>,
     /// What `open_content` answers for a file's content, if set.
     serve_content: Option<ServeContent>,
     /// Gates that hold the `ReadFile` calls of a repo path.
@@ -260,6 +262,7 @@ impl FakeCas {
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
                 read_ranges: Vec::new(),
+                read_sizes: Vec::new(),
                 serve_content: None,
                 read_gates: HashMap::new(),
                 content_gates: HashMap::new(),
@@ -318,6 +321,11 @@ impl FakeCas {
     /// `(offset, length)` of every `ReadFile` answered so far, in order.
     pub fn read_ranges(&self) -> Vec<(u64, Option<u64>)> {
         self.state().read_ranges.clone()
+    }
+
+    /// The file size each `read_file_sized` call was given, in order.
+    pub fn read_sizes(&self) -> Vec<Option<u64>> {
+        self.state().read_sizes.clone()
     }
 
     /// Makes every later `ReadFile` return at most `cap` bytes, fewer than
@@ -504,6 +512,20 @@ impl CasClient for FakeCas {
         state.calls.read_file_bytes += bytes.len() as u64;
         state.read_ranges.push((offset, length));
         Ok(bytes)
+    }
+
+    async fn read_file_sized(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        size: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        self.state().read_sizes.push(size);
+        self.read_file(workspace, repo_path, file_id, offset, length)
+            .await
     }
 
     async fn open_content(

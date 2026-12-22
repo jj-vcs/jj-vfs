@@ -23,7 +23,7 @@ Four decisions need review.
 | Question | Proposed choice | Cost or alternative |
 | --- | --- | --- |
 | Where should the transport boundary sit? | One optional Linux adapter and a FUSE-free jjfsd library | A separate backend crate enforces isolation at the cost of another public interface |
-| How can control operations access concrete backends? | Borrow typed backends under inode locks and share symlink state where needed | An owning registry would need its own eviction and rollback rules |
+| How can control operations access concrete backends? | Look up the typed state by inode number, through weak references | An owning registry would need its own eviction and rollback rules |
 | When can a writable operation ship? | After its failure and restart guarantees pass through the public core API | Keep the entire mount on the legacy dispatcher if one operation fails its proof |
 | How is the dispatcher selected? | Two binaries during the migration, one per dispatcher. In the end one, still named `jjfsd` | Cargo features would let one build contain both or neither |
 
@@ -228,19 +228,15 @@ visited. A crawler over a large tree never gives anything back.
 
 ### Typed access
 
-Use the `Any` supertrait on file and directory backends for scoped
-downcasts. A [locked observer view](../crates/core_vfs/src/core_vfs/fs_observer.rs)
+Each backend owns its state. [InodeStates](../crates/jjfsd/src/core_backends/inode_states.rs)
+finds that state by inode number through weak references, without the inode
+lock, and only for an inode that the store has. A [locked observer view](../crates/core_vfs/src/core_vfs/fs_observer.rs)
 can inspect `BackendMut` during its callback. Keep control walks separate
-from observers. Record the inode ID and reacquire a live inode through the
-store to inspect the backend under its mutex. Check graph membership under
-workspace coordination. A detached inode may still serve an open handle.
+from observers. A detached inode may still serve an open handle.
 
-Symlink backends lack `Any`. If control needs additional symlink state,
-let the backend own an `Arc<SymlinkState>` and index it by inode ID through
-a `Weak<SymlinkState>`. Make the state immutable and replace it under
-coordination. Take the index guard after the inode lock and drop it before
-any other lock or I/O. Remove stale entries on failed publication and at
-teardown. Avoid a second owning graph.
+Take the lock of the index for one map access, never while calling the store
+or waiting for I/O. An entry goes away with its backend, also after a failed
+publication. Avoid a second owning graph.
 
 ### Closing one of two handles
 
@@ -315,10 +311,10 @@ and gate access, drains in-flight changes and refuses new ones. Resolve
 outstanding writable loans before claiming that a switch stopped writes.
 
 The lock order is: workspace guard, `WriteGate` permit, inodes by ascending
-ID, then the state locks: overlay, classifier, overlay index. The code that
+ID, the state of one node, then overlay, classifier, overlay index. The code that
 both binaries share nests them in that order: the classifier writes the index
 under its own lock, so that both say the same. Never take one against it.
-Take the symlink index alone. Never reenter the core from an
+Never reenter the core from an
 observer or under a state lock. Drop all guards before waiting on
 kernel notifications. Stop serving after an inode panic and recover from
 persisted state. Check cancellation in the adapter before publication.

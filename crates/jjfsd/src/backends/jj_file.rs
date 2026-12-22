@@ -59,12 +59,14 @@
 //!   read kept a descriptor first; only a reply kept by that rule settles the
 //!   file on `ReadFile`. Two readers asking at once hold two slots until one
 //!   answer is dropped. The descriptor must be a regular file of the known size
-//!   opened read-only. Without a slot, a descriptor or a check, the file reads
-//!   through windows until the answer is dropped; a failed `pread` fails that
-//!   read with `EIO` and the file reads through windows after it. The answer is
-//!   dropped, and the slot given back, wherever the window is. The descriptor
-//!   keeps the bytes readable after jj-daemon evicts them, so they take disk
-//!   outside jj-daemon's cache budget until it closes.
+//!   opened read-only. Without a slot, or without a descriptor or a check once
+//!   a `ReadFile` succeeded (under the lock too: a failed one leaves the
+//!   descriptor to be asked for again), the file reads through windows until
+//!   the answer is dropped; a failed `pread` fails that read with `EIO` and the
+//!   file reads through windows after it. The answer is dropped, and the slot
+//!   given back, wherever the window is. The descriptor keeps the bytes
+//!   readable after jj-daemon evicts them, so they take disk outside
+//!   jj-daemon's cache budget until it closes.
 //! * A fetch from jj-daemon that fails (`ReadFile`, or the descriptor when
 //!   jj-daemon could not fetch the content) fails its read, and for
 //!   `FAILURE_HOLD` (1 s) every read of the file that would ask jj-daemon again
@@ -507,6 +509,10 @@ impl JjFile {
             .block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))
             .map_err(|error| remember(&mut self.failed, error))?;
         check_reply(origin_path, &bytes, want)?;
+        // Asked and answered without a descriptor (see `read_content`).
+        if size > HANDOFF_MIN_BYTES && matches!(self.content, Content::Unasked) {
+            self.content = Content::ReadFile;
+        }
         Ok(self.keep_fetched(start, bytes, windowed, offset, buffer))
     }
 
@@ -802,10 +808,15 @@ fn read_content(
     use std::os::unix::fs::FileExt as _;
 
     if let Content::Unasked = content {
-        *content = Content::ReadFile;
-        let slot = HoldSlot::take(context)?;
+        let Some(slot) = HoldSlot::take(context) else {
+            *content = Content::ReadFile;
+            return None;
+        };
         let (cas, workspace) = cas_and_workspace(context).ok()?;
         let file = match context.block_on(cas.open_content(workspace, origin_path, file_id)) {
+            // No usable descriptor: `Unasked` until a `ReadFile` succeeds
+            // (`read_clean` settles it then), so a jj-daemon that was away
+            // is asked again.
             Ok(file) => file.filter(|file| usable(file, size))?,
             // Not fetched: no second wait for it through `ReadFile`.
             Err(error) => return Some(Err(remember(failed, error))),

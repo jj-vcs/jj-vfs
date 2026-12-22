@@ -16,6 +16,8 @@
 
 use std::fmt;
 
+pub use core_vfs::core_vfs::types::FileHandle;
+
 macro_rules! define_u64_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -66,11 +68,6 @@ macro_rules! define_u64_id {
 }
 
 define_u64_id!(
-    /// Opaque numeric handle identifying an open file or directory stream.
-    FileHandle
-);
-
-define_u64_id!(
     /// Inode number as seen by the kernel: a 20-bit [`WorkspaceId`] in the
     /// upper bits (`0` means no workspace) and a 44-bit local number in the
     /// lower bits. Built and taken apart with [`encode_inode`] and
@@ -79,6 +76,7 @@ define_u64_id!(
     ///
     /// Contract note: the README reads the raw value as `INodeNo::ROOT.0`;
     /// here it is [`INodeNo::as_u64`], like [`FileHandle`].
+    /// `crate::convert` converts to and from `core_vfs`'s `InodeId`.
     ///
     /// [`WorkspaceId`]: super::WorkspaceId
     /// [`encode_inode`]: super::encode_inode

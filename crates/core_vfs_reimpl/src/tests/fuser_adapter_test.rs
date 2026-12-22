@@ -20,6 +20,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::error::VfsError;
+use crate::error::VfsErrorKind;
 use crate::fuser_adapter::AdapterConfig;
 use crate::fuser_adapter::errno;
 use crate::fuser_adapter::readdirplus_ttl;
@@ -113,4 +114,62 @@ fn any_other_end_of_session_error_is_kept() {
     }
     let no_errno = session_end(Err(std::io::Error::other("no errno"))).unwrap_err();
     assert_eq!(no_errno.raw_os_error(), None);
+}
+
+#[test]
+fn every_error_kind_reaches_the_kernel_with_its_errno() {
+    use VfsErrorKind as Kind;
+
+    // The whole table: an errno that changes here changes what programs on
+    // the mount see.
+    let table = [
+        (Kind::Cancelled, libc::ECANCELED),
+        (Kind::Unknown, libc::EIO),
+        (Kind::InvalidArgument, libc::EINVAL),
+        (Kind::DeadlineExceeded, libc::ETIMEDOUT),
+        (Kind::NotFound, libc::ENOENT),
+        (Kind::AlreadyExists, libc::EEXIST),
+        (Kind::PermissionDenied, libc::EACCES),
+        (Kind::ResourceExhausted, libc::ENOSPC),
+        (Kind::FailedPrecondition, libc::EINVAL),
+        (Kind::Aborted, libc::EIO),
+        (Kind::OutOfRange, libc::ERANGE),
+        (Kind::Unimplemented, libc::EOPNOTSUPP),
+        (Kind::Internal, libc::EIO),
+        (Kind::Unavailable, libc::EIO),
+        (Kind::DataLoss, libc::EIO),
+        (Kind::Unauthenticated, libc::EACCES),
+    ];
+    for (kind, expected) in table {
+        let error = VfsError::new(kind, "x");
+        assert_eq!(errno("read", &error).code(), expected, "{kind}");
+    }
+    assert_eq!(errno("lookup", &VfsError::not_found()).code(), libc::ENOENT);
+
+    // An errno from the system reaches the kernel unchanged, whatever kind it
+    // maps to.
+    let by_errno = [
+        (libc::ENOENT, Kind::NotFound),
+        (libc::EACCES, Kind::PermissionDenied),
+        (libc::EPERM, Kind::PermissionDenied),
+        (libc::EEXIST, Kind::AlreadyExists),
+        (libc::EINVAL, Kind::InvalidArgument),
+        (libc::EISDIR, Kind::InvalidArgument),
+        (libc::ENOTDIR, Kind::InvalidArgument),
+        (libc::ENOTEMPTY, Kind::InvalidArgument),
+        (libc::ENOSYS, Kind::Unimplemented),
+        (libc::EOPNOTSUPP, Kind::Unimplemented),
+        (libc::ETIMEDOUT, Kind::DeadlineExceeded),
+        (libc::ENOSPC, Kind::ResourceExhausted),
+        (libc::EMLINK, Kind::ResourceExhausted),
+        (libc::EMFILE, Kind::ResourceExhausted),
+        (libc::ERANGE, Kind::OutOfRange),
+        (libc::ECANCELED, Kind::Cancelled),
+        (libc::EXDEV, Kind::Internal),
+    ];
+    for (raw, kind) in by_errno {
+        let error = VfsError::from_errno(raw);
+        assert_eq!(error.kind(), kind, "errno {raw}");
+        assert_eq!(errno("read", &error).code(), raw);
+    }
 }

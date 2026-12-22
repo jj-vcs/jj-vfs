@@ -511,7 +511,6 @@ impl CasClient for FakeCas {
         workspace: &WorkspaceRef,
         repo_path: &str,
         file_id: &FileId,
-        _size: u64,
     ) -> VfsResult<Option<std::fs::File>> {
         if self.state().serve_content.is_none() {
             return Ok(None);

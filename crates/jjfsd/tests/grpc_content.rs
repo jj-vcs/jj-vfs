@@ -131,17 +131,10 @@ fn send_with(stream: &UnixStream, reply: &OpenContentResponse, fds: &[BorrowedFd
     assert_eq!(sent, frame.len());
 }
 
-/// The size every handoff here is for, unless a test gives its own.
-const SIZE: u64 = 1 << 20;
-
-async fn open_sized(client: &GrpcCasClient, size: u64) -> VfsResult<Option<std::fs::File>> {
-    client
-        .open_content(&ws(), "dir/big", &FileId::new(b"id".to_vec()), size)
-        .await
-}
-
 async fn open_result(client: &GrpcCasClient) -> VfsResult<Option<std::fs::File>> {
-    open_sized(client, SIZE).await
+    client
+        .open_content(&ws(), "dir/big", &FileId::new(b"id".to_vec()))
+        .await
 }
 
 async fn open(client: &GrpcCasClient) -> Option<std::fs::File> {
@@ -263,52 +256,25 @@ async fn an_error_reply_gets_the_errno_of_its_status() {
     assert_eq!(error.errno(), libc::ENOENT, "{error}");
 }
 
-/// `pending` replies restart the deadline of each frame, but not past the
-/// handoff's own deadline (`fetch_deadline` of the size): then the handoff
-/// fails with `EIO`.
+/// A download that keeps moving is never cut off: `pending` replies, each
+/// within the deadline, for longer than the old overall deadline of the
+/// handoff (12 call deadlines plus 1 s per MiB), and then the descriptor. A
+/// deadline for all the replies would make jj-daemon stop the download, and
+/// every retry would start it again from zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_replies_end_at_the_handoff_deadline() {
-    let (_daemon, listener, client) = rig().await;
-    let overall = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(SIZE));
-    let started = Instant::now();
-    let (_, opened) = tokio::join!(
-        async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let deadline = started + overall * 2;
-            while Instant::now() < deadline {
-                tokio::time::sleep(TIMEOUT / 4).await;
-                let body = pending().encode_to_vec();
-                let mut frame = (body.len() as u32).to_le_bytes().to_vec();
-                frame.extend_from_slice(&body);
-                if stream.try_write(&frame).is_err() {
-                    break;
-                }
-            }
-        },
-        async {
-            let opened = open_result(&client).await;
-            let elapsed = started.elapsed();
-            assert!(elapsed < overall + TIMEOUT, "{elapsed:?}");
-            opened
-        }
-    );
-    let error = opened.unwrap_err();
-    assert_eq!(error.errno(), libc::EIO, "{error}");
-}
-
-/// The handoff's deadline grows with the size: a download of 4 MiB that
-/// keeps moving past the deadline of 1 MiB still hands over its file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_handoff_deadline_grows_with_the_size() {
+async fn pending_replies_are_never_cut_off() {
     let (_daemon, listener, client) = rig().await;
     let cached = temp_file(b"late");
-    let small = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(SIZE));
+    // For a file of 1 MiB.
+    let old_deadline = TIMEOUT * 12 + Duration::from_secs(1);
     let tick = TIMEOUT / 2;
-    let ticks = (small + TIMEOUT).as_millis() / tick.as_millis() + 1;
+    let ticks = (old_deadline + TIMEOUT).as_millis() / tick.as_millis() + 1;
     let mut script: Vec<_> = (0..ticks).map(|_| (tick, pending(), vec![])).collect();
     script.push((Duration::ZERO, file(4), vec![cached.as_fd()]));
-    let (_, opened) = tokio::join!(answer(&listener, script), open_sized(&client, 4 * SIZE));
-    assert!(opened.unwrap().is_some());
+    let started = Instant::now();
+    let (_, opened) = tokio::join!(answer(&listener, script), open(&client));
+    assert!(opened.is_some());
+    assert!(started.elapsed() > old_deadline, "{:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

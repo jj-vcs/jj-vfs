@@ -21,6 +21,9 @@
 //!   depends on this crate, not the other way round.
 //! * **No dispatcher here:** what a name or an inode means is up to the
 //!   [`Operations`].
+//! * **Reading only:** [`ReadOnly`] serves whatever implements
+//!   [`ReadOperations`], such as a `VfsCore`. An answer that has to wait takes
+//!   no worker.
 //! * **Replies are owned:** a worker may hand a request on and take the next.
 //! * **References:** this crate alone counts what the kernel holds. A failed or
 //!   unsent reply, and an entry that did not fit, count nothing.
@@ -55,11 +58,14 @@ mod config;
 mod convert;
 mod dispatch;
 mod error;
+mod handles;
 mod invalidate;
 mod lookups;
 mod operations;
 mod own_mount;
 mod passthrough;
+mod pending;
+mod read_only;
 mod reply;
 mod session;
 
@@ -73,6 +79,13 @@ pub use invalidate::KernelCache;
 pub use operations::AttrChanges;
 pub use operations::Operations;
 pub use passthrough::BackingFiles;
+pub use pending::Answer;
+pub use pending::Pending;
+pub use pending::Wait;
+pub use pending::WaitLimits;
+pub use read_only::DirectoryEntry;
+pub use read_only::ReadOnly;
+pub use read_only::ReadOperations;
 pub use reply::AttrReply;
 pub use reply::CreateReply;
 pub use reply::DataReply;

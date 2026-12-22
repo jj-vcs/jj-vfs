@@ -1,0 +1,622 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Serves a file system for reading only.
+//!
+//! * **Every change is refused** with `EROFS` before the file system hears of
+//!   it, an open for writing included. The mount is read-only, too, so the
+//!   kernel refuses most of them itself and `access` agrees.
+//! * **The kernel caches nothing**, whatever the file system or the session's
+//!   timeouts allow: no entries, attributes, absent names, or pages across
+//!   opens. So a change needs no invalidation to be seen by the next open.
+//! * **Waits** take no session worker (see `pending`). Mount with
+//!   [`SessionConfig::with_long_waits`], or the kernel holds requests back.
+//! * **Every handle is released once**, also if the program was killed or the
+//!   connection ended before the kernel heard of it (see `handles`).
+//! * `flush`, `fsync` and `fsyncdir` succeed on purpose: nothing can be written
+//!   through this mount, so there is nothing to sync.
+//!
+//! [`SessionConfig::with_long_waits`]: crate::SessionConfig::with_long_waits
+
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt as _;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::sync::Arc;
+
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::op_context::OpContext;
+use core_vfs::core_vfs::types::FileHandle;
+use core_vfs::core_vfs::types::FileType;
+use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::types::RenameFlags;
+use core_vfs::core_vfs::vfs_core::AttrResult;
+use core_vfs::core_vfs::vfs_core::EntryResult;
+use core_vfs::core_vfs::vfs_core::LookupResult;
+use core_vfs::core_vfs::vfs_core::VfsCore;
+
+use crate::handles::Handles;
+use crate::handles::Opened;
+use crate::operations::AttrChanges;
+use crate::operations::Operations;
+use crate::pending::Answer;
+use crate::pending::Wait;
+use crate::pending::WaitLimits;
+use crate::pending::Waiters;
+use crate::reply::AttrReply;
+use crate::reply::CreateReply;
+use crate::reply::DataReply;
+use crate::reply::DirectoryReply;
+use crate::reply::EmptyReply;
+use crate::reply::EntryReply;
+use crate::reply::OpenReply;
+use crate::reply::Statfs;
+use crate::reply::StatfsReply;
+use crate::reply::WriteReply;
+
+/// The most entries [`VfsCore`] lists at a time. A caller with room for more
+/// asks again.
+const LISTED: usize = 256;
+
+/// One entry of a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub ino: InodeId,
+    /// The offset that continues the listing after this entry.
+    pub next_offset: u64,
+    pub kind: FileType,
+    pub name: OsString,
+}
+
+/// What a file system needs to be read. No transport's types appear here; the
+/// trait gets a crate of its own once there is a second transport.
+///
+/// * **Calls must not block** on anything slower than a short lock: they run on
+///   the threads that serve all requests. What has to wait goes into
+///   [`Answer::Pending`], which must end by its own deadline (see [`Pending`]).
+/// * **Callers:** every call has the credentials of the program and the origin
+///   of the mount.
+/// * **Releases:** each handle is released once for each time it was opened.
+///   What the kernel did not release follows after [`Self::connection_ended`],
+///   when no answer runs any more.
+/// * **Handles** belong to one inode. A pair that does not belong together is
+///   for the implementation to refuse, with `EBADF`.
+///
+/// [`Pending`]: crate::Pending
+pub trait ReadOperations: Send + Sync + 'static {
+    fn lookup(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<LookupResult>;
+
+    fn getattr(&self, op: &OpContext, ino: InodeId) -> Answer<AttrResult>;
+
+    fn readlink(&self, op: &OpContext, ino: InodeId) -> Answer<OsString>;
+
+    /// Opens a file. `flags` ask for reading only.
+    fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<FileHandle>;
+
+    /// The bytes from `offset` on, `size` of them, and fewer only at the end of
+    /// the file.
+    fn read(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Answer<Vec<u8>>;
+
+    fn release(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()>;
+
+    /// Opens a directory. If it has to wait, only running the answer may make
+    /// the handle: one that never ran is not released.
+    fn opendir(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle>;
+
+    /// The entries after `offset`, which is 0 or the
+    /// [`DirectoryEntry::next_offset`] of an earlier one. None means the end.
+    /// It need not be all of them, and those that the caller cannot use now are
+    /// asked for again.
+    fn readdir(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+    ) -> Answer<Vec<DirectoryEntry>>;
+
+    fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()>;
+
+    /// The connection has ended, so nobody can receive an answer any more. Must
+    /// cancel every [`Pending`] that still runs: the session waits for them
+    /// after this. One that starts later must fail at once. Called once for
+    /// each session, however it ends, and not at an unmount, after which
+    /// programs that still use the mount are served.
+    ///
+    /// The threads that serve requests have ended by then. So this cannot
+    /// cancel a call that blocks one of them.
+    fn connection_ended(&self) {}
+
+    /// See [`Operations::forgotten`].
+    fn forgotten(&self, _ino: InodeId, _references: u64) {}
+}
+
+/// Always ready, so its backends must not wait.
+///
+/// The core finds a handle by its number alone and does not check the inode.
+/// This passes the pair on as it came: a mount only sends pairs that it got
+/// from an open, but another caller that mixes them up reaches the wrong file.
+impl ReadOperations for VfsCore {
+    fn lookup(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<LookupResult> {
+        Answer::Ready(self.lookup(op, parent, name))
+    }
+
+    fn getattr(&self, op: &OpContext, ino: InodeId) -> Answer<AttrResult> {
+        Answer::Ready(self.getattr(op, ino))
+    }
+
+    fn readlink(&self, op: &OpContext, ino: InodeId) -> Answer<OsString> {
+        Answer::Ready(self.readlink(op, ino))
+    }
+
+    fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<FileHandle> {
+        self.open(op, ino, flags).map(|opened| opened.fh)
+    }
+
+    fn read(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Answer<Vec<u8>> {
+        Answer::Ready(self.read(op, ino, fh, offset, size))
+    }
+
+    fn release(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+        self.release(op, ino, fh)
+    }
+
+    fn opendir(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
+        let opened = self.opendir(op, ino, flags);
+        Answer::Ready(opened.map(|opened| opened.directory_handle))
+    }
+
+    fn readdir(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+    ) -> Answer<Vec<DirectoryEntry>> {
+        let mut entries = Vec::new();
+        let listed = self.readdir(op, ino, fh, offset, &mut |ino, next_offset, kind, name| {
+            if entries.len() == LISTED {
+                return true;
+            }
+            entries.push(DirectoryEntry {
+                ino,
+                next_offset,
+                kind,
+                name: name.to_owned(),
+            });
+            false
+        });
+        Answer::Ready(listed.map(|()| entries))
+    }
+
+    fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+        self.releasedir(op, ino, fh)
+    }
+}
+
+/// [`Operations`] over [`ReadOperations`] (see the module docs).
+pub struct ReadOnly<F> {
+    fs: F,
+    handles: Arc<Handles>,
+    short: Waiters,
+    small_content: Waiters,
+    large_content: Waiters,
+}
+
+impl<F: ReadOperations> ReadOnly<F> {
+    pub fn new(fs: F, limits: WaitLimits) -> Self {
+        Self {
+            fs,
+            handles: Arc::default(),
+            short: Waiters::new(limits.short),
+            small_content: Waiters::new(limits.small_content),
+            large_content: Waiters::new(limits.large_content),
+        }
+    }
+
+    fn opening(
+        &self,
+        caller: &OpContext,
+        directory: bool,
+        ino: InodeId,
+        reply: OpenReply,
+    ) -> Opening {
+        Opening {
+            reply,
+            handles: Arc::clone(&self.handles),
+            caller: *caller,
+            directory,
+            ino,
+        }
+    }
+
+    /// Sends `answer`, from another thread if it has to wait.
+    fn send<T: 'static, R: Send + 'static>(
+        &self,
+        answer: Answer<T>,
+        reply: R,
+        send: fn(R, VfsResult<T>),
+    ) {
+        match answer {
+            Answer::Ready(result) => send(reply, result),
+            Answer::Pending(pending) => {
+                let waiters = match pending.kind() {
+                    Wait::Short => &self.short,
+                    Wait::SmallContent => &self.small_content,
+                    Wait::LargeContent => &self.large_content,
+                };
+                waiters.submit(move || send(reply, pending.run()));
+            }
+        }
+    }
+}
+
+fn read_only() -> VfsError {
+    VfsError::from_errno(libc::EROFS)
+}
+
+fn changes(flags: OpenFlags) -> bool {
+    let flags = flags.bits();
+    flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
+}
+
+fn send_empty(reply: EmptyReply, result: VfsResult<()>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(error) => reply.error(&error),
+    }
+}
+
+/// An open that has no answer yet.
+struct Opening {
+    reply: OpenReply,
+    handles: Arc<Handles>,
+    caller: OpContext,
+    directory: bool,
+    ino: InodeId,
+}
+
+impl Opening {
+    fn send(self, result: VfsResult<FileHandle>) {
+        match result {
+            Ok(fh) => {
+                let opened = Opened {
+                    directory: self.directory,
+                    ino: self.ino,
+                    fh,
+                };
+                self.handles.add(opened, self.caller);
+                self.reply.opened(fh, false);
+            }
+            Err(error) => self.reply.error(&error),
+        }
+    }
+}
+
+impl<F: ReadOperations> Operations for ReadOnly<F> {
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn connection_ended(&self) {
+        // Closed first, or what is queued would start as soon as the running
+        // answers are cancelled.
+        self.short.close();
+        self.small_content.close();
+        self.large_content.close();
+        self.fs.connection_ended();
+    }
+
+    fn destroy(&self) {
+        for (opened, caller) in self.handles.take() {
+            let Opened { directory, ino, fh } = opened;
+            // Each on its own: one that panics must not keep the others.
+            let released = catch_unwind(AssertUnwindSafe(|| {
+                if directory {
+                    self.fs.releasedir(&caller, ino, fh)
+                } else {
+                    self.fs.release(&caller, ino, fh)
+                }
+            }));
+            match released {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(?opened, %error, "cannot release a handle at the end");
+                }
+                Err(_) => tracing::error!(?opened, "a release at the end panicked"),
+            }
+        }
+    }
+
+    fn forgotten(&self, ino: InodeId, references: u64) {
+        self.fs.forgotten(ino, references);
+    }
+
+    fn lookup(&self, caller: &OpContext, parent: InodeId, name: &OsStr, reply: EntryReply) {
+        let answer = self.fs.lookup(caller, parent, name);
+        self.send(answer, reply, |reply, result| match result {
+            Ok(LookupResult::Found(entry)) => reply.entry(&EntryResult {
+                attr: entry.attr,
+                can_cache_attr: false,
+                can_cache_name: false,
+            }),
+            Ok(LookupResult::NotFound { .. }) => reply.not_found(false),
+            Err(error) => reply.error(&error),
+        });
+    }
+
+    fn getattr(&self, caller: &OpContext, ino: InodeId, _fh: Option<FileHandle>, reply: AttrReply) {
+        let answer = self.fs.getattr(caller, ino);
+        self.send(answer, reply, |reply, result| match result {
+            Ok(found) => reply.attr(&AttrResult {
+                attr: found.attr,
+                can_cache: false,
+            }),
+            Err(error) => reply.error(&error),
+        });
+    }
+
+    fn readlink(&self, caller: &OpContext, ino: InodeId, reply: DataReply) {
+        let answer = self.fs.readlink(caller, ino);
+        self.send(answer, reply, |reply, result| match result {
+            Ok(target) => reply.data(target.as_bytes()),
+            Err(error) => reply.error(&error),
+        });
+    }
+
+    fn open(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags, reply: OpenReply) {
+        if changes(flags) {
+            return reply.error(&read_only());
+        }
+        let opening = self.opening(caller, false, ino, reply);
+        opening.send(self.fs.open(caller, ino, flags));
+    }
+
+    fn read(
+        &self,
+        caller: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        reply: DataReply,
+    ) {
+        let answer = self.fs.read(caller, ino, fh, offset, size);
+        self.send(answer, reply, |reply, result| match result {
+            Ok(data) => reply.data(&data),
+            Err(error) => reply.error(&error),
+        });
+    }
+
+    fn release(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, reply: EmptyReply) {
+        self.handles.remove(Opened {
+            directory: false,
+            ino,
+            fh,
+        });
+        send_empty(reply, self.fs.release(caller, ino, fh));
+    }
+
+    fn opendir(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags, reply: OpenReply) {
+        let opening = self.opening(caller, true, ino, reply);
+        let answer = self.fs.opendir(caller, ino, flags);
+        self.send(answer, opening, Opening::send);
+    }
+
+    fn readdir(
+        &self,
+        caller: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        reply: DirectoryReply,
+    ) {
+        let answer = self.fs.readdir(caller, ino, fh, offset);
+        self.send(answer, reply, |mut reply, result| match result {
+            Ok(entries) => {
+                for entry in entries {
+                    if reply.add(entry.ino, entry.next_offset, entry.kind, &entry.name) {
+                        break;
+                    }
+                }
+                reply.ok();
+            }
+            Err(error) => reply.error(&error),
+        });
+    }
+
+    fn releasedir(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, reply: EmptyReply) {
+        self.handles.remove(Opened {
+            directory: true,
+            ino,
+            fh,
+        });
+        send_empty(reply, self.fs.releasedir(caller, ino, fh));
+    }
+
+    fn flush(&self, _caller: &OpContext, _ino: InodeId, _fh: FileHandle, reply: EmptyReply) {
+        reply.ok();
+    }
+
+    fn fsync(
+        &self,
+        _caller: &OpContext,
+        _ino: InodeId,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: EmptyReply,
+    ) {
+        reply.ok();
+    }
+
+    fn fsyncdir(
+        &self,
+        _caller: &OpContext,
+        _ino: InodeId,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: EmptyReply,
+    ) {
+        reply.ok();
+    }
+
+    /// Sizes are not known here, and `df` shows none.
+    fn statfs(&self, _caller: &OpContext, _ino: InodeId, reply: StatfsReply) {
+        reply.statfs(&Statfs {
+            bsize: 4096,
+            frsize: 4096,
+            namelen: 255,
+            ..Statfs::default()
+        });
+    }
+
+    fn setattr(
+        &self,
+        _caller: &OpContext,
+        _ino: InodeId,
+        _fh: Option<FileHandle>,
+        _changes: AttrChanges,
+        reply: AttrReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn mknod(
+        &self,
+        _caller: &OpContext,
+        _parent: InodeId,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _rdev: u32,
+        reply: EntryReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn mkdir(
+        &self,
+        _caller: &OpContext,
+        _parent: InodeId,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        reply: EntryReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn symlink(
+        &self,
+        _caller: &OpContext,
+        _parent: InodeId,
+        _name: &OsStr,
+        _target: &OsStr,
+        reply: EntryReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn unlink(&self, _caller: &OpContext, _parent: InodeId, _name: &OsStr, reply: EmptyReply) {
+        reply.error(&read_only());
+    }
+
+    fn rmdir(&self, _caller: &OpContext, _parent: InodeId, _name: &OsStr, reply: EmptyReply) {
+        reply.error(&read_only());
+    }
+
+    fn rename(
+        &self,
+        _caller: &OpContext,
+        _parent: InodeId,
+        _name: &OsStr,
+        _new_parent: InodeId,
+        _new_name: &OsStr,
+        _flags: RenameFlags,
+        reply: EmptyReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn link(
+        &self,
+        _caller: &OpContext,
+        _ino: InodeId,
+        _new_parent: InodeId,
+        _new_name: &OsStr,
+        reply: EntryReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn create(
+        &self,
+        _caller: &OpContext,
+        _parent: InodeId,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: OpenFlags,
+        reply: CreateReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn write(
+        &self,
+        _caller: &OpContext,
+        _ino: InodeId,
+        _fh: FileHandle,
+        _offset: u64,
+        _data: &[u8],
+        _flags: OpenFlags,
+        reply: WriteReply,
+    ) {
+        reply.error(&read_only());
+    }
+
+    fn fallocate(
+        &self,
+        _caller: &OpContext,
+        _ino: InodeId,
+        _fh: FileHandle,
+        _offset: u64,
+        _length: u64,
+        _mode: i32,
+        reply: EmptyReply,
+    ) {
+        reply.error(&read_only());
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/read_only_test.rs"]
+mod read_only_test;

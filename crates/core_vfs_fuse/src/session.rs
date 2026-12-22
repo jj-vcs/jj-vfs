@@ -88,6 +88,7 @@ impl Session {
                 passthrough: Passthrough::new(),
             })
         });
+        let read_only = operations.read_only();
         let dispatch = Dispatch {
             operations,
             options: config.kernel,
@@ -103,6 +104,9 @@ impl Session {
             MountOption::FSName(config.fs_name.clone()),
             MountOption::DefaultPermissions,
         ];
+        if read_only {
+            options.mount_options.push(MountOption::RO);
+        }
         options.acl = SessionACL::Owner;
         options.n_threads = Some(config.workers.get());
         let path = mountpoint.canonicalize().map_err(TransportError::Mount)?;

@@ -89,6 +89,26 @@ pub trait Operations: Send + Sync + 'static {
         None
     }
 
+    /// Whether to mount read-only: the kernel then refuses every change with
+    /// `EROFS` itself, and `access` says so, which is never asked here.
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    /// The connection has ended: the last program let go of the mount, or it
+    /// was aborted. No request follows, and nobody waits for an answer. The
+    /// open requests are waited for all the same before [`Self::destroy`], so
+    /// this is the place to give up work that has not started. Called once,
+    /// also after an [`Self::init`] that failed.
+    ///
+    /// The workers of the session have ended by then, so a call that blocks
+    /// one delays this, and cannot be cancelled from here. Only work on other
+    /// threads can.
+    ///
+    /// Not at an unmount: whoever still uses the mount then is served as
+    /// before.
+    fn connection_ended(&self) {}
+
     /// The session is over: every request was answered and no other call
     /// follows. The kernel holds no reference any more, and there is no
     /// [`Self::forgotten`] for those it had left.

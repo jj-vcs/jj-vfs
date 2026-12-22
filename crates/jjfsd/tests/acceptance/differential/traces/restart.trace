@@ -1,0 +1,35 @@
+jjfsd differential trace 1
+# Restarts and checkouts around local changes: committed ones, ignored files
+# with links, a renamed directory, an open file, and an edit nobody committed.
+name restart
+mode every-step
+steps
+write a.txt 100 1
+symlink a.txt new-link
+rename src/deep src/deeper plain
+mkdir target 0755
+write target/kept 5000 2
+link target/kept target/kept-too
+write g.env 100 3
+commit
+restart
+readdir src
+read a.txt
+read target/kept
+unlink target/kept
+read target/kept-too
+checkout 1
+readdir .
+read g.env
+restart
+open s0 src/main.rs rw
+write-at s0 0 100 4
+sync s0
+restart
+read src/main.rs
+write src/main.rs 100 5
+commit
+checkout 2
+readlink link
+restart
+checkout 0

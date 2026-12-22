@@ -1,0 +1,509 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Differential runs: the same sequence of operations on two jjfsd binaries,
+//! in lockstep, compared after every step.
+//!
+//! * **Binaries.** The baseline and the candidate are named by
+//!   `JJFSD_DIFF_{BASELINE,CANDIDATE}_BIN` and `_IMPL`. An unset baseline is
+//!   the built legacy one, an unset candidate the binary the scenarios run
+//!   (`JJFSD_ACCEPTANCE_BIN` and `_IMPL`). With no variable at all a run says
+//!   whether legacy agrees with itself. One that names a binary fails if both
+//!   sides are the same one. Both get the same trees, arguments and
+//!   `--fuse-threads`.
+//! * **Two passes.** A generated sequence is made while the first pass runs,
+//!   each step from what the baseline's mount shows, and compared in full after
+//!   each step ([`Mode::EveryStep`]). Looking at everything fetches and caches
+//!   everything, which can hide a fault of a cold path, so the same steps run
+//!   again on new mounts, where only a step's own result is compared and
+//!   everything else at the end ([`Mode::Sparse`]). The two passes can have
+//!   other results: a snapshot classifies files, for one.
+//! * **What is not compared** is listed in `side`, where it is left out.
+//! * **A mismatch** is written to a trace file and shrunk (`shrink`); a file
+//!   replays with `JJFSD_DIFF_REPLAY`. A sequence is never tried again to make
+//!   it pass: a mismatch that does not come back fails as such.
+//! * **Nothing passes by not running.** A profile without steps, a step on a
+//!   slot nothing was opened in, an operation that never succeeded and a
+//!   workflow with a step that fails all fail the test.
+//! * **The stress profile** (`stress`) has no fixed order, so it checks what
+//!   holds in every order and is neither shrunk nor replayed.
+
+mod generate;
+mod lockstep;
+mod shrink;
+mod side;
+mod stress;
+mod trace;
+
+use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::Instant;
+
+use generate::Rng;
+use lockstep::Mismatch;
+use lockstep::Pair;
+use lockstep::Report;
+use trace::Mode;
+use trace::Trace;
+
+use crate::binary::BIN_VAR;
+use crate::binary::Binary;
+use crate::binary::path_from;
+use crate::harness;
+use crate::harness::Implementation;
+use crate::manifest;
+
+/// jjfsd's `--fuse-threads` on both sides, unless `JJFSD_DIFF_FUSE_THREADS`
+/// says otherwise.
+const FUSE_THREADS: u16 = 8;
+
+/// The most a mismatch may cost to shrink.
+const SHRINK_RUNS: usize = 60;
+const SHRINK_TIME: Duration = Duration::from_secs(180);
+
+/// A kind of generated sequence: how often each operation comes, and what
+/// runs by default.
+struct Profile {
+    name: &'static str,
+    weights: &'static [(u32, &'static str)],
+    seeds: &'static [u64],
+    steps: usize,
+}
+
+const FULL: Profile = Profile {
+    name: "full",
+    weights: generate::FULL,
+    seeds: &[1, 2, 3, 4],
+    steps: 80,
+};
+
+/// Changes nothing through the mount, for a candidate that only reads. The
+/// tree still changes under it, by checkouts.
+const READ_ONLY: Profile = Profile {
+    name: "read-only",
+    weights: generate::READ_ONLY,
+    seeds: &[1, 2],
+    steps: 60,
+};
+
+/// The recorded workflows.
+const WORKFLOWS: [(&str, &str); 3] = [
+    ("editor-save", include_str!("traces/editor_save.trace")),
+    ("cargo-build", include_str!("traces/cargo_build.trace")),
+    ("restart", include_str!("traces/restart.trace")),
+];
+
+const BASELINE_BIN: &str = "JJFSD_DIFF_BASELINE_BIN";
+const CANDIDATE_BIN: &str = "JJFSD_DIFF_CANDIDATE_BIN";
+const CANDIDATE_IMPL: &str = "JJFSD_DIFF_CANDIDATE_IMPL";
+
+/// The variables that name the candidate and its implementation, when
+/// `is_set` says which variables are there.
+fn candidate_vars(is_set: impl Fn(&str) -> bool) -> (&'static str, &'static str) {
+    if is_set(CANDIDATE_BIN) {
+        (CANDIDATE_BIN, CANDIDATE_IMPL)
+    } else if is_set(CANDIDATE_IMPL) {
+        (BIN_VAR, CANDIDATE_IMPL)
+    } else {
+        (BIN_VAR, harness::IMPL_VAR)
+    }
+}
+
+/// Refuses two sides that are one binary in a run that `is_named`, one that
+/// names a binary: it would agree with itself and say nothing about the other.
+fn check_two(is_named: bool, baseline: &Binary, candidate: &Binary) -> Result<(), String> {
+    if is_named && baseline.sha256 == candidate.sha256 {
+        return Err(format!(
+            "the baseline {:?} and the candidate {:?} are the same binary: name two with \
+             {BASELINE_BIN} and {CANDIDATE_BIN}",
+            baseline.path, candidate.path
+        ));
+    }
+    Ok(())
+}
+
+/// The two binaries of this run, identified once.
+fn binaries() -> &'static (Binary, Binary) {
+    static BINARIES: OnceLock<Result<(Binary, Binary), String>> = OnceLock::new();
+    BINARIES
+        .get_or_init(|| {
+            let identify = |bin: &str, implementation: &str| {
+                Binary::identify(&path_from(bin), Implementation::from_var(implementation))
+            };
+            let is_set = |name: &str| std::env::var_os(name).is_some();
+            let baseline = identify(BASELINE_BIN, "JJFSD_DIFF_BASELINE_IMPL")?;
+            let (bin, implementation) = candidate_vars(is_set);
+            let candidate = identify(bin, implementation)?;
+            let is_named = [BASELINE_BIN, CANDIDATE_BIN, BIN_VAR]
+                .into_iter()
+                .any(is_set);
+            check_two(is_named, &baseline, &candidate)?;
+            Ok((baseline, candidate))
+        })
+        .as_ref()
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn pair() -> Pair<'static> {
+    let (baseline, candidate) = binaries();
+    Pair {
+        baseline,
+        candidate,
+        fuse_threads: number("JJFSD_DIFF_FUSE_THREADS").unwrap_or(FUSE_THREADS),
+        tamper: None,
+    }
+}
+
+/// The number in the variable `name`, if it is set.
+fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let value = std::env::var(name).ok()?;
+    let number = value.parse().ok();
+    Some(number.unwrap_or_else(|| panic!("{name}={value:?} is not a number it can take")))
+}
+
+/// Runs `body` as the differential run `name`: checks the prerequisites and
+/// records the outcome. `body` returns what to record besides.
+fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
+    let pair = pair();
+    let record = |outcome: &str, details: &[(&str, String)]| {
+        let binaries = [("baseline", pair.baseline), ("candidate", pair.candidate)];
+        manifest::record(&format!("differential/{name}"), outcome, &binaries, details);
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        harness::prerequisites(&format!("differential/{name}"), harness::MOUNT).then(|| body(&pair))
+    }));
+    match result {
+        Ok(None) => record("skipped", &[]),
+        Ok(Some(details)) => {
+            record("agree", &details);
+            harness::loud(&format!("AGREE differential/{name}: {details:?}"));
+        }
+        Err(payload) => {
+            let error = harness::panic_message(&*payload);
+            record("failed", &[("error", error)]);
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+fn run_profile(profile: &Profile) {
+    let seeds: Vec<u64> = match std::env::var("JJFSD_DIFF_SEEDS") {
+        Err(_) => profile.seeds.to_vec(),
+        Ok(list) => list
+            .split(',')
+            .map(|seed| {
+                seed.trim()
+                    .parse()
+                    .expect("JJFSD_DIFF_SEEDS: seeds, by commas")
+            })
+            .collect(),
+    };
+    let length = number("JJFSD_DIFF_STEPS").unwrap_or(profile.steps);
+    // By operation, over all seeds: a profile whose links all fail, say,
+    // compares nothing about links.
+    let mut succeeded = BTreeSet::new();
+    for seed in &seeds {
+        let mut trace = Trace {
+            name: format!("{}-{seed}", profile.name),
+            mode: Mode::EveryStep,
+            steps: Vec::new(),
+        };
+        run(&format!("{}/every-step", trace.name), |pair| {
+            let mut rng = Rng::new(*seed);
+            let mut queued = None;
+            let mut made = 0;
+            let report = pair.run(trace.mode, |view| {
+                made += 1;
+                (made <= length)
+                    .then(|| generate::step(&mut rng, &mut queued, profile.weights, view))
+            });
+            trace.steps.clone_from(&report.steps);
+            succeeded.extend(report.succeeded.iter().cloned());
+            settle(pair, &trace, &report)
+        });
+        if trace.steps.is_empty() {
+            return; // FUSE is missing, and `run` has said so.
+        }
+        trace.mode = Mode::Sparse;
+        run(&format!("{}/sparse", trace.name), |pair| {
+            replay(pair, &trace)
+        });
+    }
+    assert!(
+        !seeds.is_empty(),
+        "the profile {} has no seeds",
+        profile.name
+    );
+    if std::env::var_os("JJFSD_DIFF_SEEDS").is_none() && length >= profile.steps {
+        let idle: Vec<_> = (profile.weights.iter().map(|(_, verb)| *verb))
+            .filter(|verb| !succeeded.contains(*verb))
+            .collect();
+        assert!(
+            idle.is_empty(),
+            "no step of these operations succeeded in the profile {}: {idle:?}",
+            profile.name
+        );
+    }
+}
+
+/// Runs the steps of `trace` as they are.
+fn replay(pair: &Pair, trace: &Trace) -> Vec<(&'static str, String)> {
+    settle(pair, trace, &pair.run_steps(trace.mode, &trace.steps))
+}
+
+/// Turns a report into what the manifest says of it, or fails.
+fn settle(pair: &Pair, trace: &Trace, report: &Report) -> Vec<(&'static str, String)> {
+    if let Some(step) = &report.could_not_act {
+        panic!("{}: a step was skipped: {step}", trace.name);
+    }
+    if let Some(mismatch) = &report.mismatch {
+        panic!("{}", investigate(pair, trace, report, mismatch).message);
+    }
+    assert!(!report.steps.is_empty(), "{}: no steps", trace.name);
+    let idle = (report.refused.iter())
+        .filter(|step| step.ends_with(side::OPEN_FAILED))
+        .count();
+    vec![
+        ("steps", report.steps.len().to_string()),
+        ("refused", report.refused.len().to_string()),
+        ("without_a_file", idle.to_string()),
+        ("fuse_threads", pair.fuse_threads.to_string()),
+    ]
+}
+
+/// A mismatch, saved and shrunk.
+struct Finding {
+    message: String,
+    /// The file with the shortest sequence found; `None` when the mismatch
+    /// did not come back.
+    shrunk: Option<PathBuf>,
+}
+
+fn investigate(pair: &Pair, trace: &Trace, report: &Report, mismatch: &Mismatch) -> Finding {
+    // The steps after the mismatch did not run; a trace holds those that did.
+    let full = Trace {
+        steps: report.steps.clone(),
+        ..trace.clone()
+    };
+    let saved = full.save("", &mismatch.to_string());
+    let mut message = format!(
+        "RED: {}: the binaries differ {mismatch}\n  trace: {}",
+        trace.name,
+        saved.display()
+    );
+    let again = |steps: &[String]| {
+        let report = pair.run_steps(trace.mode, steps);
+        let found = report.mismatch?;
+        (report.could_not_act.is_none() && found.is_like(mismatch)).then_some(found)
+    };
+    if again(&full.steps).is_none() {
+        message += "\n  The same steps did not differ like this again: one of the binaries, or \
+                    this harness, is not deterministic.";
+        return Finding {
+            message,
+            shrunk: None,
+        };
+    }
+    let deadline = Instant::now() + SHRINK_TIME;
+    let steps = shrink::shrink(full.steps, SHRINK_RUNS, deadline, |steps| {
+        again(steps).is_some()
+    });
+    let least = again(&steps).map_or_else(|| "(not seen again)".to_owned(), |m| m.to_string());
+    let shrunk = Trace {
+        steps,
+        ..trace.clone()
+    };
+    let path = shrunk.save(".min", &least);
+    message += &format!(
+        "\n  shrunk to {} steps: {least}\n    {}\n  trace: {}\n  replay: JJFSD_DIFF_REPLAY={} \
+         cargo test -p jjfsd --test acceptance differential::replay_a_trace",
+        shrunk.steps.len(),
+        shrunk.steps.join("\n    "),
+        path.display(),
+        path.display()
+    );
+    Finding {
+        message,
+        shrunk: Some(path),
+    }
+}
+
+#[test]
+fn full_profile() {
+    run_profile(&FULL);
+}
+
+#[test]
+fn read_only_profile() {
+    run_profile(&READ_ONLY);
+}
+
+#[test]
+fn workflows() {
+    for (name, text) in WORKFLOWS {
+        let mut trace = Trace::parse(text).unwrap();
+        assert_eq!(trace.name, name);
+        for mode in [Mode::EveryStep, Mode::Sparse] {
+            trace.mode = mode;
+            run(&format!("{name}/{}", mode.name()), |pair| {
+                let report = pair.run_steps(trace.mode, &trace.steps);
+                let details = settle(pair, &trace, &report);
+                // A step that fails alike on both sides shows nothing.
+                assert!(report.refused.is_empty(), "{name}: {:?}", report.refused);
+                details
+            });
+        }
+    }
+}
+
+#[test]
+fn stress_profile() {
+    let rounds = number("JJFSD_DIFF_ROUNDS").unwrap_or(2);
+    assert!(rounds > 0, "the stress profile has no rounds");
+    for round in 1..=rounds {
+        run(&format!("stress-{round}"), |pair| {
+            stress::compare(pair);
+            vec![("fuse_threads", pair.fuse_threads.to_string())]
+        });
+    }
+}
+
+/// Replays the file `JJFSD_DIFF_REPLAY` names; without it, a recorded
+/// workflow through a file, so that the way from a file is always tested.
+#[test]
+fn replay_a_trace() {
+    let path = std::env::var_os("JJFSD_DIFF_REPLAY").map_or_else(
+        || Trace::parse(WORKFLOWS[0].1).unwrap().save(".example", ""),
+        PathBuf::from,
+    );
+    let trace = Trace::load(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    run(&format!("replay/{}", trace.name), |pair| {
+        replay(pair, &trace)
+    });
+}
+
+mod self_test {
+    use super::side::Aspect;
+    use super::*;
+
+    /// A fault of the observing side alone: the executable bits of the
+    /// candidate's files are not seen. Production code knows nothing of it.
+    fn hide_executable_bits(facts: &mut side::Facts) {
+        let kinds = facts.clone();
+        for ((aspect, path), value) in facts.iter_mut() {
+            let kind = kinds.get(&(Aspect::Kind, path.clone()));
+            if *aspect == Aspect::Mode && kind.is_some_and(|kind| kind.contains("is_file: true")) {
+                *value = value.replace("0755", "0644");
+            }
+        }
+    }
+
+    fn legacy_twice(tamper: Option<fn(&mut side::Facts)>) -> Option<Pair<'static>> {
+        let legacy = Binary::under_test(Implementation::from_env());
+        harness::prerequisites("differential self test", harness::MOUNT).then_some(Pair {
+            baseline: legacy,
+            candidate: legacy,
+            fuse_threads: FUSE_THREADS,
+            tamper,
+        })
+    }
+
+    /// A run about a binary must have it on one side only.
+    #[test]
+    fn a_named_binary_is_the_candidate_and_never_compared_with_itself() {
+        let set = |names: &'static [&str]| candidate_vars(|name| names.contains(&name));
+        assert_eq!(set(&[]), (BIN_VAR, harness::IMPL_VAR));
+        assert_eq!(set(&[BIN_VAR]), (BIN_VAR, harness::IMPL_VAR));
+        assert_eq!(set(&[CANDIDATE_IMPL]), (BIN_VAR, CANDIDATE_IMPL));
+        assert_eq!(
+            set(&[BIN_VAR, CANDIDATE_BIN]),
+            (CANDIDATE_BIN, CANDIDATE_IMPL)
+        );
+
+        let one = Binary::under_test(Implementation::from_env());
+        let mut other = one.clone();
+        assert_eq!(check_two(false, one, &other), Ok(()));
+        let error = check_two(true, one, &other).unwrap_err();
+        assert!(error.contains("are the same binary"), "{error}");
+        other.sha256.push('0');
+        assert_eq!(check_two(true, one, &other), Ok(()));
+    }
+
+    fn steps(steps: &[&str]) -> Vec<String> {
+        steps.iter().map(|step| (*step).to_owned()).collect()
+    }
+
+    /// The fault is found at the step that makes it visible, the sequence
+    /// shrinks to the two steps it takes, and the saved file replays: with
+    /// the fault it differs again, without it the binaries agree.
+    #[test]
+    fn a_discrepancy_is_found_shrunk_saved_and_replayed() {
+        let Some(faulty) = legacy_twice(Some(hide_executable_bits)) else {
+            return;
+        };
+        let trace = Trace {
+            name: "self-test".to_owned(),
+            mode: Mode::EveryStep,
+            steps: steps(&[
+                "mkdir d0 0755",
+                "write f0 100 1",
+                "create f1 0644",
+                "rename f0 d0/f0 plain",
+                "link d0/f0 f2",
+                "chmod f1 0755",
+                "unlink f2",
+                "write f3 10 2",
+            ]),
+        };
+        let report = faulty.run_steps(trace.mode, &trace.steps);
+        let mismatch = report.mismatch.as_ref().expect("the fault was not found");
+        assert_eq!(mismatch.step, "chmod f1 0755", "{mismatch}");
+        assert_eq!(report.steps.len(), 6, "it goes on after a mismatch");
+
+        let finding = investigate(&faulty, &trace, &report, mismatch);
+        harness::loud(&format!("SELF TEST {}", finding.message));
+        let saved = Trace::load(&finding.shrunk.expect("it did not come back")).unwrap();
+        assert_eq!(saved.steps, ["create f1 0644", "chmod f1 0755"]);
+
+        let again = faulty.run_steps(saved.mode, &saved.steps).mismatch;
+        assert!(again.is_some_and(|again| again.is_like(mismatch)));
+        let sound = legacy_twice(None).unwrap();
+        let report = sound.run_steps(saved.mode, &saved.steps);
+        assert!(report.mismatch.is_none(), "{}", report.mismatch.unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "a step was skipped: read-at s0 0 10")]
+    fn a_step_that_cannot_act_fails() {
+        let Some(pair) = legacy_twice(None) else {
+            panic!("a step was skipped: read-at s0 0 10 (no FUSE to see it with)");
+        };
+        let trace = Trace {
+            name: "self-test-skip".to_owned(),
+            mode: Mode::Sparse,
+            steps: steps(&["read-at s0 0 10"]),
+        };
+        replay(&pair, &trace);
+    }
+
+    #[test]
+    #[should_panic(expected = "no steps")]
+    fn a_trace_without_steps_fails() {
+        Trace::parse("jjfsd differential trace 1\nname x\nmode sparse\nsteps\n").unwrap();
+    }
+}

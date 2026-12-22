@@ -139,6 +139,19 @@ pub fn read_direct(path: &Path) -> io::Result<Vec<u8>> {
     Ok(block.0[..n].to_vec())
 }
 
+/// The entries `.` and `..` of `dir` in the order `readdir` gives them, with
+/// their inode numbers. `std` leaves them out.
+pub fn dots(dir: &Path) -> io::Result<Vec<(String, u64)>> {
+    let mut found = Vec::new();
+    for entry in rustix::fs::Dir::read_from(fs::File::open(dir)?)? {
+        let entry = entry?;
+        if let name @ (b"." | b"..") = entry.file_name().to_bytes() {
+            found.push((name.escape_ascii().to_string(), entry.ino()));
+        }
+    }
+    Ok(found)
+}
+
 /// The errno of a failed call, or `None` if it succeeded. An error without
 /// an errno is a harness error.
 pub fn errno<T>(result: io::Result<T>) -> Option<i32> {

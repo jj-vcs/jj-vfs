@@ -67,7 +67,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser as _;
 use core_vfs_reimpl::clock::RealClock;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
@@ -104,7 +103,7 @@ fn main() -> ExitCode {
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
-    let args = Args::parse();
+    let args = Args::parse_for::<VfsCore>();
     let passthrough = match args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV)) {
         Ok(passthrough) => passthrough,
         Err(error) => {

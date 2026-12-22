@@ -310,6 +310,10 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
   jjfsd is told about FUSE passthrough. `JJFSD_PASSTHROUGH` in the environment
   of the tests changes nothing. Every jjfsd gets `--fuse-threads 8` too, unless
   a scenario needs another number.
+* **[as_root.sh](tests/acceptance/as_root.sh)** runs the tests as root, once with
+  passthrough and once without. The kernel grants passthrough only to real root,
+  so an ordinary run never tests it. The script fails if the manifest does not
+  say that passthrough was active.
 * **`JJFSD_ACCEPTANCE_MANIFEST`:** a file that gets one JSON line per scenario:
   its name, its outcome (`green`, `known red`, `skipped`, `failed`), the FUSE
   threads and the binary's path, SHA-256 and dispatcher. `passthrough` says

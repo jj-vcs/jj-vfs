@@ -33,9 +33,10 @@
 //!   hydrated and pass it on every read. Writes take the path at the time of
 //!   the snapshot.
 //! * **Errors** are core_vfs_reimpl [`VfsError`]s, mapped from gRPC status
-//!   codes as the proto documents (`NOT_FOUND` to `NotFound`,
-//!   `INVALID_ARGUMENT` to `InvalidArgument`, everything else to an `EIO`
-//!   error).
+//!   codes as the proto documents: every one is errno `EIO`, because jjfsd
+//!   reads only objects behind names that exist, and such a name never fails
+//!   with `ENOENT`. The kind keeps the cause (`NOT_FOUND` is `DataLoss`,
+//!   `INVALID_ARGUMENT` is `Internal`). A client never fails with `NotFound`.
 //! * **Async.** Methods are `async`. Backends call them through
 //!   `FsContext::block_on` from FUSE threads, never from tokio threads.
 //! * **Extensions.** jjfsd registers in core_vfs_reimpl's `Extensions` the
@@ -224,8 +225,8 @@ pub trait CasClient: Send + Sync {
     }
 
     /// One page of `tree_id`'s entries. `page_token` is `""` for the first
-    /// page; `page_size` 0 lets the server choose. Unknown tree: `NotFound`.
-    /// Unknown token: `InvalidArgument`.
+    /// page; `page_size` 0 lets the server choose. Unknown tree: `DataLoss`.
+    /// Unknown token: `Internal`. Both are errno `EIO`.
     async fn read_tree(
         &self,
         workspace: &WorkspaceRef,

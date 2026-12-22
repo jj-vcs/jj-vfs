@@ -14,9 +14,14 @@
 
 //! The pure decisions of the FUSE adapter, testable without a mount.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::error::VfsError;
 use crate::fuser_adapter::AdapterConfig;
+use crate::fuser_adapter::errno;
 use crate::fuser_adapter::readdirplus_ttl;
 
 fn config(entry: u64, attr: u64) -> AdapterConfig {
@@ -39,4 +44,55 @@ fn readdirplus_never_keeps_an_entry_longer_than_the_entry_timeout() {
 fn readdirplus_never_keeps_attributes_longer_than_the_attribute_timeout() {
     assert_eq!(readdirplus_ttl(&config(3600, 5)), Duration::from_secs(5));
     assert_eq!(readdirplus_ttl(&config(7, 7)), Duration::from_secs(7));
+}
+
+/// Counts the warnings logged while it is the default subscriber.
+struct CountWarnings(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for CountWarnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The warnings `errno` logs for `error`, and the errno it replies with.
+fn warnings_for(error: &VfsError) -> (usize, i32) {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let reply = tracing::subscriber::with_default(CountWarnings(warnings.clone()), || {
+        errno("lookup", error)
+    });
+    (warnings.load(Ordering::Relaxed), reply.code())
+}
+
+/// A store that failed to fetch an existing name's object (a lost object,
+/// kind `DataLoss`, or a refused request, kind `Internal`, both `EIO`) is an
+/// outage to see in the log at warn; a name that is really absent (`ENOENT`)
+/// is an ordinary failed call and stays at debug, so a build's many misses
+/// add no noise.
+#[test]
+fn a_failed_fetch_is_a_warning_and_an_absent_name_is_not() {
+    assert_eq!(
+        warnings_for(&VfsError::data_loss("jj-daemon: object lost").with_errno(libc::EIO)),
+        (1, libc::EIO)
+    );
+    assert_eq!(
+        warnings_for(&VfsError::internal("jj-daemon: bad id").with_errno(libc::EIO)),
+        (1, libc::EIO)
+    );
+    assert_eq!(
+        warnings_for(&VfsError::not_found_with_message("no such name")),
+        (0, libc::ENOENT)
+    );
 }

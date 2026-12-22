@@ -247,20 +247,26 @@ async fn an_error_reply_is_an_eio_error() {
 }
 
 /// An `error` reply gets the errno `ReadFile` would have failed with for
-/// its status: `NOT_FOUND` is `ENOENT`.
+/// its status: `NOT_FOUND` is `EIO`, as every status is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_reply_gets_the_errno_of_its_status() {
     let (_daemon, listener, client) = rig().await;
-    let error = OpenContentResponse {
-        reply: Some(Reply::Error(OpenContentError {
-            code: tonic::Code::NotFound as i32,
-            message: "no such file in the store".to_owned(),
-        })),
-    };
-    let script = vec![(Duration::ZERO, error, vec![])];
-    let (_, opened) = tokio::join!(answer(&listener, script), open_result(&client));
-    let error = opened.unwrap_err();
-    assert_eq!(error.errno(), libc::ENOENT, "{error}");
+    // Every code but OK, which is no error.
+    for code in (1..=16).map(tonic::Code::from_i32) {
+        let error = OpenContentResponse {
+            reply: Some(Reply::Error(OpenContentError {
+                code: code as i32,
+                message: "no such file in the store".to_owned(),
+            })),
+        };
+        let script = vec![(Duration::ZERO, error, vec![])];
+        let (_, opened) = tokio::join!(answer(&listener, script), open_result(&client));
+        let error = opened.unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "{code:?}: {error}");
+        let status = tonic::Status::new(code, "x");
+        let read_file = jjfsd::cas_grpc::status_to_vfs_error(&status);
+        assert_eq!(error.kind(), read_file.kind(), "{code:?}: {error}");
+    }
 }
 
 /// A download that keeps moving past the old budget of 1 MiB/s is not cut

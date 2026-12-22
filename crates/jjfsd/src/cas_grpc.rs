@@ -36,12 +36,13 @@
 //!   for each chunk it sends, and then for the answer 10 s plus one second per
 //!   [`ANSWER_BYTES_PER_SECOND`] sent, because jj-daemon answers only once it
 //!   stored the whole content. Status codes map to `VfsError` as the proto
-//!   documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
-//!   `InvalidArgument`, and everything else to an error with errno `EIO`. Its
-//!   kind tells transient failures apart, so callers can retry them:
-//!   `Unavailable` for `UNAVAILABLE` and for any status tonic built from a
-//!   local transport error (a broken connection, whatever its code),
-//!   `DeadlineExceeded` for a deadline, `Internal` for the rest.
+//!   documents: every one is errno `EIO`, since a name that exists never fails
+//!   with `ENOENT` (see [`status_to_vfs_error`]). Its kind keeps the cause and
+//!   tells transient failures apart, so callers can retry them: `Unavailable`
+//!   for `UNAVAILABLE` and for any status tonic built from a local transport
+//!   error (a broken connection, whatever its code), `DeadlineExceeded` for a
+//!   deadline, `DataLoss` for `NOT_FOUND`, `FailedPrecondition` for
+//!   `FAILED_PRECONDITION`, `Internal` for the rest.
 //! * `open_content` makes one handoff on the content socket (see the proto): it
 //!   connects to jj-daemon's socket path, symlinks resolved, with `.content`
 //!   appended, with the same trust checks, and gives each frame the call
@@ -443,12 +444,20 @@ fn deadline_error() -> VfsError {
     VfsError::new(VfsErrorKind::DeadlineExceeded, "jj-daemon call timed out").with_errno(libc::EIO)
 }
 
-/// Maps a gRPC status to a `VfsError` as the proto documents.
+/// Maps a gRPC status to a `VfsError` as the proto documents. Every status
+/// is errno `EIO`: jjfsd asks only for objects behind names that exist, and
+/// a name that exists never fails with `ENOENT`, which the kernel would keep
+/// as a negative entry, so the name would look absent to programs. Only
+/// jjfsd itself, from a parent's tree, decides that a name is absent. The
+/// cause stays in the kind and in the message, for the log.
 pub fn status_to_vfs_error(status: &Status) -> VfsError {
     let message = format!("jj-daemon: {}: {}", status.code(), status.message());
     match status.code() {
-        Code::NotFound => VfsError::not_found_with_message(message),
-        Code::InvalidArgument => VfsError::invalid_argument(message),
+        // The store lost an object a tree names: not transient, and not an
+        // absent name.
+        Code::NotFound => VfsError::data_loss(message).with_errno(libc::EIO),
+        // A request jj-daemon refused: a bug on one side or the other.
+        Code::InvalidArgument => VfsError::internal(message).with_errno(libc::EIO),
         // The proto reserves FAILED_PRECONDITION for Hello and unknown
         // workspaces, never an errno for a filesystem call: EIO.
         Code::FailedPrecondition => VfsError::failed_precondition(message).with_errno(libc::EIO),

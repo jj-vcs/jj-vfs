@@ -348,8 +348,9 @@ pub mod open_content_response {
         /// The content of a jj-server file could not be fetched into jj-daemon's
         /// cache (jj-server failed or stalled, or the cache could not store it):
         /// ReadFile would fail with the same status, after waiting for a second
-        /// fetch. The read fails with the errno ReadFile gives the status, and
-        /// jjfsd does not ask again through ReadFile.
+        /// fetch. The read fails as ReadFile would for the status (EIO, as the
+        /// error table at the top of this file says), and jjfsd does not ask
+        /// again through ReadFile.
         #[prost(message, tag = "4")]
         Error(super::OpenContentError),
     }
@@ -368,9 +369,9 @@ pub struct OpenContentFile {
 pub struct OpenContentUseReadFile {}
 /// Why the content could not be fetched, as the status ReadFile would have
 /// failed with: `code` is a google.rpc.Code (for example 14, UNAVAILABLE,
-/// when jj-server stalled or failed, which is EIO, or 5, NOT_FOUND, when it
-/// has no such file, which is ENOENT), and `message` says what happened, in
-/// at most
+/// when jj-server stalled or failed, or 5, NOT_FOUND, when it has no such
+/// file; the read is EIO for both, as for every status), and `message` says
+/// what happened, in at most
 /// jjfsd_proto::content::MAX_ERROR_MESSAGE_BYTES (1 KiB).
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

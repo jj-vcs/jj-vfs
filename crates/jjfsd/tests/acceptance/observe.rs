@@ -119,6 +119,26 @@ pub fn listing(dir: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The first 4 KiB of `path`, read with `O_DIRECT`: past the page cache, so
+/// a failure carries the file system's own errno, where a buffered read
+/// fails with `EIO` whatever it was.
+pub fn read_direct(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    /// `O_DIRECT` may want a buffer aligned to the block size.
+    #[repr(C, align(4096))]
+    struct Block([u8; 4096]);
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)?;
+    let mut block = Box::new(Block([0; 4096]));
+    let n = file.read_at(&mut block.0, 0)?;
+    Ok(block.0[..n].to_vec())
+}
+
 /// The errno of a failed call, or `None` if it succeeded. An error without
 /// an errno is a harness error.
 pub fn errno<T>(result: io::Result<T>) -> Option<i32> {

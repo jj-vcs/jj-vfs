@@ -256,13 +256,13 @@ descriptor distinct from a FUSE backing registration and a logical handle.
 Exercise both [descriptor delivery](../crates/jjfsd/tests/grpc_content.rs)
 and [consumer reads](../crates/jjfsd/tests/read_content.rs).
 
-### Proposed fetch policy
+### Fetch policy
 
-The [current client](../crates/jjfsd/src/cas_grpc.rs) maps `NOT_FOUND`
-to `ENOENT` and `INVALID_ARGUMENT` to `EINVAL`. Change the mapping,
-protocol comments and [client tests](../crates/jjfsd/tests/grpc_cas.rs)
-together in a separate change. Keep the wire fields intact. Apply the
-client rule to old and new servers before relying on a server rollout.
+The [client](../crates/jjfsd/src/cas_grpc.rs) follows this policy for every
+fetch. The tests of the [calls](../crates/jjfsd/tests/grpc_cas.rs) and of
+[OpenContent](../crates/jjfsd/tests/grpc_content.rs) cover each RPC with
+the statuses below. The wire fields are unchanged and the rule holds with old and
+new servers.
 
 Once a parent lists a name, failure to obtain its bytes, size, symlink target or
 subtree must never turn that name into a negative lookup. Apply the rule

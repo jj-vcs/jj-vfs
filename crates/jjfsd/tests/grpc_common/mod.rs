@@ -200,6 +200,12 @@ pub struct Fake {
     pub symlinks: Mutex<HashMap<Vec<u8>, String>>,
     /// Makes `StatFile` fail with this status.
     pub stat_status: Mutex<Option<Code>>,
+    /// Makes `ReadTree` fail with this status.
+    pub read_tree_status: Mutex<Option<Code>>,
+    /// Makes `ReadFile` fail with this status.
+    pub read_file_status: Mutex<Option<Code>>,
+    /// Makes `ReadSymlink` fail with this status.
+    pub read_symlink_status: Mutex<Option<Code>>,
     /// Makes every `WriteFile` fail with this status, right after its header.
     pub write_status: Mutex<Option<Code>>,
     /// Makes `ReadSymlink` never answer.
@@ -360,6 +366,9 @@ impl VfsObjects for Objects {
         self.0.tree_reply.pause().await;
         let delay = *self.0.read_tree_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
+        if let Some(code) = *self.0.read_tree_status.lock().unwrap() {
+            return Err(Status::new(code, "injected"));
+        }
         let trees = self.0.trees.lock().unwrap();
         let entries = trees
             .get(&request.tree_id)
@@ -420,6 +429,9 @@ impl VfsObjects for Objects {
         let request = request.into_inner();
         self.0
             .note("read_file", &request.workspace, &request.repo_path);
+        if let Some(code) = *self.0.read_file_status.lock().unwrap() {
+            return Err(Status::new(code, "injected"));
+        }
         let files = self.0.files.lock().unwrap();
         let data = files
             .get(&request.file_id)
@@ -533,6 +545,9 @@ impl VfsObjects for Objects {
             .note("read_symlink", &request.workspace, &request.repo_path);
         if *self.0.hang_read_symlink.lock().unwrap() {
             std::future::pending::<()>().await;
+        }
+        if let Some(code) = *self.0.read_symlink_status.lock().unwrap() {
+            return Err(Status::new(code, "injected"));
         }
         let target = self
             .0

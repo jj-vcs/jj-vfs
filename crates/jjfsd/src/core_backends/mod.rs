@@ -56,6 +56,7 @@ pub use symlink::TreeSymlink;
 pub use workspace::DirectoryEntry;
 pub use workspace::ObjectSource;
 pub use workspace::Pending;
+pub use workspace::PendingKind;
 pub use workspace::Reply;
 pub use workspace::Workspace;
 

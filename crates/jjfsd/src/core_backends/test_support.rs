@@ -452,3 +452,15 @@ pub fn pending<T>(reply: Reply<T>) -> Pending<T> {
         Reply::Pending(pending) => pending,
     }
 }
+
+/// Cancels, and the operation must end at once, whatever is still held.
+pub fn cancel_ends<T>(f: &Fixture, started: &mpsc::Receiver<VfsResult<T>>) {
+    f.workspace.cancel_pending();
+    let ended = started.recv_timeout(Duration::from_secs(5));
+    assert_cancelled(ended.expect("the operation still waits"));
+}
+
+pub fn assert_cancelled<T>(result: VfsResult<T>) {
+    let error = result.err().expect("there is an answer");
+    assert_eq!(error.kind(), VfsErrorKind::Cancelled);
+}

@@ -692,3 +692,17 @@ fn a_root_is_never_replaced() {
     assert!(Arc::ptr_eq(&before, &f.store.get_inode(ROOT).unwrap()));
     assert_eq!(f.states.taken(), 0);
 }
+
+#[test]
+fn a_cancel_ends_a_listing_and_leaves_the_directory_cold() {
+    let f = tree_fixture(files);
+    let hold = f.daemon.hold(|_, _| true);
+    let opendir = pending(f.open_directory(ROOT));
+    assert_eq!(opendir.kind(), PendingKind::Short);
+    let opendir = start(opendir);
+    hold.wait_for(1);
+    cancel_ends(&f, &opendir);
+    // Nor does a failure stand.
+    assert!(f.state(ROOT).needs_listing().unwrap());
+    assert_eq!(f.states.taken(), 1);
+}

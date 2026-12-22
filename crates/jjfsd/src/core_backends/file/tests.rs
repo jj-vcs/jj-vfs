@@ -22,6 +22,8 @@ use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::InodeId;
 
 use super::super::test_support::*;
+use super::super::workspace::HUGE_MIN_BYTES;
+use super::super::workspace::HUGE_READS;
 use super::super::workspace::LARGE_READS;
 use super::super::workspace::SMALL_READS;
 use super::super::*;
@@ -746,6 +748,114 @@ fn only_a_few_files_are_downloaded_at_a_time() {
         drop(hold);
         for read in &reads {
             assert_eq!(soon(read).unwrap(), [1; 5]);
+        }
+    }
+}
+
+/// Known before it runs, and the most that it can become.
+#[test]
+fn a_pending_answer_says_what_it_may_wait_for() {
+    let f = Arc::new(fixture());
+    let (small, large) = (pattern(HANDOFF_MIN), pattern(HANDOFF_MIN + 1));
+    for (name, content, sized, kind) in [
+        ("small", &small, true, PendingKind::SmallContent),
+        ("large", &large, true, PendingKind::LargeContent),
+        // Its size comes first and may be anything.
+        ("unknown", &small, false, PendingKind::LargeContent),
+    ] {
+        let file = Open::again(&f, f.add_file(f.tree_file(name, content, sized)));
+        assert_eq!(pending(file.start(0, 10)).kind(), kind, "{name}");
+        if !sized {
+            let getattr = pending(f.workspace.getattr(&f.op, file.ino));
+            assert_eq!(getattr.kind(), PendingKind::Short);
+        }
+    }
+}
+
+#[test]
+fn a_cancel_ends_a_read_and_keeps_nothing() {
+    for (len, rpc) in [(1000, Rpc::ReadFile), (HANDOFF_MIN + 1, Rpc::OpenContent)] {
+        let file = Open::new(&pattern(len));
+        let hold = file.f.daemon.hold(move |called, _| called == rpc);
+        let read = start(pending(file.start(0, 10)));
+        hold.wait_for(1);
+        cancel_ends(&file.f, &read);
+        assert!(file.holds_nothing());
+        // Nor does a failure stand.
+        assert!(file.state().plan_read(0, 10).is_ok());
+    }
+}
+
+/// More reads than there are turns: most of them only wait for one.
+#[test]
+fn a_cancel_ends_every_wait_for_a_turn() {
+    let f = Arc::new(fixture());
+    let hold = f.daemon.hold(|_, _| true);
+    let reads: Vec<_> = (0..100)
+        .map(|n| {
+            let ino = f.add_file(f.tree_file(&n.to_string(), b"hello", true));
+            start(pending(Open::again(&f, ino).start(0, 5)))
+        })
+        .collect();
+    hold.wait_for(SMALL_READS);
+    for read in &reads {
+        cancel_ends(&f, read);
+    }
+    assert!(f.daemon.fake.calls().read_file < 100);
+}
+
+/// Huge files leave turns for other large ones. A cancel ends the wait of a
+/// huge one for the others of its kind, and its wait for a turn.
+#[test]
+fn a_cancel_ends_both_waits_of_a_huge_file() {
+    for huge_first in [true, false] {
+        let f = Arc::new(fixture());
+        let hold = f.daemon.hold(|_, _| true);
+        let read = |name: String, size: u64| {
+            let mut file = f.tree_file(&name, b"never asked for", false);
+            file.size = Some(size);
+            start(pending(Open::again(&f, f.add_file(file)).start(0, 5)))
+        };
+        let huge = || (0..LARGE_READS).map(|n| read(format!("huge{n}"), HUGE_MIN_BYTES + 1));
+        let large = || (0..LARGE_READS).map(|n| read(format!("large{n}"), HUGE_MIN_BYTES));
+        let mut reads = Vec::new();
+        if huge_first {
+            reads.extend(huge());
+            hold.wait_for(HUGE_READS);
+            assert!(hold.none_for(Duration::from_millis(200)));
+        }
+        reads.extend(large());
+        hold.wait_for(LARGE_READS - if huge_first { HUGE_READS } else { 0 });
+        if !huge_first {
+            reads.extend(huge());
+        }
+        assert!(hold.none_for(Duration::from_millis(200)));
+        f.workspace.cancel_pending();
+        for read in &reads {
+            assert_eq!(soon(read).unwrap_err().kind(), VfsErrorKind::Cancelled);
+        }
+    }
+}
+
+/// Either the whole answer or `Cancelled`, and what is kept is good.
+#[test]
+fn a_cancel_that_meets_the_answer_gives_one_of_the_two() {
+    let content = pattern(1000);
+    for n in 0..60 {
+        let file = Open::new(&content);
+        let read = start(pending(file.start(0, 10)));
+        std::thread::sleep(Duration::from_micros(10 * n));
+        file.f.workspace.cancel_pending();
+        match soon(&read) {
+            Ok(bytes) => {
+                assert_eq!(bytes, content[..10]);
+                assert_eq!(ready(file.start(0, 1000)).unwrap(), content);
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), VfsErrorKind::Cancelled);
+                assert!(file.holds_nothing());
+                assert!(file.state().plan_read(0, 10).is_ok());
+            }
         }
     }
 }

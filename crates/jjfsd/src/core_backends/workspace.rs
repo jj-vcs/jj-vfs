@@ -37,7 +37,8 @@
 //!   fail as it did. Besides, only a few contents are downloaded at a time, and
 //!   the next ones wait for their turn (see [`super::turns`]). Large files and
 //!   small ones have turns of their own. So a stuck large file delays no size,
-//!   target, tree or small file.
+//!   target, tree or small file. But see [`PendingKind`] for content that is
+//!   replaced.
 //! * **When jj-daemon stands still,** a failed call ends the operation, so it
 //!   tries again only after an answer. A size, a target or a tree fails after
 //!   one call deadline (10 s). A read fails after two, one for its turn and one
@@ -49,6 +50,9 @@
 //!   huge file waits for `n / 6 + 1` other huge ones before it joins the queue
 //!   of the large ones. Reads of one file come one after the other, and without
 //!   a descriptor each window is a download of its own.
+//! * **When the connection has ended,** [`Workspace::cancel_pending`] ends
+//!   every wait. A cancelled fetch leaves no failure standing and keeps
+//!   nothing.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -71,6 +75,7 @@ use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::OpenOutcome;
 use core_vfs::core_vfs::vfs_core::VfsCore;
+use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
@@ -96,7 +101,7 @@ mod tests;
 /// under it.
 const TRIES: usize = 4;
 
-/// How many large files, of more than 512 KiB, are downloaded at a time, for a
+/// How many large files (see [`PendingKind`]) are downloaded at a time, for a
 /// descriptor or for ranges. The downloads share the link, and each has to end
 /// by its [`crate::cas_grpc::fetch_deadline`]. Eight files of 1 MiB do on a
 /// link of 64 KiB/s, eight of any size on one of 512 KiB/s.
@@ -123,6 +128,8 @@ pub struct ObjectSource {
     runtime: tokio::runtime::Handle,
     /// A read takes one before it downloads anything.
     pub(super) turns: ContentTurns,
+    /// Fires once nobody can receive an answer any more.
+    cancelled: CancellationToken,
 }
 
 impl ObjectSource {
@@ -138,6 +145,7 @@ impl ObjectSource {
             slots,
             runtime,
             turns: ContentTurns::new(),
+            cancelled: CancellationToken::new(),
         }
     }
 
@@ -145,18 +153,31 @@ impl ObjectSource {
     /// its deadline in the [`CasClient`]. There is no limit here: each fetch
     /// blocks the thread of its caller, and what it brings is small. Content
     /// takes a turn besides.
-    pub(super) fn fetch<T>(&self, fetch: impl Future<Output = T>) -> T {
-        self.runtime.block_on(fetch)
+    ///
+    /// [`Workspace::cancel_pending`] drops the fetch where it waits. So a fetch
+    /// changes no state itself: its caller does, with what it returns.
+    pub(super) fn fetch<T, E: From<VfsError>>(
+        &self,
+        fetch: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = self.cancelled.cancelled() => Err(cancelled().into()),
+                result = fetch => result,
+            }
+        })
     }
 
     /// Waits until no other request holds `fetching`, called with no lock held.
     /// Who holds it fetches; dropping the guard lets the next one go on, after
     /// a panic too.
+    /// [`Workspace::cancel_pending`] ends this wait and the fetch it waits for.
     pub(super) fn alone<'a>(
         &self,
         fetching: &'a tokio::sync::Mutex<()>,
-    ) -> tokio::sync::MutexGuard<'a, ()> {
-        self.fetch(fetching.lock())
+    ) -> VfsResult<tokio::sync::MutexGuard<'a, ()>> {
+        self.fetch(async { Ok(fetching.lock().await) })
     }
 }
 
@@ -171,13 +192,40 @@ pub enum Reply<T> {
 /// The rest of an operation that has to wait for jj-daemon. Dropping it gives
 /// the operation up.
 #[must_use = "the operation is given up unless it runs"]
-pub struct Pending<T>(Box<dyn FnOnce() -> VfsResult<T> + Send>);
+pub struct Pending<T> {
+    kind: PendingKind,
+    run: Box<dyn FnOnce() -> VfsResult<T> + Send>,
+}
+
+/// What a [`Pending`] may wait for, all the way to its answer, as long as the
+/// content of the file stays. If other content replaces it while the answer
+/// runs, it waits for that too, whatever its size: an answer for a small file
+/// can then take as long as one for a large file.
+///
+/// A transport needs threads of its own for each kind. With shared ones, stuck
+/// reads of large files would keep them all, and nothing else would go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingKind {
+    /// Sizes, symlink targets and trees. Each call has one call deadline (10
+    /// s). A tree takes a call for each page, and an hour at the most.
+    Short,
+    /// The content of a file up to 512 KiB, which can take minutes.
+    SmallContent,
+    /// The content of a larger file, which can take hours. Also of a file whose
+    /// size is not known yet; a lookup or a `getattr` finds it out.
+    LargeContent,
+}
 
 impl<T> Pending<T> {
+    pub fn kind(&self) -> PendingKind {
+        self.kind
+    }
+
     /// Fetches what is missing and answers. Blocks for as long as jj-daemon
-    /// takes, so it must not run in async code nor under a lock.
+    /// takes, or until [`Workspace::cancel_pending`], so it must not run in
+    /// async code nor under a lock.
     pub fn run(self) -> VfsResult<T> {
-        (self.0)()
+        (self.run)()
     }
 }
 
@@ -274,7 +322,7 @@ impl Workspace {
         size: u32,
     ) -> Reply<Vec<u8>> {
         let op = *op;
-        self.serve(move |workspace| {
+        self.serve_as(content_kind, move |workspace| {
             if workspace.handles().get(&fh) != Some(&ino) {
                 return Err(VfsError::from_errno(libc::EBADF));
             }
@@ -345,16 +393,40 @@ impl Workspace {
         self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ends every pending answer that runs with the kind `Cancelled`, wherever
+    /// it waits, and every one that is run later at once. Nothing takes it
+    /// back.
+    ///
+    /// For the moment when nobody can receive an answer any more: the
+    /// connection has ended. Not for an unmount, after which programs with an
+    /// open file are still served.
+    pub fn cancel_pending(&self) {
+        self.source.cancelled.cancel();
+    }
+
     /// Answers with what `call` returns, once nothing is missing for it.
     fn serve<T: 'static>(
         self: &Arc<Self>,
+        call: impl Fn(&Self) -> VfsResult<T> + Send + 'static,
+    ) -> Reply<T> {
+        self.serve_as(|_| PendingKind::Short, call)
+    }
+
+    /// The same. `kind` tells from the first fetch what the answer may wait
+    /// for.
+    fn serve_as<T: 'static>(
+        self: &Arc<Self>,
+        kind: fn(&Fetch) -> PendingKind,
         call: impl Fn(&Self) -> VfsResult<T> + Send + 'static,
     ) -> Reply<T> {
         match self.step(&call, &mut Held::new()) {
             Step::Done(result) => Reply::Ready(result),
             Step::Fetch(fetch) => {
                 let workspace = Arc::clone(self);
-                Reply::Pending(Pending(Box::new(move || workspace.finish(&call, fetch))))
+                Reply::Pending(Pending {
+                    kind: kind(&fetch),
+                    run: Box::new(move || workspace.finish(&call, fetch)),
+                })
             }
         }
     }
@@ -362,6 +434,10 @@ impl Workspace {
     fn finish<T>(&self, call: &impl Fn(&Self) -> VfsResult<T>, mut fetch: Fetch) -> VfsResult<T> {
         let mut held = Held::new();
         for _ in 0..TRIES {
+            // Here too: what was missing may have come from another operation.
+            if self.source.cancelled.is_cancelled() {
+                return Err(cancelled());
+            }
             match fetch {
                 Fetch::Size(state) => state.fetch_size(&self.source)?,
                 Fetch::Target(state) => state.fetch_target(&self.source)?,
@@ -421,6 +497,18 @@ fn check_directory_handle(fh: FileHandle) -> VfsResult<()> {
     } else {
         Err(VfsError::from_errno(libc::EBADF))
     }
+}
+
+/// What a read may wait for that starts with `fetch`.
+fn content_kind(fetch: &Fetch) -> PendingKind {
+    match fetch {
+        Fetch::Content(_, plan) if !plan.is_large() => PendingKind::SmallContent,
+        _ => PendingKind::LargeContent,
+    }
+}
+
+fn cancelled() -> VfsError {
+    VfsError::cancelled("the connection has ended").with_errno(libc::EIO)
 }
 
 fn gave_up() -> VfsError {

@@ -270,7 +270,7 @@ impl DirectoryState {
         source: &ObjectSource,
     ) -> VfsResult<()> {
         let fetching = Arc::clone(&self.lock()?.fetching);
-        let _alone = source.alone(&fetching);
+        let _alone = source.alone(&fetching)?;
         if !self.needs_listing()? {
             return Ok(());
         }

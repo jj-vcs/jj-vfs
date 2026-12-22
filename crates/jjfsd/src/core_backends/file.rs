@@ -165,6 +165,13 @@ enum FetchError {
     WrongReply(VfsError),
 }
 
+/// For a fetch that was cancelled.
+impl From<VfsError> for FetchError {
+    fn from(error: VfsError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 impl Inner {
     fn pieces(&self) -> impl Iterator<Item = Arc<Piece>> + '_ {
         self.pieces.iter().filter_map(Weak::upgrade)
@@ -227,6 +234,10 @@ impl Inner {
 }
 
 impl ContentFetch {
+    pub(super) fn is_large(&self) -> bool {
+        is_large(self.size)
+    }
+
     /// Asks jj-daemon, with no lock held and in turn: for the descriptor if
     /// the read may have it, else for each range.
     async fn run(&self, source: &ObjectSource) -> Result<Fetched, FetchError> {
@@ -394,7 +405,7 @@ impl FileState {
         source: &ObjectSource,
     ) -> VfsResult<Vec<Arc<Piece>>> {
         let fetching = Arc::clone(&self.lock()?.fetching);
-        let _alone = source.alone(&fetching);
+        let _alone = source.alone(&fetching)?;
         if self.lock()?.opens == 0 {
             // Closed meanwhile, so nothing is kept, a failure neither. The core
             // refuses the handle.

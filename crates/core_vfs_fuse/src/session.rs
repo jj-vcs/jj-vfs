@@ -18,6 +18,7 @@ use std::io;
 use std::os::fd::AsFd as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -32,6 +33,8 @@ use crate::invalidate::KernelCache;
 use crate::operations::Operations;
 use crate::own_mount::Connection;
 use crate::own_mount::OwnMount;
+use crate::passthrough::BackedOpens;
+use crate::passthrough::Passthrough;
 use crate::reply::Replies;
 
 /// How long dropping a [`Session`] waits for the request threads.
@@ -46,6 +49,8 @@ const DROP_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct Session {
     kernel_cache: KernelCache,
+    /// Weak: the file system ends with the session thread, not with this.
+    backed: Option<Weak<BackedOpens>>,
     /// Until it is known to be gone.
     mount: Option<OwnMount>,
     /// Gets the result once every request thread has finished and `destroy`
@@ -77,10 +82,17 @@ impl Session {
         config: &SessionConfig,
         invalidator: &Invalidator,
     ) -> Result<Self, TransportError> {
+        let backed = operations.backing_files().is_some().then(|| {
+            Arc::new(BackedOpens {
+                operations: Arc::clone(&operations),
+                passthrough: Passthrough::new(),
+            })
+        });
         let dispatch = Dispatch {
             operations,
             options: config.kernel,
-            origin: invalidator.origin(),
+            invalidator: invalidator.clone(),
+            backed: backed.clone(),
             replies: Arc::new(Replies {
                 ttls: config.cache,
                 ..Replies::default()
@@ -125,6 +137,7 @@ impl Session {
             })?;
         Ok(Self {
             kernel_cache,
+            backed: backed.as_ref().map(Arc::downgrade),
             mount: Some(mount),
             finished,
             unmount_refused: false,
@@ -134,6 +147,17 @@ impl Session {
     /// Invalidates the kernel's caches of this mount on the calling thread.
     pub fn kernel_cache(&self) -> KernelCache {
         self.kernel_cache.clone()
+    }
+
+    /// Whether opens may use the [`BackingFiles`] now: the kernel offers
+    /// passthrough and has not refused a file for lack of privilege.
+    ///
+    /// [`BackingFiles`]: crate::BackingFiles
+    pub fn passthrough_active(&self) -> bool {
+        self.backed
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|backed| backed.passthrough.is_active())
     }
 
     /// Waits until the file system is unmounted from outside (for example with

@@ -28,6 +28,7 @@ use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::types::TimeOrNow;
 
+use crate::passthrough::BackingFiles;
 use crate::reply::AttrReply;
 use crate::reply::CreateReply;
 use crate::reply::DataReply;
@@ -38,14 +39,6 @@ use crate::reply::EntryReply;
 use crate::reply::OpenReply;
 use crate::reply::StatfsReply;
 use crate::reply::WriteReply;
-
-/// What the kernel granted of the [`KernelOptions`] asked for.
-///
-/// [`KernelOptions`]: crate::KernelOptions
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Granted {
-    pub passthrough: bool,
-}
 
 /// The changes of one `setattr`. `None` leaves a field as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,8 +78,15 @@ fn unsupported() -> VfsError {
 #[expect(unused_variables, clippy::too_many_arguments)]
 pub trait Operations: Send + Sync + 'static {
     /// Called once, before any request. An error fails the mount.
-    fn init(&self, granted: Granted) -> VfsResult<()> {
+    fn init(&self) -> VfsResult<()> {
         Ok(())
+    }
+
+    /// The backing files of opens, if there are any. The kernel is asked for
+    /// passthrough only then, because the mount then counts as one level of
+    /// file system stacking. Must always give the same answer.
+    fn backing_files(&self) -> Option<&dyn BackingFiles> {
+        None
     }
 
     /// The session is over: every request was answered and no other call

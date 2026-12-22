@@ -175,6 +175,8 @@ The external fuser trait and the local Filesystem trait have separate rows.
 
 ### Legacy core and transport
 
+* [BackingFiles](../crates/core_vfs_fuse/src/passthrough.rs)
+  * [FilesystemOperations in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
 * [Clock](../crates/core_vfs_reimpl/src/clock.rs)
   * [RealClock in clock.rs](../crates/core_vfs_reimpl/src/clock.rs)
 * [DirectoryBackend](../crates/core_vfs_reimpl/src/backends/directory_backend.rs)
@@ -186,11 +188,13 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [Closure blanket implementation in hydrating_directory_backend.rs](../crates/core_vfs_reimpl/src/hydrating_directory_backend.rs)
 * [InvalidationNotifier](../crates/core_vfs_reimpl/src/filesystem.rs)
   * [FuserNotifier in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
-* [OpenSink](../crates/core_vfs_reimpl/src/passthrough.rs)
-  * [OpenReply in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
-  * [CreateReply in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
-* [fuser::Filesystem](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
-  * [FuserAdapter in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
+* [OpenSink](../crates/core_vfs_fuse/src/passthrough.rs)
+  * [OpenedSink in reply.rs](../crates/core_vfs_fuse/src/reply.rs)
+  * [CreatedSink in reply.rs](../crates/core_vfs_fuse/src/reply.rs)
+* [Operations](../crates/core_vfs_fuse/src/operations.rs)
+  * [FilesystemOperations in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
+* [fuser::Filesystem](../crates/core_vfs_fuse/src/dispatch.rs)
+  * [Dispatch in dispatch.rs](../crates/core_vfs_fuse/src/dispatch.rs)
 
 ### Daemon
 

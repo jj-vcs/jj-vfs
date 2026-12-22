@@ -17,8 +17,8 @@
 //!
 //! * [`core_vfs_fuse`] mounts, converts requests, sends replies and counts the
 //!   kernel's references. This module implements its [`Operations`] over this
-//!   dispatcher and holds what is specific to it: the cache timeouts and kernel
-//!   options, and passthrough.
+//!   dispatcher and holds what is specific to it: the cache timeouts, the
+//!   kernel options and the offer of backing files.
 //! * This dispatcher counts lookups in its store as well. Each count is one the
 //!   transport was handed, and goes back with [`Operations::forgotten`]; one
 //!   that never reached the transport is taken back here.
@@ -38,12 +38,9 @@
 //!   dropped if the daemon crashed.
 //! * Passthrough is on by default (`AdapterConfig::passthrough`) and applies
 //!   only to opens and creates whose backend offers a backing file (overlay
-//!   files only; see `passthrough`): those bypass the daemon's write path. A
-//!   registration the kernel refuses with `EPERM` turns it off for the session
-//!   and the open is served normally. It wins over the writeback cache. A
-//!   passthrough reply carries no `FOPEN_KEEP_CACHE` (the kernel rejects it),
-//!   and the last passthrough `release` of an inode invalidates its cached
-//!   attributes, as `mmap` writes through the backing file change them unseen.
+//!   files only): those bypass the daemon's write path. The backends decide
+//!   which files those are; the transport registers them, falls back when the
+//!   kernel refuses, and keeps each inode on one path (see [`BackingFiles`]).
 //! * Implements [`InvalidationNotifier`] over the session's [`KernelCache`] and
 //!   installs it with `Filesystem::set_notifier` once the session runs.
 //! * For the demo it never invalidates inside a FUSE callback: the README's
@@ -59,14 +56,12 @@
 //! [`InvalidationNotifier`]: crate::filesystem::InvalidationNotifier
 
 use std::ffi::OsStr;
-use std::io;
+use std::fs::File;
 use std::num::NonZeroU16;
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use core_vfs::core_vfs::op_context::OpContext;
@@ -75,7 +70,7 @@ use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs_fuse::AttrChanges;
 use core_vfs_fuse::AttrReply;
-use core_vfs_fuse::Backing;
+use core_vfs_fuse::BackingFiles;
 use core_vfs_fuse::CacheTtls;
 use core_vfs_fuse::CreateReply;
 use core_vfs_fuse::DataReply;
@@ -83,7 +78,6 @@ use core_vfs_fuse::DirectoryPlusReply;
 use core_vfs_fuse::DirectoryReply;
 use core_vfs_fuse::EmptyReply;
 use core_vfs_fuse::EntryReply;
-use core_vfs_fuse::Granted;
 use core_vfs_fuse::Invalidator;
 use core_vfs_fuse::KernelCache;
 use core_vfs_fuse::KernelOptions;
@@ -95,19 +89,15 @@ use core_vfs_fuse::Statfs;
 use core_vfs_fuse::StatfsReply;
 use core_vfs_fuse::WriteReply;
 
-use crate::error::VfsError;
 use crate::error::VfsResult;
 use crate::filesystem::FileAttr;
 use crate::filesystem::Filesystem;
 use crate::filesystem::InvalidationNotifier;
 use crate::filesystem::SetAttrRequest;
-use crate::passthrough::OpenSink;
-use crate::passthrough::Passthrough;
 use crate::types::FileHandle;
 use crate::types::INodeNo;
 use crate::types::OpenFlags;
 use crate::types::RenameFlags;
-use crate::user_context::UserContext;
 
 /// Kernel cache timeouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +154,7 @@ pub struct AdapterConfig {
     /// `CAP_SYS_ADMIN`), the open is served through the daemon and the
     /// session carries on. The one open it fails is a backend offering a
     /// different file for an inode already open through passthrough (`EBUSY`;
-    /// see `passthrough`). It bypasses the daemon's
+    /// see [`BackingFiles`]). It bypasses the daemon's
     /// write path, which is why the backend decides what may use it (see
     /// [`crate::filesystem::BackingFile`]); the default hook offers nothing.
     /// Set it to `false` to rule it out. Even when on, it is requested from
@@ -210,7 +200,7 @@ impl AdapterConfig {
         }
     }
 
-    fn session_config(&self, supports_passthrough: bool) -> SessionConfig {
+    fn session_config(&self) -> SessionConfig {
         let workers = NonZeroUsize::new(self.n_threads).unwrap_or(NonZeroUsize::MIN);
         SessionConfig {
             cache: self.ttls(),
@@ -219,7 +209,6 @@ impl AdapterConfig {
                 readdirplus: self.readdirplus,
                 cache_symlinks: true,
                 writeback_cache: self.writeback_cache,
-                passthrough: self.passthrough && supports_passthrough,
                 abort_error: false,
                 max_background: NonZeroU16::new(self.max_background).or(Some(NonZeroU16::MIN)),
             },
@@ -235,28 +224,25 @@ pub struct FuserAdapter {
 }
 
 /// A running mount. Dropping it unmounts.
-pub struct MountSession {
-    session: Session,
-    passthrough_active: Arc<AtomicBool>,
-}
+pub struct MountSession(Session);
 
 impl MountSession {
     /// Whether passthrough is currently on: requested, granted by the kernel
     /// and not yet switched off by a refused backing file.
     pub fn passthrough_active(&self) -> bool {
-        self.passthrough_active.load(Ordering::Relaxed)
+        self.0.passthrough_active()
     }
 
     /// Waits until the filesystem is unmounted from outside (see
     /// [`core_vfs_fuse::Session::join`]).
     pub fn join(self) -> VfsResult<()> {
-        Ok(self.session.join()?)
+        Ok(self.0.join()?)
     }
 
     /// Unmounts, and waits for every process that still uses the mount and for
     /// the request threads (see [`core_vfs_fuse::Session::unmount`]).
     pub fn unmount(self) -> VfsResult<()> {
-        Ok(self.session.unmount()?)
+        Ok(self.0.unmount()?)
     }
 }
 
@@ -267,21 +253,15 @@ impl FuserAdapter {
 
     /// Mounts on `mountpoint` and serves requests on background threads.
     pub fn mount(self, mountpoint: &Path) -> VfsResult<MountSession> {
-        let config = self.config.session_config(self.fs.supports_passthrough());
-        let passthrough_active = Arc::new(AtomicBool::new(false));
-        let invalidator = Invalidator::new();
         let operations = Arc::new(FilesystemOperations {
             fs: Arc::clone(&self.fs),
-            passthrough: Passthrough::new(Arc::clone(&passthrough_active)),
-            invalidator: invalidator.clone(),
+            passthrough: self.config.passthrough && self.fs.supports_passthrough(),
         });
-        let session = Session::mount(operations, mountpoint, &config, &invalidator)?;
+        let config = self.config.session_config();
+        let session = Session::mount(operations, mountpoint, &config, &Invalidator::new())?;
         self.fs
             .set_notifier(Arc::new(KernelNotifier(session.kernel_cache())));
-        Ok(MountSession {
-            session,
-            passthrough_active,
-        })
+        Ok(MountSession(session))
     }
 }
 
@@ -375,98 +355,49 @@ fn reply_attr(reply: AttrReply, result: VfsResult<FileAttr>) {
 /// [`Operations`] over a [`Filesystem`]. Every call answers before it returns.
 struct FilesystemOperations {
     fs: Arc<dyn Filesystem>,
-    passthrough: Passthrough<Backing>,
-    invalidator: Invalidator,
+    /// Whether `fs` may offer backing files.
+    passthrough: bool,
 }
 
-impl FilesystemOperations {
-    /// The backend's backing file for an open of `ino`, asked for only when
-    /// the open may use one (see `Passthrough::wants_offer`).
-    fn offer_backing_file(
+impl BackingFiles for FilesystemOperations {
+    fn offer(&self, caller: &OpContext, node: core::InodeId, flags: OpenFlags) -> Option<File> {
+        let offer = self.fs.backing_file(caller.user, ino(node), flags)?;
+        if !offer.permits(flags) {
+            self.unused(caller, node);
+            return None;
+        }
+        Some(offer.file)
+    }
+
+    fn unused(&self, caller: &OpContext, node: core::InodeId) {
+        self.fs.backing_file_unused(caller.user, ino(node));
+    }
+
+    fn refused(
         &self,
-        user: UserContext,
-        ino: INodeNo,
-        flags: OpenFlags,
-    ) -> Option<crate::filesystem::BackingFile> {
-        if self.passthrough.wants_offer(ino) {
-            self.fs.backing_file(user, ino, flags)
-        } else {
-            None
+        caller: &OpContext,
+        node: core::InodeId,
+        handle: core::FileHandle,
+        created: bool,
+    ) {
+        let node = ino(node);
+        if let Err(error) = self.fs.release(caller.user, node, fh(handle)) {
+            tracing::warn!(ino = %node, %error, "releasing the handle of a refused open failed");
         }
-    }
-
-    /// Releases the backend's handle of an open that was failed after the
-    /// backend opened it: the kernel never learns of that handle, so it will
-    /// never send a `release` for it.
-    fn release_refused(&self, user: UserContext, ino: INodeNo, handle: FileHandle) {
-        if let Err(error) = self.fs.release(user, ino, handle) {
-            tracing::warn!(ino = %ino, %error, "releasing the handle of a refused open failed");
+        if created {
+            // The kernel got an error, not the entry the create counted.
+            self.fs.forget(node, 1);
         }
-    }
-}
-
-/// An `open` reply that can carry a passthrough backing file.
-struct OpenAnswer {
-    reply: OpenReply,
-    fh: FileHandle,
-    can_cache: bool,
-}
-
-impl OpenSink for OpenAnswer {
-    type Backing = Backing;
-
-    fn open_backing(&self, file: &std::fs::File) -> io::Result<Backing> {
-        self.reply.open_backing(file)
-    }
-
-    fn reply(self, backing: Option<&Backing>, keep_cache: bool) {
-        match backing {
-            Some(backing) => self.reply.opened_through(core_fh(self.fh), backing),
-            None => self
-                .reply
-                .opened(core_fh(self.fh), self.can_cache && keep_cache),
-        }
-    }
-
-    fn refuse(self, errno: i32) {
-        self.reply.error(&VfsError::from_errno(errno));
-    }
-}
-
-/// A `create` reply that can carry a passthrough backing file.
-struct CreateAnswer {
-    reply: CreateReply,
-    entry: EntryResult,
-    fh: FileHandle,
-    can_cache: bool,
-}
-
-impl OpenSink for CreateAnswer {
-    type Backing = Backing;
-
-    fn open_backing(&self, file: &std::fs::File) -> io::Result<Backing> {
-        self.reply.open_backing(file)
-    }
-
-    fn reply(self, backing: Option<&Backing>, keep_cache: bool) {
-        let fh = core_fh(self.fh);
-        match backing {
-            Some(backing) => self.reply.created_through(&self.entry, fh, backing),
-            None => self
-                .reply
-                .created(&self.entry, fh, self.can_cache && keep_cache),
-        }
-    }
-
-    fn refuse(self, errno: i32) {
-        self.reply.error(&VfsError::from_errno(errno));
     }
 }
 
 impl Operations for FilesystemOperations {
-    fn init(&self, granted: Granted) -> VfsResult<()> {
-        self.passthrough.set_active(granted.passthrough);
+    fn init(&self) -> VfsResult<()> {
         self.fs.init()
+    }
+
+    fn backing_files(&self) -> Option<&dyn BackingFiles> {
+        self.passthrough.then_some(self)
     }
 
     fn forgotten(&self, node: core::InodeId, references: u64) {
@@ -610,25 +541,8 @@ impl Operations for FilesystemOperations {
     }
 
     fn open(&self, caller: &OpContext, node: core::InodeId, flags: OpenFlags, reply: OpenReply) {
-        let (user, node) = (caller.user, ino(node));
-        match self.fs.open(user, node, flags) {
-            Ok(opened) => {
-                // The backend's `release` still runs for this handle.
-                let offer = self.offer_backing_file(user, node, flags);
-                let sink = OpenAnswer {
-                    reply,
-                    fh: opened.fh,
-                    can_cache: opened.can_cache,
-                };
-                let refused =
-                    self.passthrough
-                        .open_with(sink, node, opened.fh, flags, offer, || {
-                            self.fs.backing_file_unused(user, node);
-                        });
-                if refused.is_err() {
-                    self.release_refused(user, node, opened.fh);
-                }
-            }
+        match self.fs.open(caller.user, ino(node), flags) {
+            Ok(opened) => reply.opened(core_fh(opened.fh), opened.can_cache),
             Err(error) => reply.error(&error),
         }
     }
@@ -643,29 +557,12 @@ impl Operations for FilesystemOperations {
         flags: OpenFlags,
         reply: CreateReply,
     ) {
-        let user = caller.user;
-        match self.fs.create(user, ino(parent), name, mode, umask, flags) {
+        let result = self
+            .fs
+            .create(caller.user, ino(parent), name, mode, umask, flags);
+        match result {
             Ok((attr, opened)) => {
-                // Files a build creates are overlay files too: the same
-                // hook and rules as `open`.
-                let offer = self.offer_backing_file(user, attr.ino, flags);
-                let sink = CreateAnswer {
-                    reply,
-                    entry: entry(&attr),
-                    fh: opened.fh,
-                    can_cache: opened.can_cache,
-                };
-                let refused =
-                    self.passthrough
-                        .open_with(sink, attr.ino, opened.fh, flags, offer, || {
-                            self.fs.backing_file_unused(user, attr.ino);
-                        });
-                if refused.is_err() {
-                    // The kernel got an error, not the entry the create
-                    // counted.
-                    self.release_refused(user, attr.ino, opened.fh);
-                    self.fs.forget(attr.ino, 1);
-                }
+                reply.created(&entry(&attr), core_fh(opened.fh), opened.can_cache);
             }
             Err(error) => reply.error(&error),
         }
@@ -756,17 +653,7 @@ impl Operations for FilesystemOperations {
         handle: core::FileHandle,
         reply: EmptyReply,
     ) {
-        // The kernel registration first, then the backend's release (see
-        // `Passthrough::release_then`).
-        let (result, released) = self.passthrough.release_then(fh(handle), || {
-            self.fs.release(caller.user, ino(node), fh(handle))
-        });
-        if let Some(node) = released {
-            // The kernel never saw writes through the backing file change the
-            // size and times.
-            self.invalidator.attributes(inode_id(node));
-        }
-        reply_empty(reply, result);
+        reply_empty(reply, self.fs.release(caller.user, ino(node), fh(handle)));
     }
 
     fn opendir(&self, caller: &OpContext, node: core::InodeId, flags: OpenFlags, reply: OpenReply) {
@@ -868,3 +755,7 @@ impl Operations for FilesystemOperations {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/fuser_operations_test.rs"]
+mod fuser_operations_test;

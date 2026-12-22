@@ -17,19 +17,15 @@ use std::fs::File;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use core_vfs_fuse::fopen_flags;
+use core_vfs::core_vfs::types::FileHandle;
+use core_vfs::core_vfs::types::InodeId;
 
-use crate::filesystem::BackingFile;
-use crate::filesystem::BackingScope;
 use crate::passthrough::OpenRefused;
 use crate::passthrough::OpenSink;
 use crate::passthrough::Passthrough;
-use crate::types::FileHandle;
-use crate::types::INodeNo;
-use crate::types::OpenFlags;
+use crate::reply::fopen_flags;
 
 /// What a fake kernel saw.
 #[derive(Default)]
@@ -77,45 +73,41 @@ impl OpenSink for FakeOpen {
 
 struct Setup {
     passthrough: Passthrough<u32>,
-    active: Arc<AtomicBool>,
     kernel: Rc<RefCell<Kernel>>,
 }
 
 fn setup() -> Setup {
-    let active = Arc::new(AtomicBool::new(true));
+    let passthrough = Passthrough::new();
+    passthrough.set_active(true);
     Setup {
-        passthrough: Passthrough::new(active.clone()),
-        active,
+        passthrough,
         kernel: Rc::default(),
     }
 }
 
-fn backing(scope: BackingScope) -> Option<BackingFile> {
-    Some(BackingFile {
-        file: File::open("/dev/null").unwrap(),
-        scope,
-    })
+fn backing() -> Option<File> {
+    Some(File::open("/dev/null").unwrap())
 }
 
 impl Setup {
     /// An open that the module must not fail.
-    fn open(&self, ino: u64, fh: u64, flags: i32, offer: Option<BackingFile>) {
+    fn open(&self, ino: u64, fh: u64, flags: i32, offer: Option<File>) {
         self.try_open(ino, fh, flags, offer)
             .expect("the open was refused");
     }
 
+    /// The rules do not look at the flags.
     fn try_open(
         &self,
         ino: u64,
         fh: u64,
-        flags: i32,
-        offer: Option<BackingFile>,
+        _flags: i32,
+        offer: Option<File>,
     ) -> Result<(), OpenRefused> {
         self.passthrough.open(
             FakeOpen(self.kernel.clone()),
-            INodeNo::new(ino),
+            InodeId::new(ino),
             FileHandle::new(fh),
-            OpenFlags::new(flags),
             offer,
         )
     }
@@ -124,9 +116,9 @@ impl Setup {
 #[test]
 fn an_overlay_file_is_opened_through_its_backing_id() {
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().replies, vec![Some(1)]);
-    assert!(s.active.load(Ordering::Relaxed));
+    assert!(s.passthrough.is_active());
 }
 
 #[test]
@@ -145,21 +137,21 @@ fn a_writable_open_of_a_file_without_an_offer_never_gets_a_backing_id() {
     let kernel = s.kernel.borrow();
     assert_eq!(kernel.replies, vec![None; 4]);
     assert!(kernel.registered.is_empty());
-    assert!(s.active.load(Ordering::Relaxed));
+    assert!(s.passthrough.is_active());
 }
 
 #[test]
 fn a_refused_registration_falls_back_and_turns_passthrough_off() {
     let s = setup();
     s.kernel.borrow_mut().refuse_with = Some(libc::EPERM);
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     // The open still succeeded, through the standard path.
     assert_eq!(s.kernel.borrow().replies, vec![None]);
-    assert!(!s.active.load(Ordering::Relaxed));
+    assert!(!s.passthrough.is_active());
 
     // Later opens do not try again, even if the kernel would now accept.
     s.kernel.borrow_mut().refuse_with = None;
-    s.open(11, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(11, 2, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().replies, vec![None, None]);
     assert!(s.kernel.borrow().registered.is_empty());
 }
@@ -168,12 +160,12 @@ fn a_refused_registration_falls_back_and_turns_passthrough_off() {
 fn an_error_other_than_eperm_falls_back_for_that_open_only() {
     let s = setup();
     s.kernel.borrow_mut().refuse_with = Some(libc::EMFILE);
-    s.open(10, 1, libc::O_RDONLY, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDONLY, backing());
     assert_eq!(s.kernel.borrow().replies, vec![None]);
     // The session keeps passthrough: the next inode registers fine.
     assert!(s.passthrough.is_active());
     s.kernel.borrow_mut().refuse_with = None;
-    s.open(11, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(11, 2, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().replies, vec![None, Some(1)]);
 }
 
@@ -182,29 +174,29 @@ fn an_inode_with_a_normal_open_is_not_offered_passthrough() {
     let s = setup();
     // The kernel would fail an open that mixes the paths with EIO.
     s.open(10, 1, libc::O_RDWR, None);
-    assert!(!s.passthrough.wants_offer(INodeNo::new(10)));
-    s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    assert!(!s.passthrough.wants_offer(InodeId::new(10)));
+    s.open(10, 2, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().replies, vec![None, None]);
     assert!(s.kernel.borrow().registered.is_empty());
     // Once every normal open is closed, the inode may switch.
     let _ = s.passthrough.release(FileHandle::new(1));
     let _ = s.passthrough.release(FileHandle::new(2));
-    assert!(s.passthrough.wants_offer(INodeNo::new(10)));
-    s.open(10, 3, libc::O_RDWR, backing(BackingScope::Overlay));
+    assert!(s.passthrough.wants_offer(InodeId::new(10)));
+    s.open(10, 3, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().replies[2], Some(1));
 }
 
 #[test]
 fn a_live_registration_is_reused_after_passthrough_is_switched_off() {
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     s.passthrough.set_active(false);
     // Another inode is no longer offered; this one still must be, so that
     // its next open does not mix paths.
-    assert!(s.passthrough.wants_offer(INodeNo::new(10)));
-    assert!(!s.passthrough.wants_offer(INodeNo::new(11)));
-    s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
-    s.open(11, 3, libc::O_RDWR, backing(BackingScope::Overlay));
+    assert!(s.passthrough.wants_offer(InodeId::new(10)));
+    assert!(!s.passthrough.wants_offer(InodeId::new(11)));
+    s.open(10, 2, libc::O_RDWR, backing());
+    s.open(11, 3, libc::O_RDWR, backing());
     let kernel = s.kernel.borrow();
     assert_eq!(kernel.replies, vec![Some(1), Some(1), None]);
     assert_eq!(kernel.registered, vec![1]);
@@ -213,19 +205,11 @@ fn a_live_registration_is_reused_after_passthrough_is_switched_off() {
 #[test]
 fn a_different_file_offered_for_a_registered_inode_is_not_redirected() {
     let s = setup();
-    s.open(10, 1, libc::O_RDONLY, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDONLY, backing());
     // Same inode, another file (`/dev/zero` is not `/dev/null`). A normal
     // open here would be failed by the kernel with `EIO` (it rejects a mix
     // of backing and plain opens), so the module fails it explicitly.
-    let refused = s.try_open(
-        10,
-        2,
-        libc::O_RDWR,
-        Some(BackingFile {
-            file: File::open("/dev/zero").unwrap(),
-            scope: BackingScope::Overlay,
-        }),
-    );
+    let refused = s.try_open(10, 2, libc::O_RDWR, Some(File::open("/dev/zero").unwrap()));
     assert!(refused.is_err());
     {
         let kernel = s.kernel.borrow();
@@ -236,15 +220,15 @@ fn a_different_file_offered_for_a_registered_inode_is_not_redirected() {
     // The refused handle is not tracked: releasing it changes nothing, and
     // the first handle still holds the registration.
     assert_eq!(s.passthrough.release(FileHandle::new(2)), None);
-    s.open(10, 3, libc::O_RDONLY, backing(BackingScope::Overlay));
+    s.open(10, 3, libc::O_RDONLY, backing());
     assert_eq!(s.kernel.borrow().replies, vec![Some(1), Some(1)]);
 }
 
 #[test]
 fn handles_of_one_inode_share_one_registration_until_the_last_release() {
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
-    s.open(10, 2, libc::O_RDONLY, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
+    s.open(10, 2, libc::O_RDONLY, backing());
     {
         let kernel = s.kernel.borrow();
         assert_eq!(kernel.registered, vec![1]);
@@ -252,12 +236,12 @@ fn handles_of_one_inode_share_one_registration_until_the_last_release() {
     }
     let _ = s.passthrough.release(FileHandle::new(1));
     // Still used by handle 2: a third open reuses it.
-    s.open(10, 3, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 3, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().registered, vec![1]);
     let _ = s.passthrough.release(FileHandle::new(2));
     let _ = s.passthrough.release(FileHandle::new(3));
     // All closed: a new open registers afresh.
-    s.open(10, 4, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 4, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().registered, vec![1, 2]);
     // Releasing a handle that never used passthrough is harmless.
     let _ = s.passthrough.release(FileHandle::new(99));
@@ -295,8 +279,8 @@ fn a_normal_reply_keeps_the_cache_only_if_backend_and_module_allow() {
 #[test]
 fn a_registration_never_asks_the_kernel_to_keep_cached_pages() {
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
-    s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
+    s.open(10, 2, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().keep_cache, vec![false, false]);
 }
 
@@ -307,16 +291,16 @@ fn pages_cached_before_a_passthrough_period_are_not_kept_by_the_next_normal_open
     s.open(10, 1, libc::O_RDONLY, None);
     assert_eq!(s.passthrough.release(FileHandle::new(1)), None);
     // A passthrough period: writes and mmaps bypass the kernel's page cache.
-    s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 2, libc::O_RDWR, backing());
     assert_eq!(
         s.passthrough.release(FileHandle::new(2)),
-        Some(INodeNo::new(10))
+        Some(InodeId::new(10))
     );
     // The registration now fails (say the kernel is out of memory), so the
     // next open is a normal one. Keeping pages from before the passthrough
     // period would show stale data.
     s.kernel.borrow_mut().refuse_with = Some(libc::ENOMEM);
-    s.open(10, 3, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 3, libc::O_RDWR, backing());
     let kernel = s.kernel.borrow();
     assert_eq!(kernel.replies, vec![None, Some(1), None]);
     assert_eq!(kernel.keep_cache, vec![true, false, false]);
@@ -325,7 +309,7 @@ fn pages_cached_before_a_passthrough_period_are_not_kept_by_the_next_normal_open
 #[test]
 fn the_cache_may_be_kept_again_once_a_normal_open_dropped_the_stale_pages() {
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     let _ = s.passthrough.release(FileHandle::new(1));
     // Passthrough is gone for the session; this normal open drops the pages,
     // the next one may keep what was read since.
@@ -339,26 +323,26 @@ fn the_cache_may_be_kept_again_once_a_normal_open_dropped_the_stale_pages() {
 fn an_inode_that_was_never_on_passthrough_keeps_its_cache() {
     let s = setup();
     s.kernel.borrow_mut().refuse_with = Some(libc::ENOMEM);
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().keep_cache, vec![true]);
 }
 
 #[test]
 fn only_the_last_passthrough_release_of_an_inode_asks_for_its_attributes_to_be_dropped() {
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
-    s.open(10, 2, libc::O_RDONLY, backing(BackingScope::Overlay));
-    s.open(11, 3, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
+    s.open(10, 2, libc::O_RDONLY, backing());
+    s.open(11, 3, libc::O_RDWR, backing());
     // Writes through the backing file (and mmap) leave the kernel's size and
     // times stale; the registration closes with the last handle.
     assert_eq!(s.passthrough.release(FileHandle::new(1)), None);
     assert_eq!(
         s.passthrough.release(FileHandle::new(2)),
-        Some(INodeNo::new(10))
+        Some(InodeId::new(10))
     );
     assert_eq!(
         s.passthrough.release(FileHandle::new(3)),
-        Some(INodeNo::new(11))
+        Some(InodeId::new(11))
     );
     // A handle that never used passthrough, or an unknown one: nothing.
     s.passthrough.set_active(false);
@@ -372,20 +356,20 @@ fn an_error_that_depends_on_the_file_is_not_retried_for_that_inode() {
     for errno in [libc::ELOOP, libc::EBADF, libc::EOPNOTSUPP, libc::EINVAL] {
         let s = setup();
         s.kernel.borrow_mut().refuse_with = Some(errno);
-        s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+        s.open(10, 1, libc::O_RDWR, backing());
         let _ = s.passthrough.release(FileHandle::new(1));
         assert_eq!(s.kernel.borrow().attempts, 1);
         // Not asked for again, and not tried again if offered anyway.
         assert!(
-            !s.passthrough.wants_offer(INodeNo::new(10)),
+            !s.passthrough.wants_offer(InodeId::new(10)),
             "errno {errno}"
         );
-        s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+        s.open(10, 2, libc::O_RDWR, backing());
         assert_eq!(s.kernel.borrow().attempts, 1, "errno {errno}");
         assert_eq!(s.kernel.borrow().replies, vec![None, None]);
         // Other inodes and the session are unaffected.
         assert!(s.passthrough.is_active());
-        assert!(s.passthrough.wants_offer(INodeNo::new(11)));
+        assert!(s.passthrough.wants_offer(InodeId::new(11)));
     }
 }
 
@@ -393,11 +377,11 @@ fn an_error_that_depends_on_the_file_is_not_retried_for_that_inode() {
 fn a_transient_error_is_retried_on_the_next_open() {
     let s = setup();
     s.kernel.borrow_mut().refuse_with = Some(libc::ENOMEM);
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     let _ = s.passthrough.release(FileHandle::new(1));
-    assert!(s.passthrough.wants_offer(INodeNo::new(10)));
+    assert!(s.passthrough.wants_offer(InodeId::new(10)));
     s.kernel.borrow_mut().refuse_with = None;
-    s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 2, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().replies, vec![None, Some(1)]);
 }
 
@@ -441,12 +425,7 @@ fn test_eloop_from_a_stacked_backing_filesystem_is_not_retried_and_logged_per_in
     let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     tracing::subscriber::with_default(CountWarnings(warnings.clone()), || {
         for i in 0..100 {
-            s.open(
-                1000 + i,
-                1000 + i,
-                libc::O_RDWR,
-                backing(BackingScope::Overlay),
-            );
+            s.open(1000 + i, 1000 + i, libc::O_RDWR, backing());
         }
     });
     assert_eq!(s.kernel.borrow().replies, vec![None; 100]);
@@ -464,14 +443,13 @@ fn test_eloop_from_a_stacked_backing_filesystem_is_not_retried_and_logged_per_in
 
 impl Setup {
     /// Like `open`, counting the calls of the "offer unused" hook.
-    fn open_counting(&self, ino: u64, fh: u64, offer: Option<BackingFile>) -> usize {
+    fn open_counting(&self, ino: u64, fh: u64, offer: Option<File>) -> usize {
         let unused = std::cell::Cell::new(0);
         self.passthrough
             .open_with(
                 FakeOpen(self.kernel.clone()),
-                INodeNo::new(ino),
+                InodeId::new(ino),
                 FileHandle::new(fh),
-                OpenFlags::new(libc::O_RDWR),
                 offer,
                 || unused.set(unused.get() + 1),
             )
@@ -483,13 +461,9 @@ impl Setup {
 #[test]
 fn an_offer_the_kernel_used_is_not_reported_unused() {
     let s = setup();
-    assert_eq!(
-        s.open_counting(10, 1, backing(BackingScope::Overlay)),
-        0,
-        "registered"
-    );
+    assert_eq!(s.open_counting(10, 1, backing()), 0, "registered");
     // A second open joins the registration: the offer is used too.
-    assert_eq!(s.open_counting(10, 2, backing(BackingScope::Overlay)), 0);
+    assert_eq!(s.open_counting(10, 2, backing()), 0);
     // No offer, nothing to report.
     assert_eq!(s.open_counting(11, 3, None), 0);
 }
@@ -498,20 +472,20 @@ fn an_offer_the_kernel_used_is_not_reported_unused() {
 fn an_offer_the_kernel_refused_is_reported_unused_once() {
     let s = setup();
     s.kernel.borrow_mut().refuse_with = Some(libc::EPERM);
-    assert_eq!(s.open_counting(10, 1, backing(BackingScope::Overlay)), 1);
+    assert_eq!(s.open_counting(10, 1, backing()), 1);
     // Session off: later offers (if a backend still makes one) are unused too.
-    assert_eq!(s.open_counting(11, 2, backing(BackingScope::Overlay)), 1);
+    assert_eq!(s.open_counting(11, 2, backing()), 1);
 
     let s = setup();
     s.kernel.borrow_mut().refuse_with = Some(libc::EMFILE);
-    assert_eq!(s.open_counting(10, 1, backing(BackingScope::Overlay)), 1);
+    assert_eq!(s.open_counting(10, 1, backing()), 1);
 }
 
 #[test]
 fn an_offer_for_an_inode_with_a_normal_open_is_reported_unused() {
     let s = setup();
     s.open(10, 1, libc::O_RDWR, None);
-    assert_eq!(s.open_counting(10, 2, backing(BackingScope::Overlay)), 1);
+    assert_eq!(s.open_counting(10, 2, backing()), 1);
 }
 
 #[test]
@@ -520,12 +494,12 @@ fn an_open_between_the_two_halves_of_a_release_makes_its_own_registration() {
     // lands between the two must not join a registration of a file the
     // backend no longer holds (its writes would bypass the backend unseen).
     let s = setup();
-    s.open(10, 1, libc::O_RDWR, backing(BackingScope::Overlay));
+    s.open(10, 1, libc::O_RDWR, backing());
     assert_eq!(s.kernel.borrow().registered, vec![1]);
     let (_, released) = s.passthrough.release_then(FileHandle::new(1), || {
-        s.open(10, 2, libc::O_RDWR, backing(BackingScope::Overlay));
+        s.open(10, 2, libc::O_RDWR, backing());
     });
-    assert_eq!(released, Some(INodeNo::new(10)));
+    assert_eq!(released, Some(InodeId::new(10)));
     assert_eq!(
         s.kernel.borrow().registered,
         vec![1, 2],

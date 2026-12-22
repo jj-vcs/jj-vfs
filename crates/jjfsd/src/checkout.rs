@@ -109,6 +109,7 @@ use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
 use crate::read_only::WriteGate;
+use crate::snapshot::ChangesLeft;
 use crate::snapshot::count_and_record_changes;
 use crate::snapshot::has_changes;
 use crate::snapshot::jj_directory;
@@ -156,18 +157,26 @@ impl JjControlHandler {
     /// [`ControlHandler::has_dirty_entries`]; any are written to the
     /// overlay's manifest, for a stop that leaves them behind.
     pub fn changed_entry_count(&self) -> VfsResult<usize> {
+        Ok(self.changes_left()?.count)
+    }
+
+    /// [`Self::changed_entry_count`], with what becomes of the changes at a
+    /// stop. It neither asks jj-daemon for anything nor looks whether a
+    /// checkout made a change of an ignored entry: that is a snapshot's work
+    /// ([`Overlay::nothing_to_snapshot`] tells whether it is still due).
+    pub fn changes_left(&self) -> VfsResult<ChangesLeft> {
         if self.overlay.is_known_clean() {
-            return Ok(0);
+            return Ok(ChangesLeft::default());
         }
         let owner = self.fs.store().owner();
         let context = self.fs.create_context(owner);
         let mut locked = lock_all(self.fs.store())?;
         let generation = self.overlay.current_generation();
-        let count = count_and_record_changes(&mut locked, &context, owner, &self.overlay)?;
-        if count == 0 {
+        let left = count_and_record_changes(&mut locked, &context, owner, &self.overlay)?;
+        if left.count == 0 {
             self.overlay.mark_clean(generation);
         }
-        Ok(count)
+        Ok(left)
     }
 }
 

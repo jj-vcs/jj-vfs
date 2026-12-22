@@ -55,6 +55,8 @@
 //! * Both describe the staging directory's content, so a checkout or a walk
 //!   after which nothing is dirty deletes them (`Overlay::forget_paths`), and
 //!   the next start moves them to `lost-*` with the staging files.
+//! * The count at a stop asks jj-daemon for nothing: a committed symlink under
+//!   a changed name whose target jjfsd had not read has an empty target there.
 //! * Fields are separated by tabs; a backslash, tab or newline in a path or a
 //!   symlink target is written `\\`, `\t` or `\n`.
 

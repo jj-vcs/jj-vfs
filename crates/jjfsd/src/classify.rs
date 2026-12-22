@@ -83,9 +83,7 @@ use core_vfs_reimpl::types::INodeNo;
 use jj_lib::gitignore::GitIgnoreError;
 use jj_lib::gitignore::GitIgnoreFile;
 
-use crate::cas::CasClient;
 use crate::cas::FileId;
-use crate::cas::WorkspaceRef;
 use crate::ignore::Entered;
 use crate::ignore::RuleSource;
 use crate::ignore::base_matcher;
@@ -401,6 +399,13 @@ struct State {
     kids: HashMap<INodeNo, HashSet<INodeNo>>,
     chains: HashMap<INodeNo, CachedChain>,
     reclassify: bool,
+    /// How many times something asked for a re-evaluation that may change what
+    /// an ignored entry is. See [`Classifier::examination_due`].
+    asked: u64,
+    /// `asked` when the last re-evaluation began that decided every entry.
+    decided: u64,
+    /// `decided`, once what it made a change counts as a mutation.
+    examined: u64,
     /// Paths a snapshot reported since the checkout that applied it, with
     /// that snapshot's generation: tracked as stock jj's working-copy commit
     /// tracks them, so a dirty entry there never moves into the overlay.
@@ -555,6 +560,9 @@ impl Classifier {
                 kids: HashMap::new(),
                 chains: HashMap::new(),
                 reclassify: false,
+                asked: 0,
+                decided: 0,
+                examined: 0,
                 reported: BTreeMap::new(),
                 discards: Vec::new(),
                 bytes_users: HashMap::new(),
@@ -643,7 +651,7 @@ impl Classifier {
         };
         state.base_version += 1;
         state.chains.clear();
-        state.reclassify = true;
+        Self::ask(&mut state);
         true
     }
 
@@ -697,7 +705,54 @@ impl Classifier {
     /// A rule file changed (written, replaced, removed, moved, checked out):
     /// the next snapshot re-evaluates the overlay entries.
     pub fn mark_rules_changed(&self) {
+        Self::ask(&mut self.state());
+    }
+
+    /// The next snapshot re-evaluates again: this one could not look at every
+    /// entry. Unlike [`Self::mark_rules_changed`] this is no new reason to
+    /// look.
+    pub fn mark_unfinished(&self) {
         self.state().reclassify = true;
+    }
+
+    fn ask(state: &mut State) {
+        state.reclassify = true;
+        // Rules only matter for the entries there are (the index has them all):
+        // one that comes later is classified by the rules of then.
+        let any = state
+            .journal
+            .as_ref()
+            .is_some_and(|journal| !journal.is_empty());
+        if any {
+            state.asked += 1;
+        }
+    }
+
+    /// Whether an ignored entry may be a change that nobody knows of: a
+    /// checkout (or a restart, or new excludes) may have made it one, and no
+    /// snapshot since has decided that for every entry.
+    /// It stays `true` after one that could not read the rules, or not split
+    /// a hard link, and while one still runs.
+    ///
+    /// Unlike [`Self::reclassify_pending`] it does not count a file no longer
+    /// ignored that the kernel writes to directly: that one becomes a reason
+    /// to look when its last handle closes ([`Self::release_hold`]).
+    pub fn examination_due(&self) -> bool {
+        let state = self.state();
+        state.asked != state.examined
+    }
+
+    /// A value that changes with each new reason for [`Self::examination_due`].
+    pub fn examinations_asked(&self) -> u64 {
+        self.state().asked
+    }
+
+    /// Called under the store lock once every entry that the last
+    /// re-evaluation made a change has its mutation: the overlay's counter
+    /// tells of those from here on.
+    pub fn note_examined(&self) {
+        let mut state = self.state();
+        state.examined = state.decided;
     }
 
     /// Whether a snapshot must re-evaluate the overlay entries first.
@@ -2720,6 +2775,11 @@ impl Classifier {
     /// The last handle of `ino` is released: nothing writes behind jjfsd's
     /// back any more. Returns whether a class change waited for this, which
     /// the caller announces (a mutation, so a snapshot runs).
+    ///
+    /// The mutation alone would not last until that snapshot: a walk that does
+    /// not re-evaluate, as the count at a stop, finds nothing and retires it.
+    /// So the change is also a reason for [`Self::examination_due`], unless
+    /// the file has lost its last name and is no change to anything.
     pub fn release_hold(&self, ino: INodeNo) -> bool {
         let mut state = self.state();
         state.held.remove(&ino);
@@ -2727,7 +2787,11 @@ impl Classifier {
         // next snapshot promotes it, and the checkout of the snapshot that
         // held its deletion back must still skip it. `reclassify` drops the
         // names that no handle holds any more.
-        state.deferred.remove(&ino)
+        let waited = state.deferred.remove(&ino);
+        if waited && !state.orphans.contains(&ino) {
+            Self::ask(&mut state);
+        }
+        waited
     }
 
     /// Takes the entries that stopped being overlay entries.
@@ -2996,6 +3060,7 @@ impl Classifier {
         reader: CleanReader<'_>,
         tracked: &dyn Fn(&str) -> Option<bool>,
     ) -> bool {
+        let asked = self.state().asked;
         let mut work: Vec<INodeNo> = {
             let mut state = self.state();
             state.reclassify = false;
@@ -3087,8 +3152,8 @@ impl Classifier {
                     }
                     emptied.push(parent);
                     if !self.unmark(ino) {
-                        // A passthrough handle is open: it waits.
-                        doubt = true;
+                        // A passthrough handle is open: it waits, which is no
+                        // doubt. `unmark` keeps the re-evaluation pending.
                         continue;
                     }
                     work.extend(kids);
@@ -3123,6 +3188,15 @@ impl Classifier {
         if doubt {
             state.reclassify = true;
         }
+        // A split comes after this pass, and can fail: the pass after it
+        // decides. One that waits for a handle is announced at its release.
+        let split_due = state
+            .splits
+            .iter()
+            .any(|split| !state.held.contains(&split.ino));
+        if !doubt && !split_due {
+            state.decided = asked;
+        }
         changed
     }
 }
@@ -3133,8 +3207,7 @@ pub fn clean_reader<'a>(
     context: &'a FsContext<'_>,
 ) -> impl Fn(&FileId, &str) -> Option<Vec<u8>> + 'a {
     move |file_id, origin_path| {
-        let cas = context.extensions.get::<Arc<dyn CasClient>>()?;
-        let workspace = context.extensions.get::<WorkspaceRef>()?;
+        let (cas, workspace) = crate::overlay::jj_daemon(context).ok()?;
         context
             .block_on(cas.read_file(workspace, origin_path, file_id, 0, None))
             .ok()

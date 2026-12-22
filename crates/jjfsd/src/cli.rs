@@ -47,13 +47,16 @@ pub struct Args {
     pub state_dir: Option<PathBuf>,
 
     /// On SIGINT, SIGTERM, SIGHUP or SIGQUIT, or an unmount from outside,
-    /// with writes no snapshot has seen, how long to wait for jj-daemon to
-    /// snapshot them before unmounting, in seconds. jj-daemon starts at most
-    /// one such snapshot every 2 s, so this allows for that. A snapshot or
-    /// checkout still running, or a snapshot answered whose checkout has not
-    /// come yet, extends the wait, up to three times this long. A second
-    /// signal unmounts at once. jjfsd exits with status 3 when it stops with
-    /// changes left behind; the next start moves their bytes to `lost-*`.
+    /// with changes no checkout has retired, how long to wait for jj-daemon to
+    /// snapshot and check them out before unmounting, in seconds. jj-daemon
+    /// starts at most one such snapshot every 2 s, so this allows for that. A
+    /// snapshot or checkout still running, or a snapshot answered whose
+    /// checkout has not come yet, extends the wait, up to three times this
+    /// long. A second signal unmounts at once. jjfsd exits with status 3 when
+    /// it stops with changes left behind, or with ignored files that a checkout
+    /// may have made changes and no snapshot could check. The next start moves
+    /// the bytes of written files to `lost-*`; files that were ignored until a
+    /// checkout stay in place.
     #[arg(long, value_name = "SECONDS", default_value = "5", value_parser = parse_seconds)]
     pub shutdown_wait: Duration,
 

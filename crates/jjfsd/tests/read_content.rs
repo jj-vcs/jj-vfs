@@ -238,7 +238,40 @@ fn a_failed_handoff_fails_the_retry_at_once_then_asks_again() {
     std::thread::sleep(PAST_FAILURE_HOLD);
     assert_eq!(read(&env, &mut file, 0, content.len()), content);
     let calls = env.cas.calls();
-    assert_eq!(calls.open_content + calls.read_file, 2);
+    assert_eq!((calls.open_content, calls.read_file), (2, 0));
+}
+
+/// jj-daemon away on the first read: no descriptor (the content socket
+/// refused) and a failed `ReadFile`. The file is not settled on `ReadFile`:
+/// once jj-daemon is back, the next read asks for the descriptor and reads
+/// through it.
+#[test]
+fn a_read_while_jj_daemon_is_away_leaves_the_descriptor_unasked() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let env = env();
+    let back = Arc::new(AtomicBool::new(false));
+    {
+        let back = Arc::clone(&back);
+        env.cas.serve_content(Box::new(move |content| {
+            back.load(Ordering::SeqCst).then(|| cached(content))
+        }));
+    }
+    env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: connection refused"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+    let mut buffer = vec![0; 10];
+    file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+
+    back.store(true, std::sync::atomic::Ordering::SeqCst);
+    env.cas.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, content.len()), content);
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (2, 1));
 }
 
 /// A cached file cut short behind the descriptor: the read past its new end

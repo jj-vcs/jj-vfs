@@ -352,6 +352,71 @@ fn an_unlocked_read_file_is_given_the_file_size() {
     assert_eq!(m.env.cas.read_sizes(), [Some(5)]);
 }
 
+/// Two unlocked fetches of one file over two windows, A at 0 and B at
+/// 4 MiB, each held by its own gate; A fails and B succeeds, finishing in the
+/// order `a_first` gives. Then a read C at 8 MiB, outside both, must ask
+/// jj-daemon rather than get A's failure: B succeeded after A started.
+fn a_fails_b_succeeds_then_c_asks(a_first: bool) {
+    let cas = Arc::new(FakeCas::new());
+    let content: Vec<u8> = (0..(9usize << 20)).map(|i| (i % 251) as u8).collect();
+    let root = cas.insert_tree(vec![sized(&cas, "big", &content)]);
+    let m = Arc::new(Mount::new(cas, root));
+    let (ino, fh) = open(&m, "big", libc::O_RDONLY);
+    let read_at = |offset: u64| {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || m.fs.read(owner(), ino, fh, offset, 4096))
+    };
+    let gate_a = m.env.cas.hold_read_file("big");
+    let a = read_at(0);
+    assert!(gate_a.wait_held(1));
+    let gate_b = m.env.cas.hold_read_file("big");
+    let b = read_at(4 << 20);
+    assert!(gate_b.wait_held(1));
+
+    let fail_a = || {
+        m.env
+            .cas
+            .inject_error(Rpc::ReadFile, VfsError::eio("jj-server sent nothing"));
+        gate_a.open();
+        let error = a.join().unwrap().unwrap_err();
+        m.env.cas.clear_error(Rpc::ReadFile);
+        error
+    };
+    if a_first {
+        fail_a();
+        gate_b.open();
+        assert_eq!(
+            b.join().unwrap().unwrap(),
+            content[4 << 20..(4 << 20) + 4096]
+        );
+    } else {
+        gate_b.open();
+        assert_eq!(
+            b.join().unwrap().unwrap(),
+            content[4 << 20..(4 << 20) + 4096]
+        );
+        fail_a();
+    }
+    let reads = m.env.cas.calls().read_file;
+    m.env.cas.hold_read_file("big").open();
+    let c = m.fs.read(owner(), ino, fh, 8 << 20, 4096).unwrap();
+    assert_eq!(c, content[8 << 20..(8 << 20) + 4096]);
+    assert_eq!(m.env.cas.calls().read_file, reads + 1);
+}
+
+/// A fails, then B, started after A, succeeds: B clears A's failure.
+#[test]
+fn a_later_success_clears_an_earlier_failure() {
+    a_fails_b_succeeds_then_c_asks(true);
+}
+
+/// B succeeds, then A, started before B, fails: A's failure is not
+/// remembered.
+#[test]
+fn an_earlier_fetch_failing_after_a_later_success_is_not_remembered() {
+    a_fails_b_succeeds_then_c_asks(false);
+}
+
 #[test]
 fn a_read_crossing_windows_is_wholly_old_or_wholly_new() {
     const WINDOW: usize = 4 << 20;

@@ -350,6 +350,45 @@ fn a_file_shortened_behind_the_descriptor_fails_once_then_reads_ranges() {
     assert_eq!(env.cas.calls().open_content, 1);
 }
 
+/// Reads served by the descriptor still count for read-ahead: after a
+/// failed `pread` elsewhere, a read from where they ended is sequential,
+/// so its `ReadFile` fetches the whole window rather than the exact range.
+#[test]
+fn a_read_after_descriptor_reads_falls_back_to_a_window() {
+    let env = env();
+    let content = pattern(2 * WINDOW);
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::write(&path, &content).unwrap();
+    let served = path.to_path_buf();
+    env.cas.serve_content(Box::new(move |_| {
+        Some(std::fs::File::open(&served).unwrap())
+    }));
+    let mut file = clean_file(&env, &content);
+    let end = 2 * HANDOFF_MIN;
+    let mut offset = 0;
+    while offset < end {
+        assert_eq!(
+            read(&env, &mut file, offset, 128 << 10),
+            content[offset..offset + (128 << 10)]
+        );
+        offset += 128 << 10;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(end as u64)
+        .unwrap();
+    let mut buffer = vec![0; 4096];
+    let error = file
+        .read(&env.context(), None, (end + 4096) as i64, &mut buffer)
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert_eq!(read(&env, &mut file, end, 4096), content[end..end + 4096]);
+    assert_eq!(env.cas.read_ranges(), [(0, Some(WINDOW as u64))]);
+    assert_eq!(env.cas.calls().open_content, 1);
+}
+
 /// A refusal is remembered while the file stays open: one ask, not one per
 /// read. The second read is past the first window, so it reads with
 /// `ReadFile` again rather than from the window. The last release forgets

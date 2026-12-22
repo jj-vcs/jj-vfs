@@ -19,8 +19,7 @@
 //! A scenario gets the mount's path for file and directory operations, and
 //! calls the workspace operations here, which go over the real control
 //! protocol, as jj-daemon's would. Nothing here names an implementation's
-//! types; the implementation is chosen only by the arguments that
-//! [`Implementation::jjfsd_args`] gives.
+//! types; the implementation is chosen only by the [`Binary`] that runs.
 //!
 //! Lifecycle: the spawned jjfsd is owned by a [`ChildGuard`] from the spawn on,
 //! so a failed attach or start cannot leak a process or a mount. A scenario
@@ -53,6 +52,7 @@ use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
 use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
 use jjfsd_proto::v1alpha::tree_entry;
 
+use crate::binary::Binary;
 use crate::changes;
 use crate::fixture::Entry;
 use crate::fixture::Tree;
@@ -226,6 +226,8 @@ pub struct StartOptions {
     /// jj-daemon to snapshot what no snapshot has seen. 0 (the default) skips
     /// the wait: the fake answers only when a scenario drives it.
     pub shutdown_wait: u32,
+    /// jjfsd's `--fuse-threads`; its own default when `None`.
+    pub fuse_threads: Option<u16>,
 }
 
 /// A mounted workspace.
@@ -242,9 +244,10 @@ pub struct Subject {
     dirty_notices: usize,
     /// How many of those carried `stopping`, for `wait_stopping`.
     stopping_notices: usize,
-    implementation: Implementation,
+    binary: Binary,
     state: PathBuf,
     shutdown_wait: u32,
+    fuse_threads: Option<u16>,
     daemon: Daemon,
     runtime: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
@@ -260,6 +263,11 @@ impl Subject {
     /// Like [`Subject::start`], with the first attach answered as `options`
     /// say.
     pub fn start_with(implementation: Implementation, tree: &Tree, options: &StartOptions) -> Self {
+        Self::start_binary(Binary::under_test(implementation), tree, options)
+    }
+
+    /// Like [`Subject::start_with`], with `binary` as the jjfsd that runs.
+    pub fn start_binary(binary: &Binary, tree: &Tree, options: &StartOptions) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -275,6 +283,8 @@ impl Subject {
             root_tree_id: root.clone(),
             operation_id: b"op".to_vec(),
         }];
+        *daemon.fake.settings_default.lock().unwrap() =
+            Some(SettingsReply::good_for(&binary.jj_lib_version, &[]));
 
         if !options.excludes.is_empty() {
             let excludes: Vec<(&str, &str)> = options
@@ -287,7 +297,7 @@ impl Subject {
                 .settings_replies
                 .lock()
                 .unwrap()
-                .push_back(SettingsReply::good(&excludes));
+                .push_back(SettingsReply::good_for(&binary.jj_lib_version, &excludes));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -300,12 +310,13 @@ impl Subject {
         // declared after the daemon and the runtime, so it drops first.
         let mut child = ChildGuard::new(
             spawn_jjfsd(
-                implementation,
+                binary,
                 &daemon.socket,
                 &mount,
                 &state,
                 &log,
                 options.shutdown_wait,
+                options.fuse_threads,
             ),
             &mount,
         );
@@ -321,9 +332,10 @@ impl Subject {
             next_request: 1,
             dirty_notices: 0,
             stopping_notices: 0,
-            implementation,
+            binary: binary.clone(),
             state,
             shutdown_wait: options.shutdown_wait,
+            fuse_threads: options.fuse_threads,
             daemon,
             runtime,
             _dir: dir,
@@ -807,19 +819,23 @@ impl Subject {
                 .settings_replies
                 .lock()
                 .unwrap()
-                .push_back(SettingsReply::good(&excludes));
+                .push_back(SettingsReply::good_for(
+                    &self.binary.jj_lib_version,
+                    &excludes,
+                ));
         }
         let root = tree.load(&self.daemon.fake);
         self.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root.clone();
         // Guarded at once, as in `start_with`.
         let mut child = ChildGuard::new(
             spawn_jjfsd(
-                self.implementation,
+                &self.binary,
                 &self.daemon.socket,
                 &self.mount,
                 &self.state,
                 &self.log,
                 self.shutdown_wait,
+                self.fuse_threads,
             ),
             &self.mount,
         );
@@ -1041,7 +1057,7 @@ impl Subject {
             "the mount shows the original tree but the snapshot reports {snapshot:?}"
         );
         // The lost-*/staging/origins layout is legacy's state format.
-        if self.implementation == Implementation::Legacy {
+        if self.binary.implementation == Implementation::Legacy {
             crate::harness::check!(
                 recovered(&self.state, path, edit.as_bytes()),
                 "no lost-* directory contains the exact staged edit for {path}"
@@ -1143,12 +1159,13 @@ impl Drop for Subject {
 
 /// Starts the jjfsd binary on `mount`, logging to `log` (appended to).
 fn spawn_jjfsd(
-    implementation: Implementation,
+    binary: &Binary,
     socket: &Path,
     mount: &Path,
     state: &Path,
     log: &Path,
     shutdown_wait: u32,
+    fuse_threads: Option<u16>,
 ) -> Child {
     let log = fs::OpenOptions::new()
         .create(true)
@@ -1156,7 +1173,7 @@ fn spawn_jjfsd(
         .open(log)
         .unwrap();
     let parent = rustix::process::Pid::from_raw(std::process::id() as i32);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_jjfsd"));
+    let mut command = Command::new(binary.checked_path());
     command
         .arg("--daemon-socket")
         .arg(socket)
@@ -1170,7 +1187,7 @@ fn spawn_jjfsd(
         // default wait is none, so a stop does not wait for a snapshot nobody
         // will take.
         .args(["--shutdown-wait", &shutdown_wait.to_string()])
-        .args(implementation.jjfsd_args())
+        .args(fuse_threads.map(|threads| format!("--fuse-threads={threads}")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);

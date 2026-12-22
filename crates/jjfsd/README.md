@@ -297,7 +297,18 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
 
 * **`JJ_VFS_REQUIRE_E2E=1`:** a missing FUSE prerequisite fails the scenario.
   Without it, the scenario prints SKIPPED on stderr.
-* **`JJFSD_ACCEPTANCE_IMPL`:** unset or `legacy`. Any other value fails the run.
+* **`JJFSD_ACCEPTANCE_IMPL`:** `legacy` (the default) or `core_vfs`, the
+  implementation the run is about. Any other value fails the run.
+* **`JJFSD_ACCEPTANCE_BIN`:** the jjfsd binary to run, by default the one cargo
+  built with the tests. `jjfsd --version` names the crate of the dispatcher the
+  binary serves with, and the jj-lib it links. A binary that is missing, names
+  no dispatcher or names another one than the implementation's fails every
+  scenario, with or without `JJ_VFS_REQUIRE_E2E`. The fake jj-daemon takes the
+  jj-lib version from the binary.
+* **`JJFSD_ACCEPTANCE_MANIFEST`:** a file that gets one JSON line per scenario:
+  its name, its outcome (`green`, `known red`, `skipped`, `failed`) and the
+  binary's path, SHA-256 and dispatcher. Lines are appended, so name a new file
+  for each run.
 
 Each scenario prints one outcome:
 
@@ -305,3 +316,74 @@ Each scenario prints one outcome:
 * **KNOWN RED:** a recorded defect failed as expected.
 * **FIXED:** a known red passed, so its `expect_red_for` wrapper has to go.
 * **SKIPPED:** a prerequisite is missing.
+
+### Differential Runs
+
+The tests under `differential::` carry out the same operations on two jjfsd
+binaries, one step at a time, and compare the two mounts. Without variables both
+sides are the built jjfsd, which checks that it agrees with itself. A run with
+`JJFSD_ACCEPTANCE_BIN` compares that binary with the built one. A run that names
+a binary fails if both sides are the same one. To compare two binaries:
+
+```sh
+JJ_VFS_REQUIRE_E2E=1 \
+    JJFSD_DIFF_BASELINE_BIN=<legacy jjfsd> \
+    JJFSD_DIFF_CANDIDATE_BIN=<core_vfs jjfsd> JJFSD_DIFF_CANDIDATE_IMPL=core_vfs \
+    JJFSD_ACCEPTANCE_MANIFEST=<new file> \
+    cargo test -p jjfsd --test acceptance -- differential::
+```
+
+`JJFSD_DIFF_BASELINE_IMPL` and `JJFSD_DIFF_CANDIDATE_IMPL` default to `legacy`
+(without `JJFSD_DIFF_CANDIDATE_BIN`, the candidate's to `JJFSD_ACCEPTANCE_IMPL`),
+and each binary has to prove its implementation as above.
+
+| Test | What it runs |
+| --- | --- |
+| `full_profile` | Generated sequences of every operation, on tracked and ignored paths, with commits, checkouts and restarts |
+| `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that serves reads only |
+| `workflows` | The sequences in `tests/acceptance/differential/traces`: an editor's saves, a cargo build, restarts |
+| `stress_profile` | Threads that race on each mount while snapshots run, with checks that hold in every order |
+| `self_test::*` | The harness itself: a fault put into what it sees is found, shrunk, saved and replayed |
+| `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
+
+A candidate that serves reads only runs
+`cargo test -p jjfsd --test acceptance -- differential::read_only_profile`.
+
+* **What is compared:** after each step its result or errno, a snapshot with its
+  tree, the dirty notice, and for every path its kind, mode, owner, size, bytes,
+  link count, times and inode identity, `.` and `..` included. Every sequence then runs again on new
+  mounts and compares only the results until the last step, because looking at
+  everything warms every cache.
+* **What is normalised:** inode numbers, times from the clock, generation
+  numbers and listing order. The header of
+  [side.rs](tests/acceptance/differential/side.rs) lists each rule and what is
+  not looked at.
+* **`JJFSD_DIFF_SEEDS=5,6,7`, `JJFSD_DIFF_STEPS=500`, `JJFSD_DIFF_ROUNDS=20`:**
+  other seeds, longer sequences, more stress rounds.
+* **`JJFSD_DIFF_FUSE_THREADS`:** the `--fuse-threads` of both sides, 8 by default.
+* **A mismatch** fails the test with the step and the differences. The sequence
+  and a shrunk one go to `JJFSD_DIFF_OUT`, by default `tmp/jjfsd-differential` in
+  the target directory, with the command that replays them. A mismatch that does
+  not come back on the same steps still fails, and says so.
+* **Nothing passes by not running:** an empty sequence, a step on a file slot that
+  nothing was opened in, a workflow with a step that returns an error, and an
+  operation that never succeeded over a profile's default seeds all fail. After
+  an `open` that failed, a step on its slot counts as `without_a_file` in the
+  manifest.
+
+The manifest gets a line for each sequence, with both binaries and the outcome
+`agree`, `failed` or `skipped`. With the default seeds, a whole run of the
+acceptance tests is complete when these hold:
+
+```sh
+jq -s -e 'all(.outcome == "green" or .outcome == "known red" or .outcome == "agree")' <file>
+jq -s -e 'map(.name | select(startswith("differential/") | not)) | unique | length == 33' <file>
+jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 21' <file>
+```
+
+A run about two binaries has compared them only if this holds too. It is false
+when jjfsd agreed with itself:
+
+```sh
+jq -s -e 'map(select(.baseline)) | length > 0 and all(.baseline.sha256 != .candidate.sha256)' <file>
+```

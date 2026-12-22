@@ -82,9 +82,9 @@
 //!     download moves, so a download that stops fails within 10 s, and one that
 //!     moves holds the lock until it ends, within jjfsd's `fetch_deadline` for
 //!     the whole fetch (2 min plus 1 s per 64 KiB of the file, 1 h when its
-//!     size is unknown), which only a jj-daemon that keeps sending them without
-//!     progress should reach. The provisional decision above covers these
-//!     calls.
+//!     size is unknown), which ends a jj-daemon that keeps sending them without
+//!     progress and also a real download slower than 64 KiB/s on average. The
+//!     provisional decision above covers these calls.
 //!   - Also allowed under the lock: a disk `fsync` for an application's `fsync`
 //!     or `fdatasync` (`FileBackend::fsync`; jjfsd syncs a dirty file's staging
 //!     file, the staging directory and, after the file's first change,

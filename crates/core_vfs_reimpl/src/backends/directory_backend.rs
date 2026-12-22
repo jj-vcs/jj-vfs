@@ -146,6 +146,21 @@ pub trait DirectoryBackend: Send {
         self.remove_child(context, name)
     }
 
+    /// Like [`Self::remove_child`], for the target of a `rename` over it: the
+    /// same rename goes on to give `name` to the existing inode `by` (of
+    /// `kind`), or, when it rolls back, to this entry again. A backend that
+    /// keeps entries on disk can so replace one in one step rather than
+    /// remove it first. The default does what `remove_child` does.
+    fn remove_child_to_replace(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        _by: INodeNo,
+        _kind: FileType,
+    ) -> VfsResult<INodeNo> {
+        self.remove_child(context, name)
+    }
+
     /// Like [`Self::add_child`], for the rollback of a rename that failed
     /// after [`Self::remove_child_to_move`] took the entry out: it gives the
     /// inode its name back. A backend that keeps lines on disk for a move

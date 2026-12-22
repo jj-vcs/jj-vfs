@@ -392,11 +392,11 @@ with existing state without imposing that layout on every future writer.
    the whole new state, for ignored and for tracked names.
 4. Keep the writable candidate blocked until this holds.
 
-Legacy does not meet step 3, so do not use it as the reference:
+Legacy does not meet step 3 for tracked names, so do not use it as the reference:
 
 | Rename in legacy | State after a crash |
 | --- | --- |
-| Ignored file over another ignored file | Several index records. A crash after `del` and before `mv` leaves the source in place and the destination gone. Its bytes are in a `lost-*` directory |
+| Ignored file over another ignored file | One index record moves the source and replaces the destination, so a restart shows the old state or the new one |
 | Tracked file | No record. The old name returns with the committed content. An edit made before the rename is in a `lost-*` directory |
 
 The core removes both names before it adds one and does not undo this on an

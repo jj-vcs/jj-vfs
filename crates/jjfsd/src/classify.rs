@@ -420,7 +420,7 @@ struct State {
     /// to a tracked file, and nothing has made its bytes safe elsewhere. The
     /// record goes when the checkout retires the file (`discard_bytes`); a
     /// restart before that finds the file where it was.
-    retained: BTreeMap<String, (String, Persist)>,
+    retained: BTreeMap<String, (String, Persist, INodeNo)>,
     /// The same for a symlink, which has no bytes file to name it: by the
     /// path of its record, with the generation the snapshot that promoted it
     /// took (`None` until that snapshot names it, see
@@ -750,7 +750,7 @@ impl Classifier {
     /// leaves the index, unless it is at `keep` (the entry is recorded there
     /// again) or names other bytes by now.
     fn release_retained(state: &mut State, data: &str, keep: Option<&str>) {
-        let Some((stored, _)) = state.retained.remove(data) else {
+        let Some((stored, ..)) = state.retained.remove(data) else {
             return;
         };
         let path = Self::retained_path(state, data, &stored);
@@ -789,11 +789,11 @@ impl Classifier {
 
     /// The record `entry` at `path`, which the index holds, stays in it while
     /// the file shows as a change to a tracked file (see `retained`).
-    pub fn retain_record(&self, path: &str, entry: &Persist) {
+    pub fn retain_record(&self, path: &str, entry: &Persist, ino: INodeNo) {
         if matches!(entry.kind, PersistKind::File { .. }) && !entry.data.is_empty() {
             self.state()
                 .retained
-                .insert(entry.data.clone(), (path.to_owned(), entry.clone()));
+                .insert(entry.data.clone(), (path.to_owned(), entry.clone(), ino));
         }
     }
 
@@ -1033,7 +1033,7 @@ impl Classifier {
             }
         }
         // The records of files that only stopped being overlay entries.
-        for (data, (stored, entry)) in &state.retained {
+        for (data, (stored, entry, _)) in &state.retained {
             entries.insert(Self::retained_path(&state, data, stored), entry.clone());
         }
         for (link_path, (entry, ..)) in &state.retained_links {
@@ -1794,11 +1794,20 @@ impl Classifier {
         state.kids.entry(parent).or_default().insert(ino);
     }
 
+    /// Whether only a kept record holds the target of `ino`, a symlink that
+    /// stopped being an overlay entry (see `retained_links`).
+    pub fn keeps_link_record(&self, ino: INodeNo) -> bool {
+        let state = self.state();
+        !state.ignored.contains_key(&ino)
+            && state.retained_links.values().any(|(.., kept)| *kept == ino)
+    }
+
     /// Takes the kept record of the promoted symlink `ino` out of the map and
     /// returns its key: the one at the path of `name` in `parent`, or, when
     /// the link was renamed since (the key stayed where it was), the one kept
     /// for the inode. `None` when there is none, or when the index holds a
-    /// different record at that key by now (another entry's).
+    /// different record at that key by now (another entry's). The record that
+    /// another link left at `name` when it was renamed is not touched.
     fn take_retained_link(
         state: &mut State,
         ino: INodeNo,
@@ -1807,7 +1816,7 @@ impl Classifier {
     ) -> Option<String> {
         let by_name = parent
             .and_then(|parent| Self::child_path(state, parent, &name.to_owned()))
-            .filter(|path| state.retained_links.contains_key(path));
+            .filter(|path| (state.retained_links.get(path)).is_some_and(|(.., kept)| *kept == ino));
         let path = by_name.or_else(|| {
             state
                 .retained_links
@@ -1833,17 +1842,74 @@ impl Classifier {
     /// index at once, so neither a crash nor a restart brings it back, and
     /// nothing answers for its path any more.
     pub fn removed(&self, ino: INodeNo, parent: Option<INodeNo>, name: &OsStr, moving: bool) {
+        self.remove_name(ino, parent, name, moving, false);
+    }
+
+    /// Like [`Self::removed`], for the target of a rename over it whose source
+    /// the rename records at the name. The record of the overlay entry `ino`
+    /// stays for that line to replace, so a jjfsd that dies finds the old
+    /// entry or the new one there, never neither. Its bytes are kept as long
+    /// as a record names them (see [`Self::discard_bytes`]). Returns whether
+    /// a record was left.
+    pub fn replaced(&self, ino: INodeNo, parent: Option<INodeNo>, name: &OsStr) -> bool {
+        self.remove_name(ino, parent, name, false, true)
+    }
+
+    /// The rename that took the name `name` in `parent` from the entry `old`
+    /// has given it to another. With `record_left`, no line replaced the
+    /// record that [`Self::replaced`] left there, so it goes now. So does the
+    /// record kept for `old` as a file or symlink that stopped being an
+    /// overlay entry: nothing may bring that one back. `recorded`: a line was
+    /// written for the arriving entry, so the record at the name is its own.
+    pub fn name_replaced(
+        &self,
+        parent: INodeNo,
+        name: &OsString,
+        old: INodeNo,
+        record_left: bool,
+        recorded: bool,
+    ) {
+        let mut state = self.state();
+        let at = Self::child_path(&state, parent, name);
+        if record_left && let Some(path) = at.clone() {
+            Self::journal_del(&mut state, Some(path));
+        }
+        if let Some(path) = Self::take_retained_link(&mut state, old, Some(parent), name)
+            && !(recorded && at.as_ref() == Some(&path))
+        {
+            Self::journal_rm(&mut state, Some(path));
+        }
+        let retained: Vec<String> = state
+            .retained
+            .iter()
+            .filter(|(_, (.., ino))| *ino == old)
+            .map(|(data, _)| data.clone())
+            .collect();
+        for data in retained {
+            Self::release_retained(&mut state, &data, None);
+        }
+    }
+
+    fn remove_name(
+        &self,
+        ino: INodeNo,
+        parent: Option<INodeNo>,
+        name: &OsStr,
+        moving: bool,
+        replacing: bool,
+    ) -> bool {
         let mut state = self.state();
         if !moving
             && !state.retained_links.is_empty()
             && !state.ignored.contains_key(&ino)
             && let Some(path) = Self::take_retained_link(&mut state, ino, parent, name)
         {
-            // A promoted symlink the user unlinked or replaced is gone for
-            // good: its kept record goes. (A checkout does not come through
-            // here; `checkout_applied` releases the records it covers.)
+            // A promoted symlink the user unlinked is gone for good: its kept
+            // record goes. One that a rename replaces keeps it until
+            // `name_replaced`. (A checkout does not come through here;
+            // `checkout_applied` releases the records it covers.)
             Self::journal_rm(&mut state, Some(path));
-            return;
+            return false;
         }
         let Some(node) = state.ignored.get(&ino) else {
             // A directory that is not an overlay entry may have records at
@@ -1866,7 +1932,7 @@ impl Classifier {
                 // A removed directory is empty; only its kept record is left.
                 path => Self::journal_del(&mut state, path),
             }
-            return;
+            return false;
         };
         let index = node
             .names
@@ -1874,10 +1940,10 @@ impl Classifier {
             .position(|(p, n)| Some(*p) == parent && n == name)
             .or_else(|| (parent.is_none() && node.attached()).then_some(0));
         let Some(index) = index else {
-            return;
+            return false;
         };
         let Some(node) = state.ignored.get_mut(&ino) else {
-            return;
+            return false;
         };
         let (parent, name) = node.names.remove(index);
         let still_there = node.has_name_in(parent);
@@ -1885,11 +1951,13 @@ impl Classifier {
         if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
             kids.remove(&ino);
         }
+        let record_left = replacing && path.is_some();
         match path {
             Some(path) if moving => {
                 state.moving_from.insert(ino, (parent, name.clone()));
                 Self::register_moving(&mut state, ino, path);
             }
+            _ if replacing => {}
             path => Self::journal_del(&mut state, path),
         }
         // A directory that stopped being an overlay entry kept its own record
@@ -1905,6 +1973,7 @@ impl Classifier {
         {
             Self::journal_rm(&mut state, Some(dir_path));
         }
+        record_left
     }
 
     /// The name `name` in `dir` of the overlay entry `ino` gives way to a
@@ -2592,7 +2661,9 @@ impl Classifier {
                     if matches!(record.kind, PersistKind::File { .. })
                         && !record.data.is_empty() =>
                 {
-                    state.retained.insert(record.data.clone(), (path, record));
+                    state
+                        .retained
+                        .insert(record.data.clone(), (path, record, ino));
                 }
                 // A symlink's record stays the same way, by its path.
                 (Some(path), Some(record)) if record.kind == PersistKind::Symlink => {

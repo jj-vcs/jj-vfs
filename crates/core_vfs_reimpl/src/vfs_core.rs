@@ -575,7 +575,8 @@ fn rename_overwrite(
 ) -> VfsResult<()> {
     let src_kind = entry_kind(context, locked.get_mut(src_child)?)?;
     let tgt_kind = entry_kind(context, locked.get_mut(tgt_child)?)?;
-    directory(locked, tgt_parent)?.remove_child(context, tgt_name)?;
+    directory(locked, tgt_parent)?
+        .remove_child_to_replace(context, tgt_name, src_child, src_kind)?;
     if let Err(error) =
         directory(locked, src_parent).and_then(|dir| dir.remove_child_to_move(context, src_name))
     {

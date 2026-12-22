@@ -667,6 +667,10 @@ impl Operations for FilesystemOperations {
         }
     }
 
+    fn serves_readdirplus(&self) -> bool {
+        true
+    }
+
     fn readdirplus(
         &self,
         caller: &OpContext,

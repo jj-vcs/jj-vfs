@@ -183,6 +183,8 @@ impl fuser::Filesystem for Dispatch {
     ///
     /// [`Session::join`]: crate::Session::join
     fn destroy(&mut self) {
+        // The connection has ended, so nobody is left who could use an answer.
+        serve("connection_ended", || self.operations.connection_ended());
         self.replies.open.wait_until_answered();
         self.operations.destroy();
     }

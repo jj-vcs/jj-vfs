@@ -1,0 +1,209 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The watchdog of a scenario.
+//!
+//! A jjfsd that stops answering blocks the calls on its mount in the kernel,
+//! where no timeout of the scenario reaches them. [`watched`] runs a scenario
+//! with a thread that waits for a deadline and then kills the jjfsd processes
+//! that this scenario started, and no other: the kernel ends the connection,
+//! the blocked calls return `ENOTCONN`, and the scenario unwinds. It fails
+//! then, whatever its own checks say.
+
+use std::cell::RefCell;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::Weak;
+use std::time::Duration;
+use std::time::Instant;
+
+use crate::guard::Process;
+
+thread_local! {
+    /// The watch of the scenario that runs on this thread.
+    static CURRENT: RefCell<Option<Arc<Watch>>> = const { RefCell::new(None) };
+}
+
+struct Watch {
+    limit: Duration,
+    state: Mutex<State>,
+    /// Told when the scenario has ended.
+    changed: Condvar,
+}
+
+struct State {
+    deadline: Instant,
+    children: Vec<Weak<Mutex<Process>>>,
+    /// How many jjfsd each expired deadline killed.
+    expired: Vec<usize>,
+    ended: bool,
+}
+
+impl Watch {
+    /// Never fails: the watch works on while a scenario unwinds.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Kills at each deadline, until the scenario has ended. A scenario that
+    /// goes on after a kill (it may start jjfsd again) gets another `limit`.
+    fn keep(&self) {
+        let mut state = self.state();
+        while !state.ended {
+            let left = state.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let killed = (state.children.iter())
+                    .filter_map(Weak::upgrade)
+                    .filter(|child| Process::lock(child).kill_if_running())
+                    .count();
+                state.expired.push(killed);
+                state.deadline = Instant::now() + self.limit;
+                continue;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Runs `body` with a watchdog that expires after `limit`. Returns how `body`
+/// ended, and what the watchdog did if it expired: the caller has to fail
+/// then, also when `body` returned.
+pub fn watched<T>(
+    limit: Duration,
+    body: impl FnOnce() -> T,
+) -> (std::thread::Result<T>, Option<String>) {
+    let watch = Arc::new(Watch {
+        limit,
+        state: Mutex::new(State {
+            deadline: Instant::now() + limit,
+            children: Vec::new(),
+            expired: Vec::new(),
+            ended: false,
+        }),
+        changed: Condvar::new(),
+    });
+    let keeper = std::thread::spawn({
+        let watch = watch.clone();
+        move || watch.keep()
+    });
+    let outer = CURRENT.replace(Some(watch.clone()));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(body));
+    CURRENT.set(outer);
+    watch.state().ended = true;
+    watch.changed.notify_all();
+    keeper.join().expect("the watchdog does not panic");
+    let expired = watch.state().expired.clone();
+    let said = (!expired.is_empty()).then(|| {
+        format!(
+            "the watchdog expired after {limit:?} without progress and killed {expired:?} jjfsd"
+        )
+    });
+    (result, said)
+}
+
+/// Puts a jjfsd under the watch of the scenario that runs on this thread, if
+/// there is one.
+pub fn adopt(child: &Arc<Mutex<Process>>) {
+    CURRENT.with_borrow(|current| {
+        if let Some(watch) = current {
+            watch.state().children.push(Arc::downgrade(child));
+        }
+    });
+}
+
+/// Starts the time of the current watch again: for a run of many steps, whose
+/// length is not known.
+pub fn progress() {
+    CURRENT.with_borrow(|current| {
+        if let Some(watch) = current {
+            watch.state().deadline = Instant::now() + watch.limit;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::fixture::workspace_tree;
+    use crate::harness;
+    use crate::harness::Implementation;
+    use crate::observe;
+    use crate::subject::Subject;
+
+    /// A call blocked on a frozen jjfsd returns once the watchdog has killed
+    /// that jjfsd; a jjfsd that another scenario started serves on.
+    #[test]
+    fn a_frozen_jjfsd_is_killed_and_no_other() {
+        if !harness::prerequisites("watchdog self test", harness::MOUNT) {
+            return;
+        }
+        let implementation = Implementation::from_env();
+        let other = Subject::start(implementation, &workspace_tree());
+        let (result, said) = watched(Duration::from_secs(120), || {
+            let mut subject = Subject::start(implementation, &workspace_tree());
+            subject.freeze();
+            // From here on the time is short: the start above may be slow.
+            CURRENT.with_borrow(|current| {
+                let watch = current.as_ref().expect("a watch");
+                watch.state().deadline = Instant::now() + Duration::from_secs(1);
+                watch.changed.notify_all();
+            });
+            let path = subject.join("src/new.txt");
+            let blocked = observe::within(
+                Duration::from_secs(30),
+                "a call on a frozen jjfsd that the watchdog kills",
+                move || observe::errno(fs::write(path, "x")),
+            );
+            assert!(
+                matches!(blocked, Some(libc::ENOTCONN | libc::ECONNABORTED)),
+                "the blocked call returned {blocked:?}"
+            );
+            // The scenario unwinds, as one does whose call failed.
+            panic!("unwinds");
+        });
+        let payload = result.expect_err("the body panicked");
+        assert_eq!(harness::panic_message(&*payload), "unwinds");
+        let said = said.expect("the watchdog says that it expired");
+        assert!(said.contains("killed [1] jjfsd"), "{said}");
+        assert_eq!(fs::read(other.join("a.txt")).unwrap(), b"alpha");
+    }
+
+    #[test]
+    fn a_body_that_ends_in_time_is_left_alone() {
+        let (result, said) = watched(Duration::from_secs(60), || 7);
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(said, None);
+    }
+
+    #[test]
+    fn progress_starts_the_time_again() {
+        let (_, said) = watched(Duration::from_secs(5), || {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(1500));
+                progress();
+            }
+        });
+        assert_eq!(said, None);
+    }
+}

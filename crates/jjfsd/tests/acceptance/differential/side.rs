@@ -295,7 +295,7 @@ impl Hands {
             ["rmdir", path] => fs::remove_dir(at(path)).map(ok),
             ["symlink", target, path] => std::os::unix::fs::symlink(target, at(path)).map(ok),
             ["readlink", path] => {
-                fs::read_link(at(path)).map(|target| target.to_string_lossy().into_owned())
+                fs::read_link(at(path)).map(|target| observe::exact_text(target.as_os_str()))
             }
             ["chmod", path, mode] => {
                 fs::set_permissions(at(path), fs::Permissions::from_mode(octal(mode))).map(ok)
@@ -466,7 +466,7 @@ impl Side {
     pub fn start(binary: &Binary, fuse_threads: u16) -> Side {
         let served = workspace_tree();
         let options = StartOptions {
-            fuse_threads: Some(fuse_threads),
+            fuse_threads,
             ..StartOptions::default()
         };
         let subject = Subject::start_binary(binary, &served, &options);

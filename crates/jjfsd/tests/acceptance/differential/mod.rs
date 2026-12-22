@@ -47,8 +47,6 @@ mod stress;
 mod trace;
 
 use std::collections::BTreeSet;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -67,10 +65,12 @@ use crate::binary::path_from;
 use crate::harness;
 use crate::harness::Implementation;
 use crate::manifest;
+use crate::subject::FUSE_THREADS;
+use crate::watch;
 
-/// jjfsd's `--fuse-threads` on both sides, unless `JJFSD_DIFF_FUSE_THREADS`
-/// says otherwise.
-const FUSE_THREADS: u16 = 8;
+/// How long one step may take, on both sides together, before the watchdog
+/// kills their jjfsd. The slowest is the start of two mounts.
+const STEP_LIMIT: Duration = Duration::from_secs(300);
 
 /// The most a mismatch may cost to shrink.
 const SHRINK_RUNS: usize = 60;
@@ -184,19 +184,18 @@ fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
         let binaries = [("baseline", pair.baseline), ("candidate", pair.candidate)];
         manifest::record(&format!("differential/{name}"), outcome, &binaries, details);
     };
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let (result, expired) = watch::watched(STEP_LIMIT, || {
         harness::prerequisites(&format!("differential/{name}"), harness::MOUNT).then(|| body(&pair))
-    }));
-    match result {
+    });
+    match harness::verdict(result, expired) {
         Ok(None) => record("skipped", &[]),
         Ok(Some(details)) => {
             record("agree", &details);
             harness::loud(&format!("AGREE differential/{name}: {details:?}"));
         }
-        Err(payload) => {
-            let error = harness::panic_message(&*payload);
-            record("failed", &[("error", error)]);
-            std::panic::resume_unwind(payload);
+        Err(error) => {
+            record("failed", &[("error", error.clone())]);
+            std::panic::resume_unwind(Box::new(error));
         }
     }
 }

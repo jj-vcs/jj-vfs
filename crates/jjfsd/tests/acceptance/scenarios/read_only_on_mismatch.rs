@@ -114,5 +114,6 @@ fn read_only_on_mismatch() {
             [".gitignore", ".jj", "a.txt", "keep.txt", "link", "src"],
             "nothing the refused changes aimed at happened"
         );
+        subject.leaves_unretired_changes("the writes from before the mismatch");
     });
 }

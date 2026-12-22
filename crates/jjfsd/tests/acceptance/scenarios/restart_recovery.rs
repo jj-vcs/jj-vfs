@@ -92,12 +92,25 @@ fn restart_recovery() {
         );
 
         // And it can restart again, and be written.
-        subject.restart(&tree);
+        let left = if served {
+            // A snapshot has reported the replayed write; no checkout retired
+            // it.
+            subject.leaves_unretired_changes(
+                "the replayed write: a snapshot reported it, no checkout accepted it",
+            );
+            Exit::Code(3)
+        } else {
+            Exit::Code(0)
+        };
+        check_eq!(subject.restart(&tree), left, "the second stop");
         fs::write(subject.join("target/top.o"), "top").unwrap();
         check_eq!(
             fs::read(subject.join("target/debug/app.o")).ok(),
             Some(b"object code".to_vec()),
             "after two restarts"
         );
+        if !served {
+            subject.restart_unchecked(&tree, "the second restart, with ignored files");
+        }
     });
 }

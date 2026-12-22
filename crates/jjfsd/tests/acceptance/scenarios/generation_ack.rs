@@ -86,5 +86,6 @@ fn generation_ack() {
                 "{name} on the mount"
             );
         }
+        subject.leaves_unretired_changes("c.txt, written after the last acknowledged snapshot");
     });
 }

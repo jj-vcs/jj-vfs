@@ -29,36 +29,71 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
 use crate::subject::mounted;
+use crate::watch;
 
-pub struct ChildGuard {
+/// The spawned jjfsd, shared by its guard and the scenario's watchdog. Both
+/// signal it only under the lock and only while it is not reaped.
+pub struct Process {
     child: Child,
-    mount: PathBuf,
     /// Set once the child was reaped, so that no later call signals a pid
     /// that may belong to another process by now.
     status: Option<ExitStatus>,
 }
 
+impl Process {
+    /// Never fails: a panic elsewhere must not keep the cleanup from running.
+    pub fn lock(process: &Mutex<Self>) -> MutexGuard<'_, Self> {
+        process.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// SIGKILL, unless the child has exited; whether it was sent. For the
+    /// watchdog: the guard still reaps the child.
+    pub fn kill_if_running(&mut self) -> bool {
+        if self.status.is_none()
+            && let Ok(status) = self.child.try_wait()
+        {
+            self.status = status;
+        }
+        self.status.is_none() && self.child.kill().is_ok()
+    }
+}
+
+pub struct ChildGuard {
+    process: Arc<Mutex<Process>>,
+    mount: PathBuf,
+}
+
 impl ChildGuard {
-    /// Takes ownership of `child`, which serves (or will serve) `mount`.
+    /// Takes ownership of `child`, which serves (or will serve) `mount`, and
+    /// puts it under the scenario's watchdog.
     pub fn new(child: Child, mount: &Path) -> Self {
-        Self {
+        let process = Arc::new(Mutex::new(Process {
             child,
-            mount: mount.to_owned(),
             status: None,
+        }));
+        watch::adopt(&process);
+        Self {
+            process,
+            mount: mount.to_owned(),
         }
     }
 
     /// The exit status if the child has exited (reaping it), else `None`. A
     /// failed poll fails the scenario: for checked uses only, never cleanup.
     pub fn exited(&mut self) -> Option<ExitStatus> {
-        if self.status.is_none() {
-            self.status = self.child.try_wait().expect("poll jjfsd");
+        let mut process = Process::lock(&self.process);
+        if process.status.is_none() {
+            process.status = process.child.try_wait().expect("poll jjfsd");
         }
-        self.status
+        process.status
     }
 
     /// Sends SIGTERM. A child that has exited already is a failure of the
@@ -67,13 +102,51 @@ impl ChildGuard {
         if let Some(status) = self.exited() {
             panic!("jjfsd exited by itself before it was asked to stop: {status}");
         }
-        // The child was not reaped, so its pid is still its own. A failed
-        // kill is ignored, as before: the scenario then sees that jjfsd did
-        // not stop.
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_child(&self.child),
-            rustix::process::Signal::TERM,
-        );
+        self.signal(rustix::process::Signal::TERM);
+    }
+
+    /// Stops the child with SIGSTOP and waits until every thread of it has
+    /// stopped. The signal alone is not enough: until a thread runs into it,
+    /// it goes on serving requests.
+    pub fn freeze(&self) {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let process = Process::lock(&self.process);
+        assert!(process.status.is_none(), "the child has ended");
+        let pid = rustix::process::Pid::from_child(&process.child);
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP).expect("SIGSTOP");
+        let tasks = format!("/proc/{}/task", process.child.id());
+        // The state follows the name, which is in parentheses. A thread that
+        // has ended serves nothing either.
+        let is_stopped = |stat: String| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, state)| state.starts_with(['T', 't', 'Z', 'X']))
+        };
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let running = std::fs::read_dir(&tasks)
+                .expect("the child's threads")
+                .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("stat")).ok())
+                .any(|stat| !is_stopped(stat));
+            if !running {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the child did not stop within {LIMIT:?} of SIGSTOP"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Sends `signal` to a child that has not been reaped, so its pid is
+    /// still its own. A failed kill is ignored: the scenario then sees that
+    /// the signal did nothing.
+    pub fn signal(&self, signal: rustix::process::Signal) {
+        let process = Process::lock(&self.process);
+        if process.status.is_none() {
+            let pid = rustix::process::Pid::from_child(&process.child);
+            let _ = rustix::process::kill_process(pid, signal);
+        }
     }
 
     /// Waits up to `timeout` for the child to exit; `None` when it did not.
@@ -95,29 +168,34 @@ impl ChildGuard {
     /// to poll or reap fails the scenario; cleanup that must not panic (a
     /// panic is unwinding) is [`ChildGuard::kill_quietly`].
     pub fn kill(&mut self) -> ExitStatus {
-        if self.exited().is_none() {
-            let _ = self.child.kill();
-            self.status = Some(self.child.wait().expect("reap jjfsd"));
-        }
+        let status = self.exited().unwrap_or_else(|| {
+            let mut process = Process::lock(&self.process);
+            let _ = process.child.kill();
+            let status = process.child.wait().expect("reap jjfsd");
+            process.status = Some(status);
+            status
+        });
         self.unmount();
-        self.status.expect("reaped above")
+        status
     }
 
     /// [`ChildGuard::kill`] for cleanup: reports nothing and cannot panic, so
     /// that it is safe while a panic unwinds (a second panic there aborts the
     /// whole test binary and leaks every other scenario's jjfsd and mount).
     fn kill_quietly(&mut self) {
-        if self.status.is_none() {
-            match self.child.try_wait() {
-                Ok(Some(status)) => self.status = Some(status),
+        let mut process = Process::lock(&self.process);
+        if process.status.is_none() {
+            match process.child.try_wait() {
+                Ok(Some(status)) => process.status = Some(status),
                 // Still running, or not pollable: kill it and reap it, as
                 // far as that works.
                 Ok(None) | Err(_) => {
-                    let _ = self.child.kill();
-                    self.status = self.child.wait().ok();
+                    let _ = process.child.kill();
+                    process.status = process.child.wait().ok();
                 }
             }
         }
+        drop(process);
         self.unmount();
     }
 

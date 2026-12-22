@@ -31,6 +31,7 @@ use crate::harness;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::observe;
+use crate::subject::Exit;
 use crate::subject::Subject;
 
 /// The names of the lost symlinks: a program looks up the first ones.
@@ -73,7 +74,11 @@ fn lost_symlink_checkout() {
                 let mut subject = Subject::start(implementation, &before());
                 *subject.fake().read_symlink_status.lock().unwrap() = Some(Code::NotFound);
                 if restart {
-                    subject.restart(&before());
+                    check_eq!(
+                        subject.restart(&before()),
+                        Exit::Code(0),
+                        "{case}: a stop with nothing to save"
+                    );
                 }
                 for what in ["file", "link", "dir", "gone"] {
                     let path = subject.join(&format!("seen-{what}"));

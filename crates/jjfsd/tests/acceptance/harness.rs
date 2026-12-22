@@ -27,16 +27,29 @@
 //!   past libtest's capture, so a skip is never mistaken for a pass; with
 //!   `JJ_VFS_REQUIRE_E2E=1` the scenario fails instead.
 //! * **failed**: a `RED:` check failed (the system under test is wrong), or
-//!   anything else panicked (a harness error).
+//!   anything else panicked (a harness error). A call that returned an errno
+//!   where the scenario just unwraps the result is `RED:` too, and so is a
+//!   scenario that its watchdog had to end (see [`crate::watch`]).
 
 use std::cell::RefCell;
 use std::io::Write as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::binary::Binary;
 use crate::manifest;
+use crate::subject::FUSE_THREADS;
+use crate::watch;
+
+/// How long a scenario may take before its watchdog kills the jjfsd it
+/// started. Far above what the slowest takes on a loaded machine: it ends a
+/// hang, it does not judge speed.
+const SCENARIO_LIMIT: Duration = Duration::from_secs(600);
 
 /// The variable that picks the implementation under test.
 pub const IMPL_VAR: &str = "JJFSD_ACCEPTANCE_IMPL";
@@ -102,8 +115,10 @@ impl Implementation {
 /// A prerequisite of a scenario.
 #[derive(Clone, Copy, Debug)]
 pub enum Need {
-    /// `/dev/fuse` opens for reading and writing, and `fusermount3` (or
-    /// `fusermount`) runs.
+    /// A FUSE file system can be mounted: tried once per test process, with
+    /// `fusermount3` (or `fusermount`) and an empty directory. That
+    /// `/dev/fuse` opens and the tool runs is not enough, a container can
+    /// have both and still refuse the mount.
     Fuse,
 }
 
@@ -164,15 +179,18 @@ pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
 
     // Before anything can skip: a wrong or missing binary always fails.
     let binary = Binary::under_test(implementation);
-    let record = |outcome: &str| manifest::record(scenario, outcome, &[("binary", binary)], &[]);
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+    let record = |outcome: &str| {
+        let details = [("fuse_threads", FUSE_THREADS.to_string())];
+        manifest::record(scenario, outcome, &[("binary", binary)], &details);
+    };
+    let (result, expired) = watch::watched(SCENARIO_LIMIT, || {
         let ready = prerequisites(&full_name, needs);
         if ready {
             body(implementation);
         }
         ready
-    }));
-    match result {
+    });
+    match verdict(result, expired) {
         Ok(false) => record("skipped"),
         Ok(true) => match KNOWN_RED.with(|known| known.borrow_mut().take()) {
             Some(message) => {
@@ -184,10 +202,33 @@ pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
                 loud(&format!("GREEN {full_name}"));
             }
         },
-        Err(payload) => {
+        Err(message) => {
             record("failed");
-            std::panic::resume_unwind(payload)
+            // The hook has printed the panic itself, with its place; the
+            // verdict on it may say more.
+            loud(&format!("FAILED {full_name}: {message}"));
+            std::panic::resume_unwind(Box::new(message))
         }
+    }
+}
+
+/// What a scenario's end means: its value, or the message it fails with.
+/// `expired` is what its watchdog says, and fails it whatever its end was: a
+/// check that expects a failure may have taken the kill for it.
+pub fn verdict<T>(result: std::thread::Result<T>, expired: Option<String>) -> Result<T, String> {
+    let ended = result.map_err(|payload| {
+        let message = panic_message(&*payload);
+        // How an `io::Error` with an errno prints from `unwrap` or `expect`.
+        if !message.starts_with("RED:") && message.contains("Os { code: ") {
+            format!("RED: a call failed that has to work: {message}")
+        } else {
+            message
+        }
+    });
+    match (ended, expired) {
+        (ended, None) => ended,
+        (Ok(_), Some(expired)) => Err(format!("RED: {expired}")),
+        (Err(message), Some(expired)) => Err(format!("RED: {expired}; then: {message}")),
     }
 }
 
@@ -265,16 +306,46 @@ pub fn fusermount() -> Option<&'static str> {
 fn missing(need: Need) -> Option<String> {
     match need {
         Need::Fuse => {
-            let fuse = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/fuse")
-                .is_ok();
-            let fusermount = fusermount().is_some();
-            (!(fuse && fusermount)).then(|| {
-                format!("FUSE is unavailable (/dev/fuse: {fuse}, fusermount: {fusermount})")
-            })
+            static PROBED: OnceLock<Result<(), String>> = OnceLock::new();
+            let probed = PROBED.get_or_init(|| {
+                let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+                probe_mount(dir.path())
+            });
+            (probed.as_ref().err()).map(|error| format!("FUSE is unavailable ({error})"))
         }
+    }
+}
+
+/// Mounts a FUSE file system on `dir` and unmounts it. Nothing serves it:
+/// `fusermount` mounts it and passes the open `/dev/fuse` over the socket that
+/// is its standard input here, which closes it with the socket.
+fn probe_mount(dir: &Path) -> Result<(), String> {
+    let fusermount = fusermount().ok_or("neither fusermount3 nor fusermount runs")?;
+    let (ours, theirs) = UnixStream::pair().map_err(|error| error.to_string())?;
+    let mounted = Command::new(fusermount)
+        .args(["-o", "fsname=jjfsd-probe,nosuid,nodev", "--"])
+        .arg(dir)
+        .env("_FUSE_COMMFD", "0")
+        .stdin(OwnedFd::from(theirs))
+        .output()
+        .map_err(|error| format!("{fusermount}: {error}"))?;
+    drop(ours);
+    if !mounted.status.success() {
+        return Err(format!(
+            "a probe mount failed: {}: {}",
+            mounted.status,
+            String::from_utf8_lossy(&mounted.stderr).trim()
+        ));
+    }
+    let unmounted = (Command::new(fusermount).arg("-uz").arg(dir).output())
+        .map_err(|error| format!("{fusermount}: {error}"))?;
+    if unmounted.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the probe mount on {dir:?} cannot be unmounted: {}",
+            String::from_utf8_lossy(&unmounted.stderr).trim()
+        ))
     }
 }
 
@@ -355,6 +426,46 @@ mod tests {
     #[should_panic(expected = "a harness error")]
     fn a_harness_error_is_not_a_known_red() {
         legacy_red("harness error", || panic!("a harness error"));
+    }
+
+    /// The kill of the watchdog fails a scenario whatever became of its body:
+    /// one that passes, or one whose expected failure the kill brought about.
+    #[test]
+    fn an_expired_watchdog_fails_the_scenario() {
+        let expired = || Some("expired".to_owned());
+        assert_eq!(verdict(Ok(()), expired()), Err("RED: expired".to_owned()));
+        assert_eq!(
+            verdict::<()>(Err(Box::new("RED: x")), expired()),
+            Err("RED: expired; then: RED: x".to_owned())
+        );
+        assert_eq!(verdict(Ok(7), None), Ok(7));
+    }
+
+    /// A mount that is refused is what is missing, with the tool's reason,
+    /// although `/dev/fuse` and the tool are there.
+    #[test]
+    fn a_refused_mount_is_a_missing_prerequisite() {
+        if !prerequisites("probe mount self test", MOUNT) {
+            return;
+        }
+        let error = probe_mount(Path::new("/proc/self/nothing-here")).unwrap_err();
+        assert!(
+            error.starts_with("a probe mount failed: exit status"),
+            "{error}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(probe_mount(dir.path()), Ok(()));
+        assert!(!crate::subject::is_mounted(dir.path()), "left mounted");
+    }
+
+    /// An unwrapped errno is the file system's answer; any other panic is
+    /// not taken for one.
+    #[test]
+    fn an_unwrapped_errno_is_red() {
+        let ended = |body: fn()| verdict(std::panic::catch_unwind(body), None).unwrap_err();
+        let enoent = ended(|| drop(std::fs::read("/nonexistent/file").unwrap()));
+        assert!(enoent.starts_with("RED: a call failed"), "{enoent}");
+        assert_eq!(ended(|| panic!("a harness error")), "a harness error");
     }
 
     #[test]

@@ -28,6 +28,7 @@ use super::side::View;
 use super::trace::Mode;
 use crate::binary::Binary;
 use crate::harness::panic_message;
+use crate::watch;
 
 pub struct Pair<'a> {
     pub baseline: &'a Binary,
@@ -153,6 +154,7 @@ impl Pair<'_> {
         let mut upcoming = Some(("start".to_owned(), false));
         while let Some((step, given)) = upcoming {
             marks.next();
+            watch::progress();
             if given {
                 report.steps.push(step.clone());
             }

@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::op_context::OpContext;
-use core_vfs::core_vfs::op_context::OpOrigin;
 use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::RenameFlags;
@@ -42,10 +41,12 @@ use crate::config::KernelOptions;
 use crate::convert::caller;
 use crate::convert::inode;
 use crate::convert::time;
+use crate::invalidate::Invalidator;
 use crate::invalidate::Serving;
 use crate::operations::AttrChanges;
-use crate::operations::Granted;
 use crate::operations::Operations;
+use crate::passthrough::BackedOpen;
+use crate::passthrough::BackedOpens;
 use crate::reply::AttrReply;
 use crate::reply::CreateReply;
 use crate::reply::DataReply;
@@ -62,24 +63,40 @@ use crate::reply::WriteReply;
 pub(crate) struct Dispatch {
     pub(crate) operations: Arc<dyn Operations>,
     pub(crate) options: KernelOptions,
-    pub(crate) origin: OpOrigin,
+    pub(crate) invalidator: Invalidator,
     pub(crate) replies: Arc<Replies>,
+    /// Absent if the file system has no backing files.
+    pub(crate) backed: Option<Arc<BackedOpens>>,
 }
 
 impl Dispatch {
     fn caller(&self, req: &fuser::Request) -> OpContext {
-        caller(req, self.origin)
+        caller(req, self.invalidator.origin())
     }
 
     fn request(&self, op: &'static str) -> Request {
         Request::new(op, &self.replies)
     }
 
+    fn backed_open(
+        &self,
+        caller: OpContext,
+        flags: OpenFlags,
+        created: bool,
+    ) -> Option<BackedOpen> {
+        self.backed.as_ref().map(|opens| BackedOpen {
+            opens: Arc::clone(opens),
+            caller,
+            flags,
+            created,
+        })
+    }
+
     /// Asks for [`KernelOptions`]. A kernel that refuses one only costs speed,
     /// never correctness, so each refusal is logged and skipped.
-    fn configure_kernel(&self, config: &mut KernelConfig) -> Granted {
+    fn configure_kernel(&self, config: &mut KernelConfig) {
         let options = self.options;
-        if options.writeback_cache && options.passthrough {
+        if options.writeback_cache && self.backed.is_some() {
             tracing::warn!(
                 "passthrough and the writeback cache are both requested; using passthrough and \
                  leaving the writeback cache off"
@@ -94,7 +111,7 @@ impl Dispatch {
             // stats.
             (options.readdirplus, InitFlags::FUSE_READDIRPLUS_AUTO),
             (
-                options.writeback_cache && !options.passthrough,
+                options.writeback_cache && self.backed.is_none(),
                 InitFlags::FUSE_WRITEBACK_CACHE,
             ),
             (options.abort_error, InitFlags::FUSE_ABORT_ERROR),
@@ -109,8 +126,8 @@ impl Dispatch {
             // quarters of it.
             let _ = config.set_max_background(max_background.get());
         }
-        Granted {
-            passthrough: options.passthrough && request_passthrough(config),
+        if let Some(backed) = &self.backed {
+            backed.passthrough.set_active(request_passthrough(config));
         }
     }
 }
@@ -136,6 +153,11 @@ fn request_passthrough(config: &mut KernelConfig) -> bool {
 /// that ends is missing for good, and the last one takes the mount along.
 fn serve(op: &'static str, call: impl FnOnce()) {
     let _serving = Serving::start();
+    caught(op, call);
+}
+
+/// For a call that has something to do after it, whatever happens in it.
+fn caught(op: &'static str, call: impl FnOnce()) {
     // The file system's own locks tell it what the panic left behind.
     if catch_unwind(AssertUnwindSafe(call)).is_err() {
         tracing::error!(op, "a FUSE request panicked");
@@ -148,8 +170,8 @@ fn handle(fh: fuser::FileHandle) -> FileHandle {
 
 impl fuser::Filesystem for Dispatch {
     fn init(&mut self, _req: &fuser::Request, config: &mut KernelConfig) -> io::Result<()> {
-        let granted = self.configure_kernel(config);
-        self.operations.init(granted).map_err(|error| {
+        self.configure_kernel(config);
+        self.operations.init().map_err(|error| {
             // The caller of `Session::mount` gets the errno, not the text.
             tracing::error!(%error, "the file system cannot start");
             io::Error::from_raw_os_error(error.errno())
@@ -371,10 +393,11 @@ impl fuser::Filesystem for Dispatch {
         reply: fuser::ReplyOpen,
     ) {
         serve("open", || {
-            let reply = OpenReply::new(reply, self.request("open"));
+            let (caller, ino) = (self.caller(req), inode(ino));
             let flags = OpenFlags::new(flags.0);
-            self.operations
-                .open(&self.caller(req), inode(ino), flags, reply);
+            let backed = self.backed_open(caller, flags, false);
+            let reply = OpenReply::new(reply, self.request("open"), backed.map(|open| (ino, open)));
+            self.operations.open(&caller, ino, flags, reply);
         });
     }
 
@@ -391,14 +414,17 @@ impl fuser::Filesystem for Dispatch {
         reply: fuser::ReplyCreate,
     ) {
         serve("create", || {
+            let caller = self.caller(req);
+            let flags = OpenFlags::new(flags);
+            let backed = self.backed_open(caller, flags, true);
             self.operations.create(
-                &self.caller(req),
+                &caller,
                 inode(parent),
                 name,
                 mode,
                 umask,
-                OpenFlags::new(flags),
-                CreateReply::new(reply, self.request("create")),
+                flags,
+                CreateReply::new(reply, self.request("create"), backed),
             );
         });
     }
@@ -512,8 +538,22 @@ impl fuser::Filesystem for Dispatch {
     ) {
         serve("release", || {
             let reply = EmptyReply::new(reply, self.request("release"));
-            self.operations
-                .release(&self.caller(req), inode(ino), handle(fh), reply);
+            let release = || {
+                self.operations
+                    .release(&self.caller(req), inode(ino), handle(fh), reply);
+            };
+            let Some(backed) = &self.backed else {
+                return release();
+            };
+            let release = || caught("release", release);
+            let ((), released) = backed
+                .passthrough
+                .release_then(inode(ino), handle(fh), release);
+            if let Some(ino) = released {
+                // Writes through the backing file changed size and times
+                // unseen.
+                self.invalidator.attributes(ino);
+            }
         });
     }
 
@@ -525,7 +565,7 @@ impl fuser::Filesystem for Dispatch {
         reply: fuser::ReplyOpen,
     ) {
         serve("opendir", || {
-            let reply = OpenReply::new(reply, self.request("opendir"));
+            let reply = OpenReply::new(reply, self.request("opendir"), None);
             let flags = OpenFlags::new(flags.0);
             self.operations
                 .opendir(&self.caller(req), inode(ino), flags, reply);

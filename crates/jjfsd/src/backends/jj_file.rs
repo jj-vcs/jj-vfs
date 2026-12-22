@@ -60,12 +60,18 @@
 //!   file on `ReadFile`. Two readers asking at once hold two slots until one
 //!   answer is dropped. The descriptor must be a regular file of the known size
 //!   opened read-only. Without a slot, a descriptor or a check, the file reads
-//!   through windows until the answer is dropped; a failed `pread`, or content
-//!   jj-daemon could not fetch, fails that read with `EIO` and the file reads
-//!   through windows after it. The answer is dropped, and the slot given back,
-//!   wherever the window is. The descriptor keeps the bytes readable after
-//!   jj-daemon evicts them, so they take disk outside jj-daemon's cache budget
-//!   until it closes.
+//!   through windows until the answer is dropped; a failed `pread` fails that
+//!   read with `EIO` and the file reads through windows after it. The answer is
+//!   dropped, and the slot given back, wherever the window is. The descriptor
+//!   keeps the bytes readable after jj-daemon evicts them, so they take disk
+//!   outside jj-daemon's cache budget until it closes.
+//! * A fetch from jj-daemon that fails (`ReadFile`, or the descriptor when
+//!   jj-daemon could not fetch the content) fails its read, and for
+//!   `FAILURE_HOLD` (1 s) every read of the file that would ask jj-daemon again
+//!   fails at once with the same error: the kernel retries a failed read at
+//!   once, which would otherwise wait for the content a second time. Reads from
+//!   the window or a held descriptor go on; a read after that time asks again,
+//!   for the descriptor too.
 //! * `copy_for_overlay` and `become_overlay` turn the file, in place, into an
 //!   overlay entry (see `checkout`): same inode, so open handles go on.
 //! * On the first write, truncate or change of the executable bit, the content
@@ -100,6 +106,8 @@
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use core_vfs_reimpl::backends::FileBackend;
@@ -131,6 +139,30 @@ const WINDOW_BYTES: u64 = 4 << 20;
 /// Measured on Linux against 4 MiB: the first read of a 1 MiB file took a
 /// median 0.7 ms instead of 2.0 ms; files of 64 KiB and under did not change.
 const HANDOFF_MIN_BYTES: u64 = 512 << 10;
+
+/// How long a clean file remembers that jj-daemon failed to fetch its
+/// content: the kernel retries a failed read at once (a second `FUSE_READ`
+/// of the same page), and that retry fails with the same error instead of
+/// waiting for the content again. Short, so the failure can't outlive its
+/// cause: a read after it asks jj-daemon again.
+const FAILURE_HOLD: Duration = Duration::from_secs(1);
+
+/// A failure to fetch a clean file's content, and until when it stands.
+type Failure = Option<(VfsError, Instant)>;
+
+/// Remembers `error`, a failed fetch, for `FAILURE_HOLD`, and returns it.
+fn remember(failed: &mut Failure, error: VfsError) -> VfsError {
+    *failed = Some((error.clone(), Instant::now() + FAILURE_HOLD));
+    error
+}
+
+/// The failure remembered in `failed`, while it stands.
+fn standing(failed: &Failure) -> Option<VfsError> {
+    failed
+        .as_ref()
+        .filter(|(_, until)| Instant::now() < *until)
+        .map(|(error, _)| error.clone())
+}
 
 /// What a clean file larger than `HANDOFF_MIN_BYTES` knows of jj-daemon's
 /// descriptor of its content.
@@ -205,6 +237,10 @@ pub struct JjFile {
     /// A clean file larger than `HANDOFF_MIN_BYTES`: whether jj-daemon handed
     /// over a descriptor of its content (see the module docs).
     content: Content,
+    /// A clean file: the last failure to fetch its content, from `ReadFile`
+    /// or the descriptor, which fails reads that would ask again until it
+    /// is `FAILURE_HOLD` old (see the module docs).
+    failed: Failure,
     /// Where the last read of a clean file ended: a read that starts here is
     /// sequential and fetches a window.
     read_end: u64,
@@ -294,6 +330,7 @@ impl JjFile {
             size,
             window: None,
             content: Content::Unasked,
+            failed: None,
             read_end: 0,
             time: None,
             recorded: None,
@@ -327,6 +364,7 @@ impl JjFile {
             size: None,
             window: None,
             content: Content::Unasked,
+            failed: None,
             read_end: 0,
             time: None,
             recorded: None,
@@ -445,9 +483,16 @@ impl JjFile {
         if offset >= size {
             return Ok(0);
         }
+        // Only a read that would ask jj-daemon again.
+        if !matches!(self.content, Content::File { .. })
+            && let Some(error) = standing(&self.failed)
+        {
+            return Err(error);
+        }
         if size > HANDOFF_MIN_BYTES
             && let Some(read) = read_content(
                 &mut self.content,
+                &mut self.failed,
                 context,
                 (origin_path, file_id),
                 size,
@@ -458,8 +503,9 @@ impl JjFile {
             return read;
         }
         let (start, want, ask, windowed) = self.fetch_range(offset, buffer.len(), size);
-        let bytes =
-            context.block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))?;
+        let bytes = context
+            .block_on(cas.read_file(workspace, origin_path, file_id, start, Some(ask)))
+            .map_err(|error| remember(&mut self.failed, error))?;
         check_reply(origin_path, &bytes, want)?;
         Ok(self.keep_fetched(start, bytes, windowed, offset, buffer))
     }
@@ -523,7 +569,10 @@ impl JjFile {
             .window
             .as_ref()
             .is_some_and(|(start, bytes)| offset >= *start && offset - start < bytes.len() as u64);
-        if len == 0 || offset >= size || in_window {
+        // A standing failure fails the read under the lock, at once.
+        let failed =
+            !matches!(self.content, Content::File { .. }) && standing(&self.failed).is_some();
+        if len == 0 || offset >= size || in_window || failed {
             return None;
         }
         let (cas, workspace) = cas_and_workspace(context).ok()?;
@@ -621,7 +670,9 @@ impl JjFile {
             // Another reader may have filled the window meanwhile; the error
             // matters only if the read still needs it.
             Err(error) => {
-                let n = self.read_window(offset, buffer).ok_or(error)?;
+                let Some(n) = self.read_window(offset, buffer) else {
+                    return Err(remember(&mut self.failed, error));
+                };
                 self.read_end = offset + n as u64;
                 return Ok(Some(n));
             }
@@ -673,11 +724,10 @@ impl JjFile {
                 }
                 Ok(served)
             }
-            // Not fetched: no second wait for it through `ReadFile`.
-            (Err(error), _) => {
-                self.content = Content::ReadFile;
-                Err(error)
-            }
+            // Not fetched: no second wait for it through `ReadFile`, nor
+            // through the kernel's retry (`failed`); the descriptor is asked
+            // for again after that.
+            (Err(error), _) => Err(remember(&mut self.failed, error)),
         }
     }
 
@@ -686,6 +736,7 @@ impl JjFile {
     fn drop_window(&mut self) {
         self.window = None;
         self.content = Content::Unasked;
+        self.failed = None;
         self.read_end = 0;
     }
 
@@ -741,6 +792,7 @@ fn check_reply(origin_path: &str, bytes: &[u8], want: u64) -> VfsResult<()> {
 /// `content` is `Unasked`. `None`: read with `ReadFile`.
 fn read_content(
     content: &mut Content,
+    failed: &mut Failure,
     context: &FsContext<'_>,
     (origin_path, file_id): (&str, &FileId),
     size: u64,
@@ -756,7 +808,7 @@ fn read_content(
         let file = match context.block_on(cas.open_content(workspace, origin_path, file_id)) {
             Ok(file) => file.filter(|file| usable(file, size))?,
             // Not fetched: no second wait for it through `ReadFile`.
-            Err(error) => return Some(Err(error)),
+            Err(error) => return Some(Err(remember(failed, error))),
         };
         *content = Content::File { file, _slot: slot };
     }

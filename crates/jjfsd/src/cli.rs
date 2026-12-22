@@ -186,8 +186,10 @@ mod tests {
 
     #[test]
     fn fuse_threads_above_one_need_linux() {
-        let default = if cfg!(target_os = "linux") { 8 } else { 1 };
-        assert_eq!(args(&[]).fuse_threads, default);
+        #[cfg(target_os = "linux")]
+        assert_eq!(args(&[]).fuse_threads, 8);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(args(&[]).fuse_threads, 1);
         let parse = |n: &str| {
             Args::try_parse_from([
                 "jjfsd",

@@ -423,6 +423,8 @@ fn discard_file(path: &Path) {
 thread_local! {
     /// Makes the next [`reopen`] on this thread fail.
     static FAIL_REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the next [`sync_dir`] on this thread fail.
+    static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Opens the file of a compacted store for append.
@@ -432,6 +434,14 @@ fn reopen(path: &Path) -> Option<fs::File> {
         return None;
     }
     fs::OpenOptions::new().append(true).open(path).ok()
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.with(|fail| fail.replace(false)) {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    }
+    fs::File::open(dir)?.sync_all()
 }
 
 fn rewrite(path: &Path, records: &BTreeMap<String, Record>) -> io::Result<()> {
@@ -458,9 +468,17 @@ fn write_and_rename(
         .map_err(io::IntoInnerError::into_error)?
         .sync_all()?;
     fs::rename(temporary, path)?;
-    // Make the rename itself durable.
-    if let Some(dir) = path.parent() {
-        fs::File::open(dir)?.sync_all()?;
+    // Make the rename itself durable. The file is replaced whether or not
+    // that works, so a failure is only logged: returned as an error, it
+    // would leave the append handle on the replaced file, and the tombstones
+    // written there would be lost.
+    if let Some(dir) = path.parent()
+        && let Err(error) = sync_dir(dir)
+    {
+        tracing::warn!(
+            "cannot sync {} after replacing the file time records: {error}",
+            dir.display()
+        );
     }
     Ok(())
 }
@@ -1041,6 +1059,28 @@ mod tests {
         }
         assert!(store.inner().file.is_none(), "the reopen did not fail");
         // `p` turns dirty: its tombstone cannot be written.
+        store.forget("p");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(
+            store.get("p", &id(1), false),
+            None,
+            "a forgotten record came back"
+        );
+    }
+
+    #[test]
+    fn a_compaction_that_cannot_sync_the_directory_appends_to_the_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        // The compaction's rename succeeds, the directory sync after it fails.
+        FAIL_DIR_SYNC.with(|fail| fail.set(true));
+        for round in 0..(SLACK_FLOOR + SLACK_FACTOR) {
+            store.forget(&format!("untracked{round}"));
+        }
+        assert!(!FAIL_DIR_SYNC.with(std::cell::Cell::get), "no compaction");
+        // `p` turns dirty: its tombstone must reach the file a restart loads.
         store.forget("p");
         drop(store);
         let store = CleanTimes::open(dir.path());

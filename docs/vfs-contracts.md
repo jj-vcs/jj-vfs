@@ -400,9 +400,9 @@ Legacy does not meet step 3 for tracked names, so do not use it as the reference
 | Tracked file | No record. The old name returns with the committed content. An edit made before the rename is in a `lost-*` directory |
 
 The core removes both names before it adds one and does not undo this on an
-error. A test prototype shows that the consumer can meet steps 2 and 3 for
-ignored entries with the unchanged core. That test follows later in this
-series. Tracked names still need a durable record and a proof.
+error. A [test prototype](../crates/jjfsd/tests/core_namespace_contract.rs)
+shows that the consumer can meet steps 2 and 3 for ignored entries with the
+unchanged core. Tracked names still need a durable record and a proof.
 
 ### Concurrent capture scenario
 

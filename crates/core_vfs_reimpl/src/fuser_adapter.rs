@@ -224,13 +224,34 @@ impl MountSession {
     /// Waits until the filesystem is unmounted from outside (for example
     /// with `fusermount -u`). Mirrors `fuser::BackgroundSession::join`.
     pub fn join(self) -> VfsResult<()> {
-        Ok(self.session.join()?)
+        Ok(session_end(self.session.join())?)
     }
 
     /// Unmounts and waits for the request threads to finish. Mirrors
     /// `fuser::BackgroundSession::umount_and_join`.
     pub fn unmount(self) -> VfsResult<()> {
-        Ok(self.session.umount_and_join()?)
+        Ok(session_end(self.session.umount_and_join())?)
+    }
+}
+
+/// Turns the result of a finished fuser session into ours.
+///
+/// A session whose connection the kernel aborts at its own unmount ends
+/// cleanly, but fuser 0.18 can report it as `ECONNABORTED`. The kernel's
+/// `fuse_chan_abort` first marks the devices disconnected, and flushes the
+/// queued background requests (for example the `RELEASE` and `RELEASEDIR` of
+/// every handle closed just before) to the pending queue; it disconnects the
+/// input queue last. A `/dev/fuse` read that dequeues in that window returns
+/// `ECONNABORTED` instead of `ENODEV`, and fuser 0.18 treats only `ENODEV` as
+/// the clean end. fuser 0.19.0 fixed it (cberner/fuser#212, commit e0e53d7,
+/// "Treat ECONNABORTED as a clean session end"); this mirrors that fix.
+/// Remove it when fuser >= 0.19.
+///
+/// Applies to the end of a session only, never to mounting or to a request.
+pub(crate) fn session_end(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::ECONNABORTED) => Ok(()),
+        other => other,
     }
 }
 

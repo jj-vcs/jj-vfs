@@ -13,20 +13,23 @@
 // limitations under the License.
 //! A tracked object the store does not have: reading its content, or
 //! listing a directory whose tree is missing, fails and is reported, not
-//! hidden; everything else still reads. The protocol maps `NOT_FOUND` to
-//! `ENOENT` (jjfsd.proto, the error table, line 46), so a missing file object
-//! and a missing tree object both fail with `ENOENT`. The fake answers
-//! `NOT_FOUND` to `ReadFile` for the file (it has no content socket, so
-//! `open_content` falls back to `ReadFile`).
+//! hidden; everything else still reads. A name that exists never fails with
+//! `ENOENT` (jjfsd.proto, the error table): jjfsd decides `ENOENT` only from
+//! the parent's tree, and the kernel would keep it as a negative entry, so
+//! the name would look absent to programs. Every failure to fetch the
+//! object behind it is `EIO`, whatever status jj-daemon gave, so a missing
+//! file object and a missing tree object both fail with `EIO`: the file's
+//! read, buffered or with `O_DIRECT` (which bypasses the page cache, so it
+//! sees jjfsd's own errno), the directory's listing, and the lookup of a
+//! name below it. The fake answers `NOT_FOUND` to `ReadFile` for the file
+//! (it has no content socket, so `open_content` falls back to `ReadFile`)
+//! and to `ReadTree` for the directory.
 //!
-//! Known defect of legacy: a missing file object is `EIO`, not `ENOENT`; that
-//! one check is wrapped in `expect_red_for`. Recorded from legacy: a missing
-//! file object fails the read of that file only (its size and mode still
-//! show, they come from the tree), and a read after the object is back
-//! works. A missing tree object fails the listing of that directory with
-//! `ENOENT`. Legacy characterization only: that failure is kept, the
-//! directory stays failed after the tree is back, because legacy caches a
-//! "not found".
+//! Recorded from legacy: a missing file object fails the read of that file
+//! only (its size and mode still show, they come from the tree), and a read
+//! after the object is back works. Legacy characterization only: a failed
+//! listing is kept, the directory stays failed after the tree is back,
+//! because legacy caches a failure that is not transient.
 
 use std::fs;
 use std::time::Duration;
@@ -56,22 +59,15 @@ fn missing_object() {
         let read = observe::within(BOUND, "reading a missing object", move || {
             observe::errno(fs::read(&path))
         });
-        // The protocol maps NOT_FOUND to ENOENT; legacy answers EIO.
-        harness::expect_red_for(
-            &[Implementation::Legacy],
-            "legacy maps a missing file object to EIO",
-            "missing file object is EIO",
-            || {
-                let seen = if read == Some(libc::EIO) {
-                    "missing file object is EIO".to_owned()
-                } else {
-                    format!("missing file object read gave {read:?}")
-                };
-                check!(
-                    read == Some(libc::ENOENT),
-                    "{seen}, the protocol maps NOT_FOUND to ENOENT"
-                );
-            },
+        check_eq!(read, Some(libc::EIO), "missing file object");
+        let path = subject.join("src/lib.rs");
+        let direct = observe::within(BOUND, "reading a missing object directly", move || {
+            observe::errno(observe::read_direct(&path))
+        });
+        check_eq!(
+            direct,
+            Some(libc::EIO),
+            "missing file object, read with O_DIRECT"
         );
         check_eq!(
             fs::metadata(subject.join("src/lib.rs"))
@@ -120,14 +116,10 @@ fn missing_object() {
         let listing = observe::within(BOUND, "listing a missing tree", move || {
             observe::errno(observe::listing(&path))
         });
-        check_eq!(
-            listing,
-            Some(libc::ENOENT),
-            "listing a directory with no tree"
-        );
+        check_eq!(listing, Some(libc::EIO), "listing a directory with no tree");
         check_eq!(
             observe::errno(fs::read(subject.join("src/deep/x"))),
-            Some(libc::ENOENT),
+            Some(libc::EIO),
             "a file below the directory with no tree"
         );
         check_eq!(
@@ -149,7 +141,7 @@ fn missing_object() {
             std::thread::sleep(PAUSE);
             check_eq!(
                 observe::errno(observe::listing(&subject.join("src/deep"))),
-                Some(libc::ENOENT),
+                Some(libc::EIO),
                 "a not-found tree stays failed after it is back"
             );
         }

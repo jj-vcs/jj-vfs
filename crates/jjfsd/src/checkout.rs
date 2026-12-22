@@ -1138,6 +1138,10 @@ impl Merge<'_, '_, '_> {
             // An unread tree: jj trees are never empty.
             return Ok(true);
         };
+        if directory.misses_entries() {
+            // Tree entries that are there but could not be read yet.
+            return Ok(true);
+        }
         for (_, child, kind) in hydrated.entries() {
             match kind {
                 FileType::Directory => {

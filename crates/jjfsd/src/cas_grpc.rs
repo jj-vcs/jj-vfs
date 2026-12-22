@@ -36,12 +36,13 @@
 //!   for each chunk it sends, and then for the answer 10 s plus one second per
 //!   [`ANSWER_BYTES_PER_SECOND`] sent, because jj-daemon answers only once it
 //!   stored the whole content. Status codes map to `VfsError` as the proto
-//!   documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
-//!   `InvalidArgument`, and everything else to an error with errno `EIO`. Its
-//!   kind tells transient failures apart, so callers can retry them:
-//!   `Unavailable` for `UNAVAILABLE` and for any status tonic built from a
-//!   local transport error (a broken connection, whatever its code),
-//!   `DeadlineExceeded` for a deadline, `Internal` for the rest.
+//!   documents: every one is errno `EIO`, since a name that exists never fails
+//!   with `ENOENT` (see [`status_to_vfs_error`]). Its kind keeps the cause and
+//!   tells transient failures apart, so callers can retry them: `Unavailable`
+//!   for `UNAVAILABLE` and for any status tonic built from a local transport
+//!   error (a broken connection, whatever its code), `DeadlineExceeded` for a
+//!   deadline, `DataLoss` for `NOT_FOUND` and `DATA_LOSS`, `FailedPrecondition`
+//!   for `FAILED_PRECONDITION`, `Internal` for the rest.
 //! * `open_content` makes one handoff on the content socket (see the proto): it
 //!   connects to jj-daemon's socket path, symlinks resolved, with `.content`
 //!   appended, with the same trust checks, and gives each frame the call
@@ -59,11 +60,11 @@
 //! * `read_tree` sends `page_size` and the token through and fails with
 //!   `Internal` (EIO) on an entry name that is not one path component;
 //!   `read_file` collects the stream of chunks, and fails with `Internal` on
-//!   one over `jjfsd_proto::MAX_CHUNK_BYTES` or past the `length` asked for;
-//!   `write_file` sends the header, with the content's length when the caller
-//!   knows it, and then chunks of at most `jjfsd_proto::MAX_CHUNK_BYTES`.
-//!   Content that turns out longer or shorter than that length fails the call
-//!   before the stream ends.
+//!   one over `jjfsd_proto::MAX_CHUNK_BYTES`, and with `DataLoss` on one past
+//!   the `length` asked for; `write_file` sends the header, with the content's
+//!   length when the caller knows it, and then chunks of at most
+//!   `jjfsd_proto::MAX_CHUNK_BYTES`. Content that turns out longer or shorter
+//!   than that length fails the call before the stream ends.
 //!
 //! [`CasClient`]: crate::cas::CasClient
 
@@ -443,12 +444,20 @@ fn deadline_error() -> VfsError {
     VfsError::new(VfsErrorKind::DeadlineExceeded, "jj-daemon call timed out").with_errno(libc::EIO)
 }
 
-/// Maps a gRPC status to a `VfsError` as the proto documents.
+/// Maps a gRPC status to a `VfsError` as the proto documents. Every status
+/// is errno `EIO`: jjfsd asks only for objects behind names that exist, and
+/// a name that exists never fails with `ENOENT`, which the kernel would keep
+/// as a negative entry, so the name would look absent to programs. Only
+/// jjfsd itself, from a parent's tree, decides that a name is absent. The
+/// cause stays in the kind and in the message, for the log.
 pub fn status_to_vfs_error(status: &Status) -> VfsError {
     let message = format!("jj-daemon: {}: {}", status.code(), status.message());
     match status.code() {
-        Code::NotFound => VfsError::not_found_with_message(message),
-        Code::InvalidArgument => VfsError::invalid_argument(message),
+        // The store lost an object a tree names: not transient, and not an
+        // absent name.
+        Code::NotFound => VfsError::data_loss(message).with_errno(libc::EIO),
+        // A request jj-daemon refused: a bug on one side or the other.
+        Code::InvalidArgument => VfsError::internal(message).with_errno(libc::EIO),
         // The proto reserves FAILED_PRECONDITION for Hello and unknown
         // workspaces, never an errno for a filesystem call: EIO.
         Code::FailedPrecondition => VfsError::failed_precondition(message).with_errno(libc::EIO),
@@ -463,6 +472,8 @@ pub fn status_to_vfs_error(status: &Status) -> VfsError {
         // status decoded from jj-daemon's trailers has no source
         // (`Status::from_header_map` in tonic 0.14).
         _ if std::error::Error::source(status).is_some() => VfsError::eio(message),
+        // The object is corrupt.
+        Code::DataLoss => VfsError::data_loss(message).with_errno(libc::EIO),
         // jj-daemon down or restarting: transient.
         Code::Unavailable => VfsError::eio(message),
         // A broken or refusing server: the same call would fail the same way.
@@ -676,9 +687,10 @@ impl CasClient for GrpcCasClient {
                 if let Some(length) = length
                     && (data.len() + chunk.len()) as u64 > length
                 {
-                    return Err(VfsError::internal(format!(
+                    return Err(VfsError::data_loss(format!(
                         "jj-daemon sent more than the {length} bytes asked for of {repo_path}"
-                    )));
+                    ))
+                    .with_errno(libc::EIO));
                 }
                 data.extend_from_slice(&chunk);
             }

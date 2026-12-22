@@ -1546,3 +1546,175 @@ fn a_compaction_on_a_full_disk_releases_the_reserve_for_its_rewrite() {
     snapshot_paths(&m);
     assert_eq!(data_files(&m), 0, "freed once the index is rewritten");
 }
+
+/// A committed file displaced an ignored symlink of its name at a checkout,
+/// and its entry is read again at the next call: while that read fails, the
+/// name exists and must not look absent.
+#[test]
+fn a_displaced_tree_entry_whose_read_fails_is_not_absent() {
+    use jjfsd::cas_grpc::status_to_vfs_error;
+    use jjfsd::fake_cas::Rpc;
+    for status in [
+        tonic::Status::not_found("lost"),
+        tonic::Status::unavailable("jj-daemon is down"),
+    ] {
+        let (m, base, _) = mount(&[(".gitignore", b"*.lnk\n"), ("a", b"a")]);
+        m.symlink("x.lnk", "somewhere");
+        let (_after, _id, g) = snapshot_apply(&m, &base, &[]);
+        let mut next = base.clone();
+        next.insert("x.lnk".into(), b"COMMITTED".to_vec());
+        let id = build(&m.env.cas, &next);
+        checkout(&m, &id, g);
+        m.env
+            .cas
+            .inject_error(Rpc::ReadTree, status_to_vfs_error(&status));
+        let error = m.try_ino("x.lnk").unwrap_err();
+        m.env.cas.clear_error(Rpc::ReadTree);
+        assert_eq!(m.read("x.lnk"), b"COMMITTED", "the name exists");
+        assert_eq!(error.errno(), libc::EIO, "{:?}: {error}", status.code());
+    }
+}
+
+/// A mount whose committed file `x.lnk` displaced an ignored symlink of that
+/// name at a checkout, with the read of its entry failing; and its tree.
+fn displaced_and_unreadable() -> (Mount, std::collections::BTreeMap<String, Vec<u8>>, TreeId) {
+    let (m, base, _) = mount(&[(".gitignore", b"*.lnk\n"), ("a", b"a")]);
+    m.symlink("x.lnk", "somewhere");
+    let (_after, _id, g) = snapshot_apply(&m, &base, &[]);
+    let mut next = base;
+    next.insert("x.lnk".into(), b"COMMITTED".to_vec());
+    let id = build(&m.env.cas, &next);
+    checkout(&m, &id, g);
+    fail_trees(&m);
+    (m, next, id)
+}
+
+fn fail_trees(m: &Mount) {
+    m.env.cas.inject_error(
+        jjfsd::fake_cas::Rpc::ReadTree,
+        jjfsd::cas_grpc::status_to_vfs_error(&tonic::Status::unavailable("jj-daemon is down")),
+    );
+}
+
+fn trees_are_back(m: &Mount) {
+    m.env.cas.clear_error(jjfsd::fake_cas::Rpc::ReadTree);
+}
+
+fn rename_errno(m: &Mount, from: &str, to: &str) -> Option<i32> {
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    m.fs.rename(
+        owner(),
+        root,
+        from.as_ref(),
+        root,
+        to.as_ref(),
+        core_vfs_reimpl::types::RenameFlags::new(0),
+    )
+    .err()
+    .map(|error| error.errno())
+}
+
+/// While the displaced name cannot be read: a listing fails rather than omit
+/// it, nothing takes its place or removes it, and every other name works.
+#[test]
+fn an_unreadable_displaced_entry_fails_only_the_calls_that_need_it() {
+    let (m, _, _) = displaced_and_unreadable();
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    let errno = |error: core_vfs_reimpl::error::VfsError| error.errno();
+
+    assert_eq!(
+        m.fs.opendir(
+            owner(),
+            root,
+            core_vfs_reimpl::types::OpenFlags::new(libc::O_RDONLY)
+        )
+        .map_err(errno)
+        .err(),
+        Some(libc::EIO),
+        "a listing"
+    );
+    assert_eq!(
+        m.fs.mknod(owner(), root, "x.lnk".as_ref(), libc::S_IFREG | 0o644, 0, 0)
+            .map_err(errno)
+            .err(),
+        Some(libc::EIO),
+        "a create"
+    );
+    assert_eq!(
+        m.fs.unlink(owner(), root, "x.lnk".as_ref())
+            .map_err(errno)
+            .err(),
+        Some(libc::EIO),
+        "an unlink"
+    );
+
+    // Writes at other names, and an atomic save over the name: it is refused
+    // with the saved bytes still in place.
+    m.write("a", b"EDITED");
+    m.write("tmp", b"SAVED");
+    assert_eq!(rename_errno(&m, "tmp", "x.lnk"), Some(libc::EIO));
+    assert_eq!(m.read("tmp"), b"SAVED");
+    assert_eq!(m.read("a"), b"EDITED");
+    assert_eq!(snapshot_paths(&m), ["a", "tmp"], "no deletion of x.lnk");
+
+    trees_are_back(&m);
+    assert!(m.list("").contains(&"x.lnk".to_owned()));
+    assert_eq!(m.read("x.lnk"), b"COMMITTED");
+    assert_eq!(rename_errno(&m, "tmp", "x.lnk"), None);
+    assert_eq!(m.read("x.lnk"), b"SAVED");
+    assert_eq!(snapshot_paths(&m), ["a", "x.lnk"]);
+}
+
+/// A later checkout gives the name its entry itself; the read that was still
+/// waiting must not bring the file back once the user deleted it.
+#[test]
+fn a_displaced_entry_deleted_after_the_next_checkout_stays_deleted() {
+    let (m, mut next, _) = displaced_and_unreadable();
+    m.try_ino("x.lnk").unwrap_err();
+    trees_are_back(&m);
+    next.insert("b".into(), b"b".to_vec());
+    let id = build(&m.env.cas, &next);
+    let g = m.handler().snapshot().unwrap().snapshot_gen;
+    checkout(&m, &id, g);
+    fail_trees(&m);
+    m.unlink("x.lnk");
+    trees_are_back(&m);
+    assert!(!m.list("").contains(&"x.lnk".to_owned()));
+    assert_eq!(snapshot_paths(&m), ["x.lnk"], "the deletion is reported");
+}
+
+/// The rules of a displaced `.gitignore` count from the moment it is read,
+/// also when an earlier call found it unreadable.
+#[test]
+fn a_displaced_gitignore_that_is_read_late_still_ignores() {
+    let (m, base, _) = mount(&[(".gitignore", b"sub/.gitignore\n"), ("sub/a", b"a")]);
+    m.symlink("sub/.gitignore", "somewhere");
+    let (_after, _id, g) = snapshot_apply(&m, &base, &[]);
+    let mut next = base;
+    next.insert("sub/.gitignore".into(), b"*.o\n".to_vec());
+    let id = build(&m.env.cas, &next);
+    checkout(&m, &id, g);
+    fail_trees(&m);
+    m.try_ino("sub/.gitignore").unwrap_err();
+    trees_are_back(&m);
+    m.write("sub/x.o", b"object");
+    assert_eq!(snapshot_paths(&m), Vec::<String>::new(), "x.o is ignored");
+}
+
+/// A directory whose only file is a displaced entry that cannot be read is not
+/// an empty one, which a checkout to a tree without it would keep.
+#[test]
+fn a_directory_with_only_an_unreadable_entry_goes_with_its_tree() {
+    let (m, base, _) = mount(&[(".gitignore", b"*.lnk\n"), ("d/b", b"b")]);
+    m.symlink("d/x.lnk", "somewhere");
+    let (_after, _id, g) = snapshot_apply(&m, &base, &[]);
+    let mut next = base.clone();
+    next.remove("d/b");
+    next.insert("d/x.lnk".into(), b"COMMITTED".to_vec());
+    let id = build(&m.env.cas, &next);
+    checkout(&m, &id, g);
+    next.remove("d/x.lnk");
+    let id = build(&m.env.cas, &next);
+    m.handler().checkout(&id, None).unwrap();
+    assert_eq!(m.list(""), [".gitignore"]);
+}

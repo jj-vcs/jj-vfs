@@ -24,7 +24,13 @@ use core_vfs_reimpl::backends::FileBackend as _;
 use core_vfs_reimpl::backends::NewChild;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsErrorKind;
+use core_vfs_reimpl::types::FileHandle;
+use core_vfs_reimpl::types::OpenFlags;
 use jjfsd::backends::jj_file::JjFile;
+use jjfsd::cas::FileId;
+use jjfsd::cas::SymlinkId;
+use jjfsd::cas::TreeId;
+use jjfsd::cas_grpc::status_to_vfs_error;
 use jjfsd::fake_cas::CallRecord;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
@@ -298,10 +304,12 @@ fn a_window_reply_of_the_wrong_length_fails() {
         env.cas.cap_read_file(Some(50));
         let error = file.read(&ctx, None, offset, &mut buffer).unwrap_err();
         assert_eq!(error.errno(), libc::EIO, "short at {offset}: {error}");
+        assert_eq!(error.kind(), VfsErrorKind::DataLoss, "{error}");
         env.cas.cap_read_file(None);
         env.cas.extend_read_file(b"x");
         let error = file.read(&ctx, None, offset, &mut buffer).unwrap_err();
         assert_eq!(error.errno(), libc::EIO, "long at {offset}: {error}");
+        assert_eq!(error.kind(), VfsErrorKind::DataLoss, "{error}");
         env.cas.extend_read_file(b"");
     }
     assert_eq!(file.read(&ctx, None, end, &mut buffer).unwrap(), 100);
@@ -316,6 +324,152 @@ fn a_window_reply_of_the_wrong_length_fails() {
             (end as u64, Some(101)),
         ]
     );
+}
+
+/// The errors the gRPC client gives for the statuses with which jj-daemon
+/// fails a fetch of an object behind an existing name, and the kind each
+/// keeps: the cause is in the kind and the message, never in the errno.
+fn store_errors() -> [(VfsError, VfsErrorKind); 2] {
+    [
+        (
+            status_to_vfs_error(&tonic::Status::not_found("no such object")),
+            VfsErrorKind::DataLoss,
+        ),
+        (
+            status_to_vfs_error(&tonic::Status::invalid_argument("bad id")),
+            VfsErrorKind::Internal,
+        ),
+    ]
+}
+
+/// A store error on `ReadFile` of a clean file is `EIO` for the reader, for
+/// the first read and the ones after it: the name exists, so the read never
+/// says `ENOENT` (or `EINVAL`), whatever status jj-daemon failed with.
+#[test]
+fn a_read_file_error_is_eio_and_keeps_its_cause_in_the_kind() {
+    for (error, kind) in store_errors() {
+        let env = Env::new(Arc::new(FakeCas::new()));
+        let content = pattern(300);
+        let mut file = JjFile::clean(
+            env.cas.insert_file(&content),
+            "f".to_owned(),
+            false,
+            Some(300),
+        );
+        let ctx = env.context();
+        env.cas.inject_error(Rpc::ReadFile, error.clone());
+        let mut buffer = [0; 100];
+        for attempt in 0..2 {
+            let seen = file.read(&ctx, None, 0, &mut buffer).unwrap_err();
+            assert_eq!(seen.errno(), libc::EIO, "attempt {attempt}: {seen}");
+            assert_eq!(seen.kind(), kind, "attempt {attempt}: {seen}");
+        }
+    }
+}
+
+/// A file object the store does not have at all (no injected error) is
+/// `EIO` with kind `DataLoss`, as from jj-daemon's NOT_FOUND.
+#[test]
+fn a_file_object_the_store_lacks_is_eio() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let mut file = JjFile::clean(
+        FileId::new(b"lost".to_vec()),
+        "f".to_owned(),
+        false,
+        Some(3),
+    );
+    let mut buffer = [0; 100];
+    let seen = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(seen.errno(), libc::EIO, "{seen}");
+    assert_eq!(seen.kind(), VfsErrorKind::DataLoss, "{seen}");
+}
+
+/// The size of a file whose tree entry has none comes from `StatFile`, at
+/// the `getattr` that every lookup makes: a store error there is `EIO`, so
+/// the name never looks absent.
+#[test]
+fn a_stat_file_error_is_eio_for_lookup_and_getattr() {
+    for (error, kind) in store_errors() {
+        let env = Env::new(Arc::new(FakeCas::new()));
+        let (root_id, _) = fixture(&env.cas);
+        env.cas.inject_error(Rpc::StatFile, error.clone());
+        let mut root = env.root(root_id);
+        let ctx = env.context();
+        // `run.sh` has no size in its tree entry.
+        let found = root.lookup(&ctx, "run.sh".as_ref()).unwrap();
+        let Some(NewChild::File(mut child)) = found.new_child else {
+            panic!("run.sh is a file");
+        };
+        let seen = child.getattr(&ctx).unwrap_err();
+        assert_eq!(seen.errno(), libc::EIO, "{seen}");
+        assert_eq!(seen.kind(), kind, "{seen}");
+
+        let mut file = JjFile::clean(env.cas.insert_file(b"abc"), "g".to_owned(), false, None);
+        let seen = file.getattr(&ctx).unwrap_err();
+        assert_eq!(seen.errno(), libc::EIO, "{seen}");
+        assert_eq!(seen.kind(), kind, "{seen}");
+    }
+}
+
+/// The target of a symlink that the tree did not inline comes from
+/// `ReadSymlink`, at the `getattr` that the kernel's lookup and `lstat` make:
+/// a store error there is `EIO`.
+#[test]
+fn a_read_symlink_error_is_eio_for_lookup_and_lstat() {
+    use core_vfs_reimpl::backends::SymlinkBackend as _;
+    use jjfsd::backends::jj_symlink::JjSymlink;
+
+    for (error, kind) in store_errors() {
+        let env = Env::new(Arc::new(FakeCas::new()));
+        env.cas.inject_error(Rpc::ReadSymlink, error.clone());
+        let ctx = env.context();
+        let mut symlink = JjSymlink::clean(env.cas.insert_symlink("a.txt"), "l".to_owned(), None);
+        let seen = symlink.getattr(&ctx).unwrap_err();
+        assert_eq!(seen.errno(), libc::EIO, "{seen}");
+        assert_eq!(seen.kind(), kind, "{seen}");
+    }
+    // A symlink object the store lacks.
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let mut symlink = JjSymlink::clean(SymlinkId::new(b"lost".to_vec()), "l".to_owned(), None);
+    let seen = symlink.getattr(&env.context()).unwrap_err();
+    assert_eq!(seen.errno(), libc::EIO, "{seen}");
+    assert_eq!(seen.kind(), VfsErrorKind::DataLoss, "{seen}");
+}
+
+/// A directory whose tree jj-daemon fails to send: its listing and the
+/// lookup of a child are `EIO`, never `ENOENT`, which the kernel would keep
+/// as a negative entry for a name that exists.
+#[test]
+fn a_read_tree_error_is_eio_for_opendir_readdir_and_lookup() {
+    for (error, kind) in store_errors() {
+        let env = Env::new(Arc::new(FakeCas::new()));
+        let (root_id, _) = fixture(&env.cas);
+        env.cas.inject_error(Rpc::ReadTree, error.clone());
+        let ctx = env.context();
+
+        let mut root = env.root(root_id.clone());
+        let seen = root
+            .opendir(&ctx, OpenFlags::new(libc::O_RDONLY))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(seen.errno(), libc::EIO, "opendir: {seen}");
+        assert_eq!(seen.kind(), kind, "opendir: {seen}");
+        let seen = root
+            .readdir(&ctx, FileHandle::new(0), 0, &mut |_, _, _, _| false)
+            .unwrap_err();
+        assert_eq!(seen.errno(), libc::EIO, "readdir: {seen}");
+
+        let mut root = env.root(root_id);
+        let seen = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
+        assert_eq!(seen.errno(), libc::EIO, "lookup: {seen}");
+        assert_eq!(seen.kind(), kind, "lookup: {seen}");
+    }
+    // A tree object the store lacks.
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let mut root = env.root(TreeId::new(b"lost".to_vec()));
+    let seen = root.lookup(&env.context(), "a.txt".as_ref()).err().unwrap();
+    assert_eq!(seen.errno(), libc::EIO, "{seen}");
+    assert_eq!(seen.kind(), VfsErrorKind::DataLoss, "{seen}");
 }
 
 /// jj-daemon down (UNAVAILABLE) or slow (DEADLINE_EXCEEDED) is transient: the
@@ -424,16 +578,18 @@ fn a_read_tree_internal_error_is_cached() {
 fn a_read_tree_error_that_is_not_transient_is_cached() {
     let env = Env::new(Arc::new(FakeCas::new()));
     let (root_id, _) = fixture(&env.cas);
-    env.cas
-        .inject_error(Rpc::ReadTree, VfsError::not_found_with_message("no tree"));
+    env.cas.inject_error(
+        Rpc::ReadTree,
+        status_to_vfs_error(&tonic::Status::not_found("no tree")),
+    );
     let mut root = env.root(root_id);
     let ctx = env.context();
     let first = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
-    assert_eq!(first.kind(), VfsErrorKind::NotFound);
+    assert_eq!(first.kind(), VfsErrorKind::DataLoss);
 
     env.cas.clear_error(Rpc::ReadTree);
     let second = root.lookup(&ctx, "a.txt".as_ref()).err().unwrap();
-    assert_eq!(second.kind(), VfsErrorKind::NotFound);
+    assert_eq!(second.kind(), VfsErrorKind::DataLoss);
     assert_eq!(env.cas.calls().read_tree, 1, "the failure is cached");
 }
 

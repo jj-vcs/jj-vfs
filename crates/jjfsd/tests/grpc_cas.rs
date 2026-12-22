@@ -370,15 +370,15 @@ async fn read_tree_errors_map_to_errnos() {
         .read_tree(&ws(), "", &TreeId::new(b"nope".to_vec()), "", 0)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::NotFound);
-    assert_eq!(error.errno(), libc::ENOENT);
+    assert_eq!(error.kind(), VfsErrorKind::DataLoss);
+    assert_eq!(error.errno(), libc::EIO);
 
     let error = client
         .read_tree(&ws(), "", &TreeId::new(b"t".to_vec()), "garbage", 0)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::InvalidArgument);
-    assert_eq!(error.errno(), libc::EINVAL);
+    assert_eq!(error.kind(), VfsErrorKind::Internal);
+    assert_eq!(error.errno(), libc::EIO);
 }
 
 /// A name the kernel cannot list (empty, `.`, `..`, or with `/` or NUL)
@@ -548,7 +548,7 @@ async fn read_file_refuses_more_bytes_than_asked_for() {
             .map(|data| data.len())
             .expect_err(&format!("offset {offset}, length {length} accepted"));
         assert_eq!(error.errno(), libc::EIO, "{error}");
-        assert_eq!(error.kind(), VfsErrorKind::Internal, "{error}");
+        assert_eq!(error.kind(), VfsErrorKind::DataLoss, "{error}");
         assert!(error.to_string().contains("more than"), "{error}");
     }
     // Exactly the length asked for, or no length at all, is fine.
@@ -593,15 +593,15 @@ async fn read_file_refuses_a_chunk_over_the_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_file_of_a_missing_file_is_not_found() {
+async fn read_file_of_a_missing_file_is_data_loss() {
     let daemon = Daemon::start();
     let client = connect(&daemon).await;
     let error = client
         .read_file(&ws(), "f", &FileId::new(b"nope".to_vec()), 0, None)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::NotFound);
-    assert_eq!(error.errno(), libc::ENOENT);
+    assert_eq!(error.kind(), VfsErrorKind::DataLoss);
+    assert_eq!(error.errno(), libc::EIO);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1090,14 +1090,14 @@ async fn symlinks_round_trip() {
         .read_symlink(&ws(), "l", &SymlinkId::new(b"nope".to_vec()))
         .await
         .unwrap_err();
-    assert_eq!(error.errno(), libc::ENOENT);
+    assert_eq!(error.errno(), libc::EIO);
 }
 
 #[test]
 fn status_codes_map_as_the_proto_documents() {
     let cases = [
-        (Code::NotFound, libc::ENOENT),
-        (Code::InvalidArgument, libc::EINVAL),
+        (Code::NotFound, libc::EIO),
+        (Code::InvalidArgument, libc::EIO),
         (Code::Unavailable, libc::EIO),
         (Code::DeadlineExceeded, libc::EIO),
         (Code::FailedPrecondition, libc::EIO),
@@ -1112,11 +1112,11 @@ fn status_codes_map_as_the_proto_documents() {
     }
     assert_eq!(
         status_to_vfs_error(&tonic::Status::not_found("x")).kind(),
-        VfsErrorKind::NotFound
+        VfsErrorKind::DataLoss
     );
     assert_eq!(
         status_to_vfs_error(&tonic::Status::invalid_argument("x")).kind(),
-        VfsErrorKind::InvalidArgument
+        VfsErrorKind::Internal
     );
     assert_eq!(
         status_to_vfs_error(&tonic::Status::failed_precondition("x")).kind(),
@@ -1126,8 +1126,9 @@ fn status_codes_map_as_the_proto_documents() {
 
 /// Only a jj-daemon that is down, restarting or slow is transient (kind
 /// `Unavailable` or `DeadlineExceeded`): a directory whose read failed that
-/// way reads again later. Every other failure has kind `Internal` (errno
-/// EIO), so it is cached, not retried on every access.
+/// way reads again later. Every other failure has kind `Internal`, or
+/// `DataLoss` for a corrupt object (errno EIO both), so it is cached, not
+/// retried on every access.
 #[test]
 fn only_an_unreachable_or_slow_daemon_is_transient() {
     for (code, kind) in [
@@ -1139,7 +1140,7 @@ fn only_an_unreachable_or_slow_daemon_is_transient() {
         (Code::ResourceExhausted, VfsErrorKind::Internal),
         (Code::OutOfRange, VfsErrorKind::Internal),
         (Code::PermissionDenied, VfsErrorKind::Internal),
-        (Code::DataLoss, VfsErrorKind::Internal),
+        (Code::DataLoss, VfsErrorKind::DataLoss),
         (Code::Aborted, VfsErrorKind::Internal),
     ] {
         let error = status_to_vfs_error(&tonic::Status::new(code, "x"));
@@ -1214,6 +1215,81 @@ async fn other_statuses_surface_as_eio() {
             .await
             .unwrap_err();
         assert_eq!(error.errno(), libc::EIO, "{code:?}");
+    }
+}
+
+/// Every fetch of the object behind an existing name (a tree, a file's size
+/// or bytes, a symlink's target) that jj-daemon fails is `EIO`, whatever the
+/// status: `NOT_FOUND` keeps its cause as kind `DataLoss`, `INVALID_ARGUMENT`
+/// as `Internal`, and the transient ones keep theirs. Never `ENOENT`, which
+/// the kernel would keep as a negative entry for a name that exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_failed_fetch_is_eio_whatever_the_status() {
+    let daemon = Daemon::start();
+    put_file(&daemon, b"f", vec![1, 2, 3]);
+    daemon
+        .fake
+        .trees
+        .lock()
+        .unwrap()
+        .insert(b"t".to_vec(), vec![file_entry("a", b"f", Some(3))]);
+    daemon
+        .fake
+        .symlinks
+        .lock()
+        .unwrap()
+        .insert(b"s".to_vec(), "a".to_owned());
+    let client = connect(&daemon).await;
+    let fake = &daemon.fake;
+    for (code, kind) in [
+        (Code::NotFound, VfsErrorKind::DataLoss),
+        (Code::InvalidArgument, VfsErrorKind::Internal),
+        (Code::Unavailable, VfsErrorKind::Unavailable),
+        (Code::DeadlineExceeded, VfsErrorKind::DeadlineExceeded),
+        (Code::Internal, VfsErrorKind::Internal),
+    ] {
+        *fake.read_tree_status.lock().unwrap() = Some(code);
+        *fake.stat_status.lock().unwrap() = Some(code);
+        *fake.read_file_status.lock().unwrap() = Some(code);
+        *fake.read_symlink_status.lock().unwrap() = Some(code);
+        let errors = [
+            (
+                "ReadTree",
+                client
+                    .read_tree(&ws(), "", &TreeId::new(b"t".to_vec()), "", 0)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "StatFile",
+                client
+                    .stat_file(&ws(), "a", &FileId::new(b"f".to_vec()))
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "ReadFile",
+                client
+                    .read_file(&ws(), "a", &FileId::new(b"f".to_vec()), 0, None)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "ReadSymlink",
+                client
+                    .read_symlink(&ws(), "l", &SymlinkId::new(b"s".to_vec()))
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+        ];
+        for (rpc, error) in errors {
+            assert_eq!(error.errno(), libc::EIO, "{rpc} {code:?}: {error}");
+            assert_eq!(error.kind(), kind, "{rpc} {code:?}: {error}");
+        }
     }
 }
 

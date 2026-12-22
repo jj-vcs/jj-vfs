@@ -417,7 +417,7 @@ fn resolve_time(time: Option<TimeOrNow>, clock: &dyn Clock) -> Option<SystemTime
 
 /// The errno for `error`, logging the ones that point at a bug or an outage
 /// rather than at an ordinary failed call.
-fn errno(op: &str, error: &VfsError) -> Errno {
+pub(crate) fn errno(op: &str, error: &VfsError) -> Errno {
     let errno = error.errno();
     let expected = matches!(
         errno,

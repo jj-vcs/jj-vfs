@@ -42,14 +42,20 @@
 //   different major version is refused; minor versions only add fields and
 //   features.
 // - Errors: every RPC fails with a standard gRPC status. jjfsd maps it to a
-//   core_vfs_reimpl VfsErrorKind and from there to an errno:
-//     NOT_FOUND                           -> ENOENT
-//     INVALID_ARGUMENT                    -> EINVAL
+//   core_vfs_reimpl VfsErrorKind, which keeps the cause for the log, and
+//   from there to an errno:
+//     NOT_FOUND                           -> EIO (kind DataLoss)
+//     INVALID_ARGUMENT                    -> EIO (kind Internal)
 //     UNAVAILABLE, DEADLINE_EXCEEDED      -> EIO (jjfsd's deadline is 10 s)
 //     FAILED_PRECONDITION (Hello only)    -> the mount refuses to start
 //     anything else                       -> EIO
-//   Errnos that VfsErrorKind maps lossily (ENOTDIR, EISDIR, ENOTEMPTY) are
-//   decided by jjfsd from its own tree state, never sent over this protocol.
+//   A name that exists never fails with ENOENT: jjfsd asks only for objects
+//   behind names its trees hold, so any failure to fetch one (a tree, a
+//   file's size or bytes, a symlink's target) is EIO, whatever the status.
+//   The kernel would keep an ENOENT from a lookup as a negative entry, and
+//   the name would look absent to programs. ENOENT, and the errnos that
+//   VfsErrorKind maps lossily (ENOTDIR, EISDIR, ENOTEMPTY), are decided by
+//   jjfsd from its own tree state, never sent over this protocol.
 //   A request naming a workspace this jj-daemon does not serve fails with
 //   FAILED_PRECONDITION, on every RPC including Control.
 // - Message size: SnapshotResult and a single-page ReadTree can exceed
@@ -393,8 +399,9 @@ message OpenContentResponse {
     // The content of a jj-server file could not be fetched into jj-daemon's
     // cache (jj-server failed or stalled, or the cache could not store it):
     // ReadFile would fail with the same status, after waiting for a second
-    // fetch. The read fails with the errno ReadFile gives the status, and
-    // jjfsd does not ask again through ReadFile.
+    // fetch. The read fails as ReadFile would for the status (EIO, as the
+    // error table at the top of this file says), and jjfsd does not ask
+    // again through ReadFile.
     OpenContentError error = 4;
   }
 }
@@ -409,9 +416,9 @@ message OpenContentUseReadFile {}
 
 // Why the content could not be fetched, as the status ReadFile would have
 // failed with: `code` is a google.rpc.Code (for example 14, UNAVAILABLE,
-// when jj-server stalled or failed, which is EIO, or 5, NOT_FOUND, when it
-// has no such file, which is ENOENT), and `message` says what happened, in
-// at most
+// when jj-server stalled or failed, or 5, NOT_FOUND, when it has no such
+// file; the read is EIO for both, as for every status), and `message` says
+// what happened, in at most
 // jjfsd_proto::content::MAX_ERROR_MESSAGE_BYTES (1 KiB).
 message OpenContentError {
   int32 code = 1;

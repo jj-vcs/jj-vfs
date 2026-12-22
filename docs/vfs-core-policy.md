@@ -125,7 +125,7 @@ individual requests to a second graph.
 ## A case the existing API covers
 
 A directory lists a file but the store cannot supply its bytes. The
-[fetch contract](vfs-contracts.md#proposed-fetch-policy)
+[fetch contract](vfs-contracts.md#fetch-policy)
 requires the caller to distinguish a missing object from an absent name.
 Classify the failure at the object boundary. Preserve `DeadlineExceeded`
 for a timeout and use [VfsError::with_errno](../crates/core_vfs/src/core_vfs/error.rs)

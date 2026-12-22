@@ -1046,3 +1046,51 @@ fn closing_a_handle_makes_the_inode_eligible_for_passthrough_again() {
     );
     session.unmount().unwrap();
 }
+
+/// Opens up to `wanted` handles of the directories `dirs` of the mount `mnt`;
+/// a refusal (for example a low descriptor limit) ends it early.
+fn open_directories(mnt: &Path, dirs: &[&str], wanted: usize) -> Vec<fs::File> {
+    let mut held = Vec::with_capacity(wanted);
+    for i in 0..wanted {
+        match fs::File::open(mnt.join(dirs[i % dirs.len()])) {
+            Ok(file) => held.push(file),
+            Err(_) => break,
+        }
+    }
+    held
+}
+
+/// Mounts, opens many directory handles, detaches the mount lazily while they
+/// are open, closes them 150 ms later, and ends the session with `end`.
+///
+/// The closes queue as many background `RELEASEDIR` requests, and the last
+/// close drops the last reference to the detached mount, so the kernel aborts
+/// the connection while the session thread still drains that backlog. A read
+/// that dequeues in the abort's window fails with `ECONNABORTED` instead of
+/// `ENODEV`; fuser 0.18 reports it as the session's error.
+fn end_session_with_many_open_directories(end: impl FnOnce(MountSession) -> Result<(), String>) {
+    let dirs = ["a", "b", "c"];
+    let Some(mut mounted) = Mounted::new_with_tree(AdapterConfig::default(), &[], &dirs) else {
+        return;
+    };
+    let held = open_directories(&mounted.mnt, &dirs, 3000);
+    assert!(held.len() >= 200, "opened only {} handles", held.len());
+    let status = std::process::Command::new("fusermount3")
+        .arg("-uz")
+        .arg(&mounted.mnt)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fusermount3 -uz failed: {status}");
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(held);
+    });
+    let result = end(mounted.session.take().unwrap());
+    closer.join().unwrap();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn a_session_aborted_by_the_kernel_after_a_lazy_unmount_ends_cleanly() {
+    end_session_with_many_open_directories(|session| session.join().map_err(|e| e.to_string()));
+}

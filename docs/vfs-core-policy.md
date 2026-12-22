@@ -26,9 +26,8 @@ from the workspace root.
 cargo test --locked -p jjfsd --test core_read_contract
 ```
 
-The development dependency lets the test exercise the target without
-linking it into the shipping daemon. This is feasibility evidence for a
-test adapter. Reuse the cases against the production adapter before rollout.
+The test exercises the target dispatcher, which no mount uses yet. This is
+feasibility evidence for a test adapter. Reuse the cases against the production adapter before rollout.
 
 The fixture’s `CleanFile` implements the
 target [FileBackend](../crates/core_vfs/src/core_vfs/backends/file_backend.rs)

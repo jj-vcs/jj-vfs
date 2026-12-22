@@ -12,14 +12,14 @@ Defines all operations on a single directory node:
 - **Membership & lookup**: `is_empty`, `lookup`, `find_name_by_inode`, `get_children_count` (excluding `.` and `..`), `add_child`, `remove_child`. Note that `add_child` and `remove_child` do not update the child's `parents` list; callers (such as vfs_core) own parent-link consistency.
 - **Directory enumeration**: `opendir` (returns `OpendirResult` with `directory_handle` and `can_cache`), `readdir` (invokes `ReaddirCallback` with `(INodeNo, offset, FileType, &OsStr)`), and `releasedir`.
 - **Entry creation**: `mknod`, `mkdir`, `symlink`, and `register_file` (defaulting to `ENOTSUP`/unimplemented; used for pre-registering CAS-backed files with digest, size, and pull urgency).
-- **Attributes, digests & persistence**: `getattr`, `setattr`, `get_digest` (SHA-256 of entries), `to_persisted_backend`, and `get_persisted_metadata`.
+- **Attributes & persistence**: `getattr`, `setattr`, `getxattr`, `to_persisted_backend`, and `get_persisted_metadata`.
 
 ### FileBackend
 
 Defines I/O and lifecycle for regular files and special file nodes:
 - **Data path**: `open` returns `OpenResult { fd: FileDescriptor, can_cache }`, where `FileDescriptor` is either `Stateless` (VFS routes `read`/`write` through `FileBackend::read` and `FileBackend::write`) or `NativeHandle(FileHandle)` (kernel or FUSE passthrough reads/writes directly against an OS file descriptor). `release` is called asynchronously by FUSE on handle close.
-- **Metadata & allocation**: `getattr`, `setattr` (supports `FileSizeUpdate` and timestamps/permissions), and `fallocate`.
-- **CAS & persistence hooks**: `get_digest`, `snapshot_local_file`, `is_dirty`, `to_persisted_backend`, and `get_persisted_metadata`.
+- **Metadata & allocation**: `getattr`, `setattr` (supports `FileSizeUpdate` and timestamps/permissions), `getxattr`, and `fallocate`.
+- **CAS & persistence hooks**: `snapshot_local_file`, `is_dirty`, `to_persisted_backend`, and `get_persisted_metadata`.
 
 ### SymlinkBackend
 
@@ -158,7 +158,7 @@ Decouples FUSE `FileHandle` IDs returned to the kernel from physical OS file des
 
 An in-memory mutable `DirectoryBackend` implementation:
 - **Dual `readdir` strategy**: Lazily initializes `entries: Option<Box<dyn DirEntries>>` on first access based on `context.enable_stateless_readdir`—choosing either `StatelessDirEntries` (offset-based, supporting kernel readdir caching) or `StatefulDirEntries` (cursor state per `opendir` handle).
-- **In-memory mutations**: Implements `lookup`, `find_name_by_inode`, `add_child`, `remove_child`, `get_digest`, and `setattr`/`getattr`.
+- **In-memory mutations**: Implements `lookup`, `find_name_by_inode`, `add_child`, `remove_child`, and `setattr`/`getattr`.
 - **Node creation**: `mknod` creates a `RegularFile` (`FileSource::Local`), `mkdir` creates a child `VirtualDirectory`, `symlink` creates a `SymlinkFile`, and `register_file` creates a `RegularFile` (`FileSource::RegisteredCas`) and optionally spawns eager CAS prefetching.
 - **Persistence**: Serializes as `VirtualDir` in `persistence_proto`.
 

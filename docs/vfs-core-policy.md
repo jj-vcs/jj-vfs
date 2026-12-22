@@ -81,7 +81,7 @@ cover the last one for a mount that caches nothing.
 
 | Kernel behavior | Required result |
 | --- | --- |
-| It repeats a failed page read at once | One fetch, and one deadline of waiting |
+| It repeats a failed page read at once | One fetch while the failure is remembered (1 s), and a bounded wait |
 | It reads ahead with sizes of its own, across the 4 MiB boundary | The right bytes and no short reply before the end |
 | It keeps pages of an open file whose object changed | The checkout invalidates them, and the open handle reads the new bytes |
 | It caches names and attributes | The adapter sets every lifetime. The core answers `can_cache: true` for each lookup and `getattr`, also for an absent name |
@@ -96,11 +96,11 @@ performance target needs matching workloads and contention measurements.
 
 | Concern | Core today | Consumer approach | Evidence |
 | --- | --- | --- | --- |
-| Slow fetch | `read` holds the inode lock during the backend's read | [Fetch before dispatch](vfs-integration.md#a-stalled-object-read) | Being tested. Cancelling by checkout is open |
+| Slow fetch | `read` holds the inode lock during the backend's read | [Fetch before dispatch](vfs-integration.md#a-stalled-object-read) | Done in the [Workspace](../crates/jjfsd/src/core_backends/workspace.rs) of jjfsd. Cancelling by checkout is open |
 | Rename | A failure half-way loses names | [One record in the first mutating callback](vfs-integration.md#failure-during-a-rename) | Proven for ignored entries in a prototype. Tracked entries are open |
 | Create and open | Two calls, so a lookup can see the file in between | Hold exclusive workspace access over both. Undo the create if the open fails | The prototype hides the file until it is open, and undoes the create if the open fails |
 | Sync | Sends an event and flushes nothing | Flush and report the error before the reply | Proven in a [prototype](../crates/jjfsd/tests/core_file_contract.rs), without power loss |
-| Handle ownership | Finds a handle by its number, for any inode | Check the pair before dispatch, in one place for every transport | The read contract test shows the gap. The check is to be written |
+| Handle ownership | Finds a handle by its number, for any inode | Check the pair before dispatch, in one place for every transport | The read contract test shows the gap. The [Workspace](../crates/jjfsd/src/core_backends/workspace.rs) of jjfsd checks the pair |
 | Refused backing loan | Does not tell the backend | The adapter learns of the refusal and tells the library, which reaches the backend through the inode store | To be proven. Until then every offered loan stays pinned |
 | Retirement | Removing an inode is documented as safe only before the kernel saw it | [Remove it when nothing refers to it](vfs-integration.md#retiring-an-inode) | Proven for files in a [prototype](../crates/jjfsd/tests/core_file_contract.rs). Directories and a mount are open |
 

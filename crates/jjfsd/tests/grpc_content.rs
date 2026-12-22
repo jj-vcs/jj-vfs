@@ -222,6 +222,7 @@ async fn silence_past_the_deadline_is_an_eio_error() {
     );
     let error = opened.unwrap_err();
     assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert!(jjfsd::cas_grpc::Silent::caused(&error), "it was silent");
 }
 
 /// Content jj-daemon could not fetch is an `EIO` error with its status, not
@@ -320,6 +321,10 @@ async fn pending_replies_end_at_the_handoff_deadline() {
     );
     let error = opened.unwrap_err();
     assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert!(
+        !jjfsd::cas_grpc::Silent::caused(&error),
+        "it was not silent"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

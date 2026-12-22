@@ -58,12 +58,19 @@ struct Inner {
     tree: TreeSymlink,
     /// Every time field: the clock at the first `getattr`, then fixed.
     time: Option<SystemTime>,
+    /// The time that is stored for after a restart.
+    recorded: Option<SystemTime>,
 }
 
 impl SymlinkState {
-    pub(super) fn new(tree: TreeSymlink) -> Self {
+    /// `time` is the one that the symlink showed before a restart, if any.
+    pub(super) fn new(tree: TreeSymlink, time: Option<SystemTime>) -> Self {
         Self {
-            inner: Mutex::new(Inner { tree, time: None }),
+            inner: Mutex::new(Inner {
+                tree,
+                time,
+                recorded: time,
+            }),
         }
     }
 
@@ -82,6 +89,22 @@ impl SymlinkState {
         if inner.tree.target.is_none() {
             inner.tree.target = Some(target?);
         }
+        Ok(())
+    }
+
+    /// The time that is not stored yet, if any, and the entry it is for. Call
+    /// [`Self::time_recorded`] once it is.
+    pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeSymlink, SystemTime)>> {
+        let inner = self.lock()?;
+        let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
+            return Ok(None);
+        };
+        Ok(Some((inner.tree.clone(), time)))
+    }
+
+    /// `time` is stored now.
+    pub(super) fn time_recorded(&self, time: SystemTime) -> VfsResult<()> {
+        self.lock()?.recorded = Some(time);
         Ok(())
     }
 

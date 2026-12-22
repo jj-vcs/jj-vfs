@@ -21,6 +21,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
+use core_vfs::core_vfs::backends::DirectoryBackend;
 use core_vfs::core_vfs::backends::InMemoryDirectoryBackend;
 use core_vfs::core_vfs::clock::Clock;
 use core_vfs::core_vfs::clock::RealClock;
@@ -45,6 +46,7 @@ use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::HelloInfo;
 use crate::cas::SymlinkId;
+use crate::cas::TreeEntry;
 use crate::cas::TreeId;
 use crate::cas::TreePage;
 use crate::cas::WorkspaceInfo;
@@ -54,12 +56,14 @@ use crate::clean_times::CleanTimes;
 use crate::content::HoldSlots;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
+use crate::marker_tree::MarkerConfig;
 
 /// Far longer than anything takes that does not wait for a held call.
 pub const SOON: Duration = Duration::from_secs(20);
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
 type Which = Box<dyn Fn(Rpc, &str) -> bool + Send + Sync>;
+type Pages = Box<dyn Fn(&str) -> VfsResult<TreePage> + Send + Sync>;
 
 /// `FakeCas`, with something that happens between the moment jj-daemon has its
 /// answer and the moment jjfsd gets it.
@@ -68,9 +72,16 @@ pub struct Daemon {
     meanwhile: Mutex<Option<Hook>>,
     stands_still: Mutex<Option<Duration>>,
     held: Mutex<Option<Held>>,
+    pages: Mutex<Option<Pages>>,
 }
 
 impl Daemon {
+    /// Answers every later `ReadTree` with the page that `pages` has for its
+    /// token; `None` ends it.
+    pub fn answer_trees(&self, pages: Option<Pages>) {
+        *self.pages.lock().unwrap() = pages;
+    }
+
     /// Runs `hook` in every later call that fetches an object, on a thread of
     /// its own, so that it can wait for jj-daemon too.
     pub fn meanwhile(&self, hook: impl Fn() + Send + Sync + 'static) {
@@ -168,7 +179,9 @@ impl CasClient for Daemon {
         size: u32,
     ) -> VfsResult<TreePage> {
         self.before(Rpc::ReadTree, path).await;
-        self.after(self.fake.read_tree(workspace, path, id, token, size).await)
+        let answer = self.fake.read_tree(workspace, path, id, token, size).await;
+        let scripted = self.pages.lock().unwrap().as_ref().map(|page| page(token));
+        self.after(scripted.unwrap_or(answer))
     }
 
     async fn stat_file(&self, workspace: &WorkspaceRef, path: &str, id: &FileId) -> VfsResult<u64> {
@@ -252,7 +265,6 @@ impl CasClient for Daemon {
     }
 }
 
-/// A workspace with an empty root directory in memory.
 pub struct Fixture {
     pub daemon: Arc<Daemon>,
     pub workspace: Arc<Workspace>,
@@ -263,21 +275,16 @@ pub struct Fixture {
     pub runtime: tokio::runtime::Runtime,
 }
 
+/// A workspace with an empty root directory in memory.
 pub fn fixture() -> Fixture {
     fixture_with(Arc::new(RealClock), None)
 }
 
 pub fn fixture_with(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fixture {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let op = OpContext::new(UserContext::new(1000, 1000));
-    let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+    let f = rootless(clock, times);
     let root = InMemoryDirectoryBackend::new(InodeId::ROOT, 0o755, SystemTime::UNIX_EPOCH);
-    store.store_inode(Inode::new(
-        &op.user,
+    f.store.store_inode(Inode::new(
+        &f.op.user,
         InodeId::ROOT,
         Vec::new(),
         InodeKind::Directory {
@@ -285,11 +292,44 @@ pub fn fixture_with(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fi
         },
         FileType::Directory,
     ));
+    f
+}
+
+/// A workspace whose root is the tree that `entries` makes.
+pub fn tree_fixture(entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>) -> Fixture {
+    tree_fixture_with(Arc::new(RealClock), None, None, entries)
+}
+
+pub fn tree_fixture_with(
+    clock: Arc<dyn Clock>,
+    times: Option<Arc<CleanTimes>>,
+    marker: Option<&MarkerConfig>,
+    entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>,
+) -> Fixture {
+    let f = rootless(clock, times);
+    let fake = &f.daemon.fake;
+    let root = TreeDirectory {
+        tree_id: fake.insert_tree(entries(fake)),
+        origin_path: String::new(),
+    };
+    f.states.publish_root(root, marker, &f.op.user).unwrap();
+    f
+}
+
+fn rootless(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fixture {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let op = OpContext::new(UserContext::new(1000, 1000));
+    let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
     let daemon = Arc::new(Daemon {
         fake: FakeCas::new(),
         meanwhile: Mutex::default(),
         stands_still: Mutex::default(),
         held: Mutex::default(),
+        pages: Mutex::default(),
     });
     let core = VfsCore::new(
         runtime.handle().clone(),
@@ -318,6 +358,17 @@ pub fn fixture_with(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fi
 }
 
 impl Fixture {
+    /// Calls the backend of the directory `ino` as the core does.
+    pub fn with_directory<T>(
+        &self,
+        ino: InodeId,
+        call: impl FnOnce(&mut dyn DirectoryBackend, &FsContext<'_>) -> T,
+    ) -> T {
+        self.with_inode(ino, |inode, context| {
+            call(inode.try_as_dir_mut().unwrap(), context)
+        })
+    }
+
     /// The core's part of a `getattr`, without what the workspace does after.
     pub fn file_getattr(&self, ino: InodeId) {
         self.with_inode(ino, |inode, context| inode.getattr(context).unwrap());
@@ -341,8 +392,7 @@ impl Fixture {
 
     /// Names a published node in the root.
     fn name(&self, name: &str, ino: InodeId, kind: FileType) {
-        self.with_inode(InodeId::ROOT, |root, context| {
-            let root = root.try_as_dir_mut().unwrap();
+        self.with_directory(InodeId::ROOT, |root, context| {
             root.add_child(context, name.into(), ino, kind).unwrap();
         });
     }
@@ -401,4 +451,16 @@ pub fn pending<T>(reply: Reply<T>) -> Pending<T> {
         Reply::Ready(_) => panic!("the operation did not have to wait"),
         Reply::Pending(pending) => pending,
     }
+}
+
+/// Cancels, and the operation must end at once, whatever is still held.
+pub fn cancel_ends<T>(f: &Fixture, started: &mpsc::Receiver<VfsResult<T>>) {
+    f.workspace.cancel_pending();
+    let ended = started.recv_timeout(Duration::from_secs(5));
+    assert_cancelled(ended.expect("the operation still waits"));
+}
+
+pub fn assert_cancelled<T>(result: VfsResult<T>) {
+    let error = result.err().expect("there is an answer");
+    assert_eq!(error.kind(), VfsErrorKind::Cancelled);
 }

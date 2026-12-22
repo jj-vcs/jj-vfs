@@ -14,7 +14,10 @@
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
 
+use core_vfs::core_vfs::clock::Clock;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::types::FileType;
 
@@ -23,6 +26,7 @@ use super::super::*;
 use super::*;
 use crate::cas::FileId;
 use crate::cas::SymlinkId;
+use crate::clean_times::CleanTimes;
 use crate::fake_cas::Rpc;
 
 fn size(result: VfsResult<AttrResult>) -> u64 {
@@ -269,4 +273,124 @@ fn a_stuck_fetch_delays_no_size_and_no_target() {
             assert_eq!(soon(&readlink).unwrap(), "hello");
         }
     }
+}
+
+/// Moves on by a second with each look.
+struct Ticking(AtomicU64);
+
+impl Clock for Ticking {
+    fn now(&self) -> SystemTime {
+        let seconds = self.0.fetch_add(1, Ordering::SeqCst);
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+}
+
+/// One run of jjfsd on the state directory `dir`, whose clock starts at
+/// `start` seconds.
+fn run_at(dir: &tempfile::TempDir, start: u64) -> Fixture {
+    let times = Arc::new(CleanTimes::open(dir.path()));
+    fixture_with(Arc::new(Ticking(AtomicU64::new(start))), Some(times))
+}
+
+fn mtime(result: VfsResult<AttrResult>) -> u64 {
+    let mtime = result.unwrap().attr.mtime;
+    let age = mtime.duration_since(SystemTime::UNIX_EPOCH);
+    age.unwrap().as_secs()
+}
+
+#[test]
+fn a_node_shows_the_same_time_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = |f: &Fixture| {
+        let file = f.add_file(f.tree_file("f", b"hello", true));
+        (file, f.add_symlink(symlink(f, "l", "f", true)))
+    };
+    let f = run_at(&dir, 100);
+    let (file, link) = nodes(&f);
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, file))), 100);
+    // A lookup shows a time too.
+    let found = ready(f.workspace.lookup(&f.op, InodeId::ROOT, "l".as_ref()));
+    let Ok(LookupResult::Found(entry)) = found else {
+        panic!("the symlink is not there");
+    };
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    assert_eq!((entry.attr.ino, entry.attr.mtime), (link, at(101)));
+    drop(f);
+
+    let f = run_at(&dir, 500);
+    let (file, link) = nodes(&f);
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, file))), 100);
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, link))), 101);
+}
+
+/// Other content or another executable bit is a change that a build tool has to
+/// see.
+#[test]
+fn a_time_is_only_kept_for_the_same_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let times = CleanTimes::open(dir.path());
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    // As the legacy backends store them.
+    let ids = fixture();
+    let old = ids.tree_file("f", b"old", true).file_id;
+    times.put("same", &old, false, at(1));
+    times.put("other content", &old, false, at(2));
+    times.put("made executable", &old, false, at(3));
+    drop(times);
+
+    let f = run_at(&dir, 100);
+    let same = f.add_file(f.tree_file("same", b"old", true));
+    let changed = f.add_file(f.tree_file("other content", b"new", true));
+    let tool = f.add_file(TreeFile {
+        executable: true,
+        ..f.tree_file("made executable", b"old", true)
+    });
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, same))), 1);
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, changed))), 100);
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, tool))), 101);
+}
+
+/// Also when another request has made it and is about to store it.
+#[test]
+fn a_time_that_was_shown_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = run_at(&dir, 100);
+    let ino = f.add_file(f.tree_file("f", b"hello", true));
+    f.file_getattr(ino);
+    let state = f.states.file(ino).unwrap();
+    let (tree, time) = state.time_to_record().unwrap().unwrap();
+    let shown = ready(f.workspace.getattr(&f.op, ino)).unwrap().attr.mtime;
+    assert_eq!(shown, time);
+    let stored = CleanTimes::open(dir.path());
+    assert_eq!(stored.get("f", &tree.file_id, false), Some(shown));
+}
+
+/// So that `make` sees the change, also after a restart.
+#[test]
+fn replaced_content_shows_a_new_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = run_at(&dir, 100);
+    let ino = f.add_file(f.tree_file("f", b"old", true));
+    let shown = || mtime(ready(f.workspace.getattr(&f.op, ino)));
+    assert_eq!((shown(), shown()), (100, 100));
+    let new = f.tree_file("f", b"new", true);
+    f.states.file(ino).unwrap().replace(new.clone());
+    assert_eq!((shown(), shown()), (101, 101));
+    let f = run_at(&dir, 200);
+    let ino = f.add_file(new);
+    assert_eq!(mtime(ready(f.workspace.getattr(&f.op, ino))), 101);
+}
+
+#[test]
+fn a_time_is_stored_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = run_at(&dir, 100);
+    let ino = f.add_file(f.tree_file("f", b"hello", true));
+    for _ in 0..3 {
+        ready(f.workspace.getattr(&f.op, ino)).unwrap();
+    }
+    let state = f.states.file(ino).unwrap();
+    assert!(state.time_to_record().unwrap().is_none());
+    let stored = std::fs::read_to_string(dir.path().join(crate::clean_times::FILE_NAME));
+    assert_eq!(stored.unwrap().lines().count(), 1);
 }

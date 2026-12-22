@@ -59,6 +59,7 @@ use super::file::TreeFile;
 use super::symlink::SymlinkBinding;
 use super::symlink::SymlinkState;
 use super::symlink::TreeSymlink;
+use crate::clean_times::CleanTimes;
 
 #[cfg(test)]
 mod tests;
@@ -66,6 +67,8 @@ mod tests;
 /// The typed states of the nodes in one inode store.
 pub struct InodeStates {
     store: Arc<InodeStore>,
+    /// The times that nodes showed before a restart.
+    times: Option<Arc<CleanTimes>>,
     entries: Mutex<HashMap<InodeId, Entry>>,
 }
 
@@ -109,10 +112,12 @@ impl WeakNode {
 }
 
 impl InodeStates {
-    /// The states of the nodes that will be in `store`.
-    pub fn new(store: Arc<InodeStore>) -> Arc<Self> {
+    /// The states of the nodes that will be in `store`. Without `times`, each
+    /// node shows a new time after a restart.
+    pub fn new(store: Arc<InodeStore>, times: Option<Arc<CleanTimes>>) -> Arc<Self> {
         Arc::new(Self {
             store,
+            times,
             entries: Mutex::default(),
         })
     }
@@ -151,7 +156,11 @@ impl InodeStates {
         parent: InodeId,
         file: TreeFile,
     ) -> VfsResult<StagedNode<'_>> {
-        self.stage(parent, Node::File(Arc::new(FileState::new(file))))
+        let time = self
+            .times
+            .as_ref()
+            .and_then(|times| times.get(&file.origin_path, &file.file_id, file.executable));
+        self.stage(parent, Node::File(Arc::new(FileState::new(file, time))))
     }
 
     /// Makes a new symlink below `parent`; see [`StagedNode`].
@@ -160,7 +169,40 @@ impl InodeStates {
         parent: InodeId,
         symlink: TreeSymlink,
     ) -> VfsResult<StagedNode<'_>> {
-        self.stage(parent, Node::Symlink(Arc::new(SymlinkState::new(symlink))))
+        let time = self
+            .times
+            .as_ref()
+            .and_then(|times| times.get_symlink(&symlink.origin_path, &symlink.symlink_id));
+        self.stage(
+            parent,
+            Node::Symlink(Arc::new(SymlinkState::new(symlink, time))),
+        )
+    }
+
+    /// Stores the time that `ino` shows, if it is a new one, so that it shows
+    /// the same after a restart. When this returns, it is stored, whoever did
+    /// it: two requests may both store it. Appends to a file, so call it with
+    /// no lock held. A time that is lost costs a rebuild, never a write.
+    pub(super) fn record_time(&self, ino: InodeId) -> VfsResult<()> {
+        let Some(times) = &self.times else {
+            return Ok(());
+        };
+        match self.node(ino) {
+            Some(Node::File(state)) => {
+                if let Some((file, time)) = state.time_to_record()? {
+                    times.put(&file.origin_path, &file.file_id, file.executable, time);
+                    state.time_recorded(time)?;
+                }
+            }
+            Some(Node::Symlink(state)) => {
+                if let Some((symlink, time)) = state.time_to_record()? {
+                    times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
+                    state.time_recorded(time)?;
+                }
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     /// Takes a number for `node`. Fails if the store's allocator hands out a

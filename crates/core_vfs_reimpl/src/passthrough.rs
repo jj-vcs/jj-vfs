@@ -166,11 +166,6 @@ impl<B> Passthrough<B> {
         }
     }
 
-    /// The flag [`Self::is_active`] reads, for reporting.
-    pub(crate) fn active_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.active)
-    }
-
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }

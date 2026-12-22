@@ -96,10 +96,10 @@
 //!     (`WriteFile`) and kernel invalidations (`InvalidationNotifier`). The
 //!     snapshot holds [`lock_all`] only for its walk.
 //!   - The FUSE adapter runs `AdapterConfig::n_threads` request threads (1 by
-//!     default; jjfsd's `--fuse-threads`). With more than one, a read waiting
-//!     on its fetch lets the others run. Every other locked step above holds
-//!     the one lock for its whole duration, so its waits still serialize the
-//!     mount.
+//!     default; jjfsd's `--fuse-threads`, 8 by default on Linux). With more
+//!     than one, a read waiting on its fetch lets the others run. Every other
+//!     locked step above holds the one lock for its whole duration, so its
+//!     waits still serialize the mount.
 //! * **Threads.** FUSE callbacks take the lock on fuser's threads. Tokio tasks
 //!   (the `Control` stream) take it only inside `spawn_blocking`.
 

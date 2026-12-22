@@ -215,10 +215,11 @@ pub struct ReadFileResponse {
     /// with EIO within 10 s. Within that, the whole stream has a deadline,
     /// past which the read fails with EIO too: 2 min plus 1 s per 64 KiB of the
     /// file's size when jjfsd knows it (about 4.5 h for 1 GiB), 1 h when it
-    /// doesn't (jjfsd's fetch_deadline). It only bounds a jj-daemon that keeps
-    /// sending empty chunks without progress; it is generous because a cut-off
-    /// download stops in jj-daemon (its last reader left), and a retry would
-    /// start it again from zero.
+    /// doesn't (jjfsd's fetch_deadline). It ends a jj-daemon that keeps sending
+    /// empty chunks without progress, and also a real download slower than
+    /// 64 KiB/s on average; it is that generous because a cut-off download
+    /// stops in jj-daemon (its last reader left), and a retry would start it
+    /// again from zero.
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
 }

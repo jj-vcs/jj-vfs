@@ -275,10 +275,11 @@ message ReadFileResponse {
   // with EIO within 10 s. Within that, the whole stream has a deadline,
   // past which the read fails with EIO too: 2 min plus 1 s per 64 KiB of the
   // file's size when jjfsd knows it (about 4.5 h for 1 GiB), 1 h when it
-  // doesn't (jjfsd's fetch_deadline). It only bounds a jj-daemon that keeps
-  // sending empty chunks without progress; it is generous because a cut-off
-  // download stops in jj-daemon (its last reader left), and a retry would
-  // start it again from zero.
+  // doesn't (jjfsd's fetch_deadline). It ends a jj-daemon that keeps sending
+  // empty chunks without progress, and also a real download slower than
+  // 64 KiB/s on average; it is that generous because a cut-off download
+  // stops in jj-daemon (its last reader left), and a retry would start it
+  // again from zero.
   bytes data = 1;
 }
 
@@ -351,9 +352,10 @@ message WriteSymlinkResponse {
 // jjfsd_proto::content::MAX_REQUEST_BYTES for the request and
 // MAX_RESPONSE_BYTES for a response. Each read and write has the call
 // deadline (10 s). A `pending` response restarts jjfsd's deadline for the
-// next response, within an overall deadline for the replies, from the end
-// of the request, the same as for a ReadFile stream of the file's size
-// (2 min plus 1 s per 64 KiB). A frame over its
+// next response, within an overall deadline for the whole handoff, from
+// before jjfsd connects, the same as for a ReadFile stream of the file's
+// size (2 min plus 1 s per 64 KiB, which also ends a real download slower
+// than 64 KiB/s). A frame over its
 // bound or a broken frame closes the connection, and jjfsd reads the file
 // with ReadFile, as it does when connecting or sending the request misses
 // its deadline. A missed deadline for a response, or the overall one, fails

@@ -27,12 +27,13 @@
 //!   s for the response and 10 s for each chunk, empty ones included) within
 //!   the [`fetch_deadline`] of the file's size (2 min plus 1 s per 64 KiB, or 1
 //!   h when the size is unknown). jj-daemon sends an empty chunk only while the
-//!   download moves, so a download that stops fails within 10 s; the overall
-//!   deadline only bounds a jj-daemon that keeps sending them without progress,
-//!   and is generous so that a slow download that moves is not cut off
-//!   (jj-daemon would stop it, and the next read start it from zero). A missed
-//!   deadline fails with errno `EIO`. `write_file` has 10 s for each chunk it
-//!   sends, and then for the answer 10 s plus one second per
+//!   download moves, so a download that stops fails within 10 s. The overall
+//!   deadline bounds a jj-daemon that keeps sending them without progress, and
+//!   also ends a real download of the file slower than 64 KiB/s on average
+//!   (jj-daemon then stops it, and the next read starts it from zero): a
+//!   trade-off chosen with the reviewers, so that no wait depends on jj-daemon
+//!   behaving. A missed deadline fails with errno `EIO`. `write_file` has 10 s
+//!   for each chunk it sends, and then for the answer 10 s plus one second per
 //!   [`ANSWER_BYTES_PER_SECOND`] sent, because jj-daemon answers only once it
 //!   stored the whole content. Status codes map to `VfsError` as the proto
 //!   documents: `NOT_FOUND` to `NotFound`, `INVALID_ARGUMENT` to
@@ -125,9 +126,10 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const FETCH_TIMEOUTS: u32 = 12;
 
 /// The slowest rate [`fetch_deadline`] allows for a file of known size: low,
-/// so that only a jj-daemon that keeps sending empty chunks or `pending`
-/// replies without progress hits it, not a slow link or several downloads
-/// sharing one.
+/// so that a jj-daemon that keeps sending empty chunks or `pending` replies
+/// without progress is cut off, and few real downloads are. A download that
+/// moves slower than this on average (a slow link, or several downloads
+/// sharing one) is cut off too.
 pub const FETCH_BYTES_PER_SECOND: u64 = 64 << 10;
 
 /// [`fetch_deadline`] for a file of unknown size.

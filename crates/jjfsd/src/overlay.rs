@@ -89,16 +89,22 @@ use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::inode::InodeKind;
 use core_vfs_reimpl::locking::LockedInodes;
 use core_vfs_reimpl::types::INodeNo;
 
 use crate::backends::jj_file::JjFile;
+use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::TreeId;
+use crate::cas::WorkspaceRef;
 use crate::classify::Classifier;
 use crate::control::DirtySignal;
 use crate::manifest;
@@ -131,6 +137,9 @@ struct OverlayState {
     /// Set by a shutdown that stops waiting for jj-daemon: no checkout may
     /// start retiring entries from then on.
     checkouts_closed: bool,
+    /// The last mutation that a stop's message on what is left covers (see
+    /// [`Overlay::note_told`]).
+    told_through: Option<u64>,
     /// Where the latest checkout stands.
     checkout_phase: CheckoutPhase,
     /// The root tree the latest checkout switches to.
@@ -152,6 +161,83 @@ pub enum CheckoutPhase {
     Retired,
 }
 
+/// Which walk over the locked store runs, for [`Overlay::may_fetch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreWalk {
+    /// The count of what a stop leaves behind: it never asks jj-daemon.
+    Count,
+    /// A snapshot, or a look at what one would report: it asks until the stop
+    /// has given up ([`Overlay::close_fetching`]).
+    Snapshot,
+}
+
+/// The walk that holds the store lock, and whether it was refused a read.
+#[derive(Debug, Default)]
+struct WalkReads {
+    running: Option<StoreWalk>,
+    refused: bool,
+    /// See [`Overlay::close_fetching`].
+    closed: bool,
+    /// When the walk began.
+    began: Option<Instant>,
+    /// See [`Overlay::limit_snapshot_reads`].
+    limit: Option<Duration>,
+}
+
+/// See [`Overlay::begin_walk`].
+#[must_use]
+pub struct WalkGuard<'a>(&'a Overlay);
+
+impl WalkGuard<'_> {
+    /// Fails if the walk was refused a read: what it found is then a guess.
+    pub fn check(&self) -> VfsResult<()> {
+        if self.refused() {
+            return Err(VfsError::unavailable(
+                "jjfsd is stopping and asks jj-daemon for nothing more, but a snapshot needs a \
+                 rule file, a tree or a content it has not read",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the walk was refused a read.
+    pub fn refused(&self) -> bool {
+        self.0.walk_reads().refused
+    }
+}
+
+impl Drop for WalkGuard<'_> {
+    fn drop(&mut self) {
+        self.0.walk_reads().running = None;
+    }
+}
+
+/// jj-daemon's client and the served workspace, for a backend or the
+/// classifier to read something not in memory. Every read that a walk over the
+/// store can reach takes them from here, so that [`Overlay::may_fetch`] refuses
+/// it in one place.
+pub(crate) fn jj_daemon<'a>(
+    context: &'a FsContext<'_>,
+) -> VfsResult<(&'a Arc<dyn CasClient>, &'a WorkspaceRef)> {
+    if !may_fetch(context) {
+        return Err(VfsError::unavailable(
+            "jjfsd is stopping and asks jj-daemon for nothing more",
+        ));
+    }
+    Ok((
+        context.extensions.require::<Arc<dyn CasClient>>()?,
+        context.extensions.require::<WorkspaceRef>()?,
+    ))
+}
+
+/// [`Overlay::may_fetch`] of the context's overlay; `true` without one.
+pub(crate) fn may_fetch(context: &FsContext<'_>) -> bool {
+    context
+        .extensions
+        .get::<Arc<Overlay>>()
+        .is_none_or(|overlay| overlay.may_fetch())
+}
+
 /// The dirty state of one served workspace. jjfsd registers it in
 /// core_vfs_reimpl's `Extensions` as `Arc<Overlay>`, next to the `CasClient`.
 pub struct Overlay {
@@ -171,6 +257,7 @@ pub struct Overlay {
     /// files.
     run_id: u128,
     classifier: Arc<Classifier>,
+    walk_reads: Mutex<WalkReads>,
     data_dir: PathBuf,
     /// How many times the data directory was synced (test hook).
     #[cfg(feature = "test-hooks")]
@@ -1515,8 +1602,7 @@ impl Overlay {
         {
             return Some(Arc::clone(listing));
         }
-        let cas = context.extensions.get::<Arc<dyn crate::cas::CasClient>>()?;
-        let workspace = context.extensions.get::<crate::cas::WorkspaceRef>()?;
+        let (cas, workspace) = jj_daemon(context).ok()?;
         let mut listing = TreeListing::new();
         let mut page_token = String::new();
         loop {
@@ -1692,6 +1778,7 @@ impl Overlay {
                 uploads: HashMap::new(),
                 clean_through: Some(0),
                 checkouts_closed: false,
+                told_through: None,
                 checkout_phase: CheckoutPhase::Idle,
                 checkout_target: None,
             }),
@@ -1707,6 +1794,7 @@ impl Overlay {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos()),
             classifier,
+            walk_reads: Mutex::default(),
             data_dir,
             #[cfg(feature = "test-hooks")]
             data_dir_syncs: AtomicU64::new(0),
@@ -1810,6 +1898,12 @@ impl Overlay {
         self.classifier.set_base_rules(rules);
     }
 
+    /// Whether `path` is the bytes file of an ignored entry, which a restart
+    /// puts back in place, and not a staging file.
+    pub fn is_ignored_path(&self, path: &Path) -> bool {
+        path.starts_with(&self.data_dir)
+    }
+
     /// Applies the excludes of `settings`.
     pub fn apply_settings(&self, settings: &crate::settings::Settings) -> bool {
         self.classifier.apply_excludes(&settings.excludes)
@@ -1874,10 +1968,103 @@ impl Overlay {
     /// Whether no mutation happened since everything was retired; `false`
     /// means "maybe dirty", so callers walk to find out.
     pub fn is_known_clean(&self) -> bool {
-        let state = self.state();
-        state.clean_through == Some(state.generation)
+        self.writes_retired()
             && !self.classifier.reclassify_pending()
             && !self.classifier.orphans_pending()
+    }
+
+    /// Whether every mutation has been retired, by a checkout or by a walk
+    /// that found nothing to report. An ignored entry can still be a change
+    /// that no mutation stands for: see [`Self::nothing_to_snapshot`].
+    pub fn writes_retired(&self) -> bool {
+        let state = self.state();
+        state.clean_through == Some(state.generation)
+    }
+
+    /// Whether a snapshot would certainly report nothing: every mutation is
+    /// retired, and no ignored entry waits for a look at whether a checkout
+    /// made it a change ([`Classifier::examination_due`]). Unlike
+    /// [`Self::is_known_clean`], which such a checkout always leaves `false`,
+    /// it does not count work a snapshot does for the overlay's own sake.
+    pub fn nothing_to_snapshot(&self) -> bool {
+        self.writes_retired() && !self.classifier.examination_due()
+    }
+
+    /// Notes that a walk of this kind runs, until the guard goes. To call with
+    /// the whole store locked ([`lock_all`]): no user operation runs then, so
+    /// what [`Self::may_fetch`] refuses the walk is never refused to one.
+    ///
+    /// [`lock_all`]: core_vfs_reimpl::locking::lock_all
+    pub fn begin_walk(&self, walk: StoreWalk) -> WalkGuard<'_> {
+        let mut reads = self.walk_reads();
+        reads.running = Some(walk);
+        reads.began = Some(Instant::now());
+        reads.refused = false;
+        drop(reads);
+        WalkGuard(self)
+    }
+
+    /// A stop said what it leaves behind: every change up to `generation`.
+    pub fn note_told(&self, generation: u64) {
+        self.state().told_through = Some(generation);
+    }
+
+    /// Whether something was written after what a stop said
+    /// ([`Self::note_told`]): its message and the manifest lack that.
+    pub fn changed_since_told(&self) -> bool {
+        let state = self.state();
+        state
+            .told_through
+            .is_some_and(|told| state.generation > told)
+    }
+
+    /// From here on a snapshot is refused every read from jj-daemon, and so
+    /// fails if it needs one: the stop has given up on jj-daemon, and the end
+    /// of the mount waits for the store lock, which a snapshot holds for one
+    /// call's deadline per read if jj-daemon does not answer. User operations
+    /// read as before.
+    pub fn close_fetching(&self) {
+        self.walk_reads().closed = true;
+    }
+
+    /// While `limit` is set, a snapshot that has held the store lock for that
+    /// long is refused further reads, as after [`Self::close_fetching`]: a
+    /// jj-daemon that hangs in one read would hang in the next. For the time
+    /// between a wait that settled everything and the end of the mount.
+    pub fn limit_snapshot_reads(&self, limit: Option<Duration>) {
+        self.walk_reads().limit = limit;
+    }
+
+    /// Whether the operation that holds the store lock may ask jj-daemon.
+    /// Refused only to a walk (see [`StoreWalk`]), which is noted for
+    /// [`WalkGuard::refused`].
+    pub(crate) fn may_fetch(&self) -> bool {
+        let mut reads = self.walk_reads();
+        let refused = match reads.running {
+            None => false,
+            Some(StoreWalk::Count) => true,
+            Some(StoreWalk::Snapshot) => {
+                let over = |(began, limit): (Instant, Duration)| began.elapsed() >= limit;
+                reads.closed || reads.began.zip(reads.limit).is_some_and(over)
+            }
+        };
+        reads.refused |= refused;
+        !refused
+    }
+
+    fn walk_reads(&self) -> MutexGuard<'_, WalkReads> {
+        self.walk_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// After a snapshot failed because the stop refused it a read: its changes
+    /// are still there and count as announced, but jjfsd sends no new notice,
+    /// which would bring the next snapshot at once. jj-daemon tries again by
+    /// itself, every second while the session lasts; that succeeds only once
+    /// user operations have read what was refused.
+    pub fn keep_announced(&self) {
+        self.state().dirty_announced = true;
     }
 
     /// Called under the store lock by a walk that found nothing to report

@@ -60,6 +60,8 @@ use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::user_context::UserContext;
 
+use super::answers::Answers;
+use super::directory::Children;
 use super::directory::DirectoryBinding;
 use super::directory::DirectoryState;
 use super::directory::TreeDirectory;
@@ -93,6 +95,8 @@ struct Changes {
     overlay: Arc<Overlay>,
     /// Who owns the nodes that come from there.
     owner: UserContext,
+    /// What running requests have fetched to judge new names.
+    answers: Mutex<Vec<Weak<Answers>>>,
 }
 
 enum Entry {
@@ -168,7 +172,11 @@ impl InodeStates {
         Arc::new(Self {
             store,
             times: None,
-            changes: Some(Changes { overlay, owner }),
+            changes: Some(Changes {
+                overlay,
+                owner,
+                answers: Mutex::default(),
+            }),
             changes_ended: AtomicBool::new(false),
             entries: Mutex::default(),
         })
@@ -196,6 +204,39 @@ impl InodeStates {
 
     pub(super) fn changes_ended(&self) -> bool {
         self.changes_ended.load(Ordering::SeqCst)
+    }
+
+    /// Lets every question about a new name use `answers` for as long as the
+    /// caller holds them.
+    pub(super) fn offer(&self, answers: Answers) -> Arc<Answers> {
+        let answers = Arc::new(answers);
+        if let Some(changes) = &self.changes {
+            let mut offered = lock(&changes.answers);
+            offered.retain(|other| other.strong_count() > 0);
+            offered.push(Arc::downgrade(&answers));
+        }
+        answers
+    }
+
+    pub(super) fn answers(&self) -> Vec<Arc<Answers>> {
+        let Some(changes) = &self.changes else {
+            return Vec::new();
+        };
+        let offered = lock(&changes.answers);
+        offered.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// See [`Children::bind_rules`]. Nothing to do if there can be no changes.
+    pub(super) fn bind_rules(
+        &self,
+        dir: InodeId,
+        tree: Option<&TreeDirectory>,
+        children: &mut Children,
+    ) -> VfsResult<()> {
+        match &self.changes {
+            Some(changes) => children.bind_rules(self, &changes.overlay, dir, tree, &changes.owner),
+            None => Ok(()),
+        }
     }
 
     fn times(&self) -> Option<&CleanTimes> {

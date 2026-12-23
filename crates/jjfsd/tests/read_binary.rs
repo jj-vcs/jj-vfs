@@ -16,12 +16,25 @@
 
 use std::process::Command;
 
+/// The binary under test. The crate of the other one runs this file, too, and
+/// then it is that one, as a writable mount.
+fn jjfsd() -> Command {
+    let ours = option_env!("CARGO_BIN_EXE_jjfsd");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    match (ours, other) {
+        (Some(ours), _) => Command::new(ours),
+        (None, Some(other)) => {
+            let mut command = Command::new(other);
+            command.arg("--writable");
+            command
+        }
+        (None, None) => panic!("cargo builds one of the two"),
+    }
+}
+
 #[test]
 fn help_lists_the_flags() {
-    let output = Command::new(env!("CARGO_BIN_EXE_jjfsd"))
-        .arg("--help")
-        .output()
-        .unwrap();
+    let output = jjfsd().arg("--help").output().unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     for flag in ["--daemon-socket", "--workspace", "--mount", "--state-dir"] {
@@ -31,14 +44,14 @@ fn help_lists_the_flags() {
 
 #[test]
 fn a_missing_flag_is_a_usage_error() {
-    let output = Command::new(env!("CARGO_BIN_EXE_jjfsd")).output().unwrap();
+    let output = jjfsd().output().unwrap();
     assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
 fn an_unreachable_daemon_is_a_runtime_error() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+    let output = jjfsd()
         .arg("--daemon-socket")
         .arg(dir.path().join("no.sock"))
         .args(["--workspace", "repo/ws", "--mount"])

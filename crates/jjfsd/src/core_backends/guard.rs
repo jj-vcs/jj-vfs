@@ -130,6 +130,12 @@ impl WorkspaceGuard {
         (queue.waiting_readers, queue.waiting_writers)
     }
 
+    /// How many have a shared guard.
+    #[cfg(test)]
+    pub(super) fn readers(&self) -> usize {
+        self.queue().readers
+    }
+
     /// Nothing under this lock can panic, so a poisoned one guards whole
     /// numbers.
     fn queue(&self) -> MutexGuard<'_, Queue> {

@@ -148,6 +148,20 @@ impl SymlinkState {
         Ok(())
     }
 
+    /// The entry that the symlink can be made from again, or `None`; as for a
+    /// file.
+    pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeSymlink>> {
+        let inner = self.lock()?;
+        let Inner {
+            symlink: _,
+            times,
+            recorded,
+            unlinked,
+        } = &*inner;
+        let same = !unlinked && *times == recorded.map(Times::all);
+        Ok(inner.tree().filter(|_| same))
+    }
+
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeSymlink, SystemTime)>> {

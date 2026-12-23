@@ -223,26 +223,52 @@ balance references for accepted entries on forget.
 ### Retiring an inode
 
 If every inode stays until the mount ends, memory grows with every path ever
-visited. A crawler over a large tree never gives anything back.
+visited. A crawler over a large tree would never give anything back.
 
-* **Target:** the jjfsd library retires an inode when the kernel holds no
-  reference to it, no handle is open, it has no children in the store, and
-  the object store can recreate it. An inode with local changes stays.
+* **What goes:** the jjfsd library [retires](../crates/jjfsd/src/core_backends/retire.rs)
+  an inode when the kernel holds no reference to it, no handle is open, and
+  its directory can make the same node again from the tree. A directory takes
+  its listing along, after the last inode below it has gone.
+* **What stays:** whatever memory alone knows: a file, directory or symlink
+  that was changed, made or removed since the tree, and every directory above
+  it. Each state names the entry it can be made from again, or nothing, and a
+  new field does not compile there until somebody has decided about it. The
+  root and the nodes of the `.jj` marker stay, too.
+* **Who counts:** a lookup, and each request that makes a new name, counts the
+  reference it is about to give while it holds the guard of the workspace. The
+  adapter reports how many the kernel has given back. So an answer on its way
+  keeps its inode, and so does a lookup that waits for jj-daemon.
+* **Who removes:** one job on the blocking threads of the runtime. It checks
+  every condition again under the exclusive guard, a bounded number at a
+  time.
+* **When:** only the kernel decides, by forgetting. While it has memory to
+  spare it forgets nothing, and jjfsd keeps what the kernel keeps: about
+  1.3 KB for each file seen, measured with 200,000 files, which makes 1.3 GB
+  for a million. No limit of jjfsd ends that growth, only memory pressure
+  where the cache of the kernel is accounted. A cgroup limit on jjfsd alone
+  puts none on the cache that other programs filled.
+* **What the system sees:** the allocator keeps what jjfsd frees and uses it
+  again. The resident memory stays near its peak and stops growing.
 * **Core gap:** the [inode store](../crates/core_vfs/src/core_vfs/inode_store.rs)
-  can remove an inode, but documents this as safe only before the kernel has
-  seen it.
-* **Consumer approach:** the adapter counts lookups and forgets, and reports
-  an inode whose count reaches zero. The library checks the other conditions
-  under exclusive workspace access and removes the inode. The next lookup
-  creates a new one.
-* **Evidence:** a [directory](../crates/jjfsd/src/core_backends/directory.rs)
-  of jjfsd makes a removed inode again, under a new number. The nodes of the
-  `.jj` marker have no object behind them and must stay. The rest is still to
-  be proven. Test a lookup that races with the last forget. Until then keep
-  exposed inodes, and measure peak and retained bytes after a crawl. A failed
-  memory budget blocks rollout.
-* **What the core could offer:** a documented way to evict an unreferenced
-  inode.
+  documents removal as safe only before the kernel has seen an inode. The
+  conditions above are what makes it safe later. A documented way to evict an
+  unreferenced inode would belong in the core.
+
+**Inode numbers can change.** An inode that goes gives its number back to the
+listing of its directory. The file has the same number again as long as that
+listing stays in memory. Once the directory has gone, too, its files get new
+numbers, as after a restart of jjfsd. A number is never used for another file.
+
+| Who | What it sees |
+| :--- | :--- |
+| A program with the file open, or with a working directory in or below the directory | No change: the kernel holds the inode and every directory above it |
+| `tail -F`, which compares numbers by name | Takes the file for a new one and may print it again |
+| Git, whose index stores numbers | Compares the content of the file once more |
+| Backup and sync tools that remember numbers between runs | May treat the file as moved or new |
+| Builds that compare times | No change: the [times](../crates/jjfsd/src/clean_times.rs) are kept apart from inodes |
+
+What stays for each file seen is the record of its time, for at most a million
+files. The entry in its directory's listing stays as long as the directory.
 
 ### Typed access
 

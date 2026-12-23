@@ -672,6 +672,31 @@ async fn the_backoff_starts_over_after_every_stable_stream() {
     rig.task.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_attaches_and_breaks_before_stable_after_keeps_the_backoff_growing() {
+    // Each stream attaches and breaks 60 ms later, under `stable_after`
+    // (100 ms), so the backoff grows: 50, 100, 200 and 400 ms.
+    let options = ControlOptions {
+        backoff_initial: Duration::from_millis(50),
+        backoff_max: Duration::from_secs(1),
+        ..fast()
+    };
+    let mut rig = start_paused(Handler::default(), options).await;
+    let mut session = rig.daemon.next_session().await;
+    for expected in [50, 100, 200, 400] {
+        expect_attach(session.next().await, b"root0");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        session.break_stream();
+        let broke = tokio::time::Instant::now();
+        session = rig.daemon.next_session().await;
+        let gap = broke.elapsed();
+        assert!(is_wait(gap, expected), "{gap:?}, expected {expected} ms");
+    }
+    assert!(!rig.task.is_finished());
+    // The fake's connections close with it; stop the client too.
+    rig.task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_different_major_version_on_reconnect_is_final() {
     let mut rig = start().await;

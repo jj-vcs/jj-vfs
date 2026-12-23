@@ -110,10 +110,16 @@ a state directory with unsaved changes or ignored files. Its hidden
 directory. Files can change on it, and files, directories and symlinks can be
 made, removed, renamed and linked. A snapshot reports that, and a checkout brings
 another tree. A stop [settles](../crates/jjfsd/src/settling.rs) as in the default
-jjfsd, and the mount is read-only while jj-daemon has another version of jj-lib.
-The kernel caches nothing yet. The target is a library that depends on neither fuser nor the legacy crate. Today it
-depends on both, and the shared start-up code returns the legacy error type. So
-review alone keeps a candidate off the legacy code.
+jjfsd. The kernel keeps names, attributes and pages as with the default jjfsd,
+and is told of each change that it did not ask for. When jjfsd cannot take what a
+program stored through a mapping, on a full disk, say, others may see that data
+for a while although jjfsd does not have it. It goes when the kernel needs the
+memory or a checkout replaces the file. The data of a refused write can be seen
+as long as a program has the file open for reading and writing. The mount is
+read-only while jj-daemon has another version of jj-lib. The target is a library
+that depends on neither fuser nor the legacy crate. Today it depends on both, and
+the shared start-up code returns the legacy error type. So review alone keeps a
+candidate off the legacy code.
 
 | Crate | Contents |
 | --- | --- |

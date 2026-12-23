@@ -145,6 +145,7 @@ fn write_during_checkout() {
             "the next snapshot carries the write that raced a strict checkout, and nothing else \
              ({result:?})"
         );
+        subject.leaves_unretired_changes("the write that raced the strict checkout");
         drop(subject);
 
         // A checkout that acknowledges a snapshot, a newer write while it
@@ -180,5 +181,6 @@ fn write_during_checkout() {
             "the next snapshot carries the write that raced an acknowledging checkout, and \
              nothing else"
         );
+        subject.leaves_unretired_changes("the write that raced the acknowledging checkout");
     });
 }

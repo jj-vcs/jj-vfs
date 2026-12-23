@@ -65,6 +65,7 @@ fn untrack_keep() {
             Some(b"written after the snapshot".to_vec()),
             "kept across a later checkout"
         );
+        subject.restart_unchecked(&again, "that checkout, with src/local.env ignored");
 
         // A strict untrack is refused while a write is unsnapshotted, and
         // changes nothing.
@@ -97,8 +98,10 @@ fn untrack_keep() {
             "the workspace is still dirty with that one write"
         );
 
-        // Without the keep list the file is deleted.
+        strict.leaves_unretired_changes("the write to a.txt that the refused checkout left");
         drop(strict);
+
+        // Without the keep list the file is deleted.
         let mut other = Subject::start(implementation, &tree);
         other
             .checkout_strict(&untracked)

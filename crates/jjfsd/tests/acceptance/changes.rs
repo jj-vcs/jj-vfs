@@ -158,12 +158,16 @@ pub fn by_path(entries: &[(String, Change)]) -> BTreeMap<String, Change> {
 /// Plays `entries` in order on `base` (a tree by path, as
 /// [`crate::fixture::Tree`] holds it), reading moved subtrees with
 /// `read_tree`, which gives `None` for an id the store does not know.
-/// Returns the resulting tree, or why the entries cannot apply.
+/// Returns the resulting tree, or why the entries cannot apply: also for a
+/// path [`check_paths`] refuses, and for a `Deleted` where nothing is. The
+/// entries are changes relative to the base, and a deletion of nothing is no
+/// change: it says that jjfsd and jj-daemon do not have the same base.
 pub fn apply(
     mut tree: BTreeMap<String, Entry>,
     entries: &[(String, Change)],
     read_tree: impl Fn(&[u8]) -> Option<BTreeMap<String, Entry>>,
 ) -> Result<BTreeMap<String, Entry>, String> {
+    check_paths(entries)?;
     for (index, (path, change)) in entries.iter().enumerate() {
         for ancestor in ancestors(path) {
             match tree.get(ancestor) {
@@ -179,7 +183,14 @@ pub fn apply(
                 _ => {}
             }
         }
+        let before = tree.len();
         tree.retain(|name, _| name != path && !is_below(name, path));
+        if matches!(change, Change::Deleted) && tree.len() == before {
+            return Err(format!(
+                "entry {index} deletes {path:?}, where neither the base nor an earlier entry has \
+                 anything"
+            ));
+        }
         match change {
             Change::File { bytes, executable } => {
                 tree.insert(
@@ -419,6 +430,30 @@ mod tests {
             file("sub/.github/w", "x"),
         ];
         assert_eq!(check_paths(&entries), Ok(()));
+    }
+
+    /// A deletion of nothing, also of what an earlier entry deleted already.
+    #[test]
+    fn a_deletion_of_nothing_is_refused() {
+        let base = || BTreeMap::from([("d/x".to_owned(), leaf("x"))]);
+        for entries in [
+            vec![deleted("gone")],
+            vec![deleted("d"), deleted("d/x")],
+            vec![deleted("d/x/y")],
+        ] {
+            assert!(apply(base(), &entries, store).is_err(), "{entries:?}");
+        }
+        assert_eq!(apply(base(), &[deleted("d")], store), Ok(BTreeMap::new()));
+        let empty = BTreeMap::from([("e".to_owned(), Entry::EmptyDir)]);
+        assert_eq!(apply(empty, &[deleted("e")], store), Ok(BTreeMap::new()));
+    }
+
+    #[test]
+    fn apply_refuses_the_paths_jj_daemon_refuses() {
+        for path in ["", ".jj/x", ".jj", "a//b", "/abs"] {
+            let applied = apply(BTreeMap::new(), &[file(path, "x")], store);
+            assert!(applied.is_err(), "{path:?} was applied");
+        }
     }
 
     #[test]

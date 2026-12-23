@@ -119,5 +119,6 @@ fn large_file() {
             "the big file is uploaded in several chunks of at most {MAX_CHUNK_BYTES} bytes: \
              {big_upload:?}"
         );
+        subject.leaves_unretired_changes("the large write, which no checkout accepted");
     });
 }

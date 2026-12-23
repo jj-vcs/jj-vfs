@@ -24,10 +24,12 @@
 //! Lifecycle: the spawned jjfsd is owned by a [`ChildGuard`] from the spawn on,
 //! so a failed attach or start cannot leak a process or a mount. A scenario
 //! that ends without stopping jjfsd gets a stop in `Drop` that is checked like
-//! any other (exit within the timeout, status 0 or 3, mount gone); only while
-//! a panic unwinds is the cleanup best-effort (SIGKILL, lazy unmount).
+//! any other (exit within the timeout, mount gone, and status 0, or 3 if it
+//! said that it leaves changes: [`Subject::leaves_unretired_changes`]); only
+//! while a panic unwinds is the cleanup best-effort (SIGKILL, lazy unmount).
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -44,6 +46,7 @@ use jjfsd_proto::v1alpha::CheckoutRequest;
 use jjfsd_proto::v1alpha::ControlErrorCode;
 use jjfsd_proto::v1alpha::ControlFromDaemon;
 use jjfsd_proto::v1alpha::SnapshotRequest;
+use jjfsd_proto::v1alpha::SnapshotResult;
 use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
@@ -63,6 +66,9 @@ use crate::grpc_common::Session;
 use crate::grpc_common::SettingsReply;
 use crate::guard::ChildGuard;
 use crate::harness::Implementation;
+use crate::harness::check;
+use crate::harness::check_eq;
+use crate::harness::red;
 use crate::observe;
 
 const REPOSITORY: &str = "repo";
@@ -72,10 +78,29 @@ const WORKSPACE: &str = "ws";
 /// in parallel, and a loaded machine slows a start down.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long the fake jj-daemon waits for jjfsd to send an answer or open a
-/// stream, for the acceptance scenarios only (other test binaries keep the
-/// fake's own shorter default).
+/// How long the fake jj-daemon waits for jjfsd to answer a request (whatever
+/// else it sends meanwhile) or open a stream, for the acceptance scenarios
+/// only (other test binaries keep the fake's own shorter default).
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
+/// jjfsd's `--fuse-threads` unless a scenario says otherwise. Given on every
+/// start: a binary with another default would be tested with other races.
+pub const FUSE_THREADS: u16 = 8;
+
+/// Picks what every jjfsd is told about FUSE passthrough: `on` (the default)
+/// or `off`. jjfsd's own `JJFSD_PASSTHROUGH` in the environment of the tests
+/// changes nothing.
+const PASSTHROUGH_VAR: &str = "JJFSD_ACCEPTANCE_PASSTHROUGH";
+
+/// What every jjfsd of this run is told about FUSE passthrough. Whether the
+/// kernel then does it is another matter: see [`crate::passthrough`].
+pub fn passthrough_setting() -> &'static str {
+    match std::env::var(PASSTHROUGH_VAR).as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("on") => "on",
+        Ok("off") => "off",
+        other => panic!("{PASSTHROUGH_VAR} has to be on or off, not {other:?}"),
+    }
+}
 
 /// How long jjfsd may take to exit after SIGTERM before it counts as hung.
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -160,18 +185,46 @@ pub enum Exit {
     /// It exited by itself with this status: 0 for a clean stop, 3 when it
     /// left writes no snapshot had seen.
     Code(i32),
+    /// It exited with status 3, and all that it said is that ignored files
+    /// could not be checked: a checkout or a restart may have made some of
+    /// them changes, and no snapshot has looked since. Not `Code(3)`, so that
+    /// neither can pass for the other.
+    Unchecked,
     /// A signal ended it.
     Signal(i32),
 }
 
 impl Exit {
-    fn of(status: std::process::ExitStatus) -> Self {
+    /// The end with `status` of a jjfsd that logged `said` since it was asked
+    /// to stop.
+    fn of(status: std::process::ExitStatus, said: &str) -> Self {
+        const UNCHECKED: &str = "unmounting, but ignored files could not be checked";
+        let mut errors = said.lines().filter(|line| line.contains("ERROR"));
         match (status.code(), status.signal()) {
+            // Any other error means that more is wrong, or left.
+            (Some(3), _)
+                if said.contains(UNCHECKED) && errors.all(|line| line.contains(UNCHECKED)) =>
+            {
+                Self::Unchecked
+            }
             (Some(code), _) => Self::Code(code),
             (None, Some(signal)) => Self::Signal(signal),
             (None, None) => panic!("an exit status with neither a code nor a signal: {status}"),
         }
     }
+}
+
+/// Whether jjfsd named changes it leaves. Status 3 alone does not: it is also
+/// the status of ignored files that could not be checked, so without these
+/// words it must not pass for a stop that leaves changes.
+fn names_changes_left(said: &str) -> bool {
+    const WORDS: [&str; 3] = [
+        "that jj-daemon has not snapshotted",
+        "retires the writes no snapshot had seen",
+        "retires writes, or before its answer left",
+    ];
+    said.lines()
+        .any(|line| line.contains("ERROR") && WORDS.iter().any(|words| line.contains(words)))
 }
 
 /// A workspace operation that jjfsd refused, with the code it gave.
@@ -217,7 +270,7 @@ pub enum Hidden {
 }
 
 /// What a scenario can set about the start of a mount.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StartOptions {
     /// Excludes files in the `Settings` the fake answers the first attach
     /// with: (origin, content), lowest precedence first.
@@ -226,8 +279,18 @@ pub struct StartOptions {
     /// jj-daemon to snapshot what no snapshot has seen. 0 (the default) skips
     /// the wait: the fake answers only when a scenario drives it.
     pub shutdown_wait: u32,
-    /// jjfsd's `--fuse-threads`; its own default when `None`.
-    pub fuse_threads: Option<u16>,
+    /// jjfsd's `--fuse-threads`.
+    pub fuse_threads: u16,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            excludes: Vec::new(),
+            shutdown_wait: 0,
+            fuse_threads: FUSE_THREADS,
+        }
+    }
 }
 
 /// A mounted workspace.
@@ -247,7 +310,12 @@ pub struct Subject {
     binary: Binary,
     state: PathBuf,
     shutdown_wait: u32,
-    fuse_threads: Option<u16>,
+    fuse_threads: u16,
+    /// The changes the scenario leaves at its end, for which the stop there
+    /// has to give status 3; `None` for status 0.
+    unretired: Option<&'static str>,
+    /// The length of the log when the last stop began.
+    log_before_stop: usize,
     daemon: Daemon,
     runtime: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
@@ -336,6 +404,8 @@ impl Subject {
             state,
             shutdown_wait: options.shutdown_wait,
             fuse_threads: options.fuse_threads,
+            unretired: None,
+            log_before_stop: 0,
             daemon,
             runtime,
             _dir: dir,
@@ -387,62 +457,54 @@ impl Subject {
 
     /// Waits for the answer to `pending`.
     pub fn finish_snapshot(&mut self, pending: PendingSnapshot) -> Result<Snapshot, Refused> {
-        let request_id = pending.request_id;
-        let result = loop {
-            match self
-                .runtime
-                .block_on(self.session.next_within(ANSWER_WAIT))
-                .msg
-            {
-                Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
-                Some(FromJjfsd::SnapshotResult(result)) => {
-                    assert_eq!(result.request_id, request_id, "answer to another request");
-                    break result;
-                }
-                Some(FromJjfsd::Error(error)) => {
-                    assert_eq!(error.request_id, request_id, "answer to another request");
-                    return Err(Refused {
-                        code: error.code,
-                        message: error.message,
-                    });
-                }
-                other => panic!("expected a snapshot result, got {other:?}"),
-            }
-        };
-        let files = self.daemon.fake.files.lock().unwrap();
-        let entries: Vec<(String, Change)> = result
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let change = match entry.kind {
-                    Some(changed_entry::Kind::File(file)) => Change::File {
-                        bytes: files.get(&file.file_id).cloned().unwrap_or_else(|| {
-                            panic!("{}: a file id jj-daemon never received", entry.repo_path)
-                        }),
-                        executable: file.executable,
-                    },
-                    Some(changed_entry::Kind::Symlink(symlink)) => Change::Symlink {
-                        target: symlink.target,
-                    },
-                    Some(changed_entry::Kind::Tree(tree)) => Change::Tree { id: tree.tree_id },
-                    Some(changed_entry::Kind::Deleted(_)) => Change::Deleted,
-                    None => panic!("{}: a change of no kind", entry.repo_path),
-                };
-                (entry.repo_path, change)
-            })
-            .collect();
-        drop(files);
-        if let Err(broken) = changes::check_order(&entries) {
-            crate::harness::red(format_args!(
-                "the snapshot's entries break the protocol's rules: {broken}\n  entries: \
-                 {entries:?}"
-            ));
+        match self.answer(pending.request_id, "a snapshot") {
+            FromJjfsd::SnapshotResult(result) => Ok(read_snapshot(
+                result,
+                &self.daemon.fake.files.lock().unwrap(),
+            )),
+            FromJjfsd::Error(error) => Err(Refused {
+                code: error.code,
+                message: error.message,
+            }),
+            other => red(format_args!("a snapshot was answered with {other:?}")),
         }
-        Ok(Snapshot {
-            generation: result.snapshot_gen,
-            base_root: result.base_root_tree_id,
-            changes: changes::by_path(&entries),
-            entries,
+    }
+
+    /// Waits for the answer to the request `request_id`, up to
+    /// [`ANSWER_WAIT`] in all. No answer fails the scenario (RED) with how
+    /// jjfsd ended, if it did, and its log.
+    fn answer(&mut self, request_id: u64, what: &str) -> FromJjfsd {
+        let mut dirty = Vec::new();
+        let answer = next_answer(
+            &self.runtime,
+            &mut self.session,
+            request_id,
+            ANSWER_WAIT,
+            &mut dirty,
+        );
+        for stopping in dirty {
+            self.note_dirty(stopping);
+        }
+        answer.unwrap_or_else(|silence| {
+            let state = self.child.as_mut().map_or_else(
+                || "was stopped".to_owned(),
+                |child| {
+                    // The stream of a jjfsd that dies ends before it can be
+                    // reaped.
+                    let patience = match silence {
+                        Silence::StreamEnded => Duration::from_secs(5),
+                        Silence::TimedOut => Duration::ZERO,
+                    };
+                    match child.wait_within(patience) {
+                        Some(status) => format!("ended: {}", crate::guard::describe(status)),
+                        None => "still runs".to_owned(),
+                    }
+                },
+            );
+            red(format_args!(
+                "no answer to {what}: {silence:?}, limit {ANSWER_WAIT:?}; jjfsd {state}\n{}",
+                self.log_text()
+            ))
         })
     }
 
@@ -454,7 +516,7 @@ impl Subject {
         let read = |id: &[u8]| read_tree(&self.daemon.fake, id);
         let base = read(&snapshot.base_root).expect("the base root is in the fake's store");
         let applied = changes::apply(base, &snapshot.entries, read).unwrap_or_else(|broken| {
-            crate::harness::red(format_args!(
+            red(format_args!(
                 "the snapshot does not apply to its base: {broken}\n  entries: {:?}",
                 snapshot.entries
             ))
@@ -591,27 +653,13 @@ impl Subject {
 
     /// Waits for the answer to `pending`.
     pub fn finish_checkout(&mut self, pending: PendingCheckout) -> Result<(), Refused> {
-        let request_id = pending.request_id;
-        loop {
-            match self
-                .runtime
-                .block_on(self.session.next_within(ANSWER_WAIT))
-                .msg
-            {
-                Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
-                Some(FromJjfsd::CheckoutDone(done)) => {
-                    assert_eq!(done.request_id, request_id, "answer to another request");
-                    return Ok(());
-                }
-                Some(FromJjfsd::Error(error)) => {
-                    assert_eq!(error.request_id, request_id, "answer to another request");
-                    return Err(Refused {
-                        code: error.code,
-                        message: error.message,
-                    });
-                }
-                other => panic!("expected a checkout answer, got {other:?}"),
-            }
+        match self.answer(pending.request_id, "a checkout") {
+            FromJjfsd::CheckoutDone(_) => Ok(()),
+            FromJjfsd::Error(error) => Err(Refused {
+                code: error.code,
+                message: error.message,
+            }),
+            other => red(format_args!("a checkout was answered with {other:?}")),
         }
     }
 
@@ -631,10 +679,13 @@ impl Subject {
         });
         match message {
             Err(_) => false,
-            Ok(None) => panic!("jjfsd closed the control stream"),
+            Ok(None) => red(format_args!(
+                "jjfsd closed the control stream\n{}",
+                self.log_text()
+            )),
             Ok(Some(message)) => match message.msg {
                 Some(FromJjfsd::WorkspaceDirty(_)) => true,
-                other => panic!("expected a dirty notice, got {other:?}"),
+                other => red(format_args!("expected a dirty notice, got {other:?}")),
             },
         }
     }
@@ -649,7 +700,7 @@ impl Subject {
         while let Ok(message) = self.session.from_client.try_recv() {
             match message.msg {
                 Some(FromJjfsd::WorkspaceDirty(dirty)) => self.note_dirty(dirty.stopping),
-                other => panic!("expected a dirty notice, got {other:?}"),
+                other => red(format_args!("expected a dirty notice, got {other:?}")),
             }
         }
         std::mem::take(&mut self.dirty_notices)
@@ -671,7 +722,7 @@ impl Subject {
                 tokio::time::timeout(STOP_TIMEOUT, self.session.from_client.recv()).await
             });
             let message = match message {
-                Err(_) => crate::harness::red(format_args!(
+                Err(_) => red(format_args!(
                     "the control stream did not end within {STOP_TIMEOUT:?} of jjfsd's exit"
                 )),
                 Ok(None) => return answers,
@@ -682,7 +733,9 @@ impl Subject {
                 Some(FromJjfsd::SnapshotResult(_)) => answers.push("SnapshotResult"),
                 Some(FromJjfsd::CheckoutDone(_)) => answers.push("CheckoutDone"),
                 Some(FromJjfsd::Error(_)) => answers.push("Error"),
-                other => panic!("expected an answer or a dirty notice, got {other:?}"),
+                other => red(format_args!(
+                    "expected an answer or a dirty notice, got {other:?}"
+                )),
             }
         }
     }
@@ -714,10 +767,37 @@ impl Subject {
                         return true;
                     }
                     Some(FromJjfsd::WorkspaceDirty(_)) => {}
-                    other => panic!("expected a dirty notice, got {other:?}"),
+                    other => red(format_args!("expected a dirty notice, got {other:?}")),
                 },
             }
         }
+    }
+
+    /// Says that the scenario ends with changes that no checkout has retired,
+    /// whether or not a snapshot has reported them: the stop at its end then
+    /// has to say so, with status 3. Without this it has to be status 0. It is
+    /// the scenario that says it, not jjfsd, so that a jjfsd that forgets a
+    /// change, or invents one, is caught at the stop. `which` names the changes
+    /// and is part of the failure: a status that changed has to be explained,
+    /// not adjusted.
+    pub fn leaves_unretired_changes(&mut self, which: &'static str) {
+        self.unretired = Some(which);
+    }
+
+    /// SIGSTOP: jjfsd answers nothing until [`Subject::thaw`] or its end.
+    pub fn freeze(&mut self) {
+        self.child.as_mut().expect("jjfsd is running").freeze();
+    }
+
+    pub fn thaw(&mut self) {
+        self.signal(rustix::process::Signal::CONT);
+    }
+
+    fn signal(&mut self, signal: rustix::process::Signal) {
+        self.child
+            .as_mut()
+            .expect("jjfsd is running")
+            .signal(signal);
     }
 
     /// Whether jjfsd is still running: false once it has exited, whatever
@@ -741,14 +821,45 @@ impl Subject {
     /// on the same state directory and mount point. The fake jj-daemon
     /// serves `tree` as the workspace's root from now on, as it would after
     /// the checkouts so far. Returns how jjfsd exited (status 0 or 3: any
-    /// other end of the stop fails the scenario, RED, so the result may be
-    /// ignored), once the mount is up again and jjfsd has attached. A jjfsd
-    /// that does not exit within [`STOP_TIMEOUT`] fails the scenario (RED): it
-    /// is killed and unmounted, and never reported as a stop.
+    /// other end of the stop fails the scenario, RED), once the mount is up
+    /// again and jjfsd has attached. A jjfsd that does not exit within
+    /// [`STOP_TIMEOUT`] fails the scenario (RED): it is killed and unmounted,
+    /// and never reported as a stop.
+    #[must_use = "the exit status says how jjfsd stopped; check it"]
     pub fn restart(&mut self, tree: &Tree) -> Exit {
         let exit = self.stop();
         self.start_again(tree);
         exit
+    }
+
+    /// Restarts jjfsd where a stop can only say that ignored files could not be
+    /// checked: `why` names what asked for the check, after the last snapshot.
+    /// Checks that this is the whole reason: the stop named no change
+    /// ([`Exit::Unchecked`]), the next start serves every entry as before,
+    /// bytes included, and a snapshot then finds no change. That snapshot is
+    /// the check, so a stop after it has to be clean again. A real jj-daemon
+    /// takes it during the stop, which announces itself; here the fake does
+    /// not, and jjfsd does not wait.
+    pub fn restart_unchecked(&mut self, tree: &Tree, why: &str) {
+        let before = observe::walk(&self.mount).expect("walk before the stop");
+        let exit = self.stop();
+        let said = self.log_text()[self.log_before_stop..].to_owned();
+        self.start_again(tree);
+        check_eq!(
+            exit,
+            Exit::Unchecked,
+            "a stop with nothing to save and ignored files to check ({why}); it said:\n{said}"
+        );
+        check_eq!(
+            observe::walk(&self.mount).expect("walk after the restart"),
+            before,
+            "what is served after a stop that could not check ignored files ({why})"
+        );
+        let left = self.snapshot().expect("a snapshot after the restart");
+        check!(
+            left.is_empty(),
+            "a stop that named no change left some ({why}): {left:?}"
+        );
     }
 
     /// Stops jjfsd as [`Subject::restart`] does, without starting it again.
@@ -762,6 +873,15 @@ impl Subject {
     /// Sends SIGTERM and returns, so that a scenario can play jj-daemon's
     /// part of the stop (snapshot, checkout) while jjfsd waits for it.
     pub fn begin_stop(&mut self) {
+        let child = self.child.as_mut().expect("jjfsd is running");
+        if let Some(status) = child.exited() {
+            red(format_args!(
+                "jjfsd ended before it was asked to stop: {}\n{}",
+                crate::guard::describe(status),
+                self.log_text()
+            ));
+        }
+        self.log_before_stop = self.log_text().len();
         self.child.as_mut().expect("jjfsd is running").terminate();
     }
 
@@ -774,13 +894,13 @@ impl Subject {
     #[must_use = "the exit status says how jjfsd stopped; check it"]
     pub fn finish_stop(&mut self) -> Exit {
         match self.wait_for_exit() {
-            Ok(exit @ Exit::Code(0 | 3)) => exit,
-            Ok(exit) => crate::harness::red(format_args!(
+            Ok(exit @ (Exit::Code(0 | 3) | Exit::Unchecked)) => exit,
+            Ok(exit) => red(format_args!(
                 "jjfsd did not stop cleanly after SIGTERM (expected exit status 0 or 3): \
                  {exit:?}\n{}",
                 self.log_text()
             )),
-            Err(Hung) => crate::harness::red(format_args!(
+            Err(Hung) => red(format_args!(
                 "jjfsd did not exit within {:?} of SIGTERM; it was killed\n{}",
                 self.stop_timeout(),
                 self.log_text()
@@ -794,13 +914,15 @@ impl Subject {
     pub fn start_again(&mut self, tree: &Tree) {
         let options = StartOptions {
             shutdown_wait: self.shutdown_wait,
+            fuse_threads: self.fuse_threads,
             ..StartOptions::default()
         };
         self.start_again_with(tree, &options);
     }
 
     /// Like [`Subject::start_again`], with `options.shutdown_wait` as jjfsd's
-    /// `--shutdown-wait` from now on (also for later restarts), and the
+    /// `--shutdown-wait` and `options.fuse_threads` as its `--fuse-threads`
+    /// from now on (also for later restarts), and the
     /// attach answered with `options.excludes` as at the first start.
     pub fn start_again_with(&mut self, tree: &Tree, options: &StartOptions) {
         assert!(
@@ -808,6 +930,7 @@ impl Subject {
             "start_again with jjfsd still running: stop or crash it first"
         );
         self.shutdown_wait = options.shutdown_wait;
+        self.fuse_threads = options.fuse_threads;
         if !options.excludes.is_empty() {
             let excludes: Vec<(&str, &str)> = options
                 .excludes
@@ -861,32 +984,35 @@ impl Subject {
             .block_on(self.daemon.next_session_within(ANSWER_WAIT));
         match self.runtime.block_on(second.next_within(ANSWER_WAIT)).msg {
             Some(FromJjfsd::Attach(_)) => {}
-            other => panic!("expected an attach from jjfsd, got {other:?}"),
+            other => red(format_args!("expected an attach from jjfsd, got {other:?}")),
         }
         self.session = second;
-        // Read-only mode has no other signal than the refusal itself: chmod a
-        // file of the root to the mode it has, until the mount
-        // answers EROFS. (A directory made as the probe would stay behind when
-        // the mount turns read-only before it is removed.)
-        let probe = observe::walk(&self.mount)
-            .expect("walk the mount")
-            .into_iter()
-            .find_map(|(path, node)| {
-                (!path.contains('/') && matches!(node, observe::Node::File { .. })).then_some(path)
+        // Read-only mode has no other signal than a refusal. The probe asks for
+        // a change that a writable mount refuses as well, so it never changes
+        // anything: rmdir of a directory that is not empty, which is ENOTEMPTY
+        // until the mount answers EROFS.
+        let probe = fs::read_dir(&self.mount)
+            .expect("list the mount")
+            .map(|entry| entry.expect("list the mount"))
+            .find(|entry| {
+                entry.file_name() != observe::MARKER
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && fs::read_dir(entry.path()).is_ok_and(|mut below| below.next().is_some())
             })
-            .expect("a regular file in the root to probe with");
-        let probe = self.mount.join(probe);
+            .expect("a directory in the root that is not empty, to probe with")
+            .path();
         let deadline = Instant::now() + MOUNT_TIMEOUT;
         loop {
-            let perms = fs::metadata(&probe).expect("stat the probe").permissions();
-            match observe::errno(fs::set_permissions(&probe, perms)) {
+            match observe::errno(fs::remove_dir(&probe)) {
                 Some(libc::EROFS) => break,
-                None => {}
-                Some(other) => panic!("the probe open failed with errno {other}"),
+                Some(libc::ENOTEMPTY) => {}
+                other => red(format_args!(
+                    "rmdir of {probe:?}, which is not empty, returned {other:?}"
+                )),
             }
-            assert!(
+            check!(
                 Instant::now() < deadline,
-                "jjfsd did not turn read-only on the mismatch\n{}",
+                "jjfsd did not turn read-only within {MOUNT_TIMEOUT:?} of the mismatch\n{}",
                 self.log_text()
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -960,13 +1086,13 @@ impl Subject {
             }
             assert!(
                 Instant::now() < deadline,
-                "jjfsd did not reconnect\n{}",
+                "jjfsd did not reconnect within {MOUNT_TIMEOUT:?}\n{}",
                 self.log_text()
             );
         };
         match self.runtime.block_on(session.next_within(ANSWER_WAIT)).msg {
             Some(FromJjfsd::Attach(_)) => {}
-            other => panic!("expected an attach from jjfsd, got {other:?}"),
+            other => red(format_args!("expected an attach from jjfsd, got {other:?}")),
         }
         self.session = session;
         self.dirty_notices = 0;
@@ -1021,8 +1147,14 @@ impl Subject {
             child.kill();
             return Err(Hung);
         };
-        let exit = Exit::of(status);
-        crate::harness::check!(
+        let log = self.log_text();
+        let said = log.get(self.log_before_stop..).unwrap_or(&log);
+        let exit = Exit::of(status, said);
+        check!(
+            exit != Exit::Code(3) || names_changes_left(said),
+            "jjfsd exited with status 3 and did not say that it leaves changes\n{log}"
+        );
+        check!(
             child.wait_unmounted(UNMOUNT_TIMEOUT),
             "jjfsd exited ({exit:?}) and left {} mounted\n{}",
             self.mount.display(),
@@ -1040,25 +1172,25 @@ impl Subject {
         let shown = fs::read(self.join(path)).expect("read tracked file after restart");
         let snapshot = self.snapshot().expect("snapshot after restart");
         if shown == edit.as_bytes() {
-            crate::harness::check_eq!(
+            check_eq!(
                 snapshot,
                 BTreeMap::from([(path.to_owned(), Change::file(edit))]),
                 "the snapshot must agree with the replayed edit to {path}"
             );
             return true;
         }
-        crate::harness::check_eq!(
+        check_eq!(
             shown.as_slice(),
             original.as_bytes(),
             "expected the original or edited bytes at {path}"
         );
-        crate::harness::check!(
+        check!(
             snapshot.is_empty(),
             "the mount shows the original tree but the snapshot reports {snapshot:?}"
         );
         // The lost-*/staging/origins layout is legacy's state format.
         if self.binary.implementation == Implementation::Legacy {
-            crate::harness::check!(
+            check!(
                 recovered(&self.state, path, edit.as_bytes()),
                 "no lost-* directory contains the exact staged edit for {path}"
             );
@@ -1087,7 +1219,6 @@ impl Subject {
 /// backslashes that would need escaping. A layout that does not match (for
 /// example a `staging/` with no `origins` file) is RED, not a panic.
 fn recovered(state: &Path, path: &str, expected: &[u8]) -> bool {
-    use crate::harness::red;
     let entries = fs::read_dir(state).unwrap_or_else(|error| {
         red(format_args!(
             "cannot list the state directory {state:?}: {error}"
@@ -1140,13 +1271,19 @@ impl Drop for Subject {
         // stop is checked like any other.
         if self.child.is_some() {
             self.begin_stop();
+            let (expected, left) = match self.unretired {
+                Some(which) => (Exit::Code(3), which),
+                None => (Exit::Code(0), "nothing"),
+            };
             match self.wait_for_exit() {
-                Ok(Exit::Code(0 | 3)) => {}
-                Ok(exit) => crate::harness::red(format_args!(
-                    "jjfsd did not stop cleanly at the end of the scenario: {exit:?}\n{}",
+                Ok(exit) => check_eq!(
+                    exit,
+                    expected,
+                    "how jjfsd stopped at the end of the scenario, which leaves {left} (0: \
+                     nothing left, 3: changes that no checkout has retired)\n{}",
                     self.log_text()
-                )),
-                Err(Hung) => crate::harness::red(format_args!(
+                ),
+                Err(Hung) => red(format_args!(
                     "jjfsd did not exit within {:?} of SIGTERM at the end of the scenario; it was \
                      killed\n{}",
                     self.stop_timeout(),
@@ -1165,7 +1302,7 @@ fn spawn_jjfsd(
     state: &Path,
     log: &Path,
     shutdown_wait: u32,
-    fuse_threads: Option<u16>,
+    fuse_threads: u16,
 ) -> Child {
     let log = fs::OpenOptions::new()
         .create(true)
@@ -1187,7 +1324,8 @@ fn spawn_jjfsd(
         // default wait is none, so a stop does not wait for a snapshot nobody
         // will take.
         .args(["--shutdown-wait", &shutdown_wait.to_string()])
-        .args(fuse_threads.map(|threads| format!("--fuse-threads={threads}")))
+        .args(["--fuse-threads", &fuse_threads.to_string()])
+        .env(jjfsd::cli::PASSTHROUGH_ENV, passthrough_setting())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
@@ -1229,14 +1367,103 @@ fn die_with_parent(parent: Option<rustix::process::Pid>) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Why there is no answer to a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Silence {
+    /// jjfsd closed the stream, or died.
+    StreamEnded,
+    TimedOut,
+}
+
+/// The answer to the request `request_id`, a `SnapshotResult`, `CheckoutDone`
+/// or `Error`, if it comes within `limit`: one deadline, which the dirty
+/// notices on the way do not extend. Each of those adds whether it was marked
+/// as `stopping` to `dirty`. Any other message, and an answer to another
+/// request, break the protocol and fail the scenario (RED).
+fn next_answer(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut Session,
+    request_id: u64,
+    limit: Duration,
+    dirty: &mut Vec<bool>,
+) -> Result<FromJjfsd, Silence> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let next = runtime.block_on(async {
+            tokio::time::timeout_at(deadline, session.from_client.recv()).await
+        });
+        let message = match next {
+            Err(_) => return Err(Silence::TimedOut),
+            Ok(None) => return Err(Silence::StreamEnded),
+            Ok(Some(message)) => message.msg,
+        };
+        let answered = match &message {
+            Some(FromJjfsd::WorkspaceDirty(notice)) => {
+                dirty.push(notice.stopping);
+                // The timeout looks at the stream first, and a flood of
+                // notices would always have one.
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Silence::TimedOut);
+                }
+                continue;
+            }
+            Some(FromJjfsd::SnapshotResult(result)) => result.request_id,
+            Some(FromJjfsd::CheckoutDone(done)) => done.request_id,
+            Some(FromJjfsd::Error(error)) => error.request_id,
+            Some(FromJjfsd::Attach(_)) | None => red(format_args!(
+                "expected the answer to request {request_id}, got {message:?}"
+            )),
+        };
+        check_eq!(answered, request_id, "the request that was answered");
+        return Ok(message.expect("matched above"));
+    }
+}
+
+/// Reads a snapshot's entries, with the bytes of each file from what
+/// jj-daemon received. Fails (RED) on one that breaks the protocol.
+fn read_snapshot(result: SnapshotResult, files: &HashMap<Vec<u8>, Vec<u8>>) -> Snapshot {
+    let entries: Vec<(String, Change)> = (result.entries.into_iter())
+        .map(|entry| {
+            let path = entry.repo_path;
+            let change = match entry.kind {
+                Some(changed_entry::Kind::File(file)) => Change::File {
+                    bytes: files.get(&file.file_id).cloned().unwrap_or_else(|| {
+                        red(format_args!("{path}: a file id jj-daemon never received"))
+                    }),
+                    executable: file.executable,
+                },
+                Some(changed_entry::Kind::Symlink(symlink)) => Change::Symlink {
+                    target: symlink.target,
+                },
+                Some(changed_entry::Kind::Tree(tree)) => Change::Tree { id: tree.tree_id },
+                Some(changed_entry::Kind::Deleted(_)) => Change::Deleted,
+                None => red(format_args!("{path}: a change of no kind")),
+            };
+            (path, change)
+        })
+        .collect();
+    if let Err(broken) = changes::check_order(&entries) {
+        red(format_args!(
+            "the snapshot's entries break the protocol's rules: {broken}\n  entries: {entries:?}"
+        ));
+    }
+    Snapshot {
+        generation: result.snapshot_gen,
+        base_root: result.base_root_tree_id,
+        changes: changes::by_path(&entries),
+        entries,
+    }
+}
+
 /// Reads the attach that opens a stream and checks the root it names.
 fn expect_attach(runtime: &tokio::runtime::Runtime, session: &mut Session, root: &[u8]) {
     match runtime.block_on(session.next_within(ANSWER_WAIT)).msg {
-        Some(FromJjfsd::Attach(attach)) => assert_eq!(
-            attach.root_tree_id, root,
+        Some(FromJjfsd::Attach(attach)) => check_eq!(
+            attach.root_tree_id,
+            root,
             "jjfsd attached to another root than it serves"
         ),
-        other => panic!("expected an attach from jjfsd, got {other:?}"),
+        other => red(format_args!("expected an attach from jjfsd, got {other:?}")),
     }
 }
 
@@ -1396,7 +1623,221 @@ fn unescape_mountinfo(field: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use jjfsd_proto::v1alpha::ChangedEntry;
+    use jjfsd_proto::v1alpha::CheckoutDone;
+    use jjfsd_proto::v1alpha::ControlFromJjfsd;
+    use jjfsd_proto::v1alpha::WorkspaceDirty;
+    use tokio::sync::mpsc;
+
     use super::*;
+    use crate::grpc_common::Hold;
+
+    type ToSession = mpsc::UnboundedSender<ControlFromJjfsd>;
+
+    /// What comes of request 7 when `jjfsd` sends the messages; its sender is
+    /// kept until the wait is over if it is returned.
+    fn answer_to_7(
+        limit: Duration,
+        jjfsd: impl FnOnce(ToSession) -> Option<ToSession>,
+    ) -> Result<FromJjfsd, Silence> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sender, from_client) = mpsc::unbounded_channel();
+        let (to_client, _requests) = mpsc::unbounded_channel();
+        let mut session = Session {
+            from_client,
+            to_client,
+        };
+        let _open = jjfsd(sender);
+        next_answer(&runtime, &mut session, 7, limit, &mut Vec::new())
+    }
+
+    fn done(request_id: u64) -> ControlFromJjfsd {
+        ControlFromJjfsd {
+            msg: Some(FromJjfsd::CheckoutDone(CheckoutDone { request_id })),
+        }
+    }
+
+    /// Notices do not extend the time a request has.
+    /// A stop that only could not check ignored files is told from one that
+    /// left changes, or said anything else.
+    #[test]
+    fn unchecked_ignored_files_are_not_changes_left() {
+        let status = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        let line = |text: &str| format!("2026-01-01T00:00:00Z ERROR jjfsd: {text}\n");
+        let unchecked = line("unmounting, but ignored files could not be checked (why): maybe.");
+        let changes = line("unmounting with 1 change that jj-daemon has not snapshotted");
+        assert_eq!(Exit::of(status(3), &unchecked), Exit::Unchecked);
+        for said in [
+            String::new(),
+            changes.clone(),
+            format!("{changes}{unchecked}"),
+            format!("{unchecked}{changes}"),
+            format!(
+                "{unchecked}{}",
+                line("stopping while jj-daemon's checkout retires")
+            ),
+        ] {
+            assert_eq!(Exit::of(status(3), &said), Exit::Code(3), "{said}");
+        }
+        assert_eq!(Exit::of(status(0), &unchecked), Exit::Code(0));
+        assert_eq!(Exit::of(status(1), &unchecked), Exit::Code(1));
+    }
+
+    /// A stop that is to leave changes has to say so: a missing or reworded
+    /// message is not taken for it.
+    #[test]
+    fn only_words_about_changes_name_changes_left() {
+        let line =
+            |level: &str, text: &str| format!("2026-01-01T00:00:00Z {level} jjfsd: {text}\n");
+        for said in [
+            "unmounting with 2 changes that jj-daemon has not snapshotted and checked out (why)",
+            "unmounting (why) while jj-daemon's checkout of t retires the writes no snapshot had \
+             seen",
+            "stopping while jj-daemon's checkout of t retires writes, or before its answer left",
+        ] {
+            assert!(names_changes_left(&line("ERROR", said)), "{said}");
+        }
+        for said in [
+            String::new(),
+            line(
+                "ERROR",
+                "unmounting, but ignored files could not be checked (why): maybe.",
+            ),
+            line("ERROR", "leaving with 2 changes"),
+            line("INFO", "nothing that jj-daemon has not snapshotted"),
+        ] {
+            assert!(!names_changes_left(&said), "{said}");
+        }
+    }
+
+    #[test]
+    fn dirty_notices_do_not_extend_the_deadline() {
+        let started = Instant::now();
+        let answer = answer_to_7(Duration::from_millis(500), |sender| {
+            std::thread::spawn(move || {
+                let notice = ControlFromJjfsd {
+                    msg: Some(FromJjfsd::WorkspaceDirty(WorkspaceDirty::default())),
+                };
+                let end = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < end && sender.send(notice.clone()).is_ok() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            None
+        });
+        assert_eq!(answer, Err(Silence::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(15), "{started:?}");
+    }
+
+    #[test]
+    fn an_ended_stream_is_told_from_a_slow_answer() {
+        let minute = Duration::from_secs(60);
+        assert_eq!(answer_to_7(minute, |_| None), Err(Silence::StreamEnded));
+        let answer = answer_to_7(minute, |sender| {
+            sender.send(done(7)).unwrap();
+            Some(sender)
+        });
+        assert_eq!(answer.ok(), done(7).msg);
+    }
+
+    #[test]
+    #[should_panic(expected = "RED: the request that was answered")]
+    fn an_answer_to_another_request_is_red() {
+        let _ = answer_to_7(Duration::from_secs(60), |sender| {
+            sender.send(done(6)).unwrap();
+            Some(sender)
+        });
+    }
+
+    fn one_entry(kind: Option<changed_entry::Kind>) -> SnapshotResult {
+        SnapshotResult {
+            entries: vec![ChangedEntry {
+                repo_path: "a".to_owned(),
+                kind,
+            }],
+            ..SnapshotResult::default()
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "RED: a: a file id jj-daemon never received")]
+    fn an_unknown_file_id_is_red() {
+        let file = changed_entry::File {
+            file_id: b"unknown".to_vec(),
+            executable: false,
+        };
+        read_snapshot(
+            one_entry(Some(changed_entry::Kind::File(file))),
+            &HashMap::new(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "RED: a: a change of no kind")]
+    fn a_change_of_no_kind_is_red() {
+        read_snapshot(one_entry(None), &HashMap::new());
+    }
+
+    /// A jjfsd that dies while a request waits is reported with how it ended
+    /// and what it logged.
+    #[test]
+    fn a_jjfsd_that_dies_during_a_request_says_how() {
+        let _watch = crate::watch::for_self_test(crate::harness::SCENARIO_LIMIT);
+        if !crate::harness::prerequisites("dying jjfsd self test", crate::harness::MOUNT) {
+            return;
+        }
+        let tree = crate::fixture::workspace_tree();
+        let mut subject = Subject::start(Implementation::from_env(), &tree);
+        fs::write(&subject.log, "the last words\n").unwrap();
+        subject.freeze();
+        let pending = subject.begin_snapshot();
+        subject.signal(rustix::process::Signal::KILL);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            subject.finish_snapshot(pending)
+        }));
+        let message = crate::harness::panic_message(&*failed.unwrap_err());
+        assert!(
+            message.starts_with("RED: no answer to a snapshot: StreamEnded")
+                && message.contains("killed by signal 9")
+                && message.contains("the last words"),
+            "{message}"
+        );
+        drop(subject.child.take());
+    }
+
+    /// A gate for one tree holds that read alone, by its path or its id: the
+    /// reads before it pass.
+    #[test]
+    fn a_gate_holds_the_request_it_names() {
+        let _watch = crate::watch::for_self_test(crate::harness::SCENARIO_LIMIT);
+        if !crate::harness::prerequisites("reply gate self test", crate::harness::MOUNT) {
+            return;
+        }
+        let tree = crate::fixture::workspace_tree();
+        for by_id in [false, true] {
+            let mut subject = Subject::start(Implementation::from_env(), &tree);
+            let hold = if by_id {
+                Hold::Id(subject.root_id(&tree.subtree("src/deep")))
+            } else {
+                Hold::Path("src/deep".to_owned())
+            };
+            let held = subject.fake().tree_reply.arm_for(hold);
+            let (src, deep) = (subject.join("src"), subject.join("src/deep"));
+            let below_src = observe::within(ANSWER_WAIT, "src, not held", move || {
+                observe::listing(&src).unwrap()
+            });
+            assert_eq!(below_src.len(), 4);
+            assert!(held.try_recv().is_err(), "another read was held");
+            let reader = std::thread::spawn(move || observe::listing(&deep));
+            let release = held.recv_timeout(ANSWER_WAIT).expect("src/deep is held");
+            drop(release);
+            assert_eq!(reader.join().unwrap().unwrap(), ["x"]);
+            assert_eq!(subject.stop(), Exit::Code(0));
+        }
+    }
 
     #[test]
     fn mountinfo_escapes_are_decoded() {

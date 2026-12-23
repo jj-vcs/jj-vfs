@@ -33,6 +33,7 @@ use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs::core_vfs::user_context::UserContext;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs_reimpl::filesystem::Filesystem as _;
@@ -663,6 +664,17 @@ impl Target {
         wait(self.workspace.unlink(&self.op, dir, name))
     }
 
+    fn mkdir(&self, path: &str, mode: u32) -> VfsResult<InodeId> {
+        let (dir, name) = self.split(path);
+        let made = wait(self.workspace.mkdir(&self.op, dir, name, mode))?;
+        Ok(made.attr.ino)
+    }
+
+    fn rmdir(&self, path: &str) -> VfsResult<()> {
+        let (dir, name) = self.split(path);
+        wait(self.workspace.rmdir(&self.op, dir, name))
+    }
+
     fn is_ignored(&self, path: &str) -> bool {
         let ino = self.ino(path).into();
         self.overlay.classifier().is_ignored_node(ino)
@@ -881,18 +893,34 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
         "create:published",
         "create:listed",
     ];
+    const MKDIR: [&str; 3] = ["mkdir:recorded", "create:published", "create:listed"];
     const REMOVE: [&str; 3] = ["remove:begin", "remove:listed", "remove:recorded"];
     let (cas, root) = fixture_with_rules("*.o\n");
     let create = |target: &Target, path: &str| target.create_with(path, 0o644, NEW).map(drop);
-    for path in ["src/new.txt", "src/new.o", "src/old.txt", "src/old.o"] {
+    for path in [
+        "src/new.txt",
+        "src/new.o",
+        "src/old.txt",
+        "src/old.o",
+        "src/new-dir",
+        "src/new-dir.o",
+        "src/old-dir.o",
+    ] {
         let is_new = path.contains("new");
-        let steps = if is_new { &CREATE[..] } else { &REMOVE[..] };
-        let (here_from, kept_from) = if is_new { (3, 1) } else { (1, 2) };
+        let is_dir = path.contains("dir");
+        let (steps, here_from, kept_from) = match (is_new, is_dir) {
+            (true, false) => (&CREATE[..], 3, 1),
+            // Without a record it lives as long as this jjfsd.
+            (true, true) if path == "src/new-dir" => (&MKDIR[..], 2, usize::MAX),
+            (true, true) => (&MKDIR[..], 2, 0),
+            (false, _) => (&REMOVE[..], 1, 2),
+        };
         for (at, step) in steps.iter().enumerate() {
             let state = tempfile::tempdir().unwrap();
             let target = Target::start(&cas, &root, state.path());
             target.create("src/old.txt", b"old");
             target.create("src/old.o", b"old");
+            target.mkdir("src/old-dir.o", 0o755).unwrap();
             target.write("src/lib.rs", 0, b"L");
             let before = target.show();
             let killed = Arc::new(Mutex::new(None));
@@ -905,10 +933,11 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
                     }
                 }
             })));
-            let failed = if is_new {
-                create(&target, path)
-            } else {
-                target.unlink(path)
+            let failed = match (is_new, is_dir) {
+                (true, false) => create(&target, path),
+                (true, true) => target.mkdir(path, 0o755).map(drop),
+                (false, false) => target.unlink(path),
+                (false, true) => target.rmdir(path),
             };
             assert_eq!(errno(failed), libc::EIO, "{path} {step}");
             target.overlay.set_test_hook(None);
@@ -925,11 +954,13 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
             assert_eq!(shown, others, "{path} {step}");
             assert_eq!(
                 target.list("src").unwrap().len(),
-                5 + usize::from(is_new && listed) - usize::from(!is_new && !listed)
+                6 + usize::from(is_new && listed) - usize::from(!is_new && !listed)
             );
             // No further change, there or elsewhere.
             assert_eq!(errno(create(&target, "src/more")), libc::EROFS);
             assert_eq!(errno(create(&target, "more")), libc::EROFS);
+            assert_eq!(errno(target.mkdir("more", 0o755)), libc::EROFS);
+            assert_eq!(errno(target.rmdir("src/old-dir.o")), libc::EROFS);
             assert_eq!(errno(target.unlink("src/lib.rs")), libc::EROFS);
             drop(target);
 
@@ -1010,7 +1041,9 @@ fn what_jj_has_to_know_is_announced() {
     target.create("new.o", b"");
     target.unlink("new.o").unwrap();
     assert_eq!((target.generation(), target.signals()), (0, 0));
-    let changes: [fn(&Target); 3] = [
+    let changes: [fn(&Target); 5] = [
+        |target| assert!(target.mkdir("dir", 0o755).is_ok()),
+        |target| target.rmdir("dir").unwrap(),
         |target| target.create("new.txt", b""),
         |target| target.unlink("new.txt").unwrap(),
         |target| target.unlink("src/lib.rs").unwrap(),
@@ -1146,4 +1179,175 @@ fn a_deletion_that_was_not_recorded_does_not_take_a_later_file() {
             assert_eq!(shown[path].3, b"later", "{path}");
         }
     }
+}
+
+#[test]
+fn a_new_directory_is_there_after_a_crash_with_what_is_in_it() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let generation = target.generation();
+    target.mkdir("target/new", 0o700).unwrap();
+    target.mkdir("target/new/below", 0o1755).unwrap();
+    target.create("target/new/below/x", b"ignored");
+    assert_eq!(target.generation(), generation);
+    target.mkdir("src/new", 0o755).unwrap();
+    assert_eq!(target.generation(), generation + 1);
+    target.mkdir("src/new/below", 0o755).unwrap();
+    target.create("src/new/below/x", b"visible");
+    // Its own rules count, from the first on.
+    target.create("src/new/.gitignore", b"*.tmp\n");
+    target.create("src/new/below/a.tmp", b"ignored");
+    for (path, ignored) in [
+        ("target/new", true),
+        ("target/new/below", true),
+        ("target/new/below/x", true),
+        ("src/new", false),
+        ("src/new/below/x", false),
+        ("src/new/below/a.tmp", true),
+    ] {
+        assert_eq!(target.is_ignored(path), ignored, "{path}");
+    }
+    target.mkdir("src/empty", 0o755).unwrap();
+    let mut expected = target.show();
+    assert_eq!(expected["target/new"].1, 0o700);
+    assert_eq!(expected["target/new/below"].1, 0o1755);
+    // jj has no empty directories.
+    assert!(expected.remove("src/empty").is_some());
+    let killed = copy(state.path());
+    assert_eq!(same_in_both(&cas, &root, killed.path()), expected);
+    assert!(lost(killed.path()).is_empty());
+}
+
+#[test]
+fn only_an_empty_directory_can_be_removed() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    // Nothing has listed them yet: one has a tracked file, one ignored ones.
+    for path in ["src/deep", "target/debug"] {
+        assert_eq!(errno(target.rmdir(path)), libc::ENOTEMPTY, "{path}");
+    }
+    assert_eq!(errno(target.rmdir("a.txt")), libc::ENOTDIR);
+    assert_eq!(errno(target.rmdir("link")), libc::ENOTDIR);
+    assert_eq!(errno(target.rmdir("none")), libc::ENOENT);
+    target.unlink("src/deep/x").unwrap();
+    assert_eq!(errno(target.rmdir("src/deep")), libc::ENOTEMPTY);
+    target.unlink("src/deep/top.env").unwrap();
+
+    let generation = target.generation();
+    target.overlay.take_orphans();
+    let ino = target.ino("target/none").into();
+    target.rmdir("target/none").unwrap();
+    assert_eq!(target.generation(), generation);
+    assert_eq!(target.overlay.take_orphans(), [ino]);
+    target.rmdir("src/deep").unwrap();
+    assert_eq!(target.generation(), generation + 1);
+    target.mkdir("src/new", 0o755).unwrap();
+    target.rmdir("src/new").unwrap();
+    let now = target.show();
+    for path in ["target/none", "src/deep", "src/new"] {
+        assert!(!now.contains_key(path), "{path}");
+        assert_eq!(errno(target.rmdir(path)), libc::ENOENT, "{path}");
+    }
+    let killed = copy(state.path());
+    let mut shown = same_in_both(&cas, &root, killed.path());
+    // No record says that a tracked name went.
+    assert!(shown.remove("src/deep").is_some());
+    assert_eq!(shown.remove("src/deep/x").unwrap().3, b"x");
+    assert_eq!(shown, now);
+}
+
+#[test]
+fn a_directory_that_cannot_be_read_is_not_removed() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.list("src").unwrap();
+    let error = VfsError::new(VfsErrorKind::Unavailable, "away");
+    cas.inject_error(Rpc::ReadTree, error);
+    assert_eq!(errno(target.rmdir("src/deep")), libc::EIO);
+    cas.clear_error(Rpc::ReadTree);
+    assert!(target.list("src").unwrap().contains(&"deep".to_owned()));
+}
+
+/// Some program may still be in it.
+#[test]
+fn nothing_can_be_made_in_a_removed_directory() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.unlink("src/deep/x").unwrap();
+    target.mkdir("dir.o", 0o755).unwrap();
+    target.mkdir("dir", 0o755).unwrap();
+    for path in ["src/deep", "dir.o", "dir"] {
+        let ino = target.ino(path);
+        target.rmdir(path).unwrap();
+        let before = target.show();
+        let (ws, op) = (&target.workspace, &target.op);
+        let flags = OpenFlags::new(NEW);
+        let file = wait(ws.create(op, ino, "x".as_ref(), 0o644, flags));
+        assert_eq!(errno(file), libc::ENOENT, "{path}");
+        let below = wait(ws.mkdir(op, ino, "y".as_ref(), 0o755));
+        assert_eq!(errno(below), libc::ENOENT, "{path}");
+        assert_eq!(target.show(), before);
+        // The next one of the name has nothing of it.
+        target.mkdir(path, 0o755).unwrap();
+        target.create(&format!("{path}/x"), b"another");
+        assert_ne!(target.ino(path), ino);
+    }
+    let shown = same_in_both(&cas, &root, copy(state.path()).path());
+    assert_eq!(shown, target.show());
+    assert_eq!(shown["src/deep/x"].3, b"another");
+}
+
+#[test]
+fn a_new_directory_is_refused_as_by_the_default_jjfsd() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    for path in ["a.txt", "src", "link"] {
+        assert_eq!(errno(target.mkdir(path, 0o755)), libc::EEXIST, "{path}");
+    }
+    assert_eq!(errno(target.mkdir(".jj", 0o755)), libc::EPERM);
+    let longer = target.mkdir(&"n".repeat(256), 0o755);
+    assert_eq!(errno(longer), libc::ENAMETOOLONG);
+
+    let before = (target.show(), target.generation());
+    target.overlay.short_index_appends(1);
+    assert_eq!(errno(target.mkdir("dir.o", 0o755)), libc::ENOSPC);
+    target.overlay.short_index_appends(0);
+    assert_eq!((target.show(), target.generation()), before);
+    let left = copy(state.path());
+    assert_eq!(same_in_both(&cas, &root, left.path()), before.0);
+}
+
+/// `make` compares times. A program that still has the directory open may ask
+/// for them after it went.
+#[test]
+fn a_removed_directory_that_comes_back_does_not_show_its_old_time() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let deep = cas.insert_tree(Vec::new());
+    let root = {
+        let mut entries = vec![tree("empty", deep), tree("sub", root)];
+        entries.push(file("a", cas.insert_file(b"a")));
+        cas.insert_tree(entries)
+    };
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let ino = target.ino("empty");
+    let time = |target: &Target, ino| {
+        let attr = wait(target.workspace.getattr(&target.op, ino)).unwrap();
+        attr.attr.mtime
+    };
+    let shown = time(&target, ino);
+    target.rmdir("empty").unwrap();
+    let old = AttrChanges {
+        mtime: Some(TimeOrNow::SpecificTime(std::time::UNIX_EPOCH)),
+        ..Default::default()
+    };
+    wait(target.workspace.setattr(&target.op, ino, None, old)).unwrap();
+    assert_eq!(time(&target, ino), std::time::UNIX_EPOCH);
+    std::thread::sleep(Duration::from_millis(5));
+    let left = copy(state.path());
+    let next = Target::start(&cas, &root, left.path());
+    assert!(time(&next, next.ino("empty")) > shown);
 }

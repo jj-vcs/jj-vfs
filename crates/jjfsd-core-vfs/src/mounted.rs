@@ -193,8 +193,23 @@ impl WriteOperations for MountedWorkspace {
         answer(self.workspace.mknod(op, parent, name, mode), identity)
     }
 
+    fn mkdir(
+        &self,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+    ) -> Answer<EntryResult> {
+        answer(self.workspace.mkdir(op, parent, name, mode), identity)
+    }
+
     fn unlink(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
         answer(self.workspace.unlink(op, parent, name), identity)
+    }
+
+    fn rmdir(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
+        answer(self.workspace.rmdir(op, parent, name), identity)
     }
 
     fn write(

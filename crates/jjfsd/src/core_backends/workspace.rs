@@ -544,6 +544,25 @@ impl Workspace {
         self.serve(move |workspace| workspace.change(|core| core.mknod(&op, parent, &name, mode)))
     }
 
+    /// Makes the empty directory `name` in `parent`.
+    pub fn mkdir(
+        self: &Arc<Self>,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+    ) -> Reply<EntryResult> {
+        let (op, name) = (*op, OsString::from(name));
+        self.serve(move |workspace| workspace.change(|core| core.mkdir(&op, parent, &name, mode)))
+    }
+
+    /// Removes the directory `name` from `parent`: `ENOTEMPTY` if anything is
+    /// in it, for which its tree is read.
+    pub fn rmdir(self: &Arc<Self>, op: &OpContext, parent: InodeId, name: &OsStr) -> Reply<()> {
+        let (op, name) = (*op, OsString::from(name));
+        self.serve(move |workspace| workspace.change(|core| core.rmdir(&op, parent, &name)))
+    }
+
     /// Removes the file or symlink `name` from `parent`. If it is open, it
     /// lives on without a name.
     pub fn unlink(self: &Arc<Self>, op: &OpContext, parent: InodeId, name: &OsStr) -> Reply<()> {

@@ -55,6 +55,7 @@ use core_vfs_fuse::DirectoryEntry;
 use core_vfs_fuse::ReadOperations;
 use core_vfs_fuse::Wait;
 use core_vfs_fuse::WriteOperations;
+use core_vfs_fuse::Writer;
 use jjfsd::core_backends::AttrChanges as WorkspaceChanges;
 use jjfsd::core_backends::KernelCaches;
 use jjfsd::core_backends::PendingKind;
@@ -351,8 +352,13 @@ impl WriteOperations for MountedWorkspace {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
     ) -> Answer<u32> {
+        // The kernel knows where its own pages belong.
+        let flags = match writer {
+            Writer::Program(flags) => flags,
+            Writer::Kernel => OpenFlags::new(0),
+        };
         let written = self.workspace.write(op, ino, fh, offset, data, flags);
         let (workspace, kernel) = (self.workspace.clone(), self.kernel.clone());
         answer_and(written, identity, move |written| {
@@ -604,7 +610,9 @@ mod tests {
         let flags = OpenFlags::new(libc::O_RDWR | libc::O_APPEND);
         let fh = fs.open(&op(), a, flags).unwrap();
         let append = |offset: u64| {
-            let written = fs.write(&op(), a, fh, offset, b"more", flags).wait();
+            let written = fs
+                .write(&op(), a, fh, offset, b"more", Writer::Program(flags))
+                .wait();
             assert_eq!(written.unwrap(), 4);
             files.told.take()
         };
@@ -613,7 +621,9 @@ mod tests {
         assert_eq!(append(12), Vec::<String>::new());
         assert_eq!(append(100), [format!("inode {a}")]);
         let plain = OpenFlags::new(libc::O_RDWR);
-        let written = fs.write(&op(), a, fh, 0, b"T", plain).wait();
+        let written = fs
+            .write(&op(), a, fh, 0, b"T", Writer::Program(plain))
+            .wait();
         assert_eq!(written.unwrap(), 1);
         assert_eq!(files.told.take(), Vec::<String>::new());
     }

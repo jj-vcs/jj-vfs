@@ -422,6 +422,9 @@ struct State {
     /// Bytes files of overlay files gone for good, waiting for the index on
     /// disk to drop their records (lines queued after a failed append).
     discards: Vec<PathBuf>,
+    /// The same, but the file system has refused to delete them: see
+    /// [`Classifier::delete_again`].
+    undeleted: Vec<PathBuf>,
     #[cfg(feature = "test-hooks")]
     before_delete: Option<Box<dyn FnOnce() + Send>>,
     /// How many live inodes use each bytes file (see
@@ -591,6 +594,7 @@ impl Classifier {
                 examined: 0,
                 reported: BTreeMap::new(),
                 discards: Vec::new(),
+                undeleted: Vec::new(),
                 #[cfg(feature = "test-hooks")]
                 before_delete: None,
                 bytes_users: HashMap::new(),
@@ -843,7 +847,29 @@ impl Classifier {
         if let Some(then) = then {
             then();
         }
-        Self::delete(&discards);
+        let refused = Self::delete(discards);
+        if !refused.is_empty() {
+            self.state().undeleted.extend(refused);
+        }
+    }
+
+    /// Whether bytes files are left that the file system refused to delete.
+    pub(crate) fn has_undeleted(&self) -> bool {
+        !self.state().undeleted.is_empty()
+    }
+
+    /// Tries once more to delete the bytes files that the file system refused
+    /// to delete. Not with every other file that goes: there can be many.
+    pub(crate) fn delete_again(&self) {
+        let _alone = self.hold_deletions();
+        let discards = {
+            let mut state = self.state();
+            let undeleted = std::mem::take(&mut state.undeleted);
+            state.discards.extend(undeleted);
+            Self::take_discards(&mut state)
+        };
+        let refused = Self::delete(discards);
+        self.state().undeleted.extend(refused);
     }
 
     /// Notes that one more inode uses the bytes file `path`, so that
@@ -983,7 +1009,8 @@ impl Classifier {
 
     /// Deletes the waiting bytes files, if the index on disk is up to date.
     fn settle_discards(state: &mut State) {
-        Self::delete(&Self::take_discards(state));
+        let refused = Self::delete(Self::take_discards(state));
+        state.undeleted.extend(refused);
     }
 
     /// Takes out the waiting bytes files to delete now: none while the index
@@ -1021,16 +1048,20 @@ impl Classifier {
         discards
     }
 
-    fn delete(discards: &[PathBuf]) {
-        for path in discards {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    tracing::warn!("cannot delete ignored bytes {}: {error}", path.display());
-                }
+    /// Returns those that are still there.
+    fn delete(mut discards: Vec<PathBuf>) -> Vec<PathBuf> {
+        discards.retain(|path| match fs::remove_file(path) {
+            Ok(()) => false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::warn!(
+                    "cannot delete {}, which nothing uses any more, so it stays for now: {error}",
+                    path.display()
+                );
+                true
             }
-        }
+        });
+        discards
     }
 
     /// Until the guard goes, [`Self::discard_bytes`] deletes nothing. For who
@@ -1049,7 +1080,9 @@ impl Classifier {
     /// The bytes file `path` comes back, so if it waits to be deleted, it does
     /// not any more. Called while [`Self::hold_deletions`] is held.
     pub(crate) fn cancel_discard(&self, path: &Path) {
-        self.state().discards.retain(|waiting| waiting != path);
+        let mut state = self.state();
+        state.discards.retain(|waiting| waiting != path);
+        state.undeleted.retain(|waiting| waiting != path);
     }
 
     /// Notes what a snapshot at `generation` reported: a file or symlink at
@@ -1976,8 +2009,9 @@ impl Classifier {
 
     /// A split of `name` in `parent` off the overlay file `ino` is done: the
     /// directory names a file of its own there now. The name leaves the entry
-    /// and the index; the bytes stay with the other names.
-    pub fn finish_split(&self, ino: INodeNo, parent: INodeNo, name: &OsString) {
+    /// and the index; the bytes stay with the other names. If the new file is
+    /// `recorded`, its record has replaced the one of the link.
+    pub fn finish_split(&self, ino: INodeNo, parent: INodeNo, name: &OsString, recorded: bool) {
         let mut state = self.state();
         let Some(node) = state.ignored.get_mut(&ino) else {
             return;
@@ -1994,8 +2028,10 @@ impl Classifier {
         if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
             kids.remove(&ino);
         }
-        let path = Self::child_path(&state, parent, name);
-        Self::journal_del(&mut state, path);
+        if !recorded {
+            let path = Self::child_path(&state, parent, name);
+            Self::journal_del(&mut state, path);
+        }
     }
 
     /// Marks `ino`, made from the index by a hydration of `parent`, as the

@@ -363,6 +363,21 @@ impl InodeStates {
         self.register(ino).or_else(|_taken| self.reserve(parent))
     }
 
+    /// The same for a snapshot, which must not take a node for another that
+    /// could not be read: `None` only if the store has no such inode.
+    pub(super) fn whole_node(&self, ino: InodeId) -> VfsResult<Option<Node>> {
+        let Some(inode) = self.store.get_inode(ino) else {
+            return Ok(None);
+        };
+        if inode.is_poisoned() {
+            return Err(VfsError::internal("a panic left it half-changed"));
+        }
+        match self.node(ino) {
+            Some(node) => Ok(Some(node)),
+            None => Err(VfsError::internal(format!("inode {ino} has no state"))),
+        }
+    }
+
     /// Whether the store has the inode `ino`.
     pub(super) fn is_in_store(&self, ino: InodeId) -> bool {
         self.store.get_inode(ino).is_some()
@@ -475,6 +490,24 @@ impl InodeStates {
         let mut inode = inode.lock().map_err(|_poisoned| gone())?;
         inode.add_remove_parent(Some(parent), None);
         Ok(())
+    }
+
+    /// Notes that the inode `ino` has a name less, in `parent`. Takes the lock
+    /// of the inode. Nothing to do if the store does not have it.
+    pub(super) fn remove_name(&self, ino: InodeId, parent: InodeId) {
+        if let Some(inode) = self.store.get_inode(ino)
+            && let Ok(mut inode) = inode.lock()
+        {
+            inode.add_remove_parent(None, Some(parent));
+        }
+    }
+
+    /// Whether a directory has a name for `ino`. `None` if the store does not
+    /// have it. Takes the lock of the inode, and an error if a panic left that.
+    pub(super) fn is_named(&self, ino: InodeId) -> Option<VfsResult<bool>> {
+        let inode = self.store.get_inode(ino)?;
+        let inode = inode.lock().map(|inode| !inode.parents.is_empty());
+        Some(inode.map_err(|_poisoned| VfsError::internal("a panic left it half-changed")))
     }
 
     /// Stores the time that `ino` shows, if it is a new one, so that it shows

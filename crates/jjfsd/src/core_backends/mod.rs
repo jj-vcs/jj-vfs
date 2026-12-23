@@ -44,16 +44,19 @@
 mod answers;
 mod change;
 mod committed_tree;
+mod control;
 mod directory;
 mod file;
 mod guard;
 mod inode_states;
+mod locked;
 mod marker;
 mod names;
 mod order;
 mod rename;
 mod restore;
 mod retire;
+mod snapshot;
 mod symlink;
 #[cfg(test)]
 mod test_support;
@@ -63,6 +66,7 @@ mod workspace;
 use std::ffi::OsString;
 
 pub use committed_tree::CommittedTree;
+pub use control::WorkspaceControl;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::types::InodeId;

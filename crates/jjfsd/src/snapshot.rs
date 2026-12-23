@@ -117,6 +117,7 @@ use crate::nodes::DirectoryNode;
 use crate::nodes::Nodes;
 use crate::nodes::SplitCopy;
 use crate::overlay::Overlay;
+use crate::overlay::SnapshotStart;
 use crate::overlay::StoreWalk;
 use crate::overlay::WalkGuard;
 
@@ -545,6 +546,9 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
     }
 
     fn report_file(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
+        if self.leaves_out(&path) {
+            return Ok(());
+        }
         let overlay = self.pinning();
         let Some(mut file) = self.nodes.file(ino)? else {
             return Ok(());
@@ -604,6 +608,9 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
     }
 
     fn report_symlink(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
+        if self.leaves_out(&path) {
+            return Ok(());
+        }
         let overlay = self.pinning();
         let shared = self.overlay;
         let Some(mut symlink) = self.nodes.symlink(ino)? else {
@@ -635,7 +642,18 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         Ok(())
     }
 
+    /// jj-daemon refuses a whole snapshot with a path at a name that jj
+    /// reserves. A tree can have one all the same, so it can have a change,
+    /// which stays here: see `checkout::Merge::keep_at`.
+    fn leaves_out(&self, path: &str) -> bool {
+        self.classifier()
+            .is_some_and(|classifier| classifier.is_reserved(path))
+    }
+
     fn push(&mut self, repo_path: String, kind: ChangedEntryKind) {
+        if self.leaves_out(&repo_path) {
+            return;
+        }
         self.entries.push(ChangedEntry { repo_path, kind });
     }
 }
@@ -1015,8 +1033,8 @@ fn split_links(nodes: &mut impl Nodes, overlay: &Overlay) -> bool {
                     return Err(VfsError::internal("a directory has no hard links"));
                 }
             };
-            nodes.split_off(ino, parent, &name, copy, generation)?;
-            classifier.finish_split(ino, parent, &name);
+            let recorded = nodes.split_off(ino, parent, &name, copy, generation)?;
+            classifier.finish_split(ino, parent, &name, recorded);
             // The kernel knows the name as the shared inode, whose link
             // count dropped.
             overlay.queue_name_change(parent, name.clone(), ino);
@@ -1030,6 +1048,7 @@ fn split_links(nodes: &mut impl Nodes, overlay: &Overlay) -> bool {
                      until a later snapshot",
                     name.to_string_lossy()
                 );
+                nodes.not_split(parent, &name, error);
             }
         }
     }
@@ -1193,7 +1212,7 @@ pub fn snapshot(
     }
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
-    let (start, mut entries, uploads, manifest) = {
+    let taken = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
         let reads = overlay.begin_walk(StoreWalk::Snapshot);
         prepare_classes(&mut locked, &context, owner).map_err(internal)?;
@@ -1207,29 +1226,8 @@ pub fn snapshot(
         // Under the store lock, so no create, rename or hydration races it.
         overlay.compact_index();
         let mut nodes = LockedNodes::new(&mut locked, &context, owner);
-        let found = walk(&mut nodes, Some(overlay), true).and_then(|found| {
-            // An entry in doubt is in it as a change: report none of it.
-            reads.check().inspect_err(|_| delete_pins(&found.uploads))?;
-            Ok(found)
-        });
-        match found {
-            Ok(found) => {
-                let manifest = if found.entries.is_empty() {
-                    overlay.mark_clean(start.snapshot_gen);
-                    None
-                } else {
-                    Some(found.manifest(&start.base_root_tree_id, start.snapshot_gen))
-                };
-                // What this snapshot reports is tracked from now on, as in
-                // stock jj's working-copy commit, until a checkout applies
-                // it: no dirty entry there moves into the overlay. Noted
-                // under the store lock, before the upload, so no walk in
-                // between (a has-changes one, say) can move one; a failed
-                // upload leaves them noted, which errs toward tracked.
-                note_reported(overlay, &found.entries, start.snapshot_gen);
-                (start, found.entries, found.uploads, manifest)
-            }
-            Err(error) => {
+        take(&mut nodes, overlay, start, |_| reads.check())
+            .inspect_err(|_| {
                 // The walk cleared `dirty_announced`; the changes are still
                 // there, so jj-daemon must hear about them again, unless the
                 // next snapshot would fail as well.
@@ -1238,33 +1236,122 @@ pub fn snapshot(
                 } else {
                     overlay.reannounce();
                 }
-                return Err(internal(error));
-            }
-        }
+            })
+            .map_err(internal)?
     };
-    // Before the uploads, so a crash while they run still leaves the paths;
-    // after the store lock, as it waits for the disk.
-    if let Some(manifest) = manifest {
-        overlay.write_manifest(&manifest);
-    }
-    let result = context.block_on(upload_all(&uploads, cas, workspace));
-    let result = result.map(|uploaded| {
-        for (upload, file_id) in uploaded {
-            overlay.note_upload(upload.ino, upload.generation, file_id.clone());
-            if let ChangedEntryKind::File { file_id: id, .. } = &mut entries[upload.index].kind {
-                *id = file_id;
-            }
-        }
-    });
-    // Deleting a pin also tells its file that the next write needs no copy.
-    delete_pins(&uploads);
-    if let Err(error) = result {
-        overlay.reannounce();
-        return Err(internal(error));
-    }
-    Ok(SnapshotOutcome {
-        snapshot_gen: start.snapshot_gen,
-        base_root_tree_id: start.base_root_tree_id,
-        entries,
+    // After the store lock, as it waits for the disk.
+    taken.write_manifest(overlay);
+    let uploaded = context.block_on(taken.upload(cas, workspace));
+    taken.finish(overlay, uploaded).map_err(internal)
+}
+
+/// What a snapshot found with the workspace locked. It holds the pins, so
+/// whoever has one calls [`Self::finish`].
+#[must_use]
+pub(crate) struct Taken {
+    start: SnapshotStart,
+    entries: Vec<ChangedEntry>,
+    uploads: Vec<Upload>,
+    /// `None` if nothing changed.
+    manifest: Option<String>,
+}
+
+/// Walks the workspace for the snapshot that began with `start`, with the
+/// workspace locked since before that. `whole` fails if the walk had to do
+/// without something: an entry in doubt is in it as a change, so none of it is
+/// reported then. After an error the caller says whether the changes, which
+/// `start` took as announced, are announced again.
+pub(crate) fn take<N: Nodes>(
+    nodes: &mut N,
+    overlay: &Overlay,
+    start: SnapshotStart,
+    whole: impl FnOnce(&N) -> VfsResult<()>,
+) -> VfsResult<Taken> {
+    let found = walk(nodes, Some(overlay), true)?;
+    whole(nodes).inspect_err(|_| delete_pins(&found.uploads))?;
+    let manifest = if found.entries.is_empty() {
+        overlay.mark_clean(start.snapshot_gen);
+        None
+    } else {
+        Some(found.manifest(&start.base_root_tree_id, start.snapshot_gen))
+    };
+    // What this snapshot reports is tracked from now on, as in stock jj's
+    // working-copy commit, until a checkout applies it: no dirty entry there
+    // moves into the overlay. Noted under the store lock, before the upload, so
+    // no walk in between (a has-changes one, say) can move one; a failed upload
+    // leaves them noted, which errs toward tracked.
+    note_reported(overlay, &found.entries, start.snapshot_gen);
+    Ok(Taken {
+        start,
+        entries: found.entries,
+        uploads: found.uploads,
+        manifest,
     })
+}
+
+impl Taken {
+    /// Before the uploads, so a crash while they run still leaves the paths.
+    /// Waits for the disk.
+    pub(crate) fn write_manifest(&self, overlay: &Overlay) {
+        if let Some(manifest) = &self.manifest {
+            overlay.write_manifest(manifest);
+        }
+    }
+
+    /// Uploads every changed file and returns their ids, by the index of the
+    /// entry. It changes nothing here, so it can be dropped where it waits.
+    pub(crate) async fn upload(
+        &self,
+        cas: &dyn CasClient,
+        workspace: &WorkspaceRef,
+    ) -> VfsResult<Vec<(usize, FileId)>> {
+        let uploaded = upload_all(&self.uploads, cas, workspace).await?;
+        Ok(uploaded
+            .into_iter()
+            .map(|(upload, file_id)| (upload.index, file_id))
+            .collect())
+    }
+
+    /// The snapshot, with what [`Self::upload`] returned. If that failed, the
+    /// changes count as announced again.
+    pub(crate) fn finish(
+        mut self,
+        overlay: &Overlay,
+        uploaded: VfsResult<Vec<(usize, FileId)>>,
+    ) -> VfsResult<SnapshotOutcome> {
+        let result = uploaded.map(|uploaded| {
+            let mut ids: BTreeMap<usize, FileId> = uploaded.into_iter().collect();
+            for upload in &self.uploads {
+                let Some(file_id) = ids.remove(&upload.index) else {
+                    continue;
+                };
+                overlay.note_upload(upload.ino, upload.generation, file_id.clone());
+                if let Some(entry) = self.entries.get_mut(upload.index)
+                    && let ChangedEntryKind::File { file_id: id, .. } = &mut entry.kind
+                {
+                    *id = file_id;
+                }
+            }
+        });
+        // Deleting a pin also tells its file that the next write needs no copy.
+        delete_pins(&self.uploads);
+        if let Err(error) = result {
+            overlay.reannounce();
+            return Err(error);
+        }
+        Ok(SnapshotOutcome {
+            snapshot_gen: self.start.snapshot_gen,
+            base_root_tree_id: self.start.base_root_tree_id,
+            entries: self.entries,
+        })
+    }
+}
+
+/// Whether a snapshot of `nodes` would report anything. Like a snapshot it may
+/// move an entry into the overlay (see `Walk::demote`).
+pub(crate) fn any_change(nodes: &mut impl Nodes, overlay: &Overlay) -> VfsResult<bool> {
+    let reads = overlay.begin_walk(StoreWalk::Snapshot);
+    let found = walk(nodes, Some(overlay), false)?;
+    reads.check()?;
+    Ok(!found.entries.is_empty())
 }

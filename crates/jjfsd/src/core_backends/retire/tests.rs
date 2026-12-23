@@ -933,6 +933,44 @@ fn what_lost_its_name_without_the_kernel_goes_when_told() {
     assert!(!stays(&f, used));
 }
 
+/// The index is on disk, and then the directory of the bytes refuses the
+/// deletion.
+#[test]
+fn bytes_that_could_not_be_deleted_go_at_the_next_snapshot() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = changeable(|_| Vec::new());
+    let overlay = f.states.overlay().unwrap();
+    let data = overlay.state_dir().join("overlay/data");
+    let files = || std::fs::read_dir(&data).unwrap().count();
+    let allow = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for name in ["a", "b"] {
+        let ino = create(&f, InodeId::ROOT, name);
+        let flags = OpenFlags::new(libc::O_WRONLY);
+        let fh = f.workspace.open(&f.op, ino, flags).unwrap().fh;
+        let written = f.workspace.write(&f.op, ino, fh, 0, b"text", flags);
+        wait(written).unwrap();
+        f.workspace.release(&f.op, ino, fh).unwrap();
+    }
+    assert_eq!(files(), 2);
+    allow(0o500);
+    for name in ["a", "b"] {
+        let ino = walk(&f, name);
+        wait(f.workspace.unlink(&f.op, InodeId::ROOT, name.as_ref())).unwrap();
+        forget(&f, [ino, ino]);
+    }
+    f.workspace.snapshot().unwrap();
+    assert_eq!(files(), 2);
+    // Nothing has changed since, so the next one does not walk.
+    allow(0o700);
+    f.workspace.snapshot().unwrap();
+    assert_eq!(files(), 0);
+}
+
 /// The table of paths would grow with every directory ever visited.
 #[test]
 fn a_directory_that_leaves_memory_leaves_the_classifier_too() {

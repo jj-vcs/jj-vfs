@@ -43,6 +43,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
@@ -113,7 +114,9 @@ pub trait Nodes {
     fn demote_clean_file(&mut self, ino: INodeNo, target: PathBuf) -> VfsResult<Option<Persist>>;
 
     /// Gives the entry `name` of `parent`, a name of the linked file `ino`, a
-    /// node of its own, and records that as a change with `generation`.
+    /// node of its own, and records that as a change with `generation`. Returns
+    /// whether the overlay index has the new node at that path now, in place
+    /// of the link.
     fn split_off(
         &mut self,
         ino: INodeNo,
@@ -121,7 +124,11 @@ pub trait Nodes {
         name: &OsStr,
         copy: SplitCopy,
         generation: u64,
-    ) -> VfsResult<()>;
+    ) -> VfsResult<bool>;
+
+    /// Hears that the entry `name` of `parent` stays a link, as `error` kept it
+    /// from getting a node of its own.
+    fn not_split(&mut self, _parent: INodeNo, _name: &OsStr, _error: VfsError) {}
 
     /// Every name of the tree `tree_id` at `path`, or `None` if it is not
     /// known whole.
@@ -151,7 +158,7 @@ pub trait Reachable {
     fn detach(&mut self, ino: INodeNo, parent: INodeNo);
 
     /// The file `ino`; `None` if it is something else.
-    fn unreached_file(&mut self, ino: INodeNo) -> Option<&mut LocalFile>;
+    fn unreached_file(&mut self, ino: INodeNo) -> Option<impl DerefMut<Target = LocalFile>>;
 }
 
 /// The nodes of a workspace that a checkout merges with another tree (see

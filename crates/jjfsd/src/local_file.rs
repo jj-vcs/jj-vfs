@@ -571,8 +571,9 @@ impl LocalFile {
     /// Makes this clean file a changed one, and announces it. `bytes` has all
     /// that the change keeps of the content, and the index names it for this
     /// file (see [`crate::classify::Classifier::record_change`]), so that a
-    /// restart finds the same.
-    pub fn change_to(&mut self, overlay: &Overlay, bytes: PathBuf) {
+    /// restart finds the same. If it is only the copy for a change that follows
+    /// at once, `is_change` is false: that change is recorded by itself.
+    pub fn change_to(&mut self, overlay: &Overlay, bytes: PathBuf, is_change: bool) {
         // Here and not at the write, which finds the file changed already.
         self.local.seen = self.local.ctime.or(self.local.mtime).or(self.time);
         self.turn_dirty(overlay, bytes);
@@ -580,6 +581,23 @@ impl LocalFile {
         if let JjFileState::Dirty { generation, .. } = &mut self.state {
             *generation = next;
         }
+        if is_change {
+            self.content_changed(overlay);
+        }
+    }
+
+    /// What was derived from the old content does not hold any more.
+    fn content_changed(&mut self, overlay: &Overlay) {
+        if let Some(cell) = &self.rules {
+            cell.touch();
+            overlay.classifier().mark_rules_changed();
+        }
+        self.local.uploaded = None;
+        // jjfsd's own write: the digest of the last pin no longer says
+        // what the data file held when a snapshot looked, and a pin that
+        // compared it would take this write for one the kernel made
+        // behind jjfsd's back. The next pin digests the file again.
+        self.digest = None;
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless
@@ -608,7 +626,9 @@ impl LocalFile {
             .map_err(|error| self.staging_error(error))
             .and_then(|_| {
                 let synced = if fsynced {
-                    fs::File::open(&copy).and_then(|file| file.sync_data())
+                    let synced = fs::File::open(&copy).and_then(|file| file.sync_data());
+                    overlay.test_point("copy:synced");
+                    synced
                 } else {
                     Ok(())
                 };
@@ -642,20 +662,11 @@ impl LocalFile {
         } else {
             overlay.record_mutation()
         };
-        if let Some(cell) = &self.rules {
-            cell.touch();
-            overlay.classifier().mark_rules_changed();
-        }
         if let JjFileState::Dirty { generation, .. } = &mut self.state {
             *generation = next;
         }
         if content_changed {
-            self.local.uploaded = None;
-            // jjfsd's own write: the digest of the last pin no longer says
-            // what the data file held when a snapshot looked, and a pin that
-            // compared it would take this write for one the kernel made
-            // behind jjfsd's back. The next pin digests the file again.
-            self.digest = None;
+            self.content_changed(overlay);
         }
         if self.overlay_ino.is_some() {
             // A file made as an overlay file takes its times from its bytes
@@ -1456,6 +1467,37 @@ impl LocalFile {
         file.local.unwritten = unwritten;
         file.local.perm = perm;
         file
+    }
+
+    /// Moves the bytes of this dirty file to the new file `path`, which exists
+    /// then, also if nothing was ever written. Not while an upload has them.
+    /// It shows the times `atime` and `mtime`, also after a restart.
+    pub fn move_bytes_to(
+        &mut self,
+        path: PathBuf,
+        (atime, mtime): (SystemTime, SystemTime),
+    ) -> VfsResult<()> {
+        let unwritten = self.local.unwritten;
+        let JjFileState::Dirty { staging, .. } = &mut self.state else {
+            return Err(VfsError::internal("a clean file has no bytes to move"));
+        };
+        match fs::rename(&*staging, &path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && unwritten => {
+                fs::File::create_new(&path)?;
+            }
+            moved => moved?,
+        }
+        *staging = path;
+        self.local.unwritten = false;
+        self.local.atime = Some(atime);
+        self.local.mtime = Some(mtime);
+        let times = fs::FileTimes::new().set_accessed(atime);
+        let bytes = OpenOptions::new().write(true).open(self.staging_path()?);
+        let stored = bytes.and_then(|bytes| bytes.set_times(times.set_modified(mtime)));
+        if let Err(error) = stored {
+            tracing::warn!("cannot keep the times of a file for a restart: {error}");
+        }
+        Ok(())
     }
 
     /// Makes this dirty file an overlay file (an ignored entry): its bytes

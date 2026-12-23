@@ -1,0 +1,371 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! [`Nodes`] over the states of a workspace, for whoever has its exclusive
+//! guard.
+//!
+//! * **Never less than there is.** What is left out of a snapshot is deleted by
+//!   the commit made from it. So a node that cannot be read is an error, never
+//!   `None`: a state that a panic left half changed, an inode whose lock a
+//!   panic in the core poisoned, a directory that did not get back all that an
+//!   earlier jjfsd left there, an inode that is in the store without a state.
+//!   [`LockedNodes::blame`] says which path it was.
+//! * **Nothing waits here.** A tree or a rule file that is not here is noted
+//!   (see [`LockedNodes::missed`]), and the caller fetches it with no lock held
+//!   and comes back. If that fails, the walk is in doubt: what is in doubt is
+//!   reported, never hidden.
+//! * **One node at a time:** each is behind its own lock, and the walk lets go
+//!   of one before it asks for the next.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::ops::DerefMut;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use core_vfs::core_vfs::clock::RealClock;
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::types::FileType;
+use core_vfs::core_vfs::types::InodeId;
+use core_vfs_reimpl::types::INodeNo;
+
+use super::answers::Answers;
+use super::answers::Missed;
+use super::file::FileState;
+use super::inode_states::InodeStates;
+use super::inode_states::Node;
+use super::symlink::SymlinkState;
+use crate::backends::jj_symlink::JjSymlinkState;
+use crate::cas::FileId;
+use crate::cas::TreeId;
+use crate::classify::index_error;
+use crate::local_file::LocalFile;
+use crate::name_rules::ChangeTable;
+use crate::nodes::DirectoryNode;
+use crate::nodes::Nodes;
+use crate::nodes::Reach;
+use crate::nodes::Reachable;
+use crate::nodes::SplitCopy;
+use crate::overlay::Overlay;
+use crate::overlay::TreeListing;
+use crate::overlay_index::Persist;
+use crate::overlay_index::PersistKind;
+use crate::snapshot::join_path;
+
+/// The nodes of a workspace that nobody else changes meanwhile.
+pub(super) struct LockedNodes<'a> {
+    states: &'a Arc<InodeStates>,
+    overlay: &'a Overlay,
+    /// What was fetched for this.
+    answers: &'a Answers,
+    /// What is in neither of them.
+    missed: RefCell<Missed>,
+    /// Keeps the node that was handed out last.
+    current: Option<Node>,
+    /// Where each node was found, for the errors.
+    names: HashMap<INodeNo, (INodeNo, OsString)>,
+    /// What could not be read.
+    failed: Option<INodeNo>,
+    /// Why a name is still a link, although it is not ignored any more.
+    unsplit: Option<VfsError>,
+}
+
+impl<'a> LockedNodes<'a> {
+    /// The caller has the exclusive guard for as long as this lives.
+    pub(super) fn new(
+        states: &'a Arc<InodeStates>,
+        overlay: &'a Overlay,
+        answers: &'a Answers,
+    ) -> Self {
+        Self {
+            states,
+            overlay,
+            answers,
+            missed: RefCell::default(),
+            current: None,
+            names: HashMap::new(),
+            failed: None,
+            unsplit: None,
+        }
+    }
+
+    /// What had to be left in doubt, as it is not here.
+    pub(super) fn missed(&self) -> bool {
+        !self.missed.borrow().is_empty()
+    }
+
+    pub(super) fn into_missed(self) -> Missed {
+        self.missed.into_inner()
+    }
+
+    /// Fails if a name could not get a file of its own.
+    pub(super) fn check_splits(&mut self) -> VfsResult<()> {
+        self.unsplit.take().map_or(Ok(()), Err)
+    }
+
+    /// `error`, which the walk ended with, with the path of the node that could
+    /// not be read, if it was one.
+    pub(super) fn blame(&self, error: VfsError) -> VfsError {
+        match self.failed {
+            Some(ino) => VfsError::new(error.kind(), format!("{}: {error}", self.path(ino))),
+            None => error,
+        }
+    }
+
+    fn path(&self, mut ino: INodeNo) -> String {
+        let mut path = String::new();
+        // A directory is walked after its parent, so this ends at the root.
+        while let Some((parent, name)) = self.names.get(&ino) {
+            let name = name.to_string_lossy();
+            path = if path.is_empty() {
+                name.into_owned()
+            } else {
+                join_path(&name, &path)
+            };
+            ino = *parent;
+        }
+        if path.is_empty() {
+            "the root directory".to_owned()
+        } else {
+            path
+        }
+    }
+
+    /// The node `ino`; `None` if the store does not have it.
+    fn node(&mut self, ino: INodeNo) -> VfsResult<Option<Node>> {
+        let found = self.states.whole_node(InodeId::from(ino));
+        self.noted(ino, found)
+    }
+
+    fn noted<T>(&mut self, ino: INodeNo, result: VfsResult<T>) -> VfsResult<T> {
+        if result.is_err() {
+            self.failed = Some(ino);
+        }
+        result
+    }
+}
+
+impl Nodes for LockedNodes<'_> {
+    fn directory(&mut self, ino: INodeNo) -> VfsResult<Option<DirectoryNode>> {
+        let Some(Node::Directory(state)) = self.node(ino)? else {
+            return Ok(None);
+        };
+        let node = state.as_node();
+        self.noted(ino, node).map(Some)
+    }
+
+    fn children(&mut self, ino: INodeNo) -> VfsResult<Vec<(OsString, INodeNo, FileType)>> {
+        let Some(Node::Directory(state)) = self.node(ino)? else {
+            return Ok(Vec::new());
+        };
+        let children = state.entries();
+        let children = self.noted(ino, children)?;
+        for (name, child, _) in &children {
+            self.names.insert(*child, (ino, name.clone()));
+        }
+        Ok(children)
+    }
+
+    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = ChangeTable>>> {
+        self.current = self.node(ino)?;
+        let Some(Node::Directory(state)) = &self.current else {
+            return Ok(None);
+        };
+        let table = state.changed_names();
+        if table.is_err() {
+            self.failed = Some(ino);
+        }
+        table.map(Some)
+    }
+
+    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = LocalFile>>> {
+        self.current = self.node(ino)?;
+        let Some(Node::File(state)) = &self.current else {
+            return Ok(None);
+        };
+        let file = state.locked();
+        if file.is_err() {
+            self.failed = Some(ino);
+        }
+        file.map(Some)
+    }
+
+    fn symlink(
+        &mut self,
+        ino: INodeNo,
+    ) -> VfsResult<Option<impl DerefMut<Target = JjSymlinkState>>> {
+        self.current = self.node(ino)?;
+        let Some(Node::Symlink(state)) = &self.current else {
+            return Ok(None);
+        };
+        let symlink = state.locked();
+        if symlink.is_err() {
+            self.failed = Some(ino);
+        }
+        symlink.map(Some)
+    }
+
+    /// Only a link that the tree has can lack its target, and only a change of
+    /// its name would have the walk ask for it.
+    fn load_target(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let missing = VfsError::unavailable("the target of a symlink is not known");
+        self.noted(ino, Err(missing))
+    }
+
+    fn is_known(&self, ino: INodeNo) -> bool {
+        self.states.is_in_store(InodeId::from(ino))
+    }
+
+    fn register(&mut self, _parent: INodeNo, _name: &OsStr, ino: INodeNo) -> VfsResult<()> {
+        // What is not as in the tree is in the store from its start.
+        let known = self.is_known(ino).then_some(());
+        let known = known.ok_or_else(|| VfsError::internal("a changed node is gone"));
+        self.noted(ino, known)
+    }
+
+    fn reach(&mut self, _parent: INodeNo, _name: &OsStr, ino: INodeNo) -> VfsResult<bool> {
+        Ok(self.is_known(ino))
+    }
+
+    /// Fails: only a rename brings a file of the tree to an ignored name.
+    fn demote_clean_file(&mut self, _ino: INodeNo, _to: PathBuf) -> VfsResult<Option<Persist>> {
+        Err(super::read_only())
+    }
+
+    /// The record of the link gives way to that of the new node in one step, so
+    /// a kill finds one or the other.
+    fn split_off(
+        &mut self,
+        ino: INodeNo,
+        parent: INodeNo,
+        name: &OsStr,
+        copy: SplitCopy,
+        generation: u64,
+    ) -> VfsResult<bool> {
+        let overlay = self.overlay;
+        let classifier = overlay.classifier();
+        overlay.test_point("split:begin");
+        let Some(Node::Directory(directory)) = self.node(parent)? else {
+            return Err(VfsError::internal("not a workspace directory"));
+        };
+        let (old, dir) = (InodeId::from(ino), InodeId::from(parent));
+        let path = classifier.dir_path(parent);
+        let path = path.ok_or_else(|| VfsError::internal("a directory without a path"))?;
+        let path = join_path(&path, &name.to_string_lossy());
+        let registration = self.states.reserve(dir)?;
+        let new = registration.ino().into();
+        let node = match copy {
+            SplitCopy::File(mut file) => {
+                let link = self.file(ino)?.map(|mut link| link.dirty_attr(&RealClock));
+                let link = link.ok_or_else(|| VfsError::internal("the link is no file"))??;
+                let bytes = overlay.new_ignored_path();
+                file.move_bytes_to(bytes.clone(), (link.atime, link.mtime))?;
+                overlay.test_point("split:kept");
+                let recorded = classifier.record_change(&path, &file.overlay_entry(&bytes), new);
+                if let Err(error) = recorded {
+                    // Nothing names them, and the link has its own.
+                    if let Err(error) = std::fs::remove_file(&bytes) {
+                        tracing::warn!("cannot remove {}: {error}", bytes.display());
+                    }
+                    return Err(index_error(&error));
+                }
+                file.own_bytes_by(overlay.classifier_handle());
+                Node::File(Arc::new(FileState::local(
+                    *file,
+                    dir,
+                    &name.to_string_lossy(),
+                )))
+            }
+            SplitCopy::Symlink(symlink) => {
+                let target = symlink.target().unwrap_or_default().to_owned();
+                let entry = Persist {
+                    kind: PersistKind::Symlink,
+                    data: target,
+                    perm: None,
+                };
+                let recorded = classifier.record_changed_link(&path, &entry, new);
+                recorded.map_err(|error| index_error(&error))?;
+                Node::Symlink(Arc::new(SymlinkState::with(symlink, None)))
+            }
+        };
+        overlay.test_point("split:recorded");
+        let new = self.states.publish_local(dir, registration, node)?;
+        directory.split(classifier, name, (old, new), generation)?;
+        self.states.remove_name(old, dir);
+        overlay.test_point("split:done");
+        Ok(true)
+    }
+
+    /// Fails the snapshot, which would leave out a change: see
+    /// [`Self::check_splits`].
+    fn not_split(&mut self, parent: INodeNo, name: &OsStr, error: VfsError) {
+        let dir = self.overlay.classifier().dir_path(parent);
+        let path = join_path(&dir.unwrap_or_default(), &name.to_string_lossy());
+        let text = format!("cannot give {path}, which is not ignored any more, its own file");
+        let named = VfsError::new(error.kind(), format!("{text}: {error}"));
+        let named = named.with_errno(error.errno());
+        self.unsplit.get_or_insert(named);
+    }
+
+    fn listing(&self, path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>> {
+        let kept = self.overlay.kept_listing(tree_id);
+        if kept.is_some() {
+            return kept;
+        }
+        self.answers.tree(tree_id).unwrap_or_else(|| {
+            let mut missed = self.missed.borrow_mut();
+            missed.trees.insert(tree_id.clone(), path.to_owned());
+            None
+        })
+    }
+
+    fn rule_file(&self, file_id: &FileId, origin_path: &str) -> Option<Vec<u8>> {
+        self.answers.rules(file_id).unwrap_or_else(|| {
+            let mut missed = self.missed.borrow_mut();
+            missed.rules.insert(file_id.clone(), origin_path.to_owned());
+            None
+        })
+    }
+}
+
+impl Reachable for LockedNodes<'_> {
+    /// What cannot be read counts as open: then its bytes stay.
+    fn reach_of(&self, ino: INodeNo) -> Option<Reach> {
+        let ino = InodeId::from(ino);
+        let named = self.states.is_named(ino)?;
+        let open = match self.states.file(ino) {
+            Some(file) => file.is_open().unwrap_or(true),
+            None => false,
+        };
+        Some(Reach {
+            named: matches!(named, Ok(true)),
+            open: open || named.is_err(),
+        })
+    }
+
+    fn detach(&mut self, ino: INodeNo, parent: INodeNo) {
+        self.states.remove_name(ino.into(), parent.into());
+    }
+
+    fn unreached_file(&mut self, ino: INodeNo) -> Option<impl DerefMut<Target = LocalFile>> {
+        self.current = self.states.file(ino.into()).map(Node::File);
+        match &self.current {
+            Some(Node::File(state)) => state.locked().ok(),
+            _ => None,
+        }
+    }
+}

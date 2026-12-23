@@ -196,7 +196,7 @@ impl Nodes for LockedNodes<'_, '_, '_> {
         name: &OsStr,
         copy: SplitCopy,
         generation: u64,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<bool> {
         let child = match copy {
             SplitCopy::File(file) => NewChild::File(Box::new(JjFile::with(*file))),
             SplitCopy::Symlink(state) => NewChild::Symlink(Box::new(JjSymlink::with(state))),
@@ -212,7 +212,8 @@ impl Nodes for LockedNodes<'_, '_, '_> {
         self.register(parent, name, new)?;
         self.locked
             .get_mut(ino)?
-            .add_remove_parent(None, Some(parent))
+            .add_remove_parent(None, Some(parent))?;
+        Ok(false)
     }
 
     fn listing(&self, path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>> {
@@ -240,7 +241,7 @@ impl Reachable for LockedInodes<'_> {
         }
     }
 
-    fn unreached_file(&mut self, ino: INodeNo) -> Option<&mut LocalFile> {
+    fn unreached_file(&mut self, ino: INodeNo) -> Option<impl DerefMut<Target = LocalFile>> {
         match &mut self.get_mut(ino).ok()?.kind {
             InodeKind::File { backend, .. } => backend
                 .as_any_mut()

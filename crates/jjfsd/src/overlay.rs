@@ -86,6 +86,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -257,6 +258,8 @@ pub struct Overlay {
     /// Start time of this run in nanoseconds, in the names of its ignored
     /// files.
     run_id: u128,
+    /// See [`Self::tell_that_files_are_back`].
+    has_told_of_files: AtomicBool,
     classifier: Arc<Classifier>,
     walk_reads: Mutex<WalkReads>,
     data_dir: PathBuf,
@@ -475,15 +478,20 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<
     Ok(lost)
 }
 
+fn tell_that_files_are_back() {
+    tracing::info!(
+        "new and edited files that an earlier jjfsd left, and that no commit has, are at their \
+         places again. Renames and deletions of files that jj has may be undone"
+    );
+}
+
 /// Says what became of what an earlier jjfsd left, some of which is in `lost`.
-fn tell_of_leftovers(lost: &Path, next_start: NextStart) -> io::Result<()> {
+/// Returns whether it said that files are back.
+fn tell_of_leftovers(lost: &Path, next_start: NextStart) -> io::Result<bool> {
     if next_start == NextStart::ShowsThem && !has_content(&lost.join(LEFTOVER_DIRS[0]))? {
         // `lost` has a list of the changes, and at most a copy of an upload.
-        tracing::info!(
-            "new and edited files that an earlier jjfsd left, and that no commit has, are at \
-             their places again. Renames and deletions of files that jj has may be undone"
-        );
-        return Ok(());
+        tell_that_files_are_back();
+        return Ok(true);
     }
     tracing::warn!(
         "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` name \
@@ -492,7 +500,7 @@ fn tell_of_leftovers(lost: &Path, next_start: NextStart) -> io::Result<()> {
         manifest::MANIFEST,
         manifest::ORIGINS,
     );
-    Ok(())
+    Ok(false)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -1837,9 +1845,10 @@ impl Overlay {
             state_dir,
             &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
         )?;
-        if let Some(lost_dir) = lost_dir {
-            tell_of_leftovers(&lost_dir, next_start)?;
-        }
+        let has_told_of_files = match lost_dir {
+            Some(lost_dir) => tell_of_leftovers(&lost_dir, next_start)?,
+            None => false,
+        };
         let ignored_dir = state_dir.join(OVERLAY_DIR_NAME);
         let data_dir = ignored_dir.join("data");
         for dir in [&staging_dir, &pins_dir, &data_dir] {
@@ -1928,6 +1937,7 @@ impl Overlay {
             run_id: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos()),
+            has_told_of_files: AtomicBool::new(has_told_of_files),
             classifier,
             walk_reads: Mutex::default(),
             data_dir,
@@ -2071,6 +2081,26 @@ impl Overlay {
     /// went may have been the only one to hear of the last announcement.
     pub fn forget_announcement(&self) {
         self.state().dirty_announced = false;
+    }
+
+    /// Says in the log that changes of an earlier jjfsd are back, once. The
+    /// start says so by itself if that one has left a list of them, which it
+    /// has not if it was killed.
+    pub fn tell_that_files_are_back(&self) {
+        if !self.has_told_of_files.swap(true, Ordering::SeqCst) {
+            tell_that_files_are_back();
+        }
+    }
+
+    pub fn has_told_of_files(&self) -> bool {
+        self.has_told_of_files.load(Ordering::SeqCst)
+    }
+
+    /// Whether this run made the file that the index describes with `entry`.
+    pub fn is_file_of_this_run(&self, entry: &Persist) -> bool {
+        let run = entry.data.split_once('-').map(|(run, _)| run);
+        matches!(entry.kind, PersistKind::File { .. })
+            && run.is_some_and(|run| run == self.run_id.to_string())
     }
 
     /// The bytes of the file that the index describes with `entry`.

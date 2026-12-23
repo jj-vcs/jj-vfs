@@ -20,6 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use crate::fixture::Tree;
@@ -393,12 +394,14 @@ fn a_read_only_mount_refuses_what_a_writable_one_left() {
 
             let ours = writable::start(&place, &server);
             assert_eq!(fs::read(&path).unwrap(), b"left");
-            let log = place.log();
-            // A kill leaves no list of changes, and the start knows only the
-            // files then.
-            if !(killed && is_change) {
-                assert_eq!(log.contains(BROUGHT_BACK), is_change, "{log}");
+            // It says so once, after a look that can take a moment.
+            let told = || place.log().matches(BROUGHT_BACK).count();
+            let begun = Instant::now();
+            while is_change && told() == 0 && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
             }
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(told(), usize::from(is_change), "{}", place.log());
             kill(ours);
         }
     }

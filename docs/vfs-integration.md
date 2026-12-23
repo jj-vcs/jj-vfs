@@ -675,7 +675,10 @@ The migration does not cover renames and deletions of tracked files. Their crash
 safety comes after it. No record says that the old name is gone. So after a
 crash such a file is back at its old name with the committed content. An edit
 made before or after the rename is served at the new name, while the default
-jjfsd moves it to `lost-*`. Covering the old name needs a new record. How to tell bytes
+jjfsd moves it to `lost-*`. After a crash, the next start says in the log that
+files are back and that a rename or deletion may be undone. If a deletion was
+the only change, no record is left that could tell of it, so the start says
+nothing. Covering the old name needs a new record. How to tell bytes
 torn by a power loss from an edit is open for every file.
 
 A successful sync must cover the required local records for that operation.

@@ -658,6 +658,7 @@ others. A test shows each on both.
 | A name of a hard link that is not ignored any more, after the snapshot that gives it a file of its own | Shows the time of that snapshot | Shows the times of the link: nobody wrote to it |
 | The time of a directory that jj has and that holds a further name of an ignored file, a hard link, after a restart | Shows the time at which jjfsd put that name back | Shows the time at which its names last changed, so the restart alone does not make a build run again |
 | Such a name that can't get a file of its own, for a full disk say | The snapshot leaves it out, and only the log says so | The snapshot fails and names the path |
+| Such a name, while the kernel still takes it for the other file | The snapshot is answered, and a write to the name can still go to the other file | The snapshot waits up to 5 s for the kernel. Then it fails and names a path, and the next one waits again |
 | A new file that only the user's excludes ignored, when jj-daemon comes back with others | Not announced. The next snapshot has it | Announced at once |
 | Changes that a stop leaves behind, with exit status 3 | The next start moves the bytes to `lost-*` | The next start shows new and edited files again. A rename or deletion of a file that jj has may be undone |
 | An exchange (`RENAME_EXCHANGE`) of something as in the tree with something new or changed | Done | `EXDEV`: see [above](#failure-during-a-rename) |
@@ -665,6 +666,12 @@ others. A test shows each on both.
 | A snapshot that needs content from jj-daemon after the stop gave up | Fails | Is answered. Its checkout is refused on both, so the change is still left behind |
 | A write at the largest offset that there is, or past it | Fails, but the file counts as changed | Fails with `EFBIG` at once, and the file is as before |
 | A directory whose tree jj-daemon does not have or can't decode | Fails until the next start or checkout | Fails, and is asked for again after a second |
+
+On both, a mount namespace that was made while the mount was there counts as a
+program that uses the unmounted files until it ends. Users meet this with
+sandboxed builds: jjfsd stays after a stop until every Nix build that began
+while it was mounted has ended. `unshare -m` does the same, but not with
+`--propagation slave`.
 
 ### Sync and durability
 

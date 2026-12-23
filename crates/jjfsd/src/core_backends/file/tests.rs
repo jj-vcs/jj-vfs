@@ -636,9 +636,10 @@ fn replaced_content_is_fetched_once_too() {
     let mut reads: Vec<_> = (0..3).map(|_| start(pending(file.start(0, 5)))).collect();
     old.wait_for(1);
     std::thread::sleep(Duration::from_millis(100));
+    // Before the replacement, which may wake one of them.
+    let new = file.f.daemon.hold(|_, path| path == "new");
     file.state()
         .replace(file.f.tree_file("new", b"other", true));
-    let new = file.f.daemon.hold(|_, path| path == "new");
     reads.push(start(pending(file.start(0, 5))));
     new.wait_for(1);
     drop(old);

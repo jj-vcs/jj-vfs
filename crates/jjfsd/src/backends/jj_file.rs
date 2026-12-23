@@ -123,14 +123,11 @@ use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::filesystem::BackingFile;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
-use core_vfs_reimpl::types::FileType;
-use core_vfs_reimpl::types::INodeNo;
 use core_vfs_reimpl::types::OpenFlags;
 
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::WorkspaceRef;
-use crate::classify::RuleCell;
 use crate::content::Content;
 use crate::content::FetchRange;
 use crate::content::Fetches;
@@ -140,28 +137,16 @@ use crate::content::check_reply;
 use crate::content::copy_from_window;
 use crate::content::fetch_range;
 use crate::content::usable;
+use crate::local_file::LocalChanges;
+use crate::local_file::LocalFile;
 
 mod write;
 
-/// Where a file's content is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum JjFileState {
-    /// Unchanged since the tree it came from.
-    Clean {
-        file_id: FileId,
-        origin_path: String,
-    },
-    /// Changed locally; the content is in a staging file. `generation` is the
-    /// workspace counter of the last mutation.
-    Dirty { staging: PathBuf, generation: u64 },
-}
+pub use crate::local_file::JjFileState;
 
 /// A regular file of the workspace.
 pub struct JjFile {
-    state: JjFileState,
-    executable: bool,
-    /// Known size, if any (from the tree entry or `stat_file`).
-    size: Option<u64>,
+    file: LocalFile,
     /// A clean file's window: its first byte and its content (see the module
     /// docs).
     window: Option<(u64, Vec<u8>)>,
@@ -175,73 +160,12 @@ pub struct JjFile {
     /// Where the last read of a clean file ended: a read that starts here is
     /// sequential and fetches a window.
     read_end: u64,
-    /// Synthetic timestamp for every time field: the one the overlay's
-    /// `CleanTimes` remembers for this path and content, else the clock at the
-    /// first `getattr`; then fixed.
-    time: Option<SystemTime>,
-    /// The mtime last handed to `CleanTimes`, so a changed one (a `touch`, a
-    /// committed edit) is recorded once and a stat costs nothing more.
-    recorded: Option<SystemTime>,
-    /// Set when the content changed here (a dirty file committed, a checkout
-    /// with new content): the time is the clock, whatever `CleanTimes` holds.
-    fresh_time: bool,
-    /// A rename moved the clean file away from `origin_path`: its time is
-    /// not recorded for that path (a new file may stand there), until a
-    /// checkout retires it at its new path. `CleanTimes` also remembers the
-    /// moved-away paths, which covers symlinks and what is below a renamed
-    /// directory; but a checkout can drop a path from that set while this file
-    /// still stands elsewhere, so the flag is kept for this one file.
-    moved: bool,
-    /// Local changes to attributes, and the upload pin (package A6).
-    local: write::LocalAttrs,
-    /// The inode, for an overlay file: whether it is still one is the
-    /// classifier's answer for this inode.
-    overlay_ino: Option<INodeNo>,
-    /// For a file made as an overlay file: the classifier, which deletes its
-    /// bytes only once the index no longer records them on disk.
-    bytes_owner: Option<Arc<crate::classify::Classifier>>,
-    /// The bytes file already handed to `bytes_owner` for deletion: never
-    /// handed twice, since by a later cleanup another inode may use it (a
-    /// further name of the file restored after a restart).
-    handed_over: Option<PathBuf>,
-    /// Where this file's bytes are, when it is a directory's `.gitignore`;
-    /// kept current so the classifier can read the rules (see `classify`).
-    rules: Option<Arc<RuleCell>>,
-    /// While the kernel may write to the overlay file directly (FUSE
-    /// passthrough, see `backing_file`): the open data file. Its metadata, not
-    /// this node's record, is the size and the times, and it keeps answering
-    /// when the path moves (a checkout sets the file aside in `lost-`).
-    held: Option<std::fs::File>,
     /// Offers of the data file not yet reported unused; the file stops being
     /// held when the last one is (the kernel refused the file) or at release.
     offers: usize,
     /// What the offers of the current hold change, to put back if the kernel
     /// refuses them all.
     undo: Option<write::OfferUndo>,
-    /// The data file was lent to the kernel at some time (or may have been: a
-    /// file restored after a restart by a state directory that lent files). A
-    /// mapping made through passthrough outlives every handle (the kernel keeps
-    /// the backing file mapped), so such a file may change behind jjfsd for the
-    /// rest of its life: it is digested when pinned, a checkout keeps it dirty
-    /// if its content changed since, it is copied (never hard-linked) into a
-    /// pin and never replaced, and where it would be deleted it is set aside in
-    /// `lost-`.
-    lent: bool,
-    /// The state of the data file when jjfsd last looked at it, for a lent
-    /// file.
-    digest: Option<write::Digest>,
-    /// A checkout removed this file (not the user): see
-    /// `discard_unreachable_staging`. Its times are nobody's to remember.
-    removed_by_checkout: bool,
-    /// The times shown when the file was last offered, while it is held: a
-    /// held file never shows earlier ones.
-    floor: Option<(
-        std::time::SystemTime,
-        std::time::SystemTime,
-        std::time::SystemTime,
-    )>,
-    /// Where a lent data file is set aside (`lost-`).
-    aside: Option<crate::overlay::LostDir>,
 }
 
 impl JjFile {
@@ -252,119 +176,52 @@ impl JjFile {
         executable: bool,
         size: Option<u64>,
     ) -> Self {
-        Self {
-            state: JjFileState::Clean {
-                file_id,
-                origin_path,
-            },
-            executable,
-            size,
-            window: None,
-            content: Content::Unasked,
-            fetches: Fetches::default(),
-            read_end: 0,
-            time: None,
-            recorded: None,
-            fresh_time: false,
-            moved: false,
-            local: write::LocalAttrs::default(),
-            overlay_ino: None,
-            bytes_owner: None,
-            handed_over: None,
-            rules: None,
-            held: None,
-            offers: 0,
-            undo: None,
-            lent: false,
-            digest: None,
-            removed_by_checkout: false,
-            aside: None,
-            floor: None,
-        }
+        Self::with(LocalFile::clean(file_id, origin_path, executable, size))
     }
 
     /// A file whose content is in `staging`, changed at `generation` (the
     /// workspace `gen` counter).
     pub fn dirty(staging: PathBuf, generation: u64, executable: bool) -> Self {
+        Self::with(LocalFile::dirty(staging, generation, executable))
+    }
+
+    fn with(file: LocalFile) -> Self {
         Self {
-            state: JjFileState::Dirty {
-                staging,
-                generation,
-            },
-            executable,
-            size: None,
+            file,
             window: None,
             content: Content::Unasked,
             fetches: Fetches::default(),
             read_end: 0,
-            time: None,
-            recorded: None,
-            fresh_time: false,
-            moved: false,
-            local: write::LocalAttrs::default(),
-            overlay_ino: None,
-            bytes_owner: None,
-            handed_over: None,
-            rules: None,
-            held: None,
             offers: 0,
             undo: None,
-            lent: false,
-            digest: None,
-            removed_by_checkout: false,
-            aside: None,
-            floor: None,
         }
     }
 
-    /// After a checkout retired this file: stores the time it keeps, or
-    /// forgets the path if it will take the clock, so no older record for the
-    /// path outlives what was shown (see `clean_times`).
+    /// See [`LocalFile::persist_time`].
     pub fn persist_time(&mut self, times: &crate::clean_times::CleanTimes) {
-        let JjFileState::Clean {
-            file_id,
-            origin_path,
-        } = &self.state
-        else {
-            return;
-        };
-        match self.time {
-            Some(time) => {
-                let mtime = self.local.mtime.unwrap_or(time);
-                times.put(origin_path, file_id, self.executable, mtime);
-                self.recorded = Some(mtime);
-            }
-            None => times.forget(origin_path),
-        }
+        self.file.persist_time(times);
     }
 
     pub fn state(&self) -> &JjFileState {
-        &self.state
+        self.file.state()
     }
 
     pub fn executable(&self) -> bool {
-        self.executable
+        self.file.executable()
     }
 
     pub fn is_dirty(&self) -> bool {
-        matches!(self.state, JjFileState::Dirty { .. })
+        self.file.is_dirty()
     }
 
-    /// The `gen` counter value of the last mutation; `None` while clean. Named
-    /// `generation` because `gen` is a reserved word in Rust 2024.
+    /// See [`LocalFile::generation`].
     pub fn generation(&self) -> Option<u64> {
-        match self.state {
-            JjFileState::Dirty { generation, .. } => Some(generation),
-            JjFileState::Clean { .. } => None,
-        }
+        self.file.generation()
     }
 
-    /// The path in the committed tree; `None` once dirty.
+    /// See [`LocalFile::origin_path`].
     pub fn origin_path(&self) -> Option<&str> {
-        match &self.state {
-            JjFileState::Clean { origin_path, .. } => Some(origin_path),
-            JjFileState::Dirty { .. } => None,
-        }
+        self.file.origin_path()
     }
 }
 
@@ -394,7 +251,7 @@ impl JjFile {
         let JjFileState::Clean {
             file_id,
             origin_path,
-        } = &self.state
+        } = &self.file.state
         else {
             return Err(VfsError::internal("content of a dirty file"));
         };
@@ -406,11 +263,11 @@ impl JjFile {
             return Ok(n);
         }
         let (cas, workspace) = cas_and_workspace(context)?;
-        let size = match self.size {
+        let size = match self.file.size {
             Some(size) => size,
             None => {
                 let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
-                self.size = Some(size);
+                self.file.size = Some(size);
                 size
             }
         };
@@ -496,11 +353,11 @@ impl JjFile {
         let JjFileState::Clean {
             file_id,
             origin_path,
-        } = &self.state
+        } = &self.file.state
         else {
             return None;
         };
-        let size = self.size?;
+        let size = self.file.size?;
         let in_window = self
             .window
             .as_ref()
@@ -601,13 +458,13 @@ impl JjFile {
         let JjFileState::Clean {
             file_id,
             origin_path,
-        } = &self.state
+        } = &self.file.state
         else {
             return Ok(None);
         };
         if *file_id != fetched.file_id
             || *origin_path != fetched.origin_path
-            || self.size != Some(fetched.size)
+            || self.file.size != Some(fetched.size)
             || (!fetched.windowed && fetched.want > buffer.len() as u64)
         {
             return Ok(None);
@@ -656,13 +513,13 @@ impl JjFile {
         let JjFileState::Clean {
             file_id,
             origin_path,
-        } = &self.state
+        } = &self.file.state
         else {
             return Ok(None);
         };
         if *file_id != handed_over.file_id
             || *origin_path != handed_over.origin_path
-            || self.size != Some(handed_over.size)
+            || self.file.size != Some(handed_over.size)
         {
             return Ok(None);
         }
@@ -803,8 +660,8 @@ impl FileBackend for JjFile {
         let _ = fh;
         let offset = usize::try_from(offset)
             .map_err(|_| VfsError::invalid_argument("negative read offset"))?;
-        let JjFileState::Clean { .. } = &self.state else {
-            return self.read_dirty(offset, buffer);
+        let JjFileState::Clean { .. } = &self.file.state else {
+            return self.file.read_dirty(offset, buffer);
         };
         self.read_clean(context, offset as u64, buffer)
     }
@@ -854,65 +711,24 @@ impl FileBackend for JjFile {
         let JjFileState::Clean {
             file_id,
             origin_path,
-        } = &self.state
+        } = &self.file.state
         else {
-            return self.dirty_attr(context);
+            return self.file.dirty_attr(context.clock);
         };
-        let size = match self.size {
+        let size = match self.file.size {
             Some(size) => size,
             None => {
                 let (cas, workspace) = cas_and_workspace(context)?;
                 let size = context.block_on(cas.stat_file(workspace, origin_path, file_id))?;
-                self.size = Some(size);
+                self.file.size = Some(size);
                 size
             }
         };
         let times = context
             .extensions
             .get::<Arc<crate::overlay::Overlay>>()
-            // The path may be another file's by now, and with the same content
-            // nothing tells the two times apart.
-            .filter(|_| !self.removed_by_checkout)
             .map(|overlay| overlay.clean_times());
-        let time = match (self.time, times) {
-            (Some(time), _) => time,
-            (None, Some(times)) => {
-                let remembered = if self.fresh_time {
-                    None
-                } else {
-                    times.get(origin_path, file_id, self.executable)
-                };
-                self.recorded = remembered;
-                remembered.unwrap_or_else(|| context.clock.now())
-            }
-            (None, None) => context.clock.now(),
-        };
-        self.time = Some(time);
-        self.fresh_time = false;
-        let attr = self.local.apply(BackendAttr {
-            size,
-            blksize: 4096,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            perm: if self.executable { 0o755 } else { 0o644 },
-            kind: FileType::RegularFile,
-        });
-        // What a restart must show again: the mtime, once per change.
-        if let Some(times) = times
-            && !self.moved
-            && self.recorded != Some(attr.mtime)
-        {
-            times.put_again(
-                origin_path,
-                file_id,
-                self.executable,
-                self.recorded,
-                attr.mtime,
-            );
-            self.recorded = Some(attr.mtime);
-        }
-        Ok(attr)
+        self.file.clean_attr(size, times, context.clock)
     }
 
     fn setattr(
@@ -926,7 +742,14 @@ impl FileBackend for JjFile {
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
         let _ = fh;
-        self.setattr_local(context, size, atime, mtime, ctime, perm)
+        let changes = LocalChanges {
+            size,
+            atime,
+            mtime,
+            ctime,
+            perm,
+        };
+        self.setattr_local(context, changes)
     }
 
     fn fsync(
@@ -965,31 +788,14 @@ impl FileBackend for JjFile {
     /// without a record to set aside. A lent file (see `lent`) is deleted when
     /// the user removed it, and set aside in `lost-` when a checkout did.
     fn gone(&mut self, context: &FsContext<'_>) {
-        // No older time may come back for a path whose file is gone. If the
-        // file was open for longer than its path stood, a checkout may have
-        // put another one there: the time of that one stays.
-        if let (
-            JjFileState::Clean {
-                file_id,
-                origin_path,
-            },
-            Some(overlay),
-        ) = (
-            &self.state,
-            context.extensions.get::<Arc<crate::overlay::Overlay>>(),
-        ) {
-            (overlay.clean_times()).forget_own(
-                origin_path,
-                file_id,
-                self.executable,
-                self.recorded,
-            );
+        if let Some(overlay) = context.extensions.get::<Arc<crate::overlay::Overlay>>() {
+            self.file.forget_clean_time(overlay.clean_times());
         }
         self.discard_unreachable_staging();
     }
 
     fn moved(&mut self, _context: &FsContext<'_>) {
-        self.moved = true;
+        self.file.set_moved();
     }
 
     fn as_any(&self) -> Option<&dyn Any> {

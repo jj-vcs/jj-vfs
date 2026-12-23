@@ -449,7 +449,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
                 .nodes
                 .symlink(child)?
                 .is_some_and(|symlink| symlink.target().is_some());
-        if clean && !in_memory && !overlay.may_fetch() {
+        if clean && !in_memory && !(overlay.may_fetch() && self.nodes.has_content(child)?) {
             return Ok(false);
         }
         let entry = match kind {

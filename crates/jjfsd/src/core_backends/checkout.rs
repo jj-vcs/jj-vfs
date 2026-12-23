@@ -296,8 +296,8 @@ impl Workspace {
             };
             overlay.test_point("checkout:lacks");
             trees.fetch_missed(&source).map_err(internal)?;
-            let fetched = answers.fetch_missed(lacks.answers, overlay, &source);
-            fetched.map_err(internal)?;
+            let fetched = self.fetch_missed(lacks.answers, &mut answers, overlay, &source);
+            contents.extend(fetched.map_err(internal)?);
             for ino in lacks.contents {
                 let content = self.fetch_kept(ino, overlay, &source);
                 contents.extend(content.map_err(internal)?);
@@ -339,7 +339,7 @@ impl Workspace {
 
     /// Fetches the content of the file `ino`, which the merge finds
     /// for as long as the result is held.
-    fn fetch_kept(
+    pub(super) fn fetch_kept(
         &self,
         ino: InodeId,
         overlay: &Overlay,

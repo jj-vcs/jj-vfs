@@ -117,13 +117,8 @@ pub fn change_files(mount: &Path) {
 }
 
 /// A tree with a place where the default jjfsd has made an ignored file.
-pub fn with_an_ignored_file(server: &Server) -> Place {
-    let place = Place::new();
-    let legacy = place.start(Which::Legacy, server);
-    fs::create_dir(place.mount().join("target")).unwrap();
-    fs::write(place.mount().join("target/out"), "built").unwrap();
-    end_default(legacy);
-    place
+pub fn with_an_ignored_file() -> Place {
+    crate::left_behind::left("one-file")
 }
 
 #[test]
@@ -132,13 +127,13 @@ fn files_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_an_ignored_file(&server);
+    let place = with_an_ignored_file();
     let legacy = place.start(Which::Legacy, &server);
     change_files(&place.mount());
     let expected = shown(&place);
     end_default(legacy);
 
-    let place = with_an_ignored_file(&server);
+    let place = with_an_ignored_file();
     let ours = start(&place, &server);
     change_files(&place.mount());
     assert_eq!(shown(&place), expected);

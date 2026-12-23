@@ -77,6 +77,7 @@ d 755 1 - staging
 f 644 1 - .gitignore
 |target/
 |*.o
+|*.env
 f 644 1 - a.txt
 +alpha
 l 777 1 - link
@@ -86,6 +87,9 @@ f 755 1 - run.sh
 d 755 1 - src
 f 644 1 1600000012 src/beside.o
 +in a directory of the tree
+d 755 1 - src/deep
+f 644 1 - src/deep/mod.rs
++deep
 f 644 1 - src/lib.rs
 +lib
 f 644 3 1600000000 src/linked.o

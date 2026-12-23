@@ -148,7 +148,7 @@ fn a_snapshot_reports_the_same_as_with_the_default_jjfsd() {
     let mut server = Server::new(&workspace_tree());
     let mut seen = Vec::new();
     for which in [Which::Legacy, Which::CoreVfs] {
-        let place = with_an_ignored_file(&server);
+        let place = with_an_ignored_file();
         let mut command = match which {
             Which::Legacy => place.command(which, &server),
             Which::CoreVfs => command(&place, &server),
@@ -182,7 +182,7 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
     let mut server = Server::new(&workspace_tree());
     let mut seen = Vec::new();
     for which in [Which::Legacy, Which::CoreVfs] {
-        let place = with_an_ignored_file(&server);
+        let place = with_an_ignored_file();
         let mut command = match which {
             Which::Legacy => place.command(which, &server),
             Which::CoreVfs => command(&place, &server),
@@ -244,12 +244,7 @@ pub fn excluding(rules: &str) -> SettingsReply {
 /// only the excludes of the user ignore.
 fn with_a_secret(server: &Server) -> Place {
     *server.daemon.fake.settings_default.lock().unwrap() = Some(excluding("my.*\n"));
-    let place = Place::new();
-    let legacy = place.start(Which::Legacy, server);
-    fs::write(place.mount().join("my.secret"), "key").unwrap();
-    std::os::unix::fs::symlink("nowhere", place.mount().join("my.link")).unwrap();
-    end_default(legacy);
-    place
+    crate::left_behind::left("excluded")
 }
 
 /// The rules of the tree do not ignore it, with a `.gitignore` or without one.

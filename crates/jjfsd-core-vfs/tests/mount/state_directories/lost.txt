@@ -69,6 +69,7 @@ d 755 1 - staging
 f 644 1 - .gitignore
 |target/
 |*.o
+|*.env
 f 644 1 - a.txt
 +alpha
 l 777 1 - link
@@ -76,6 +77,9 @@ l 777 1 - link
 f 755 1 - run.sh
 |#!/bin/sh
 d 755 1 - src
+d 755 1 - src/deep
+f 644 1 - src/deep/mod.rs
++deep
 f 644 1 - src/lib.rs
 +lib
 f 644 1 - src/old.rs

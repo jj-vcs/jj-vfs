@@ -1,0 +1,47 @@
+# An ignored file with two names, in two directories of the tree. Then a clean stop.
+# Made by tests/mount/left_behind.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a7472656520726f6f74\tf\t1700000000\t0
+|src\t747265653a7472656520737263\tf\t1700000001\t0
+|src\t747265653a7472656520737263\tf\t1700000003\t0
+|src/one.env\t-\t/
+|src/deep\t747265653a74726565207372632f64656570\tf\t1700000002\t0
+|src/deep\t747265653a74726565207372632f64656570\tf\t1700000004\t0
+f 644 1 - lock
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 - overlay/data/1700000000000000001-1
++bytes
+f 644 1 - overlay/index
+|version\t2
+|set\tsrc/one.env\tf\t1700000000000000001-1\t644
+|link\tsrc/deep/two.env\tf\t1700000000000000001-1\t644
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+f 644 1 - .gitignore
+|target/
+|*.o
+|*.env
+f 644 1 - a.txt
++alpha
+l 777 1 - link
++a.txt
+f 755 1 - run.sh
+|#!/bin/sh
+d 755 1 1700000003 src
+d 755 1 - src/deep
+f 644 1 - src/deep/mod.rs
++deep
+f 644 2 - src/deep/two.env
++bytes
+f 644 1 - src/lib.rs
++lib
+f 644 1 - src/old.rs
++old
+f 644 2 - src/one.env
++bytes
+== set aside

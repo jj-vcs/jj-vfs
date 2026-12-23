@@ -1365,7 +1365,6 @@ fn spawn_jjfsd(
     shutdown_wait: u32,
     fuse_threads: u16,
 ) -> Child {
-    let fuse_threads = binary.implementation.fuse_threads(fuse_threads);
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)

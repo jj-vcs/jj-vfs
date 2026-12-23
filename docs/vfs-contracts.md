@@ -18,7 +18,8 @@ on Linux. One worker is a comparison setting. Every contract must hold for both.
 | What changes on disk or on the wire? | Preserve existing formats and test both restart directions | A new format needs version negotiation and a downgrade plan |
 
 The legacy dispatcher is core_vfs_reimpl. The target is core_vfs. The
-candidate is a proposed jjfsd build using that target. The consumer is
+candidate is the jjfsd build using that target: `jjfsd-core-vfs`, which only
+reads so far. The consumer is
 jjfsd plus its transport adapter. jjfsd serves the mount and jj-daemon
 owns repository operations. The inode store maps IDs to local nodes.
 The object store supplies content. A backing loan lets the kernel access
@@ -29,7 +30,8 @@ consumer requirements and acceptance checks describe proposed changes.
 
 ## Current call paths
 
-* The [binary](../crates/jjfsd/src/main.rs) owns startup and composition.
+* The [binary](../crates/jjfsd/src/main.rs) owns composition and the stop.
+  It shares the [startup](../crates/jjfsd/src/startup.rs) with the read-only binary.
   The [manifest](../crates/jjfsd/Cargo.toml) selects the legacy library.
 * A Linux request enters `Dispatch` in [core_vfs_fuse](../crates/core_vfs_fuse/src/dispatch.rs),
   which calls the [adapter](../crates/core_vfs_reimpl/src/fuser_adapter.rs) of the legacy library.
@@ -46,6 +48,11 @@ consumer requirements and acceptance checks describe proposed changes.
   Keep the root marker out of object requests and snapshots.
 * The [control stream](../crates/jjfsd/src/control.rs) dispatches to
   [JjControlHandler](../crates/jjfsd/src/checkout.rs) and [snapshot capture](../crates/jjfsd/src/snapshot.rs).
+* The [read-only binary](../crates/jjfsd-core-vfs/src/main.rs) mounts the target core.
+  Its requests go through [ReadOnly](../crates/core_vfs_fuse/src/read_only.rs) and
+  [MountedWorkspace](../crates/jjfsd-core-vfs/src/mounted.rs) to the
+  [core backends](../crates/jjfsd/src/core_backends/workspace.rs).
+  [ReadOnlyControl](../crates/jjfsd/src/read_only_control.rs) answers jj-daemon.
 
 ## Proposed ownership
 
@@ -113,8 +120,8 @@ The backends for core_vfs end the listing of a whole directory after 1 h or
 | Checkout of another path | It completes |
 | Checkout of the file being read | Open. It should complete without waiting for the fetch, but waits today, see below |
 
-When every worker waits for a fetch, no new request starts until one fetch
-ends. One slow read does this with one worker, eight do it with eight. The
+In the default jjfsd a fetch holds its worker. When every worker waits, no new
+request starts until one fetch ends. One slow read does this with one worker, eight do it with eight. The
 deadlines above bound the wait. Test both settings.
 
 The backends for core_vfs download one file once, however many programs read
@@ -217,6 +224,10 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [CreatedSink in reply.rs](../crates/core_vfs_fuse/src/reply.rs)
 * [Operations](../crates/core_vfs_fuse/src/operations.rs)
   * [FilesystemOperations in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
+  * [ReadOnly in read_only.rs](../crates/core_vfs_fuse/src/read_only.rs), for every ReadOperations
+* [ReadOperations](../crates/core_vfs_fuse/src/read_only.rs)
+  * [VfsCore of the target core in read_only.rs](../crates/core_vfs_fuse/src/read_only.rs)
+  * [MountedWorkspace in mounted.rs](../crates/jjfsd-core-vfs/src/mounted.rs)
 * [fuser::Filesystem](../crates/core_vfs_fuse/src/dispatch.rs)
   * [Dispatch in dispatch.rs](../crates/core_vfs_fuse/src/dispatch.rs)
 
@@ -229,6 +240,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [ReadOnlyFactory in marker.rs](../crates/jjfsd/src/marker.rs)
 * [ControlHandler](../crates/jjfsd/src/control.rs)
   * [JjControlHandler in checkout.rs](../crates/jjfsd/src/checkout.rs)
+  * [ReadOnlyControl in read_only_control.rs](../crates/jjfsd/src/read_only_control.rs)
 * [DirectoryBackend](../crates/core_vfs_reimpl/src/backends/directory_backend.rs)
   * [JjDirectory in writable.rs](../crates/jjfsd/src/backends/jj_directory/writable.rs)
   * [ReadOnlyDirectory in marker.rs](../crates/jjfsd/src/marker.rs)

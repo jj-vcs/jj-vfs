@@ -2318,6 +2318,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "jjfsd-core-vfs"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "core_vfs",
+ "core_vfs_fuse",
+ "futures",
+ "jjfsd",
+ "jjfsd-proto",
+ "libc",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "jjfsd-proto"
 version = "0.1.0"
 dependencies = [

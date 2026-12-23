@@ -33,8 +33,9 @@ core could offer.
 
 The legacy binary uses core_vfs_reimpl and stays the default.
 The candidate binary uses core_vfs for the entire mount. Keep writable
-mounts on the default until every required operation passes. Use a
-read-only candidate to test reads. Extracting the adapter alone leaves
+mounts on the default until every required operation passes. The
+candidate, [jjfsd-core-vfs](../crates/jjfsd-core-vfs/src/main.rs), mounts
+read-only to test reads. Extracting the adapter alone leaves
 the legacy store lock in place. Asking for core hooks first would commit
 maintainers to an API before a consumer demonstrates the need.
 
@@ -97,7 +98,9 @@ flowchart TD
 ### Two binaries and other consumers
 
 Cargo features do not select the dispatcher. Each binary crate depends on
-exactly one, so a build cannot select both or neither by mistake. The target
+exactly one, so a build cannot select both or neither by mistake. The
+read-only candidate refuses a checkout to another tree, and does not start on
+a state directory with unsaved changes or ignored files. The target
 is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, so review alone keeps a candidate off the legacy code.
 
@@ -116,7 +119,10 @@ Prove the boundary with a third, test-only consumer that uses no FUSE.
 Construct a workspace from an object client, identity, state directory and
 change sink. Resolve a child, read a range, then request snapshot capture
 against that same graph. Check its Cargo dependency tree for absence of
-fuser, the adapter and the legacy crate.
+fuser, the adapter and the legacy crate. Two tests read without FUSE today,
+one [in jjfsd](../crates/jjfsd/tests/without_a_mount.rs) and one [in the
+transport](../crates/core_vfs_fuse/tests/without_fuse.rs). The snapshot and the check of the
+dependency tree are still missing.
 
 ### Other transports
 
@@ -374,10 +380,11 @@ Eight workers are the default on Linux. Eight stalled reads fill them, and
 then no lookup starts. A limit on fetches alone does not help, because a read
 that waits for its turn also occupies a worker.
 
-The candidate therefore needs to wait without a worker: hand the FUSE reply
-to a bounded set of fetch tasks and return the worker. fuser accepts a reply
-from another thread. This is still to be proven. Until then the mount stops
-taking requests until one of the fetches ends or reaches its deadline.
+The read-only candidate therefore waits without a worker: it hands the FUSE
+reply to a bounded set of threads and returns the worker, so one worker would
+be enough. It has four sets: 256 threads each for sizes and link targets, for
+directories and for small files, and 128 for large ones. When every thread of a set waits, further requests of that kind wait
+for a free one. Other requests go on.
 
 #### Tests
 

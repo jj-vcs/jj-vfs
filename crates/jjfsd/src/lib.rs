@@ -68,6 +68,8 @@ pub mod marker_tree;
 pub mod overlay;
 pub mod overlay_index;
 pub mod read_only;
+pub mod read_only_control;
+pub mod read_only_state;
 pub mod settings;
 pub mod snapshot;
 pub mod startup;

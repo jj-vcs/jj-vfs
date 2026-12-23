@@ -17,9 +17,14 @@
 //! * **Every change is refused** with `EROFS` before the file system hears of
 //!   it, an open for writing included. The mount is read-only, too, so the
 //!   kernel refuses most of them itself and `access` agrees.
-//! * **The kernel caches nothing**, whatever the file system or the session's
-//!   timeouts allow: no entries, attributes, absent names, or pages across
-//!   opens. So a change needs no invalidation to be seen by the next open.
+//! * **The kernel caches nothing** by default ([`ReadOnly::new`]), whatever the
+//!   file system or the session's timeouts allow: no entries, attributes,
+//!   absent names, or pages across opens. So a change needs no invalidation to
+//!   be seen by the next open.
+//! * **Or it keeps every answer** ([`ReadOnly::unchanging`]), for a file system
+//!   that shows the same as long as it is mounted. Nothing is ever invalidated
+//!   then. An error is no answer: it is never kept, neither as an absent name
+//!   nor as bytes, and the next program asks again.
 //! * **Waits** take no session worker (see `pending`). Mount with
 //!   [`SessionConfig::with_long_waits`], or the kernel holds requests back.
 //! * **Every handle is released once**, also if the program was killed or the
@@ -235,6 +240,8 @@ impl ReadOperations for VfsCore {
 pub struct ReadOnly<F> {
     fs: F,
     claimed: AtomicBool,
+    /// Whether the kernel may keep what it got.
+    keep: bool,
     handles: Arc<Handles>,
     short: Waiters,
     listing: Waiters,
@@ -243,15 +250,31 @@ pub struct ReadOnly<F> {
 }
 
 impl<F: ReadOperations> ReadOnly<F> {
+    /// The kernel asks every time.
     pub fn new(fs: F, limits: WaitLimits) -> Self {
         Self {
             fs,
             claimed: AtomicBool::new(false),
+            keep: false,
             handles: Arc::default(),
             short: Waiters::new(limits.short),
             listing: Waiters::new(limits.listing),
             small_content: Waiters::new(limits.small_content),
             large_content: Waiters::new(limits.large_content),
+        }
+    }
+
+    /// The same for a file system that never changes while it is mounted: no
+    /// name, no attribute, no byte. The kernel keeps what it got, for the
+    /// timeouts of the session (see [`SessionConfig::unchanging`]) and pages
+    /// for as long as it has room. The `can_cache` of an answer does not count,
+    /// since it is about changes.
+    ///
+    /// [`SessionConfig::unchanging`]: crate::SessionConfig::unchanging
+    pub fn unchanging(fs: F, limits: WaitLimits) -> Self {
+        Self {
+            keep: true,
+            ..Self::new(fs, limits)
         }
     }
 
@@ -264,6 +287,7 @@ impl<F: ReadOperations> ReadOnly<F> {
     ) -> Opening {
         Opening {
             reply,
+            keep: self.keep,
             handles: Arc::clone(&self.handles),
             caller: *caller,
             directory,
@@ -276,7 +300,7 @@ impl<F: ReadOperations> ReadOnly<F> {
         &self,
         answer: Answer<T>,
         reply: R,
-        send: fn(R, VfsResult<T>),
+        send: impl FnOnce(R, VfsResult<T>) + Send + 'static,
     ) {
         match answer {
             Answer::Ready(result) => send(reply, result),
@@ -312,6 +336,8 @@ fn send_empty(reply: EmptyReply, result: VfsResult<()>) {
 /// An open that has no answer yet.
 struct Opening {
     reply: OpenReply,
+    /// Whether the kernel may keep the pages of a file after its last close.
+    keep: bool,
     handles: Arc<Handles>,
     caller: OpContext,
     directory: bool,
@@ -328,7 +354,7 @@ impl Opening {
                     fh,
                 };
                 self.handles.add(opened, self.caller);
-                self.reply.opened(fh, false);
+                self.reply.opened(fh, self.keep && !self.directory);
             }
             Err(error) => self.reply.error(&error),
         }
@@ -384,23 +410,25 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
 
     fn lookup(&self, caller: &OpContext, parent: InodeId, name: &OsStr, reply: EntryReply) {
         let answer = self.fs.lookup(caller, parent, name);
-        self.send(answer, reply, |reply, result| match result {
+        let keep = self.keep;
+        self.send(answer, reply, move |reply, result| match result {
             Ok(LookupResult::Found(entry)) => reply.entry(&EntryResult {
                 attr: entry.attr,
-                can_cache_attr: false,
-                can_cache_name: false,
+                can_cache_attr: keep,
+                can_cache_name: keep,
             }),
-            Ok(LookupResult::NotFound { .. }) => reply.not_found(false),
+            Ok(LookupResult::NotFound { .. }) => reply.not_found(keep),
             Err(error) => reply.error(&error),
         });
     }
 
     fn getattr(&self, caller: &OpContext, ino: InodeId, _fh: Option<FileHandle>, reply: AttrReply) {
         let answer = self.fs.getattr(caller, ino);
-        self.send(answer, reply, |reply, result| match result {
+        let keep = self.keep;
+        self.send(answer, reply, move |reply, result| match result {
             Ok(found) => reply.attr(&AttrResult {
                 attr: found.attr,
-                can_cache: false,
+                can_cache: keep,
             }),
             Err(error) => reply.error(&error),
         });

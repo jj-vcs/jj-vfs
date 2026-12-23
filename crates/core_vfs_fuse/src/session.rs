@@ -182,11 +182,24 @@ impl Session {
         ended.and(removed)
     }
 
-    /// Takes the mount out of the tree, if nobody else has. If the connection
-    /// is dead, the rest is up to `remove_dead_mount`.
-    fn detach(&mut self) -> Result<(), TransportError> {
+    /// The first half of [`Session::unmount`]: takes the mount out of the tree,
+    /// if nobody else has, and does not wait for programs that still use it.
+    /// Follow it with [`Session::join`].
+    ///
+    /// True if the mount is known to be gone. What is mounted at the path from
+    /// then on is someone else's, and this session never touches it. False if
+    /// the connection is dead and the mount may still be there: `join` removes
+    /// it then. After an error the session goes on.
+    pub fn detach(&mut self) -> Result<bool, TransportError> {
+        let detached = self.take_out();
+        self.unmount_refused = detached.is_err();
+        detached
+    }
+
+    /// See [`Self::detach`].
+    fn take_out(&mut self) -> Result<bool, TransportError> {
         let Some(mount) = &self.mount else {
-            return Ok(());
+            return Ok(true);
         };
         let mut taken_out = false;
         let refused = match mount.is_on_top() {
@@ -207,7 +220,7 @@ impl Session {
         let still_there = mount.is_still_on_top(taken_out);
         if let Ok(false) = still_there {
             self.mount = None;
-            return Ok(());
+            return Ok(true);
         }
         // A helper can report a success that was none. Waiting for the session
         // would then never end.
@@ -219,7 +232,7 @@ impl Session {
         };
         match refused {
             Some(error) if mount.connection().is_alive() => Err(error),
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -243,10 +256,7 @@ impl Session {
     ///
     /// Mounts of others inside this one leave the tree with it.
     pub fn unmount(mut self) -> Result<(), TransportError> {
-        if let Err(error) = self.detach() {
-            self.unmount_refused = true;
-            return Err(error);
-        }
+        self.detach()?;
         self.join()
     }
 }
@@ -257,7 +267,7 @@ impl Drop for Session {
             return;
         }
         match self.detach() {
-            Ok(()) => {
+            Ok(_) => {
                 // Nothing to wait for after `join`, which has looked, too.
                 let _ = self.finished.recv_timeout(DROP_WAIT);
                 if let Err(error) = self.remove_dead_mount() {

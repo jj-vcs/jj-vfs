@@ -122,12 +122,6 @@ impl Implementation {
         self == Self::CoreVfsReadOnly
     }
 
-    /// The `--fuse-threads` to give it where `wanted` were asked for: the one
-    /// that only reads refuses more than one.
-    pub fn fuse_threads(self, wanted: u16) -> u16 {
-        if self.only_reads() { 1 } else { wanted }
-    }
-
     /// The crate of its dispatcher, as `jjfsd --version` names it.
     pub fn dispatcher(self) -> &'static str {
         match self {
@@ -231,8 +225,7 @@ fn run_parts(scenario: &str, needs: &[Need], reads: bool, body: impl FnOnce(Impl
     // Before anything can skip: a wrong or missing binary always fails.
     let binary = Binary::under_test(implementation);
     let record = |outcome: &str| {
-        let threads = implementation.fuse_threads(FUSE_THREADS);
-        let mut details = vec![("fuse_threads", threads.to_string())];
+        let mut details = vec![("fuse_threads", FUSE_THREADS.to_string())];
         let left_out = left_out();
         if !left_out.is_empty() {
             details.push(("left_out", left_out));

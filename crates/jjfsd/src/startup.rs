@@ -172,8 +172,9 @@ fn default_state_dir(workspace: &WorkspaceRef) -> VfsResult<PathBuf> {
         .join(&workspace.workspace_name))
 }
 
-/// Whether `mountpoint` is listed in `/proc/self/mountinfo`.
-fn is_mounted(mountpoint: &Path) -> bool {
+/// Whether `mountpoint` is listed in `/proc/self/mountinfo`. That goes by path,
+/// so a mount of someone else there counts, too.
+pub fn is_mounted(mountpoint: &Path) -> bool {
     let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return true;
     };

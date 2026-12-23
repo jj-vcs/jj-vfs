@@ -58,8 +58,6 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
         ),
         ("rename", fs::rename(at("a.txt"), at("b.txt"))),
         ("rename over", fs::rename(at("a.txt"), at("src/lib.rs"))),
-        ("mkdir", fs::create_dir(at("dir"))),
-        ("rmdir", fs::remove_dir(at("src/deep"))),
         (
             "chmod",
             fs::set_permissions(at("a.txt"), fs::Permissions::from_mode(0o755)),
@@ -78,14 +76,16 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
     ]
 }
 
-/// Those that make or remove a file.
-fn attempts_with_new_and_old_files(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
+/// Those that make or remove a name.
+fn attempts_with_new_and_old_names(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
     let at = |name: &str| mount.join(name);
     vec![
         ("create", File::create_new(at("new")).map(drop)),
         ("create below", File::create_new(at("src/new")).map(drop)),
         ("unlink", fs::remove_file(at("a.txt"))),
         ("unlink a symlink", fs::remove_file(at("link"))),
+        ("mkdir", fs::create_dir(at("dir"))),
+        ("rmdir", fs::remove_dir(at("src/deep"))),
     ]
 }
 
@@ -103,7 +103,7 @@ fn every_change_is_refused_and_nothing_is_left_behind() {
         let jjfsd = place.start(Which::CoreVfs, &server);
         let read = |name: &str| fs::read(place.mount().join(name)).unwrap();
         let mut all = attempts(&place.mount());
-        all.extend(attempts_with_new_and_old_files(&place.mount()));
+        all.extend(attempts_with_new_and_old_names(&place.mount()));
         for (what, result) in all {
             let error = result.expect_err(what);
             assert_eq!(error.raw_os_error(), Some(libc::EROFS), "{start}: {what}");

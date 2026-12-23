@@ -62,6 +62,7 @@ use jjfsd_proto::v1alpha::tree_entry::Kind;
 use crate::fixture::Tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::snapshots::attached;
+use crate::snapshots::excluding;
 use crate::snapshots::snapshot;
 use crate::state_directory::expect_refused;
 use crate::subject::Place;
@@ -185,11 +186,65 @@ const CASES: &[Case] = &[
         },
         refused: Some("a damaged index"),
     },
+    Case {
+        name: "built",
+        how: "A small build directory, with a large file. Then a clean stop.",
+        make: |work| {
+            fs::create_dir_all(work.at("target/deep")).unwrap();
+            make(&work.at("target/out"), "built", 0o644, 1);
+            make(&work.at("target/deep/secret"), "mine", 0o600, 2);
+            fs::hard_link(work.at("target/out"), work.at("target/deep/again")).unwrap();
+            symlink("out", work.at("target/latest")).unwrap();
+            fs::write(work.at("target/large"), vec![7; 3 << 20]).unwrap();
+            work.stop();
+        },
+        refused: Some("ignored files, links and directories"),
+    },
+    Case {
+        name: "one-file",
+        how: "One ignored file in a directory. Then a clean stop.",
+        make: |work| {
+            fs::create_dir(work.at("target")).unwrap();
+            fs::write(work.at("target/out"), "built").unwrap();
+            work.stop();
+        },
+        refused: Some("ignored files, links and directories"),
+    },
+    Case {
+        name: "excluded",
+        how: "A file and a symlink that only the excludes of the user ignore. Then a clean stop.",
+        make: |work| {
+            fs::write(work.at("my.secret"), "key").unwrap();
+            symlink("nowhere", work.at("my.link")).unwrap();
+            work.stop();
+        },
+        refused: Some("ignored files, links and directories"),
+    },
+    Case {
+        name: "linked",
+        how: "An ignored file with two names, in two directories of the tree. Then a clean stop.",
+        make: |work| {
+            fs::write(work.at("src/one.env"), "bytes").unwrap();
+            fs::hard_link(work.at("src/one.env"), work.at("src/deep/two.env")).unwrap();
+            work.stop();
+        },
+        refused: Some("ignored files, links and directories"),
+    },
+    Case {
+        name: "two-changes",
+        how: "A new and an edited file. Then a kill, before any snapshot.",
+        make: |work| {
+            fs::write(work.at("new"), "new bytes").unwrap();
+            fs::write(work.at("a.txt"), "changed").unwrap();
+            work.kill();
+        },
+        refused: Some("unsaved changes"),
+    },
 ];
 
 /// Cases with a directory of the tree that holds a further name of an ignored
 /// file, a hard link.
-const WITH_A_FURTHER_NAME: &[(&str, &str)] = &[("ignored", "src")];
+const WITH_A_FURTHER_NAME: &[(&str, &str)] = &[("ignored", "src"), ("linked", "src/deep")];
 
 /// The default jjfsd at work on a new state directory.
 struct Work {
@@ -291,17 +346,25 @@ fn unsaved_changes(work: &mut Work) {
     fs::set_permissions(at("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+/// A place with the state directory of the case `name`. Any tree does that
+/// ignores the same: a time counts only for the content that it was shown for.
+pub fn left(name: &str) -> Place {
+    Recorded::read(name).unpack()
+}
+
 /// A jj-daemon with the tree of all cases.
 fn server() -> Server {
     let server = Server::new(&Tree::new());
     let fake = &server.daemon.fake;
-    let (mut root, mut src) = (Vec::new(), Vec::new());
+    *fake.settings_default.lock().unwrap() = Some(excluding("my.*\n"));
+    let (mut root, mut src, mut deep) = (Vec::new(), Vec::new(), Vec::new());
     for (name, bytes, executable) in [
-        (".gitignore", "target/\n*.o\n", false),
+        (".gitignore", "target/\n*.o\n*.env\n", false),
         ("a.txt", "alpha", false),
         ("run.sh", "#!/bin/sh\n", true),
         ("src/lib.rs", "lib", false),
         ("src/old.rs", "old", false),
+        ("src/deep/mod.rs", "deep", false),
     ] {
         let id = format!("file {name}").into_bytes();
         let mut files = fake.files.lock().unwrap();
@@ -311,8 +374,9 @@ fn server() -> Server {
             executable,
             size: Some(bytes.len() as u64),
         });
-        let (dir, name) = match name.strip_prefix("src/") {
-            Some(name) => (&mut src, name),
+        let (dir, name) = match name.rsplit_once('/') {
+            Some(("src", name)) => (&mut src, name),
+            Some((_, name)) => (&mut deep, name),
             None => (&mut root, name),
         };
         dir.push(entry(name, kind));
@@ -325,9 +389,12 @@ fn server() -> Server {
         target: None,
     };
     root.push(entry("link", Kind::Symlink(link)));
+    let tree_id = b"tree src/deep".to_vec();
+    src.insert(0, entry("deep", Kind::Tree(TreeRef { tree_id })));
     let tree_id = tree.clone();
     root.push(entry("src", Kind::Tree(TreeRef { tree_id })));
     let mut trees = fake.trees.lock().unwrap();
+    trees.insert(b"tree src/deep".to_vec(), deep);
     trees.insert(tree, src);
     trees.insert(b"tree root".to_vec(), root);
     drop(trees);

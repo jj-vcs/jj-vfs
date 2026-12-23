@@ -701,6 +701,11 @@ impl FileState {
         })
     }
 
+    /// What an fsync has to flush; `None` for a file of the tree.
+    pub(super) fn start_sync(&self) -> VfsResult<Option<std::fs::File>> {
+        self.lock()?.file.start_sync()
+    }
+
     /// Gives the file other content, as a checkout will.
     #[cfg(test)]
     pub(super) fn replace(&self, tree: TreeFile) {

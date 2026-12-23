@@ -161,13 +161,14 @@ fn ignored_files_are_served_and_every_change_of_a_name_is_refused() {
 }
 
 /// Those of [`attempts`] that leave every name as it is.
-const CHANGES_OF_A_FILE: [&str; 6] = [
+const CHANGES_OF_A_FILE: [&str; 7] = [
     "write",
     "read and write",
     "append",
     "truncating open",
     "chmod",
     "set times",
+    "fsync an ignored file",
 ];
 
 fn expect_in_use_by_writable(server: &Server, state: &Path) {

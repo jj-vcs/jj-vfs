@@ -69,7 +69,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fs::File;
 use std::future::Future;
+use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -254,11 +256,12 @@ impl RequestSource<'_> {
 #[must_use]
 pub enum Reply<T> {
     Ready(VfsResult<T>),
-    /// jj-daemon has to be asked first.
+    /// jj-daemon has to be asked first, or the disk.
     Pending(Pending<T>),
 }
 
-/// The rest of an operation that has to wait for jj-daemon. Dropping it gives
+/// The rest of an operation that has to wait for jj-daemon, or for the disk in
+/// an fsync, which a cancel only ends before it starts. Dropping it gives
 /// the operation up.
 #[must_use = "the operation is given up unless it runs"]
 pub struct Pending<T> {
@@ -283,7 +286,8 @@ pub enum PendingKind {
     /// for each page, and an hour at the most. If a size or a target is missing
     /// besides, that comes after it.
     Listing,
-    /// The content of a file up to 512 KiB, which can take minutes.
+    /// The content of a file up to 512 KiB, which can take minutes. An fsync
+    /// counts as one, too.
     SmallContent,
     /// The content of a larger file, which can take hours. Also of a file whose
     /// size is not known yet; a lookup or a `getattr` finds it out.
@@ -627,10 +631,68 @@ impl Workspace {
         self.shared(|core| core.releasedir(op, ino, fh))
     }
 
-    /// Fails: what an earlier jjfsd left may not be on the disk yet, and
-    /// nothing here puts it there.
-    pub fn fsync(&self, _op: &OpContext, _ino: InodeId) -> VfsResult<()> {
-        Err(super::read_only())
+    /// Success means that every write answered before survives a power cut, and
+    /// so does the record that says which file the bytes are of. With
+    /// `datasync` the times may be older.
+    pub fn fsync(
+        self: &Arc<Self>,
+        _op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        datasync: bool,
+    ) -> Reply<()> {
+        let taken = self.shared(|_core| {
+            self.check_open(ino, fh)?;
+            match self.states.file(ino) {
+                Some(file) => file.start_sync(),
+                None => Ok(None),
+            }
+        });
+        match taken {
+            Ok(Some(file)) => self.flush(Some(file), datasync),
+            Ok(None) => Reply::Ready(Ok(())),
+            Err(error) => Reply::Ready(Err(error)),
+        }
+    }
+
+    /// The same for the names in a directory, which are all in one index.
+    pub fn fsyncdir(self: &Arc<Self>, _op: &OpContext, fh: FileHandle) -> Reply<()> {
+        match check_directory_handle(fh) {
+            Ok(()) => self.flush(None, false),
+            Err(error) => Reply::Ready(Err(error)),
+        }
+    }
+
+    /// Flushes `file`, then what every record needs. A disk can take long, so
+    /// nothing is held meanwhile, and other requests go on.
+    fn flush(self: &Arc<Self>, file: Option<File>, datasync: bool) -> Reply<()> {
+        let Some(overlay) = self.states.overlay().cloned() else {
+            return Reply::Ready(Ok(()));
+        };
+        let workspace = Arc::clone(self);
+        let cancelled = CancellationToken::new();
+        let request = cancelled.clone();
+        let flush = move || {
+            workspace.source.for_request(&request).check()?;
+            HeldLock::check_none();
+            overlay.test_point("sync:taken");
+            let bytes = match &file {
+                Some(file) if datasync => file.sync_data(),
+                Some(file) => file.sync_all(),
+                None => Ok(()),
+            };
+            let synced = bytes.and_then(|()| overlay.sync_overlay_files());
+            synced.map_err(|error| match error.kind() {
+                // Somebody took the directory away, not the file of the caller.
+                io::ErrorKind::NotFound => VfsError::eio(format!("cannot sync: {error}")),
+                _ => error.into(),
+            })
+        };
+        Reply::Pending(Pending {
+            kind: PendingKind::SmallContent,
+            cancelled,
+            run: Box::new(flush),
+        })
     }
 
     /// Lists the directories of the ignored files that have several names, so

@@ -365,6 +365,27 @@ fn a_lookup_that_fails_or_is_given_up_leaves_no_inode() {
     assert_eq!(walk(&f, "b"), numbers[1]);
 }
 
+/// As for a program that was killed: the transport cancels the answer where it
+/// waits.
+#[test]
+fn a_lookup_that_is_cancelled_where_it_waits_leaves_no_inode() {
+    let f = tried(|fake| vec![sized(fake, "a", false)]);
+    let ino = list(&f, ROOT)[0].ino;
+    let hold = f.daemon.hold(|rpc, _| rpc == Rpc::StatFile);
+    let answer = pending(f.workspace.lookup(&f.op, ROOT, "a".as_ref()));
+    let cancel = answer.canceller();
+    let lookup = start(answer);
+    hold.wait_for(1);
+    assert!(stays(&f, ino));
+    cancel();
+    let error = soon(&lookup).unwrap_err();
+    assert_eq!(error.kind(), VfsErrorKind::Cancelled);
+    settle(&f);
+    assert!(!stays(&f, ino));
+    drop(hold);
+    assert_eq!(walk(&f, "a"), ino);
+}
+
 #[test]
 fn an_open_file_is_read_after_its_name_was_forgotten() {
     let f = tried(|fake| vec![tree(fake, "dir", vec![file(fake, "text")])]);

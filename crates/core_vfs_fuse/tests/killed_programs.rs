@@ -42,6 +42,7 @@ use crate::common::can_mount;
 use crate::common::eventually;
 use crate::common::mount_entry;
 use crate::tree::HeldFs;
+use crate::tree::State;
 use crate::tree::Tree;
 
 /// How long a program is watched that must not end.
@@ -68,6 +69,15 @@ def mapped(path):
     pages = mmap.mmap(os.open(path, os.O_RDONLY), 4, prot=mmap.PROT_READ)
     pages.madvise(mmap.MADV_RANDOM)
     return pages[:4]
+
+def found(path):
+    return str(os.stat(path).st_size).encode()
+
+def target(path):
+    return os.readlink(path + '-link').encode()
+
+def listed(path):
+    return ' '.join(sorted(os.listdir(os.path.dirname(path)))).encode()
 
 def in_a_thread(path):
     thread = threading.Thread(target=say, args=(direct, path))
@@ -149,9 +159,11 @@ fn signal_to(id: u32, signal: &str) {
     assert!(status.success(), "{command}");
 }
 
-/// A mount with one file of one page, `text`, whose reads wait.
+/// A mount with a file `f` of one page, `text`, and a symlink `f-link`.
 struct Place {
+    ino: InodeId,
     fs: HeldFs,
+    invalidator: Invalidator,
     operations: Arc<ReadOnly<HeldFs>>,
     session: Option<Session>,
     path: PathBuf,
@@ -159,13 +171,22 @@ struct Place {
 }
 
 impl Place {
+    /// The reads of the file wait.
     fn new(limit: usize) -> Self {
+        Self::with(limit, false, |state, ino| {
+            state.held.insert(ino);
+        })
+    }
+
+    /// `hold` says what waits. With `unchanging` the kernel keeps what it got.
+    fn with(limit: usize, unchanging: bool, hold: impl FnOnce(&mut State, InodeId)) -> Self {
         let at = MountPoint::new();
         let tree = Tree::new(at.owner);
         let ino = tree.file(InodeId::ROOT, "f", b"text");
+        tree.symlink(InodeId::ROOT, "f-link", "to");
         let fs = HeldFs::new(tree);
         fs.update(|state| {
-            state.held.insert(ino);
+            hold(state, ino);
             state.cancels_each = true;
         });
         let limit = NonZeroUsize::new(limit).unwrap();
@@ -175,12 +196,25 @@ impl Place {
             small_content: limit,
             large_content: limit,
         };
-        let operations = Arc::new(ReadOnly::new(fs.clone(), limits));
-        let config = SessionConfig::with_long_waits("killed", NonZeroUsize::new(2).unwrap());
-        let mounted = operations.clone();
-        let session = Session::mount(mounted, &at.path, &config, &Invalidator::new()).unwrap();
+        let workers = NonZeroUsize::new(2).unwrap();
+        let (operations, config) = if unchanging {
+            (
+                ReadOnly::unchanging(fs.clone(), limits),
+                SessionConfig::unchanging("killed", workers),
+            )
+        } else {
+            (
+                ReadOnly::new(fs.clone(), limits),
+                SessionConfig::with_long_waits("killed", workers),
+            )
+        };
+        let operations = Arc::new(operations);
+        let (mounted, invalidator) = (operations.clone(), Invalidator::new());
+        let session = Session::mount(mounted, &at.path, &config, &invalidator).unwrap();
         Self {
+            ino,
             fs,
+            invalidator,
             operations,
             session: Some(session),
             path: at.path.join("f"),
@@ -207,10 +241,10 @@ impl Place {
 
     /// Again and again for a while, as a daemon does that ends: a read may
     /// still be on its way to where it waits.
-    fn end_reads(&self) {
+    fn end_waits(&self) {
         let deadline = Instant::now() + WATCHED;
         while Instant::now() < deadline {
-            self.operations.end_reads_of_killed_programs();
+            self.operations.end_waits_of_killed_programs();
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -262,7 +296,7 @@ fn a_session_ends_without_the_answer_of_a_killed_program() {
     let ended = place.fs.state().ended;
     assert_eq!(ended, 0, "the kernel did not wait");
 
-    place.end_reads();
+    place.end_waits();
     // Long before the held answer gives up by itself.
     assert!(ends(&mut program));
     unmount.join().unwrap().unwrap();
@@ -286,7 +320,7 @@ fn the_reads_of_living_programs_go_on() {
             (second, first)
         };
         killed.signal("KILL");
-        place.end_reads();
+        place.end_waits();
         assert!(ends(&mut killed), "killed first: {killed_first}");
         assert!(!living.has_ended(), "killed first: {killed_first}");
         place.fs.release_all();
@@ -312,11 +346,11 @@ fn a_living_program_that_waits_for_the_same_page_gets_it() {
         thread::sleep(WATCHED);
         assert!(!killed.has_ended(), "{how}: the kernel did not wait");
 
-        place.end_reads();
+        place.end_waits();
         assert!(ends(&mut killed), "{how}");
         place.fs.wait("the second read", |state| state.offered == 2);
         // It waits for its own answer now, which nobody may end.
-        place.end_reads();
+        place.end_waits();
         assert!(!living.has_ended(), "{how}");
         place.fs.release_all();
         assert_eq!(living.said(), "text", "{how}");
@@ -337,7 +371,7 @@ fn what_the_kernel_reads_ahead_for_a_program_that_is_gone_goes_on() {
     living.until_it_waits();
     killed.signal("KILL");
     assert!(ends(&mut killed));
-    place.end_reads();
+    place.end_waits();
     assert!(!living.has_ended());
     place.fs.release_all();
     assert_eq!(living.said(), "text");
@@ -355,7 +389,7 @@ fn a_read_in_a_thread_ends_with_its_process_alone() {
     let mut killed = place.program("in_a_thread", 1);
     let mut living = place.program("in_a_thread", 2);
     killed.signal("KILL");
-    place.end_reads();
+    place.end_waits();
     assert!(ends(&mut killed));
     assert!(!living.has_ended());
     place.fs.release_all();
@@ -375,7 +409,7 @@ fn a_stopped_program_is_alive_until_it_is_killed() {
         program.signal("STOP");
     }
     killed.signal("KILL");
-    place.end_reads();
+    place.end_waits();
     assert!(ends(&mut killed));
     assert!(!stopped.has_ended());
     place.fs.release_all();
@@ -402,12 +436,151 @@ fn a_program_under_a_debugger_is_alive_until_it_is_killed() {
     }
     let child = child.trim().parse().unwrap();
     signal_to(child, "TERM");
-    place.end_reads();
+    place.end_waits();
     let status = std::fs::read_to_string(format!("/proc/{child}/status")).unwrap();
     assert!(status.contains("\nState:\tD"), "{status}");
 
     signal_to(child, "KILL");
-    place.end_reads();
+    place.end_waits();
     assert!(ends(&mut debugger));
+    place.unmount();
+}
+
+/// Something that a program asks for and that waits.
+struct Question {
+    what: &'static str,
+    /// How the program asks (see [`SCRIPT`]), and what it gets.
+    how: &'static str,
+    answer: &'static str,
+    hold: fn(&mut State, InodeId),
+    /// The kernel lets the second program that asks wait for the first.
+    shared: bool,
+    unchanging: bool,
+}
+
+const QUESTIONS: [Question; 6] = [
+    Question {
+        what: "lookup",
+        how: "found",
+        answer: "4",
+        hold: |state, _| {
+            state.held_names.insert("f".into());
+        },
+        shared: true,
+        unchanging: false,
+    },
+    Question {
+        what: "getattr",
+        how: "found",
+        answer: "4",
+        hold: |state, ino| {
+            state.held_attributes.insert(ino);
+        },
+        shared: false,
+        unchanging: false,
+    },
+    Question {
+        what: "opendir",
+        how: "listed",
+        answer: "f f-link",
+        hold: |state, _| {
+            state.held_directories.insert(InodeId::ROOT);
+        },
+        shared: false,
+        unchanging: false,
+    },
+    Question {
+        what: "readdir",
+        how: "listed",
+        answer: "f f-link",
+        hold: |state, _| {
+            state.held_listings.insert(InodeId::ROOT);
+        },
+        shared: false,
+        unchanging: false,
+    },
+    Question {
+        what: "readlink",
+        how: "target",
+        answer: "to",
+        hold: |state, _| state.holds_targets = true,
+        shared: false,
+        unchanging: false,
+    },
+    // The kernel keeps the target in a page.
+    Question {
+        what: "readlink into the page cache",
+        how: "target",
+        answer: "to",
+        hold: |state, _| state.holds_targets = true,
+        shared: true,
+        unchanging: true,
+    },
+];
+
+/// Whatever a killed program asks, it goes without the answer. A living one
+/// that asks the same gets the right answer, also if it waited for that of the
+/// killed one.
+#[test]
+fn every_wait_of_a_killed_program_ends_and_no_other() {
+    if !can_mount() {
+        return;
+    }
+    for question in QUESTIONS {
+        let (what, how) = (question.what, question.how);
+        let mut place = Place::with(2, question.unchanging, question.hold);
+        let mut killed = place.program(how, 1);
+        let mut living = if question.shared {
+            let living = place.start(how);
+            living.until_it_waits();
+            assert_eq!(place.offered(), 1, "{what}: it asked itself");
+            living
+        } else {
+            place.program(how, 2)
+        };
+        killed.signal("KILL");
+        thread::sleep(WATCHED);
+        assert!(!killed.has_ended(), "{what}: the kernel did not wait");
+
+        place.end_waits();
+        assert!(ends(&mut killed), "{what}");
+        assert!(!living.has_ended(), "{what}");
+        // Its own question, if it waited for the other one before.
+        assert_eq!(place.offered(), 2, "{what}");
+        place.fs.release_all();
+        assert_eq!(living.said(), question.answer, "{what}");
+        place.unmount();
+        let state = place.fs.state();
+        let handles = (state.open.len(), state.wrong_releases);
+        drop(state);
+        assert_eq!(handles, (0, 0), "{what}");
+    }
+}
+
+/// The kernel gives back what it got: one reference for each lookup that was
+/// answered, and none for the one that was ended.
+#[test]
+fn a_lookup_that_was_ended_gives_no_reference() {
+    if !can_mount() {
+        return;
+    }
+    let mut place = Place::with(2, false, QUESTIONS[0].hold);
+    let mut killed = place.program("found", 1);
+    killed.signal("KILL");
+    place.end_waits();
+    assert!(ends(&mut killed));
+    place.fs.release_all();
+    let mut living = place.start("found");
+    assert_eq!(living.said(), "4");
+    let answered = place.fs.calls("lookup") - 1;
+    assert!(answered > 0);
+    place.invalidator.entry(InodeId::ROOT, "f".as_ref());
+    place.invalidator.flush(common::PATIENCE).unwrap();
+    let ino = place.ino;
+    place
+        .fs
+        .wait("the forget", |state| state.forgotten.contains_key(&ino));
+    let forgotten = place.fs.state().forgotten[&ino];
+    assert_eq!(forgotten, answered as u64);
     place.unmount();
 }

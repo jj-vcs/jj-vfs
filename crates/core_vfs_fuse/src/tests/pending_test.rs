@@ -230,18 +230,18 @@ fn closing_cancels_what_runs_and_only_that() {
 }
 
 #[test]
-fn only_the_reads_of_those_who_are_gone_end() {
+fn only_the_jobs_of_those_who_are_gone_end() {
     let waiters = waiters(3);
     let dropped = Arc::new(AtomicUsize::new(0));
     let (told_tx, told) = mpsc::channel();
     let mut gates = Vec::new();
-    let mut submit = |what: &'static str, reader| {
+    let mut submit = |what: &'static str, asker| {
         let (gate, held) = mpsc::channel::<()>();
         gates.push(gate);
         let (started, cancelled) = (told_tx.clone(), told_tx.clone());
         let reply = Dropped(dropped.clone());
         waiters.submit_for(
-            reader,
+            asker,
             move || {
                 let _reply = reply;
                 started.send("started").unwrap();
@@ -250,19 +250,19 @@ fn only_the_reads_of_those_who_are_gone_end() {
             Some(Box::new(move || cancelled.send(what).unwrap())),
         );
     };
-    for (what, reader) in [("gone", Some(1)), ("alive", Some(2)), ("no read", None)] {
-        submit(what, reader);
+    for (what, asker) in [("gone", Some(1)), ("alive", Some(2)), ("nobody", None)] {
+        submit(what, asker);
         assert_eq!(told.recv_timeout(PATIENCE), Ok("started"));
     }
     // These wait for a thread.
-    for reader in [Some(1), Some(2), None, Some(1)] {
-        submit("must not be cancelled", reader);
+    for asker in [Some(1), Some(2), None, Some(1)] {
+        submit("must not be cancelled", asker);
     }
-    waiters.end_reads(|reader| reader == 1);
+    waiters.end_waits(|asker| asker == 1);
     assert_eq!(told.try_iter().collect::<Vec<_>>(), ["gone"]);
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
     // Each is told once.
-    waiters.end_reads(|reader| reader == 1);
+    waiters.end_waits(|asker| asker == 1);
     assert!(told.try_recv().is_err());
     assert_eq!(waiters.0.queue().waiting.len(), 2);
 }

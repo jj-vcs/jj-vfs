@@ -89,11 +89,23 @@ struct Watch {
     panics: Option<(&'static str, bool)>,
     /// Writes wait while this is set, until they are cancelled.
     hold: bool,
+    /// The same for creates.
+    holds_creates: bool,
     waiting: usize,
     cancelled: usize,
     /// The errno of every `fsync`.
     sync_fails: Option<i32>,
     forgotten: HashMap<InodeId, u64>,
+}
+
+impl Watch {
+    fn holds(&self, op: &str) -> bool {
+        match op {
+            "write" => self.hold,
+            "create" => self.holds_creates,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -145,7 +157,7 @@ impl Changing {
         if panics.is_some() {
             return Answer::pending(Wait::Short, || panic!("expected by the test"));
         }
-        if op != "write" || !self.watch().hold {
+        if !self.watch().holds(op) {
             return Answer::Ready(run(&self.fs.tree().core));
         }
         let cancels = self.clone();
@@ -155,7 +167,7 @@ impl Changing {
                 .watch
                 .1
                 .wait_timeout_while(changing.watch(), PATIENCE, |watch| {
-                    watch.hold && watch.cancelled == 0
+                    watch.holds(op) && watch.cancelled == 0
                 })
                 .unwrap();
             assert!(!timeout.timed_out());
@@ -933,7 +945,7 @@ fn a_write_of_a_killed_program_is_made() {
         .unwrap();
     fs.wait("the write", |watch| watch.waiting == 1);
     program.kill().unwrap();
-    operations.end_reads_of_killed_programs();
+    operations.end_waits_of_killed_programs();
     thread::sleep(Duration::from_millis(300));
     let ended = program.try_wait().unwrap();
     let cancelled = fs.watch().cancelled;
@@ -945,4 +957,43 @@ fn a_write_of_a_killed_program_is_made() {
     let flags = OpenFlags::new(libc::O_RDONLY);
     let fh = tree.core.open(&tree.op, ino, flags).unwrap().fh;
     assert_eq!(tree.core.read(&tree.op, ino, fh, 0, 10).unwrap(), [0; 4]);
+}
+
+/// A name that was asked for is there, and its handle is closed.
+#[test]
+fn a_create_of_a_killed_program_is_made() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let fs = Changing::new(Tree::new(at.owner));
+    let operations = Arc::new(ReadWrite::new(fs.clone(), limits(NonZeroUsize::MIN)));
+    let mounted = operations.clone();
+    let session = Session::mount(mounted, &at.path, &config(), &Invalidator::new()).unwrap();
+    fs.update(|watch| watch.holds_creates = true);
+    let mut program = Command::new("dd")
+        .arg(format!("of={}", at.path.join("new").display()))
+        .args(["if=/dev/null"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    fs.wait("the create", |watch| watch.waiting == 1);
+    program.kill().unwrap();
+    for _ in 0..10 {
+        operations.end_waits_of_killed_programs();
+        thread::sleep(Duration::from_millis(30));
+    }
+    let ended = program.try_wait().unwrap();
+    let cancelled = fs.watch().cancelled;
+    fs.update(|watch| watch.holds_creates = false);
+    program.wait().unwrap();
+    session.unmount().unwrap();
+    assert_eq!((ended, cancelled), (None, 0));
+    let tree = fs.fs.tree();
+    let found = tree.core.lookup(&tree.op, ROOT, OsStr::new("new")).unwrap();
+    assert!(matches!(found, LookupResult::Found(_)));
+    let state = fs.fs.state();
+    let handles = (state.open.len(), state.wrong_releases);
+    drop(state);
+    assert_eq!(handles, (0, 0));
 }

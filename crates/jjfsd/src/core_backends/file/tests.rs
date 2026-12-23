@@ -621,7 +621,8 @@ fn content_that_was_replaced_holds_up_no_read() {
     hold.wait_for(1);
     let new = file.f.tree_file("new", b"other", true);
     file.state().replace(new);
-    assert_eq!(soon(&start(pending(file.start(0, 5)))).unwrap(), b"other");
+    // The old request may have fetched the new content already.
+    assert_eq!(answer_soon(file.start(0, 5)).unwrap(), b"other");
     drop(hold);
     assert_eq!(soon(&old).unwrap(), b"other");
 }

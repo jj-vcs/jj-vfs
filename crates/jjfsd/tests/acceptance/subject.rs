@@ -365,6 +365,7 @@ impl Subject {
         let mut session = next_session(&runtime, &mut daemon, &mut child, &log);
         let attach = expect_attach(&runtime, &mut session, &root);
         wait_until_mounted(&mut child, &mount, &log);
+        check_only_reads(binary, &mount);
         Subject {
             child: Some(child),
             mount,
@@ -990,6 +991,7 @@ impl Subject {
         let mut session = next_session(&self.runtime, &mut self.daemon, &mut child, &self.log);
         self.attach = expect_attach(&self.runtime, &mut session, &root);
         wait_until_mounted(&mut child, &self.mount, &self.log);
+        check_only_reads(&self.binary, &self.mount);
         self.child = Some(child);
         self.session = session;
         self.dirty_notices = 0;
@@ -1345,6 +1347,7 @@ fn spawn_jjfsd(
     shutdown_wait: u32,
     fuse_threads: u16,
 ) -> Child {
+    let fuse_threads = binary.implementation.fuse_threads(fuse_threads);
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1618,6 +1621,18 @@ fn next_session(
     }
 }
 
+/// Fails (RED) if `binary` was named as one that only reads and its mount takes
+/// a new file: that run would leave out what such a jjfsd has to be tested for.
+fn check_only_reads(binary: &Binary, mount: &Path) {
+    if binary.implementation.only_reads() {
+        check_eq!(
+            observe::errno(fs::write(mount.join("a-change"), "")),
+            Some(libc::EROFS),
+            "a new file on the mount of a jjfsd that is said to only read"
+        );
+    }
+}
+
 /// Waits for the mount to appear. A jjfsd that exits first, or does not mount
 /// in time, fails the scenario (the guard then ends it).
 fn wait_until_mounted(child: &mut ChildGuard, mount: &Path, log: &Path) {
@@ -1736,6 +1751,24 @@ mod tests {
     }
 
     /// Notices do not extend the time a request has.
+    /// A jjfsd that takes changes cannot be named as one that only reads.
+    #[test]
+    #[should_panic(expected = "RED: a new file on the mount of a jjfsd that is said to only read")]
+    fn a_writable_subject_is_not_taken_for_one_that_only_reads() {
+        const WHAT: &str = "RED: a new file on the mount of a jjfsd that is said to only read";
+        assert!(
+            crate::harness::prerequisites("read-only self test", crate::harness::MOUNT),
+            "{WHAT} (no FUSE to see it with)"
+        );
+        let mut binary = Binary::for_self_tests().clone();
+        binary.implementation = Implementation::CoreVfsReadOnly;
+        let _ = Subject::start_binary(
+            &binary,
+            &crate::fixture::workspace_tree(),
+            &StartOptions::default(),
+        );
+    }
+
     /// A stop that only could not check ignored files is told from one that
     /// left changes, or said anything else.
     #[test]
@@ -1837,7 +1870,8 @@ mod tests {
             return;
         }
         let tree = crate::fixture::workspace_tree();
-        let mut subject = Subject::start(Implementation::from_env(), &tree);
+        let mut subject =
+            Subject::start_binary(Binary::for_self_tests(), &tree, &StartOptions::default());
         fs::write(&subject.log, "the last words\n").unwrap();
         subject.freeze();
         let pending = subject.begin_snapshot();
@@ -1864,7 +1898,8 @@ mod tests {
         }
         let tree = crate::fixture::workspace_tree();
         for by_id in [false, true] {
-            let mut subject = Subject::start(Implementation::from_env(), &tree);
+            let mut subject =
+                Subject::start_binary(Binary::for_self_tests(), &tree, &StartOptions::default());
             let hold = if by_id {
                 Hold::Id(subject.root_id(&tree.subtree("src/deep")))
             } else {

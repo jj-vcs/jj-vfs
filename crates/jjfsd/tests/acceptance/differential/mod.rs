@@ -184,6 +184,17 @@ fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
         let binaries = [("baseline", pair.baseline), ("candidate", pair.candidate)];
         manifest::record(&format!("differential/{name}"), outcome, &binaries, details);
     };
+    if [pair.baseline, pair.candidate]
+        .iter()
+        .any(|binary| binary.implementation.only_reads())
+    {
+        // Every sequence snapshots and checks out at least.
+        record("left out", &[]);
+        harness::loud(&format!(
+            "LEFT OUT differential/{name}: it needs two mounts that take changes"
+        ));
+        return;
+    }
     let (result, expired) = watch::watched(STEP_LIMIT, || {
         harness::prerequisites(&format!("differential/{name}"), harness::MOUNT).then(|| body(&pair))
     });
@@ -413,7 +424,7 @@ mod self_test {
     }
 
     fn legacy_twice(tamper: Option<fn(&mut side::Facts)>) -> Option<Pair<'static>> {
-        let legacy = Binary::under_test(Implementation::from_env());
+        let legacy = Binary::for_self_tests();
         harness::prerequisites("differential self test", harness::MOUNT).then_some(Pair {
             baseline: legacy,
             candidate: legacy,
@@ -434,7 +445,7 @@ mod self_test {
             (CANDIDATE_BIN, CANDIDATE_IMPL)
         );
 
-        let one = Binary::under_test(Implementation::from_env());
+        let one = Binary::for_self_tests();
         let mut other = one.clone();
         assert_eq!(check_two(false, one, &other), Ok(()));
         let error = check_two(true, one, &other).unwrap_err();

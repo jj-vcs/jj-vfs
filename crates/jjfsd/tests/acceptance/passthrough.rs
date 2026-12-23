@@ -46,6 +46,10 @@ const LIMIT: Duration = Duration::from_secs(180);
 /// `active` or `inactive`, or `unknown: ` and why, for jjfsd processes of
 /// `binary` with this run's settings.
 pub fn measured(binary: &Binary) -> String {
+    if binary.implementation.only_reads() {
+        // It takes no file to measure with, and has no passthrough.
+        return "not measured".to_owned();
+    }
     static MEASURED: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
     let mut measured = MEASURED.lock().unwrap_or_else(PoisonError::into_inner);
     measured
@@ -87,7 +91,6 @@ fn is_active(binary: &Binary) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::Implementation;
     use crate::subject::passthrough_setting;
 
     /// The measurement takes an answer from a frozen jjfsd for one of the
@@ -97,7 +100,7 @@ mod tests {
         if !harness::prerequisites("freeze self test", harness::MOUNT) {
             return;
         }
-        let binary = Binary::under_test(Implementation::from_env());
+        let binary = Binary::for_self_tests();
         let mut subject =
             Subject::start_binary(binary, &workspace_tree(), &StartOptions::default());
         // Tracked, so the kernel never serves it alone.
@@ -126,7 +129,7 @@ mod tests {
         if !harness::prerequisites("passthrough self test", harness::MOUNT) {
             return;
         }
-        let seen = measured(Binary::under_test(Implementation::from_env()));
+        let seen = measured(Binary::for_self_tests());
         let status = fs::read_to_string("/proc/self/status").unwrap();
         let capabilities = (status.lines())
             .find_map(|line| line.strip_prefix("CapEff:"))

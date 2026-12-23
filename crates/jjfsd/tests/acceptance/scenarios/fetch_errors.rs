@@ -66,7 +66,7 @@ fn tree() -> Tree {
 
 #[test]
 fn fetch_errors() {
-    harness::run("fetch_errors", harness::MOUNT, |implementation| {
+    harness::run_reading("fetch_errors", harness::MOUNT, |implementation| {
         let tree = tree();
         let mut subject = Subject::start(implementation, &tree);
         check_eq!(
@@ -146,6 +146,9 @@ fn fetch_errors() {
             "an absent name below it"
         );
 
+        if !harness::takes_changes("a snapshot") {
+            return;
+        }
         check!(
             subject.snapshot().expect("snapshot").is_empty(),
             "failed reads are no changes"

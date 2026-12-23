@@ -31,7 +31,7 @@ use crate::subject::Subject;
 
 #[test]
 fn instance_id() {
-    harness::run("instance_id", harness::MOUNT, |implementation| {
+    harness::run_reading("instance_id", harness::MOUNT, |implementation| {
         let tree = workspace_tree();
         let mut subject = Subject::start(implementation, &tree);
         let first = subject.instance_id().to_owned();
@@ -43,6 +43,9 @@ fn instance_id() {
             "not 32 lowercase hex digits: {first:?}"
         );
 
+        if !harness::takes_changes("a write held across restarts") {
+            return;
+        }
         // The write is still held after jj-daemon came back, and the id says
         // so.
         fs::write(subject.join("a.txt"), "unretired").unwrap();

@@ -145,10 +145,11 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::binary::Binary;
     use crate::fixture::workspace_tree;
     use crate::harness;
-    use crate::harness::Implementation;
     use crate::observe;
+    use crate::subject::StartOptions;
     use crate::subject::Subject;
 
     /// A call blocked on a frozen jjfsd returns once the watchdog has killed
@@ -158,10 +159,13 @@ mod tests {
         if !harness::prerequisites("watchdog self test", harness::MOUNT) {
             return;
         }
-        let implementation = Implementation::from_env();
-        let other = Subject::start(implementation, &workspace_tree());
+        let start = || {
+            let options = StartOptions::default();
+            Subject::start_binary(Binary::for_self_tests(), &workspace_tree(), &options)
+        };
+        let other = start();
         let (result, said) = watched(Duration::from_secs(120), || {
-            let mut subject = Subject::start(implementation, &workspace_tree());
+            let mut subject = start();
             subject.freeze();
             // From here on the time is short: the start above may be slow.
             CURRENT.with_borrow(|current| {

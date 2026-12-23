@@ -45,6 +45,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::clock::Clock;
@@ -69,6 +70,12 @@ use crate::overlay_index::PersistKind;
 /// becomes the file's content. It may note the size it learns.
 pub type Fetch<'a> = &'a mut dyn FnMut(&mut LocalFile, Option<u64>) -> VfsResult<Vec<u8>>;
 
+/// The kernel takes the times of a written file from a clock that moves on with
+/// each timer tick: every 10 ms with the slowest setting (`CONFIG_HZ=100`), 1
+/// ms with the fastest. So such a time is up to a tick too early. This is twice
+/// the longest, for a tick that comes late.
+const COARSE_CLOCK: Duration = Duration::from_millis(20);
+
 /// Where a file's content is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JjFileState {
@@ -91,6 +98,11 @@ pub(crate) struct LocalAttrs {
     pub(crate) atime: Option<SystemTime>,
     pub(crate) mtime: Option<SystemTime>,
     pub(crate) ctime: Option<SystemTime>,
+    /// The bytes file has the `mtime` too, see [`LocalFile::shown_attr`].
+    kept: bool,
+    /// The last `ctime` that somebody saw. A program can set the `mtime` to an
+    /// older one, so that says nothing about when it was seen.
+    seen: Option<SystemTime>,
     /// The staging file is hard-linked into a pin for an upload.
     pinned: bool,
     /// The id the last snapshot's upload returned for this content, if it
@@ -164,8 +176,19 @@ fn ctime_of(metadata: &fs::Metadata) -> SystemTime {
     let seconds = metadata.ctime();
     let nanos = u32::try_from(metadata.ctime_nsec()).unwrap_or(0);
     match u64::try_from(seconds) {
-        Ok(seconds) => SystemTime::UNIX_EPOCH + std::time::Duration::new(seconds, nanos),
+        Ok(seconds) => SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos),
         Err(_) => SystemTime::UNIX_EPOCH,
+    }
+}
+
+/// The time of the last change that a restart shows, from the times of the
+/// bytes file. Nobody can set `ctime`, so the kernel gives it that of its
+/// coarser clock when the `mtime` is set. So close to it, the `mtime` says
+/// better when that was, and is not before a time that somebody saw.
+fn ctime_after_restart(mtime: SystemTime, ctime: SystemTime) -> SystemTime {
+    match mtime.duration_since(ctime) {
+        Ok(late) if late < COARSE_CLOCK => mtime,
+        _ => ctime,
     }
 }
 
@@ -327,6 +350,29 @@ impl LocalFile {
         }
     }
 
+    /// Shows `time`, which is stored for this file, instead of the clock.
+    pub fn remember_time(&mut self, time: SystemTime) {
+        (self.time, self.recorded) = (Some(time), Some(time));
+    }
+
+    /// The modification time that this clean file has shown and that is not
+    /// stored yet, for who stores it without the lock of the file. Call
+    /// [`Self::time_stored`] then.
+    pub fn time_to_store(&self) -> Option<SystemTime> {
+        if self.is_dirty() {
+            return None;
+        }
+        let shown = self.local.mtime.or(self.time);
+        shown.filter(|time| self.recorded != Some(*time))
+    }
+
+    /// `time` is stored for this file now, if it is still clean.
+    pub fn time_stored(&mut self, time: SystemTime) {
+        if !self.is_dirty() {
+            self.recorded = Some(time);
+        }
+    }
+
     pub fn state(&self) -> &JjFileState {
         &self.state
     }
@@ -446,6 +492,12 @@ impl LocalFile {
         if let Some(origin_path) = self.origin_path() {
             overlay.note_staging_origin(&staging, crate::manifest::Origin::Committed(origin_path));
         }
+        self.turn_dirty(overlay, staging);
+        Ok(())
+    }
+
+    /// The content of this clean file is in `staging` from now on.
+    fn turn_dirty(&mut self, overlay: &Overlay, staging: PathBuf) {
         // The content is about to change: the time recorded for the path
         // must never come back for what a later checkout puts there.
         if let Some(path) = self.origin_path() {
@@ -459,7 +511,20 @@ impl LocalFile {
         self.size = None;
         self.local.pinned = false;
         self.publish_rules();
-        Ok(())
+    }
+
+    /// Makes this clean file a changed one, and announces it. `bytes` has all
+    /// that the change keeps of the content, and the index names it for this
+    /// file (see [`crate::classify::Classifier::record_change`]), so that a
+    /// restart finds the same.
+    pub fn change_to(&mut self, overlay: &Overlay, bytes: PathBuf) {
+        // Here and not at the write, which finds the file changed already.
+        self.local.seen = self.local.ctime.or(self.local.mtime).or(self.time);
+        self.turn_dirty(overlay, bytes);
+        let next = overlay.record_mutation();
+        if let JjFileState::Dirty { generation, .. } = &mut self.state {
+            *generation = next;
+        }
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless
@@ -641,16 +706,126 @@ impl LocalFile {
         data: &[u8],
         fetch: Fetch<'_>,
     ) -> VfsResult<u32> {
+        let (_, written) = self.write_bytes(clock, overlay, offset, data, fetch)?;
+        written
+    }
+
+    /// As [`Self::write`], for a file whose changes a restart shows again. No
+    /// time that was shown may go back then ([`Self::shown_attr`]).
+    pub(crate) fn write_and_keep_time(
+        &mut self,
+        clock: &dyn Clock,
+        overlay: &Overlay,
+        offset: u64,
+        data: &[u8],
+        fetch: Fetch<'_>,
+    ) -> VfsResult<u32> {
+        let (bytes, written) = self.write_bytes(clock, overlay, offset, data, fetch)?;
+        self.local.kept = false;
+        // The kernel's time for this write can be before the one that was
+        // shown, but only by as much as its clock is coarse.
+        let since_seen = self.local.seen.zip(self.local.mtime);
+        let since_seen = since_seen.and_then(|(seen, now)| now.duration_since(seen).ok());
+        if since_seen.is_some_and(|since| since < COARSE_CLOCK) {
+            // A failed write can have changed some bytes, and the time.
+            self.keep_time_in(clock, &bytes);
+        }
+        written
+    }
+
+    /// The bytes file, and how the write of `data` to it went.
+    fn write_bytes(
+        &mut self,
+        clock: &dyn Clock,
+        overlay: &Overlay,
+        offset: u64,
+        data: &[u8],
+        fetch: Fetch<'_>,
+    ) -> VfsResult<(fs::File, VfsResult<u32>)> {
         let written = u32::try_from(data.len())
             .map_err(|_| VfsError::invalid_argument("write larger than 4 GiB"))?;
         self.make_dirty(overlay, None, fetch)?;
         self.record(clock, overlay, true);
         self.unpin(overlay)?;
-        self.open_staging_for_write()?
-            .write_all_at(data, offset)
-            .map_err(|error| self.staging_error(error))?;
-        self.local.unwritten = false;
-        Ok(written)
+        let bytes = self.open_staging_for_write()?;
+        let written = match bytes.write_all_at(data, offset) {
+            Ok(()) => {
+                self.local.unwritten = false;
+                Ok(written)
+            }
+            Err(error) => Err(self.staging_error(error)),
+        };
+        Ok((bytes, written))
+    }
+
+    /// The attributes of a changed file, to show them. From then on a restart
+    /// shows the same time of the change. Setting it costs about as much as a
+    /// small write, so a time that nobody asks for is left to the kernel.
+    pub(crate) fn shown_attr(&mut self, clock: &dyn Clock) -> VfsResult<BackendAttr> {
+        self.keep_time(clock);
+        let mut attr = self.dirty_attr(clock)?;
+        if self.overlay_ino.is_some() {
+            // It shows the times of its bytes file, which can be a changed one
+            // that a restart brought back.
+            attr.ctime = ctime_after_restart(attr.mtime, attr.ctime);
+        }
+        self.local.seen = Some(attr.ctime);
+        Ok(attr)
+    }
+
+    /// For a change that is not a write: its time is not on the bytes file.
+    pub(crate) fn forget_kept_time(&mut self) {
+        self.local.kept = false;
+    }
+
+    /// Sets the time that the file shows on its bytes file, unless it is there.
+    /// Best effort: the change is made, whatever comes of this.
+    pub(crate) fn keep_time(&mut self, clock: &dyn Clock) {
+        if self.local.kept || !self.is_dirty() || self.overlay_ino.is_some() {
+            return;
+        }
+        match self.open_staging_for_write() {
+            Ok(bytes) => self.keep_time_in(clock, &bytes),
+            Err(error) => {
+                tracing::warn!("cannot keep the time of a file for a restart: {error}");
+                self.local.kept = true;
+            }
+        }
+    }
+
+    /// Sets the time that the file shows on `bytes`, its bytes file. The one
+    /// that the kernel gives it there is of a coarser clock, so some ms older.
+    /// An ignored file shows that one, so it needs nothing.
+    fn keep_time_in(&mut self, clock: &dyn Clock, bytes: &fs::File) {
+        if self.overlay_ino.is_some() {
+            return;
+        }
+        // Once for each change, even if it fails.
+        self.local.kept = true;
+        let time = &mut self.time;
+        let shown = self
+            .local
+            .mtime
+            .unwrap_or_else(|| *time.get_or_insert_with(|| clock.now()));
+        let kept = bytes.set_modified(shown).and_then(|()| bytes.metadata());
+        match kept {
+            // The ctime is now the time of this call, so it is not shown. But
+            // if what a restart shows is earlier than ours, by the clock tick,
+            // it would be a time before the one that was seen.
+            Ok(metadata) => {
+                let kept = ctime_of(&metadata);
+                // If a program has set an older `mtime`, that does not help a
+                // restart. But until then no time goes back.
+                let shown = ctime_after_restart(shown, kept).max(self.local.seen.unwrap_or(kept));
+                self.local.ctime = Some(self.local.ctime.map_or(shown, |ours| ours.min(shown)));
+                if self.local.seen.is_some_and(|seen| kept >= seen) {
+                    // The clock of the kernel is past the look: its times for
+                    // the writes to come will do.
+                    self.local.seen = None;
+                }
+            }
+            Err(error) => tracing::warn!("cannot keep the time of a file for a restart: {error}"),
+        }
     }
 
     /// Whether a `setattr` changes what jj records, so that the file becomes
@@ -905,7 +1080,7 @@ impl LocalFile {
             .and_then(|metadata| {
                 let ctime = u32::try_from(metadata.ctime_nsec()).ok().and_then(|nanos| {
                     let seconds = u64::try_from(metadata.ctime()).ok()?;
-                    Some(SystemTime::UNIX_EPOCH + std::time::Duration::new(seconds, nanos))
+                    Some(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos))
                 });
                 Some((metadata.accessed().ok()?, metadata.modified().ok()?, ctime))
             });
@@ -1142,7 +1317,10 @@ impl LocalFile {
         let metadata = metadata.map_err(|error| self.staging_error(error))?;
         // `None` on a file system without that time.
         self.local.mtime = metadata.modified().ok();
-        self.local.ctime = Some(ctime_of(&metadata));
+        let ctime = ctime_of(&metadata);
+        let mtime = self.local.mtime.unwrap_or(ctime);
+        self.local.ctime = Some(ctime_after_restart(mtime, ctime));
+        self.local.kept = true;
         Ok(())
     }
 

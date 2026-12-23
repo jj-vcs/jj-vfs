@@ -1,0 +1,97 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! How a session mounts and what it asks of the kernel.
+
+use std::num::NonZeroU16;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+/// How to mount and serve a file system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// The source shown in the mount table.
+    pub fs_name: String,
+    /// Threads that read requests and call [`Operations`]. A call occupies its
+    /// worker until it returns, not until the request is answered. More than
+    /// one is supported on Linux.
+    ///
+    /// [`Operations`]: crate::Operations
+    pub workers: NonZeroUsize,
+    pub cache: CacheTtls,
+    pub kernel: KernelOptions,
+}
+
+impl SessionConfig {
+    /// No kernel caching of entries and attributes, and no kernel options.
+    pub fn new(fs_name: impl Into<String>, workers: NonZeroUsize) -> Self {
+        Self {
+            fs_name: fs_name.into(),
+            workers,
+            cache: CacheTtls::default(),
+            kernel: KernelOptions::default(),
+        }
+    }
+}
+
+/// How long the kernel may answer from its caches. Zero, the default, makes it
+/// ask every time. Anything longer is safe only if every change the kernel did
+/// not make itself is invalidated (see [`Invalidator`]).
+///
+/// [`Invalidator`]: crate::Invalidator
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheTtls {
+    pub entry: Duration,
+    pub attr: Duration,
+    /// For a name that does not exist. Zero replies `ENOENT` instead of a
+    /// negative entry.
+    pub negative: Duration,
+}
+
+impl CacheTtls {
+    /// The one timeout for an entry together with its attributes, where fuser
+    /// takes no separate ones (`readdirplus` and `create`). The shorter, so
+    /// that neither outlives its own timeout.
+    pub fn listed_entry(&self) -> Duration {
+        self.entry.min(self.attr)
+    }
+}
+
+/// Kernel features to ask for. A kernel that refuses one costs speed, never
+/// correctness, so a refusal is logged and the session goes on without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelOptions {
+    /// Run `lookup` and `readdir` of one directory at the same time
+    /// (`FUSE_PARALLEL_DIROPS`).
+    pub parallel_dirops: bool,
+    /// Ask for entries with attributes when a listing is likely to be followed
+    /// by a stat of each entry (`FUSE_DO_READDIRPLUS`, adaptive).
+    pub readdirplus: bool,
+    /// Cache symlink targets (`FUSE_CACHE_SYMLINKS`).
+    pub cache_symlinks: bool,
+    /// Acknowledge writes from the page cache (`FUSE_WRITEBACK_CACHE`). The
+    /// kernel drops acknowledged writes if the daemon crashes. Left off if
+    /// [`Self::passthrough`] is on.
+    pub writeback_cache: bool,
+    /// Let an open be served from a backing file (`FUSE_PASSTHROUGH`). The
+    /// mount then counts as one level of file system stacking.
+    pub passthrough: bool,
+    /// Fail reads of an aborted connection with `ECONNABORTED` instead of
+    /// `ENODEV` (`FUSE_ABORT_ERROR`). The session ends cleanly either way.
+    pub abort_error: bool,
+    /// Background requests the kernel sends before it blocks callers; its
+    /// congestion threshold becomes three quarters of it. `None` keeps the
+    /// kernel's default.
+    pub max_background: Option<NonZeroU16>,
+}

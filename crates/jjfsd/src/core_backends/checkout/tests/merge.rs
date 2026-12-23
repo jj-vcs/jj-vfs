@@ -531,3 +531,37 @@ fn an_inode_that_is_made_again_after_a_checkout_is_of_the_new_tree() {
     assert_eq!(files.content("a"), "other");
     assert_eq!(files.content("dir/b"), "other b");
 }
+
+/// The checkout of the commit without them comes after the snapshot.
+#[test]
+fn a_file_renamed_to_an_ignored_name_stays_after_the_checkout_and_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::start_with_rules(dir.path(), "*.log\n");
+    files.rename("a", "a.log");
+    let outcome = files.snapshot().unwrap();
+    assert_eq!(files.reported(&outcome), map([("a", "(deleted)")]));
+    let root = files.tree(&[(".gitignore", "*.log\n")], &[("b", "old b")]);
+    files.checkout(&root, Some(outcome.snapshot_gen)).unwrap();
+    assert_eq!(files.content("a.log"), "old a");
+    assert!(files.snapshot().unwrap().entries.is_empty());
+    drop(files);
+    let files = Files::start_with_rules(dir.path(), "*.log\n");
+    assert_eq!(files.content("a.log"), "old a");
+    let ino = files.find("a.log").into();
+    assert!(files.overlay.classifier().is_ignored_node(ino));
+}
+
+/// Without a generation to keep, a checkout refuses any change.
+#[test]
+fn a_strict_checkout_refuses_a_file_renamed_to_an_ignored_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::start_with_rules(dir.path(), "*.log\n");
+    files.rename("a", "a.log");
+    let root = files.tree(&[(".gitignore", "*.log\n")], &[("b", "old b")]);
+    let refused = files.checkout(&root, None);
+    assert!(
+        matches!(refused, Err(ControlFailure::Dirty(_))),
+        "{refused:?}"
+    );
+    assert_eq!(files.content("a.log"), "old a");
+}

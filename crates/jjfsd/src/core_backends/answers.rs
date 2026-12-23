@@ -21,15 +21,20 @@
 //!   and fetches on the way. The caller holds the [`Answers`] while it asks the
 //!   core again.
 //! * **A failure is an answer, too:** "not known", so that the name is in doubt
-//!   and counts as not ignored. After the first one nothing more is fetched. So
-//!   with a jj-daemon that stands still a change waits for one deadline, not
-//!   for one per rule file. The default jjfsd decides the same, but tries each.
+//!   and counts as not ignored. For one name nothing more is fetched after the
+//!   first failure. A look at the whole workspace goes on with the rest if
+//!   jj-daemon says that it does not have something, and ends the fetches only
+//!   if there is no answer. So with a jj-daemon that stands still a change
+//!   waits for one deadline, not for one per rule file. The default jjfsd
+//!   decides the same, but tries each.
 //! * **Kept for later** by the classifier, for rule files, and by the overlay,
 //!   for trees. Only failures live no longer than the request.
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::sync::Arc;
 
@@ -73,6 +78,10 @@ type Question<'a, T> = &'a dyn Fn(&Names<'_>) -> T;
 pub(super) struct Answers {
     rules: HashMap<FileId, Option<Vec<u8>>>,
     trees: HashMap<TreeId, Option<Arc<TreeListing>>>,
+    /// The files whose content could not be fetched.
+    unread: HashSet<InodeId>,
+    /// jj-daemon did not answer. Then nothing more is fetched.
+    no_answer: bool,
 }
 
 /// What a look at the whole workspace lacked, with the paths to ask with.
@@ -80,11 +89,15 @@ pub(super) struct Answers {
 pub(super) struct Missed {
     pub(super) rules: HashMap<FileId, String>,
     pub(super) trees: HashMap<TreeId, String>,
+    /// Files whose content is needed. [`Workspace::fetch_missed`] gets it.
+    ///
+    /// [`Workspace::fetch_missed`]: super::workspace::Workspace::fetch_missed
+    pub(super) contents: BTreeSet<InodeId>,
 }
 
 impl Missed {
     pub(super) fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.trees.is_empty()
+        self.rules.is_empty() && self.trees.is_empty() && self.contents.is_empty()
     }
 }
 
@@ -213,33 +226,60 @@ impl Answers {
         self.trees.get(id).cloned()
     }
 
-    /// Fetches all of `missed`, called with no lock held. Fails only if the
-    /// request was cancelled. As above, nothing is fetched after a failure, in
-    /// a later call neither.
+    /// Whether the content of `ino` could not be fetched.
+    pub(super) fn is_unread(&self, ino: InodeId) -> bool {
+        self.unread.contains(&ino)
+    }
+
+    /// The content of `ino` could not be fetched because of `error`, or was not
+    /// asked for.
+    pub(super) fn note_unread(&mut self, ino: InodeId, error: Option<&VfsError>) {
+        self.unread.insert(ino);
+        self.no_answer |= error.is_some_and(is_no_answer);
+    }
+
+    /// Whether jj-daemon did not answer. Then nothing more is fetched, as each
+    /// fetch could wait for a deadline.
+    pub(super) fn has_no_answer(&self) -> bool {
+        self.no_answer
+    }
+
+    /// The result of `read`, called unless jj-daemon did not answer before.
+    /// `None` for a failure, which is an answer, too. An error for a cancel.
+    fn try_read<T>(
+        &mut self,
+        path: &str,
+        read: impl FnOnce() -> VfsResult<T>,
+    ) -> VfsResult<Option<T>> {
+        if self.no_answer {
+            return Ok(None);
+        }
+        match read() {
+            Ok(read) => Ok(Some(read)),
+            Err(error) if error.kind() == VfsErrorKind::Cancelled => Err(error),
+            Err(error) => {
+                tracing::warn!("cannot tell yet what is ignored: {path}: {error}");
+                self.no_answer = is_no_answer(&error);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Fetches the rules and the trees of `missed`, called with no lock held.
+    /// Fails only if the request was cancelled. Once jj-daemon did not answer,
+    /// nothing is fetched, in a later call neither.
     pub(super) fn fetch_missed(
         &mut self,
         missed: Missed,
         overlay: &Overlay,
         source: &RequestSource<'_>,
     ) -> VfsResult<()> {
-        let mut failed = self.rules.values().any(Option::is_none);
-        failed |= self.trees.values().any(Option::is_none);
         for (id, path) in missed.rules {
-            let read = if failed {
-                None
-            } else {
-                kept(&path, read_rules(source, &path, &id))?
-            };
-            failed |= read.is_none();
+            let read = self.try_read(&path, || read_rules(source, &path, &id))?;
             self.rules.insert(id, read);
         }
         for (id, path) in missed.trees {
-            let read = if failed {
-                None
-            } else {
-                kept(&path, read_names(source, overlay, &path, &id))?
-            };
-            failed |= read.is_none();
+            let read = self.try_read(&path, || read_names(source, overlay, &path, &id))?;
             self.trees.insert(id, read);
         }
         Ok(())
@@ -309,14 +349,11 @@ impl Answers {
     }
 }
 
-/// `None` for a failure, which is an answer, too. An error for a cancel.
-fn kept<T>(path: &str, read: VfsResult<T>) -> VfsResult<Option<T>> {
-    match read {
-        Ok(read) => Ok(Some(read)),
-        Err(error) if error.kind() == VfsErrorKind::Cancelled => Err(error),
-        Err(error) => {
-            tracing::warn!("cannot tell yet what is ignored: {path}: {error}");
-            Ok(None)
-        }
-    }
+/// Whether `error` says that jj-daemon cannot be reached or is too late, not
+/// that one thing cannot be read.
+fn is_no_answer(error: &VfsError) -> bool {
+    matches!(
+        error.kind(),
+        VfsErrorKind::Unavailable | VfsErrorKind::DeadlineExceeded
+    )
 }

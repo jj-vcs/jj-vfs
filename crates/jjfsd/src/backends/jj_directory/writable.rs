@@ -68,7 +68,12 @@
 //!   directory whose read failed like an unread one
 //!   ([`JjDirectory::read_failed`]) and has it read again, also after an error
 //!   that is not transient (`forget_failure`), and `getattr` answers for it as
-//!   for an unread directory, since a stat needs no tree.
+//!   for an unread directory, since a stat needs no tree. So a directory whose
+//!   tree was lost and is back stays failed until the next checkout, also one
+//!   to the same tree, or a restart of jjfsd. jj-daemon sends a checkout for a
+//!   jj command that finds a change in the mount to snapshot (say, `jj status`
+//!   after a file was written) or that moves `@` to a commit with another tree,
+//!   and none if neither is so (`jj new` in an unchanged mount).
 //! * A tree entry that displaced an overlay entry at a checkout is read again
 //!   by the next call (`fill_missing`). While that read fails, the name still
 //!   exists: a call that names it, and a listing, fail with the store's error

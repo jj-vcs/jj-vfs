@@ -29,7 +29,8 @@
 //! only (its size and mode still show, they come from the tree), and a read
 //! after the object is back works. Legacy characterization only: a failed
 //! listing is kept, the directory stays failed after the tree is back,
-//! because legacy caches a failure that is not transient.
+//! because legacy caches a failure that is not transient. A checkout ends that,
+//! also one to the tree that is served already.
 
 use std::fs;
 use std::time::Duration;
@@ -145,9 +146,23 @@ fn missing_object() {
                 "a not-found tree stays failed after it is back"
             );
         }
-        if !harness::takes_changes("a snapshot") {
+        if !harness::takes_changes("a checkout and a snapshot") {
             return;
         }
+        // `Tree::load` puts every tree back, so the lost one is there again
+        // from here on in any case.
+        subject
+            .checkout_strict(&tree)
+            .expect("a checkout to the same tree");
+        check_eq!(
+            observe::listing(&subject.join("src/deep")).ok(),
+            Some(vec!["x".to_owned()]),
+            "the listing after a checkout to the same tree"
+        );
+        check!(
+            fs::read(subject.join("src/deep/x")).is_ok(),
+            "a file below it after the checkout"
+        );
         check!(
             subject.snapshot().expect("snapshot").is_empty(),
             "failed reads are no changes"

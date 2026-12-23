@@ -647,3 +647,22 @@ fn an_unlink_that_panicked_fails_the_snapshot() {
         assert!(files.f.workspace.has_changes().is_err());
     }
 }
+
+/// Listing its directory makes the file known, but not whether it is ignored.
+#[test]
+fn what_was_left_counts_until_the_rules_are_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = |cas: &FakeCas| vec![file(cas, ".gitignore", b"*.log\n")];
+    let files = Files::start_with(dir.path(), rules);
+    files.create("dir", "new", b"new");
+    drop(files);
+    let files = Files::start_with(dir.path(), rules);
+    files.overlay.apply_settings(&Settings::default());
+    files.find("dir/new");
+    assert!(!files.overlay.has_restored_pending());
+    for _ in 0..2 {
+        assert!(files.f.workspace.has_changes().unwrap());
+    }
+    let outcome = files.snapshot().unwrap();
+    assert_eq!(files.reported(&outcome), map([("dir/new", "new")]));
+}

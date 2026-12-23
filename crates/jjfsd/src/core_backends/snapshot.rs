@@ -192,6 +192,10 @@ impl Workspace {
         let mut nodes = LockedNodes::new(&self.states, overlay, &answers);
         settle(&mut nodes, overlay)?;
         let changed = any_change(&mut nodes, overlay).map_err(|error| nodes.blame(error))?;
+        if !changed && nodes.missed() && overlay.classifier().examination_due() {
+            // An ignored file may be a change: a rule that says so is not here.
+            return Ok(true);
+        }
         if !changed {
             overlay.mark_clean(generation);
         }

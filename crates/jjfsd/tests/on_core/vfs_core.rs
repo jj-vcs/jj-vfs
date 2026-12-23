@@ -159,6 +159,13 @@ impl KernelCaches for Caches {
     fn flush(&self, _: Duration) -> VfsResult<()> {
         self.0.send()
     }
+
+    // The stand-in for the kernel looks nothing up on its own.
+    fn lookups(&self, _: InodeId) {}
+
+    fn refused(&self) -> Option<InodeId> {
+        *self.0.refused.lock().unwrap()
+    }
 }
 
 /// What the kernel would hold: each answer with an entry gave it a reference.

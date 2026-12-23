@@ -477,10 +477,14 @@ struct NoCaches;
 
 impl KernelCaches for NoCaches {
     fn entry(&self, _parent: InodeId, _name: &OsStr) {}
+    fn lookups(&self, _parent: InodeId) {}
     fn attributes(&self, _ino: InodeId) {}
     fn inode(&self, _ino: InodeId) {}
     fn flush(&self, _limit: Duration) -> VfsResult<()> {
         Ok(())
+    }
+    fn refused(&self) -> Option<InodeId> {
+        None
     }
 }
 

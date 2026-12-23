@@ -47,7 +47,7 @@ const FILES: [&str; 3] = ["x.o", "dir/x.user", "dir/y.o"];
 
 /// `x.o`, `dir/x.user` and `dir/y.o` are one file, `s.o` and `s.user` one
 /// symlink. The rules ignore all of them, until they are `*.o` alone.
-fn linked(state_dir: &Path) -> Arc<Files> {
+pub(super) fn linked(state_dir: &Path) -> Arc<Files> {
     let files = Arc::new(Files::start(state_dir));
     files.overlay.apply_settings(&excluding("*.o\n*.user\n"));
     files.create("", "x.o", b"built");
@@ -103,7 +103,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-const SPLIT: [(&str, &str); 2] = [("dir/x.user", "built"), ("s.user", "-> built")];
+pub(super) const SPLIT: [(&str, &str); 2] = [("dir/x.user", "built"), ("s.user", "-> built")];
 
 #[test]
 fn a_link_that_is_not_ignored_any_more_is_there_after_a_restart() {
@@ -310,4 +310,41 @@ fn a_name_renamed_to_an_ignored_one_keeps_its_bytes() {
         drop(files);
         check(&start_again(dir.path()), "after a kill");
     }
+}
+
+/// The kernel still takes the name for the other file then, and a write to it
+/// would go there.
+#[test]
+fn a_snapshot_that_splits_a_link_fails_until_the_kernel_knows() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = linked(dir.path());
+    let kernel = Arc::new(Kernel::late(usize::MAX));
+    let (workspace, overlay) = (files.f.workspace.clone(), files.overlay.clone());
+    let control = WorkspaceControl::new(workspace, overlay, Box::new(kernel.clone()));
+    let control = control.with_splits_that_take(Duration::from_millis(20));
+    for name in SPLIT.map(|(name, _)| name) {
+        files.find(name);
+    }
+    let mut own = None;
+    // Also the second, which finds nothing to split.
+    for _ in 0..2 {
+        let failed = control.snapshot().unwrap_err();
+        // One of the two is named.
+        assert!(format!("{failed:?}").contains(".user: "), "{failed:?}");
+        let ino = files.find("dir/x.user");
+        assert_eq!(*own.get_or_insert(ino), ino, "it was split twice");
+        kernel.told();
+    }
+    kernel.late.store(0, Ordering::SeqCst);
+    let taken = control.snapshot().unwrap();
+    assert_eq!(files.reported(&taken), map(SPLIT));
+    assert_eq!(Some(files.find("dir/x.user")), own);
+    assert_eq!(files.shown().map(|shown| shown.links), [2, 1, 2]);
+    let name = format!("{}/x.user", files.find("dir"));
+    assert!(kernel.told().contains(&name));
+
+    // One that splits nothing does not wait for the kernel.
+    kernel.late.store(usize::MAX, Ordering::SeqCst);
+    control.snapshot().unwrap();
+    assert_eq!(kernel.told(), Vec::<String>::new());
 }

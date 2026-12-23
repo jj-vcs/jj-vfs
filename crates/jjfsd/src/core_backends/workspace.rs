@@ -358,6 +358,9 @@ pub struct Workspace {
     pub(super) source: ObjectSource,
     /// The inode of each open file handle.
     handles: Mutex<HashMap<FileHandle, InodeId>>,
+    /// Between a backend that lacks something and the look for its node.
+    #[cfg(test)]
+    pub(super) seam: super::test_support::Seam,
 }
 
 /// Held during a change. If that panics, it was the last one.
@@ -435,6 +438,8 @@ impl Workspace {
             states,
             source,
             handles: Mutex::default(),
+            #[cfg(test)]
+            seam: Default::default(),
         })
     }
 
@@ -1013,6 +1018,8 @@ impl Workspace {
             let Some(NotLocal { ino, missing }) = NotLocal::of(&error) else {
                 return Step::Done(Err(error));
             };
+            #[cfg(test)]
+            self.seam.pass(ino);
             return match (missing, self.states.node(ino)) {
                 (Missing::Size, Some(Node::File(state))) => Step::Fetch(Fetch::Size(state)),
                 (Missing::Target, Some(Node::Symlink(state))) => Step::Fetch(Fetch::Target(state)),
@@ -1054,8 +1061,10 @@ impl Workspace {
                         Err(error) => Step::Done(Err(error)),
                     }
                 }
-                // The node left the store meanwhile.
-                _ => Step::Done(Err(error)),
+                // The node left the store meanwhile. The core says what that
+                // means: a name gets a new inode, a number has none any more.
+                (_, None) => continue,
+                (_, Some(_)) => Step::Done(Err(error)),
             };
         }
         Step::Done(Err(gave_up()))

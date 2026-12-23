@@ -135,6 +135,25 @@ impl Daemon {
     }
 }
 
+/// A place in the code where a test can step in.
+#[derive(Default)]
+pub struct Seam(Mutex<Option<AtSeam>>);
+
+type AtSeam = Arc<dyn Fn(InodeId) + Send + Sync>;
+
+impl Seam {
+    pub fn set(&self, hook: impl Fn(InodeId) + Send + Sync + 'static) {
+        *self.0.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    pub fn pass(&self, ino: InodeId) {
+        let hook = self.0.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(ino);
+        }
+    }
+}
+
 /// What a [`Daemon`] knows of a [`Hold`].
 struct Held {
     which: Which,

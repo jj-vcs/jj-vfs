@@ -287,6 +287,19 @@ impl DirectoryBinding {
         self.show(new, node, entry, change)
     }
 
+    /// Gives the directory itself the mode `perm`. Only an ignored one keeps it
+    /// over a restart: jj records none.
+    pub(super) fn change_mode(&self, perm: u16) -> VfsResult<()> {
+        let (_, overlay) = self.changes()?;
+        let (classifier, ino) = (overlay.classifier(), INodeNo::from(self.ino()));
+        let recorded = classifier.record_perm(ino, perm);
+        recorded.map_err(|error| index_error(&error))?;
+        overlay.test_point("chmod:recorded");
+        classifier.set_perm(ino, perm);
+        self.lock()?.mode = perm;
+        Ok(())
+    }
+
     /// Lists the new entry, whose record is written, if it has one.
     fn show(
         &self,

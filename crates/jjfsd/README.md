@@ -56,8 +56,8 @@ an error that says where the bytes are, when changes are left that no checkout
 has retired (also ones that jj-daemon snapshotted, if the checkout did not
 follow), when that answer was lost, or when ignored files could not be checked
 (see `--shutdown-wait`), also if the unmount failed or jj-daemon refused the
-workspace: that error is printed too. It refuses a `--mount` directory that is not empty, and
-creates the state directory with mode 0700.
+workspace: that error is printed too. It refuses a `--mount` directory that is
+not empty, and creates the state directory with mode 0700.
 
 While jj-daemon is down or restarting, however long, the mount stays and jjfsd
 keeps reconnecting, at least every 2 s. Writes, and reads of what jjfsd already

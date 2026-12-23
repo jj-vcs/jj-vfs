@@ -15,6 +15,8 @@
 //! A state directory shows the same through both dispatchers, whichever of them
 //! used it last. Nothing is mounted.
 
+#[path = "core_state_directory/exchange.rs"]
+mod exchange;
 #[path = "core_state_directory/rename.rs"]
 mod rename;
 mod write_support;

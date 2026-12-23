@@ -18,11 +18,11 @@ use core_vfs::core_vfs::types::RenameFlags;
 
 use super::*;
 
-const PLAIN: RenameFlags = RenameFlags::empty();
-const RULES: &str = "*.o\ntarget/\n";
+pub(super) const PLAIN: RenameFlags = RenameFlags::empty();
+pub(super) const RULES: &str = "*.o\ntarget/\n";
 
 /// What both programs can do.
-trait Side {
+pub(super) trait Side {
     fn make(&self, path: &str, data: &[u8]);
     fn make_dir(&self, path: &str);
     fn make_link(&self, path: &str, target: &str);
@@ -35,7 +35,7 @@ trait Side {
     fn changes(&self) -> u64;
 }
 
-fn code<E>(result: Result<(), E>, errno: impl Fn(E) -> i32) -> i32 {
+pub(super) fn code<E>(result: Result<(), E>, errno: impl Fn(E) -> i32) -> i32 {
     result.map_or_else(errno, |()| 0)
 }
 
@@ -134,7 +134,7 @@ impl Side for Target {
 }
 
 impl Target {
-    fn rename(&self, from: &str, to: &str, flags: RenameFlags) -> VfsResult<()> {
+    pub(super) fn rename(&self, from: &str, to: &str, flags: RenameFlags) -> VfsResult<()> {
         let ((dir, name), (new_dir, new_name)) = (self.split(from), self.split(to));
         let ws = &self.workspace;
         wait(ws.rename(&self.op, dir, name, new_dir, new_name, flags))
@@ -142,7 +142,7 @@ impl Target {
 }
 
 /// Entries of every class. What was made here has its path as its content.
-fn populate(side: &dyn Side) {
+pub(super) fn populate(side: &dyn Side) {
     for dir in ["target", "target/sub", "newdir", "empty", "target/empty"] {
         side.make_dir(dir);
     }
@@ -199,7 +199,7 @@ const TARGETS: [&str; 17] = [
     "src",
 ];
 
-fn in_tree(bytes: &[u8]) -> bool {
+pub(super) fn in_tree(bytes: &[u8]) -> bool {
     [&b"alpha"[..], b"main", b"x", b"a.txt", b""].contains(&bytes) || bytes == RULES.as_bytes()
 }
 
@@ -258,7 +258,7 @@ fn every_rename_is_as_with_the_default_jjfsd_and_survives_a_crash() {
 }
 
 /// jj has no empty directories, so a restart does not bring one back.
-fn without_empty(shown: &Shown) -> Shown {
+pub(super) fn without_empty(shown: &Shown) -> Shown {
     let mut shown = shown.clone();
     if !shown.keys().any(|path| path.starts_with("empty/")) {
         shown.remove("empty");
@@ -594,7 +594,7 @@ fn a_rename_that_cannot_be_recorded_does_not_happen() {
     }
 }
 
-const STEPS: [&str; 3] = ["rename:begin", "rename:recorded", "rename:moved"];
+pub(super) const STEPS: [&str; 3] = ["rename:begin", "rename:recorded", "rename:moved"];
 
 /// Killed at each step, or ended by a panic there: the old names or the new
 /// ones, whole, and never neither.
@@ -854,19 +854,6 @@ fn renames_at_the_same_time_lose_nothing() {
         "{shown:?}"
     );
     assert_eq!(same_in_both(&cas, &root, state.path()).len(), shown.len());
-}
-
-/// An exchange is a step of its own, which is still missing.
-#[test]
-fn an_exchange_is_refused_so_far() {
-    let (cas, root) = fixture_with_rules(RULES);
-    let state = tempfile::tempdir().unwrap();
-    let target = Target::start(&cas, &root, state.path());
-    populate(&target);
-    let before = target.show();
-    let answer = target.mv("one.o", "two.o", RenameFlags::EXCHANGE);
-    assert_eq!(answer, libc::EINVAL);
-    assert_eq!(target.show(), before);
 }
 
 /// Two names of one file: with `NOREPLACE` the target exists. Without it there

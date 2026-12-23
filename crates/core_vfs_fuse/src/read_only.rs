@@ -56,6 +56,7 @@ use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::VfsCore;
 
+use crate::error::without_enosys;
 use crate::handles::Handles;
 use crate::handles::Opened;
 use crate::killed::is_killed;
@@ -416,7 +417,7 @@ pub(crate) struct Opening {
 
 impl Opening {
     pub(crate) fn send(self, result: VfsResult<FileHandle>) {
-        match result {
+        match without_enosys(result, libc::EIO) {
             Ok(fh) => {
                 let opened = Opened {
                     directory: self.directory,

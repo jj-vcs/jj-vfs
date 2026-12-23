@@ -18,6 +18,7 @@ use std::io;
 use std::path::PathBuf;
 
 use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
 use fuser::Errno;
 
 /// Why a session failed, by phase. Each variant keeps the `io::Error` of the
@@ -59,6 +60,16 @@ impl From<TransportError> for VfsError {
     fn from(error: TransportError) -> Self {
         error.into_io().into()
     }
+}
+
+/// `result`, but with `errno` in place of an `ENOSYS`. The kernel takes that
+/// for "not implemented" and sends the operation never again, for the whole
+/// mount. An `open`, a `flush`, an `fsync` and an `fsyncdir` then even succeed.
+pub(crate) fn without_enosys<T>(result: VfsResult<T>, errno: i32) -> VfsResult<T> {
+    result.map_err(|error| match error.errno() {
+        libc::ENOSYS => error.with_errno(errno),
+        _ => error,
+    })
 }
 
 /// The errno for `error`, logging the ones that point at a bug or an outage

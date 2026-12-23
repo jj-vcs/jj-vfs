@@ -20,3 +20,4 @@
 pub mod jj_directory;
 pub mod jj_file;
 pub mod jj_symlink;
+pub(crate) mod locked;

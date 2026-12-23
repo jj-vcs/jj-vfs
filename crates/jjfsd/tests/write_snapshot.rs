@@ -197,6 +197,26 @@ fn an_unhydrated_directory_rename_is_one_tree_entry() {
     );
 }
 
+/// A read that failed is no reason to lose the directory.
+#[test]
+fn a_rename_of_a_directory_whose_read_failed_is_one_tree_entry() {
+    let m = Mount::fixture();
+    let src = src_tree(&m);
+    let ino = m.ino("src");
+    let error = core_vfs_reimpl::error::VfsError::internal("corrupt tree");
+    m.env.cas.inject_error(Rpc::ReadTree, error);
+    let flags = core_vfs_reimpl::types::OpenFlags::new(libc::O_RDONLY);
+    assert!(m.fs.opendir(owner(), ino, flags).is_err());
+    m.env.cas.clear_error(Rpc::ReadTree);
+
+    m.rename("src", "lib");
+    let outcome = m.handler().snapshot().unwrap();
+    assert_eq!(
+        outcome.entries,
+        vec![entry::tree("lib", src), entry::deleted("src")]
+    );
+}
+
 #[test]
 fn a_hydrated_directory_rename_is_its_tree_plus_its_changes() {
     let m = Mount::fixture();

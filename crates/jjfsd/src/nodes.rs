@@ -1,0 +1,144 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The nodes of a workspace as its snapshot sees them, whichever dispatcher
+//! serves them.
+//!
+//! * **[`Nodes`]** is what the walk in [`crate::snapshot`] asks for: the names
+//!   in a directory with their changes, the local file or link at a node, and
+//!   the few steps that change a node on the way. The decisions stay in the
+//!   walk, so there is one set of rules about what a snapshot reports.
+//! * **Locks** are the implementation's: whoever hands out a `Nodes` holds
+//!   whatever keeps the workspace still for as long as it lives.
+//!   `backends::locked` implements it over the store of `core_vfs_reimpl` with
+//!   every inode locked.
+//! * **Waiting:** [`Nodes::listing`] and [`Nodes::rule_file`] may answer
+//!   `None`, "not known". The walk is in doubt then, and what is in doubt stays
+//!   as it is and is reported, never hidden. So an implementation that must not
+//!   wait for jj-daemon answers `None`, notes what it missed, and has the walk
+//!   run again.
+//! * **Nodes nobody looked up** may be unknown to the store
+//!   ([`Nodes::is_known`]). They are unchanged. The walk registers one only
+//!   where it has to report it.
+
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::types::FileType;
+use core_vfs_reimpl::types::INodeNo;
+
+use crate::backends::jj_directory::JjNotHydrated;
+use crate::backends::jj_symlink::JjSymlinkState;
+use crate::cas::FileId;
+use crate::cas::TreeId;
+use crate::local_file::LocalFile;
+use crate::name_rules::ChangeTable;
+use crate::overlay::TreeListing;
+use crate::overlay_index::Persist;
+
+/// A directory of the workspace, and the tree that its changes are relative to.
+pub enum DirectoryNode {
+    /// Nobody read its entries: it is this tree.
+    Unread(JjNotHydrated),
+    /// Reading its entries failed; nothing in it can have changed.
+    Failed(JjNotHydrated),
+    /// Its entries are in memory. One that was made here has no tree.
+    Read(Option<JjNotHydrated>),
+}
+
+/// What a name split off its hard links becomes.
+pub enum SplitCopy {
+    File(Box<LocalFile>),
+    Symlink(JjSymlinkState),
+}
+
+/// The nodes of one workspace (see the module documentation).
+pub trait Nodes {
+    /// The directory `ino`; `None` if it is not one of the workspace's (the
+    /// `.jj` marker).
+    fn directory(&mut self, ino: INodeNo) -> VfsResult<Option<DirectoryNode>>;
+
+    /// What the directory `ino` holds; nothing if its entries are not in
+    /// memory.
+    fn children(&mut self, ino: INodeNo) -> VfsResult<Vec<(OsString, INodeNo, FileType)>>;
+
+    /// The recorded changes of the directory `ino`.
+    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<&mut ChangeTable>>;
+
+    /// The file `ino`; `None` if it is something else.
+    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<&mut LocalFile>>;
+
+    /// The symlink `ino`; `None` if it is something else.
+    fn symlink(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjSymlinkState>>;
+
+    /// Reads the target of the symlink `ino` if the tree did not inline it.
+    fn load_target(&mut self, ino: INodeNo) -> VfsResult<()>;
+
+    /// Whether the store has `ino`.
+    fn is_known(&self, ino: INodeNo) -> bool;
+
+    /// Makes sure that the store has the child `name -> ino` of `parent`.
+    fn register(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<()>;
+
+    /// Like [`Self::register`], where `parent` may be unknown too. Returns
+    /// whether the store has the child now.
+    fn reach(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<bool>;
+
+    /// See [`LocalFile::demote_clean_to_overlay`]; reads the content first.
+    fn demote_clean_file(&mut self, ino: INodeNo, target: PathBuf) -> VfsResult<Option<Persist>>;
+
+    /// Gives the entry `name` of `parent`, a name of the linked file `ino`, a
+    /// node of its own, and records that as a change with `generation`.
+    fn split_off(
+        &mut self,
+        ino: INodeNo,
+        parent: INodeNo,
+        name: &OsStr,
+        copy: SplitCopy,
+        generation: u64,
+    ) -> VfsResult<()>;
+
+    /// Every name of the tree `tree_id` at `path`, or `None` if it is not
+    /// known whole.
+    fn listing(&self, path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>>;
+
+    /// The bytes of a committed `.gitignore`, or `None` if they are not known.
+    fn rule_file(&self, file_id: &FileId, origin_path: &str) -> Option<Vec<u8>>;
+}
+
+/// How a node can still be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    /// A directory has a name for it.
+    pub named: bool,
+    /// A handle of it is open.
+    pub open: bool,
+}
+
+/// The names and handles of the nodes, for the cleanup of files that nothing
+/// reaches any more ([`crate::overlay::Overlay::clean_orphans`]).
+pub trait Reachable {
+    /// `None` if the store does not have `ino`.
+    fn reach_of(&self, ino: INodeNo) -> Option<Reach>;
+
+    /// Takes the link of `ino` to its directory `parent` away, if the store has
+    /// both.
+    fn detach(&mut self, ino: INodeNo, parent: INodeNo);
+
+    /// The file `ino`; `None` if it is something else.
+    fn unreached_file(&mut self, ino: INodeNo) -> Option<&mut LocalFile>;
+}

@@ -3254,14 +3254,18 @@ pub fn base_tracks(
     path: &str,
     is_dir: bool,
 ) -> Option<bool> {
-    tree_tracks(context, overlay, &overlay.root_tree_id(), "", path, is_dir)
+    let listing = |at: &str, tree: &crate::cas::TreeId| overlay.tree_listing(context, at, tree);
+    tree_tracks(&listing, &overlay.root_tree_id(), "", path, is_dir)
 }
 
+/// Every name of a tree at a path, or `None` if it is not known whole.
+pub type Listings<'a> =
+    &'a dyn Fn(&str, &crate::cas::TreeId) -> Option<Arc<crate::overlay::TreeListing>>;
+
 /// Like [`base_tracks`], for `path` relative to the tree `root`, which sits at
-/// `root_path` in the mount.
+/// `root_path` in the mount, with the trees that `listing` knows.
 pub fn tree_tracks(
-    context: &FsContext<'_>,
-    overlay: &crate::overlay::Overlay,
+    listing: Listings<'_>,
     root: &crate::cas::TreeId,
     root_path: &str,
     path: &str,
@@ -3271,8 +3275,8 @@ pub fn tree_tracks(
     let mut at = root_path.to_owned();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
-        let listing = overlay.tree_listing(context, &at, &tree)?;
-        let entry = listing.get(part);
+        let names = listing(&at, &tree)?;
+        let entry = names.get(part);
         let Some(entry) = entry else {
             return Some(false);
         };

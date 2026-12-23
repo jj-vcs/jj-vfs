@@ -169,7 +169,7 @@ impl ReadOperations for MountedWorkspace {
     }
 }
 
-/// Files and names can change. Hard links are refused, as the default does.
+/// Files and names can change.
 impl WriteOperations for MountedWorkspace {
     fn open_with(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
         Answer::Ready(self.open(op, ino, flags))
@@ -241,6 +241,16 @@ impl WriteOperations for MountedWorkspace {
         let workspace = &self.workspace;
         let renamed = workspace.rename(op, parent, name, new_parent, new_name, flags);
         answer(renamed, identity)
+    }
+
+    fn link(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        new_parent: InodeId,
+        new_name: &OsStr,
+    ) -> Answer<EntryResult> {
+        answer(self.workspace.link(op, ino, new_parent, new_name), identity)
     }
 
     fn write(

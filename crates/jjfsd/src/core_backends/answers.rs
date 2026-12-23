@@ -125,6 +125,20 @@ impl NewName<'_> {
         })
     }
 
+    /// The same for the question whether the file or symlink `ino` can have the
+    /// name, too (see [`Names::check_link`]).
+    pub(super) fn check_new_link(
+        &self,
+        overlay: &Overlay,
+        answers: &[Arc<Answers>],
+        ino: INodeNo,
+        kind: FileType,
+    ) -> Option<VfsResult<INodeNo>> {
+        self.answer(overlay, answers, &|names| {
+            names.check_link(self.name, ino, kind, self.base_kind)
+        })
+    }
+
     fn answer<T>(
         &self,
         overlay: &Overlay,

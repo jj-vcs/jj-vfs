@@ -28,6 +28,12 @@ use super::start_thread;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
+impl Waiters {
+    fn submit(&self, job: impl FnOnce() + Send + 'static, cancel: Option<super::Cancel>) {
+        self.submit_for(None, job, cancel);
+    }
+}
+
 fn waiters(limit: usize) -> Waiters {
     Waiters::new(NonZeroUsize::new(limit).unwrap())
 }
@@ -221,4 +227,42 @@ fn closing_cancels_what_runs_and_only_that() {
     drop(waiters);
     drop(told_tx);
     assert!(told.recv_timeout(PATIENCE).is_err());
+}
+
+#[test]
+fn only_the_reads_of_those_who_are_gone_end() {
+    let waiters = waiters(3);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (told_tx, told) = mpsc::channel();
+    let mut gates = Vec::new();
+    let mut submit = |what: &'static str, reader| {
+        let (gate, held) = mpsc::channel::<()>();
+        gates.push(gate);
+        let (started, cancelled) = (told_tx.clone(), told_tx.clone());
+        let reply = Dropped(dropped.clone());
+        waiters.submit_for(
+            reader,
+            move || {
+                let _reply = reply;
+                started.send("started").unwrap();
+                let _ = held.recv_timeout(PATIENCE);
+            },
+            Some(Box::new(move || cancelled.send(what).unwrap())),
+        );
+    };
+    for (what, reader) in [("gone", Some(1)), ("alive", Some(2)), ("no read", None)] {
+        submit(what, reader);
+        assert_eq!(told.recv_timeout(PATIENCE), Ok("started"));
+    }
+    // These wait for a thread.
+    for reader in [Some(1), Some(2), None, Some(1)] {
+        submit("must not be cancelled", reader);
+    }
+    waiters.end_reads(|reader| reader == 1);
+    assert_eq!(told.try_iter().collect::<Vec<_>>(), ["gone"]);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    // Each is told once.
+    waiters.end_reads(|reader| reader == 1);
+    assert!(told.try_recv().is_err());
+    assert_eq!(waiters.0.queue().waiting.len(), 2);
 }

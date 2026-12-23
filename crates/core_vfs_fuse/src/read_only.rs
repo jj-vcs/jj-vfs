@@ -58,6 +58,7 @@ use core_vfs::core_vfs::vfs_core::VfsCore;
 
 use crate::handles::Handles;
 use crate::handles::Opened;
+use crate::killed::is_killed;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
 use crate::pending::Answer;
@@ -279,6 +280,33 @@ impl<F: ReadOperations> ReadOnly<F> {
         }
     }
 
+    /// Ends the reads that killed programs wait for. The kernel lets such a
+    /// program go only with its answer, and the end of the session waits for
+    /// the program. So a daemon that is to end calls this from time to time
+    /// after the unmount: once a second is often enough.
+    ///
+    /// * **Programs that live** are served as before, also those that are
+    ///   stopped or under a debugger. One that waits for a page that a killed
+    ///   one asked for asks for it again.
+    /// * **Only reads of files** end, and only if they say how to cancel them
+    ///   (see [`Pending::cancelled_by`]) or have not started. A change goes on.
+    /// * **On Linux.** Elsewhere, and for a program in another pid namespace,
+    ///   nobody can tell, and nothing ends.
+    ///
+    /// Reads a small file of `/proc` for each reader that waits.
+    ///
+    /// [`Pending::cancelled_by`]: crate::Pending::cancelled_by
+    pub fn end_reads_of_killed_programs(&self) {
+        for waiters in [
+            &self.short,
+            &self.listing,
+            &self.small_content,
+            &self.large_content,
+        ] {
+            waiters.end_reads(is_killed);
+        }
+    }
+
     pub(crate) fn fs(&self) -> &F {
         &self.fs
     }
@@ -311,6 +339,18 @@ impl<F: ReadOperations> ReadOnly<F> {
         reply: R,
         send: impl FnOnce(R, VfsResult<T>) + Send + 'static,
     ) {
+        self.send_to(None, answer, reply, send);
+    }
+
+    /// The same. `reader` is the thread that waits for it, if the answer can
+    /// end with that (see [`Self::end_reads_of_killed_programs`]).
+    fn send_to<T: 'static, R: Send + 'static>(
+        &self,
+        reader: Option<u32>,
+        answer: Answer<T>,
+        reply: R,
+        send: impl FnOnce(R, VfsResult<T>) + Send + 'static,
+    ) {
         match answer {
             Answer::Ready(result) => send(reply, result),
             Answer::Pending(mut pending) => {
@@ -321,7 +361,7 @@ impl<F: ReadOperations> ReadOnly<F> {
                     Wait::LargeContent => &self.large_content,
                 };
                 let cancel = pending.take_cancel();
-                waiters.submit(move || send(reply, pending.run()), cancel);
+                waiters.submit_for(reader, move || send(reply, pending.run()), cancel);
             }
         }
     }
@@ -480,10 +520,15 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
         reply: DataReply,
     ) {
         let answer = self.fs.read(caller, ino, fh, offset, size);
-        self.send(answer, reply, |reply, result| match result {
-            Ok(data) => reply.data(&data),
-            Err(error) => reply.error(&error),
-        });
+        self.send_to(
+            caller.user.pid,
+            answer,
+            reply,
+            |reply, result| match result {
+                Ok(data) => reply.data(&data),
+                Err(error) => reply.error(&error),
+            },
+        );
     }
 
     fn release(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, reply: EmptyReply) {

@@ -77,8 +77,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::OpendirResult;
@@ -355,22 +353,17 @@ pub struct Workspace {
     core: GuardedCore,
     states: Arc<InodeStates>,
     pub(super) source: ObjectSource,
-    /// A change has panicked, see [`Self::change`].
-    changes_ended: AtomicBool,
     /// The inode of each open file handle.
     handles: Mutex<HashMap<FileHandle, InodeId>>,
 }
 
 /// Held during a change. If that panics, it was the last one.
-struct EndsChanges<'a>(&'a AtomicBool);
+struct EndsChanges<'a>(&'a InodeStates);
 
 impl Drop for EndsChanges<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() && !self.0.swap(true, Ordering::SeqCst) {
-            tracing::error!(
-                "a change panicked: every further one is refused until jjfsd is started again; \
-                 what was written before is kept"
-            );
+        if std::thread::panicking() {
+            self.0.end_changes();
         }
     }
 }
@@ -429,7 +422,6 @@ impl Workspace {
             core: GuardedCore(core),
             states,
             source,
-            changes_ended: AtomicBool::new(false),
             handles: Mutex::default(),
         })
     }
@@ -478,6 +470,13 @@ impl Workspace {
             self.handles().insert(opened.fh, ino);
             Ok(opened)
         })
+    }
+
+    /// Removes the file or symlink `name` from `parent`. If it is open, it
+    /// lives on without a name.
+    pub fn unlink(self: &Arc<Self>, op: &OpContext, parent: InodeId, name: &OsStr) -> Reply<()> {
+        let (op, name) = (*op, OsString::from(name));
+        self.serve(move |workspace| workspace.change(|core| core.unlink(&op, parent, &name)))
     }
 
     /// All the bytes from `offset` on, up to `size` of them: fewer only at the
@@ -763,10 +762,10 @@ impl Workspace {
     /// was answered.
     fn change<T>(&self, call: impl FnOnce(&VfsCore) -> VfsResult<T>) -> VfsResult<T> {
         self.shared(|core| {
-            if self.changes_ended.load(Ordering::SeqCst) {
+            if self.states.changes_ended() {
                 return Err(super::read_only());
             }
-            let _watch = EndsChanges(&self.changes_ended);
+            let _watch = EndsChanges(&self.states);
             call(core)
         })
     }

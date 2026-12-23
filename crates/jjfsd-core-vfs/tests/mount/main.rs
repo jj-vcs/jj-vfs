@@ -40,6 +40,7 @@ mod changes_refused;
 mod command_line;
 mod faults;
 mod kernel_cache;
+mod naming;
 mod remote;
 mod same_as_jjfsd;
 mod state_directory;

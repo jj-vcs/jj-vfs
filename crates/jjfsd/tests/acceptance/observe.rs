@@ -30,7 +30,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 /// What is at a path, as `lstat`, `read` and `readlink` see it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Node {
     /// A directory and its permission bits.
     Dir { perm: u32 },
@@ -38,6 +38,35 @@ pub enum Node {
     File { perm: u32, bytes: Vec<u8> },
     /// A symlink and its target.
     Symlink { target: String },
+}
+
+/// Readable in a failed check: bytes as escaped text, and of a long file only
+/// its start, with a checksum that differs when other bytes do.
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 200;
+        match self {
+            Self::Dir { perm } => write!(f, "Dir({perm:04o})"),
+            Self::File { perm, bytes } if bytes.len() <= SHOWN => {
+                write!(f, "File({perm:04o}, \"{}\")", bytes.escape_ascii())
+            }
+            Self::File { perm, bytes } => write!(
+                f,
+                "File({perm:04o}, {} bytes, checksum {:016x}, \"{}\"...)",
+                bytes.len(),
+                checksum(bytes),
+                bytes[..SHOWN].escape_ascii()
+            ),
+            Self::Symlink { target } => write!(f, "Symlink({target:?})"),
+        }
+    }
+}
+
+/// FNV-1a, the same in every run.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 impl Node {
@@ -381,6 +410,21 @@ mod helper_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two long files that differ in one byte print differently, and shortly.
+    #[test]
+    fn a_long_file_prints_short_and_tells_a_changed_byte() {
+        let mut bytes = vec![b'x'; 300_000];
+        let one = format!("{:?}", Node::file(0o644, bytes.clone()));
+        bytes[299_999] = b'y';
+        let other = format!("{:?}", Node::file(0o644, bytes));
+        assert_ne!(one, other);
+        assert!(one.len() < 300, "{one}");
+        assert_eq!(
+            format!("{:?}", Node::file(0o755, "a\n")),
+            r#"File(0755, "a\n")"#
+        );
+    }
 
     /// Two names that a lossy conversion makes equal stay different, in a
     /// listing, in a walk (which also has to find them again), in a target.

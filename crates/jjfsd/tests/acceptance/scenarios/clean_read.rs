@@ -33,9 +33,12 @@ use crate::subject::Subject;
 
 const SCRIPT: &[u8] = b"#!/bin/sh\necho hi\n";
 
-/// 1,000 bytes, enough to need more than one read of a small buffer.
+/// More than the kernel reads at once, so that some of its reads reach the
+/// file system at a non-zero offset.
+const LENGTH: usize = 300_000;
+
 fn pattern() -> Vec<u8> {
-    (0..1000).map(|i| (i % 251) as u8).collect()
+    (0..LENGTH).map(|i| (i % 251) as u8).collect()
 }
 
 fn tree() -> Tree {

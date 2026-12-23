@@ -757,6 +757,15 @@ impl Workspace {
         }
     }
 
+    /// Where the last write to the file `ino` ended. For an append that may be
+    /// elsewhere than the kernel thinks.
+    pub fn written_to(&self, ino: InodeId) -> Option<u64> {
+        let Some(Node::File(state)) = self.states.node(ino) else {
+            return None;
+        };
+        state.written_to().ok()
+    }
+
     /// The inode of `name` in `parent`, if that is here.
     pub fn inode_of(&self, parent: InodeId, name: &OsStr) -> Option<InodeId> {
         let Some(Node::Directory(state)) = self.states.node(parent) else {

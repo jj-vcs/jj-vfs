@@ -191,3 +191,45 @@ fn a_path_with_a_tab_is_escaped() {
         lines(&m, "manifest")
     );
 }
+
+/// The bytes of a file that was ignored stay among those of the ignored files.
+/// Whoever puts the changes back by hand finds both kinds, and the head of the
+/// manifest says where.
+#[test]
+fn the_manifest_names_the_bytes_of_a_file_that_was_ignored() {
+    let m = Mount::fixture();
+    m.write(".gitignore", b"*.o\n");
+    m.write("src/x.o", b"object");
+    m.write("a.txt", b"new alpha");
+    m.handler().snapshot().unwrap();
+    let head = |m: &Mount| {
+        let text = std::fs::read_to_string(m.env.state_dir.path().join("manifest")).unwrap();
+        let head = text.lines().take_while(|line| line.starts_with('#'));
+        head.collect::<Vec<_>>().join("\n")
+    };
+    assert!(
+        head(&m).starts_with("# jjfsd: the changes"),
+        "{:?}",
+        head(&m)
+    );
+    assert!(!head(&m).contains("overlay/data"), "{:?}", head(&m));
+    m.write(".gitignore", b"");
+    m.handler().snapshot().unwrap();
+    m.write("src/x.o", b"edited object");
+    m.handler().snapshot().unwrap();
+    assert!(head(&m).contains("overlay/data/<file>"), "{:?}", head(&m));
+    let manifest = lines(&m, "manifest");
+    for (path, bytes) in [
+        ("a.txt", &b"new alpha"[..]),
+        ("src/x.o", b"edited object"),
+        (".gitignore", b""),
+    ] {
+        let end = format!("\t-\t{path}");
+        let line = manifest.iter().find_map(|line| line.strip_suffix(&end));
+        let place = line.and_then(|line| line.strip_prefix("file\t"));
+        let place = place.unwrap_or_else(|| panic!("no {path} in {manifest:?}"));
+        let is_ignored_place = place.starts_with("overlay/data/");
+        assert_eq!(is_ignored_place, path == "src/x.o", "{place}");
+        assert_eq!(staged(&m, place), bytes, "{path}");
+    }
+}

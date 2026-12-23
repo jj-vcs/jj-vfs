@@ -44,8 +44,9 @@ impl std::fmt::Display for Why {
     }
 }
 
-const STAGING: Why = ByHand("the bytes are in `overlay/data`, not in `staging`");
-const ORIGINS: Why = ByHand("the index has the path of every file, so there is no `origins`");
+const STAGING: Why = ByHand("the bytes are in `overlay/data`, not in `staging`. See `records`");
+const ORIGINS: Why =
+    ByHand("the index has the path of every file, so there is no `origins`. See `records`");
 const SERVED_AGAIN: Why = Documented(
     "a new file that no snapshot has taken is served again after a crash, so an exchange that is \
      complete but for its last line is completed",
@@ -124,7 +125,7 @@ const SYMLINK_ORIGINS: Why = ByHand(
 const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     (
         "write_directories::a_renamed_file_is_not_an_orphan",
-        ByHand("deletes bytes with the inode store"),
+        ByHand("deletes bytes with the inode store. See `records`"),
     ),
     (
         "write_directories::an_unlinked_open_file_keeps_its_staging_file_until_released",
@@ -145,7 +146,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_manifest::a_path_with_a_tab_is_escaped", ORIGINS),
     (
         "write_manifest::a_snapshot_writes_every_change_with_its_staging_file",
-        Fault("the manifest names `staging/<file>`, but the bytes are in `overlay/data/<file>`"),
+        ORIGINS,
     ),
     (
         "write_manifest::a_walk_that_finds_nothing_forgets_the_paths",
@@ -153,7 +154,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ),
     (
         "write_manifest::counting_what_a_stop_leaves_behind_writes_the_manifest",
-        Fault("the manifest names `staging/<file>`, but the bytes are in `overlay/data/<file>`"),
+        ORIGINS,
     ),
     (
         "write_manifest::every_staging_file_notes_what_it_was_made_for",
@@ -212,6 +213,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("read_concurrent::a_failed_read_file_is_served_by_a_descriptor_kept_meanwhile", ByHand("needs a second read that asks for a descriptor during the first fetch. Here one asks at a time. See `file/tests.rs`: `a_failed_fetch_fails_no_read_whose_bytes_are_here`")),
     ("read_concurrent::a_read_file_for_a_size_a_checkout_changed_is_not_kept", ByHand("one content with two sizes, which no store has. The read shows as much as the new size says")),
     ("read_concurrent::a_write_while_a_descriptor_is_asked_for_drops_it", ByHand("counts the slot of a descriptor from the question on, here from the answer on. See `file/tests.rs`: `content_replaced_during_the_fetch_is_never_mixed`")),
+    ("write_manifest::the_manifest_names_the_bytes_of_a_file_that_was_ignored", LAYOUT),
     ("write_checkout::a_checkout_after_the_shutdown_closed_checkouts_retires_nothing", LAYOUT),
     ("write_checkout::checkout_retires_older_entries_and_keeps_newer_ones", LAYOUT),
     ("write_checkout::an_append_at_a_stale_offset_is_moved_and_invalidated", Fault("the kernel is not told that an append went elsewhere")),

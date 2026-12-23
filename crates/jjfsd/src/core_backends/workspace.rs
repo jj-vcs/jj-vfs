@@ -90,6 +90,7 @@ use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs::core_vfs::vfs_core::AttrResult;
+use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::OpenOutcome;
 use core_vfs::core_vfs::vfs_core::VfsCore;
@@ -97,6 +98,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
+use super::answers::Answers;
 use super::change::ChangeFetch;
 use super::change::Prepared;
 use super::directory::DIRECTORY_HANDLE;
@@ -112,6 +114,7 @@ use super::guard::Guard;
 use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
+use super::names::NAME_MAX;
 use super::order::Held as HeldLock;
 use super::symlink::SymlinkState;
 use super::turns::ContentTurns;
@@ -284,7 +287,8 @@ pub enum PendingKind {
     Short,
     /// The tree of a directory, for a listing or a name in it. It takes a call
     /// for each page, and an hour at the most. If a size or a target is missing
-    /// besides, that comes after it.
+    /// besides, that comes after it. So do the rule files and trees that say
+    /// whether a new name is ignored.
     Listing,
     /// The content of a file up to 512 KiB, which can take minutes. An fsync
     /// counts as one, too.
@@ -384,6 +388,7 @@ enum Fetch {
     Content(Arc<FileState>, ContentFetch),
     Change(Arc<FileState>, ChangeFetch),
     Listing(InodeId, Arc<DirectoryState>),
+    Answers(InodeId, Arc<DirectoryState>, OsString, bool),
 }
 
 /// What an operation has fetched and the core has not used yet.
@@ -391,20 +396,28 @@ enum Fetch {
 struct Held {
     _pieces: Vec<Arc<Piece>>,
     _prepared: Option<Arc<Prepared>>,
+    answers: Option<Arc<Answers>>,
 }
 
 impl Held {
     fn pieces(pieces: Vec<Arc<Piece>>) -> Self {
         Self {
             _pieces: pieces,
-            _prepared: None,
+            ..Default::default()
         }
     }
 
     fn prepared(prepared: Option<Arc<Prepared>>) -> Self {
         Self {
-            _pieces: Vec::new(),
             _prepared: prepared,
+            ..Default::default()
+        }
+    }
+
+    fn answers(answers: Arc<Answers>) -> Self {
+        Self {
+            answers: Some(answers),
+            ..Default::default()
         }
     }
 }
@@ -432,6 +445,9 @@ impl Workspace {
         parent: InodeId,
         name: &OsStr,
     ) -> Reply<LookupResult> {
+        if name.len() > NAME_MAX {
+            return Reply::Ready(Err(VfsError::from_errno(libc::ENAMETOOLONG)));
+        }
         let (op, name) = (*op, OsString::from(name));
         self.serve(move |workspace| {
             let found = workspace.shared(|core| core.lookup(&op, parent, &name))?;
@@ -464,12 +480,72 @@ impl Workspace {
                 core.setattr(op, ino, None, None, None, empty, None, None, None, None)
             })?;
         }
-        self.shared(|core| {
-            let flags = OpenFlags::new(flags.bits() & !libc::O_TRUNC);
-            let opened = core.open(op, ino, flags)?;
-            self.handles().insert(opened.fh, ino);
-            Ok(opened)
+        self.shared(|core| self.open_in(core, op, ino, flags))
+    }
+
+    /// Opens a file that is as `flags` want it already.
+    fn open_in(
+        &self,
+        core: &VfsCore,
+        op: &OpContext,
+        ino: InodeId,
+        flags: OpenFlags,
+    ) -> VfsResult<OpenOutcome> {
+        let done = libc::O_TRUNC | libc::O_CREAT | libc::O_EXCL;
+        let opened = core.open(op, ino, OpenFlags::new(flags.bits() & !done))?;
+        self.handles().insert(opened.fh, ino);
+        Ok(opened)
+    }
+
+    /// Makes the empty file `name` in `parent` and opens it with `flags`. If
+    /// the name is there already, it opens that file, or fails with `EEXIST`
+    /// for `O_EXCL`. The kernel asks for this only if it found no such name.
+    pub fn create(
+        self: &Arc<Self>,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+        flags: OpenFlags,
+    ) -> Reply<(EntryResult, FileHandle)> {
+        let (op, name) = (*op, OsString::from(name));
+        self.serve(move |workspace| {
+            let made = workspace.change(|core| {
+                let entry = core.mknod(&op, parent, &name, libc::S_IFREG | mode & 0o7777)?;
+                // A new file is empty, so nothing of it can be missing.
+                match workspace.open_in(core, &op, entry.attr.ino, flags) {
+                    Ok(opened) => Ok((entry, opened.fh)),
+                    Err(error) => {
+                        core.unlink(&op, parent, &name)?;
+                        Err(error)
+                    }
+                }
+            });
+            match made {
+                Err(error)
+                    if error.kind() == VfsErrorKind::AlreadyExists
+                        && !flags.contains(libc::O_EXCL) => {}
+                made => return made,
+            }
+            let found = workspace.shared(|core| core.lookup(&op, parent, &name))?;
+            let LookupResult::Found(entry) = found else {
+                return Err(VfsError::from_errno(libc::ENOENT));
+            };
+            let opened = workspace.open(&op, entry.attr.ino, flags)?;
+            Ok((entry, opened.fh))
         })
+    }
+
+    /// Makes the empty file `name` in `parent`. `ENOTSUP` for other kinds.
+    pub fn mknod(
+        self: &Arc<Self>,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+    ) -> Reply<EntryResult> {
+        let (op, name) = (*op, OsString::from(name));
+        self.serve(move |workspace| workspace.change(|core| core.mknod(&op, parent, &name, mode)))
     }
 
     /// Removes the file or symlink `name` from `parent`. If it is open, it
@@ -869,6 +945,13 @@ impl Workspace {
                 Fetch::Content(state, plan) => {
                     held = Held::pieces(state.fetch_content(plan, &source, wanted)?);
                 }
+                Fetch::Answers(ino, state, name, is_dir) => {
+                    let overlay = self.states.overlay().ok_or_else(super::read_only)?;
+                    let known = held.answers.as_deref().cloned().unwrap_or_default();
+                    let new = (ino, name.as_os_str(), is_dir);
+                    let answers = state.fetch_answers(new, known, overlay, &source)?;
+                    held = Held::answers(self.states.offer(answers));
+                }
                 Fetch::Change(state, plan) => {
                     // The backend asks for it only if there is one.
                     let overlay = self.states.overlay().ok_or_else(super::read_only)?;
@@ -908,6 +991,9 @@ impl Workspace {
                     Ok(false) => continue,
                     Err(error) => Step::Done(Err(error)),
                 },
+                (Missing::Answers { name, is_dir }, Some(Node::Directory(state))) => {
+                    Step::Fetch(Fetch::Answers(ino, state, name, is_dir))
+                }
                 (Missing::Content { offset, len }, Some(Node::File(state))) => {
                     match state.plan_read(offset, len) {
                         Ok(ReadPlan::Local(pieces)) => {
@@ -958,7 +1044,7 @@ fn check_directory_handle(fh: FileHandle) -> VfsResult<()> {
 /// What an operation other than a read may wait for that starts with `fetch`.
 fn entry_kind(fetch: &Fetch) -> PendingKind {
     match fetch {
-        Fetch::Listing(..) => PendingKind::Listing,
+        Fetch::Listing(..) | Fetch::Answers(..) => PendingKind::Listing,
         _ => PendingKind::Short,
     }
 }

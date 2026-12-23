@@ -1672,25 +1672,32 @@ impl Overlay {
         path: &str,
         tree_id: &TreeId,
     ) -> Option<Arc<TreeListing>> {
-        if let Some(listing) = self
-            .listings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(tree_id)
-        {
-            return Some(Arc::clone(listing));
+        if let Some(listing) = self.kept_listing(tree_id) {
+            return Some(listing);
         }
-        let listing = match read_listing(context, path, tree_id) {
-            Ok(listing) => Arc::new(listing),
+        match read_listing(context, path, tree_id) {
+            Ok(listing) => Some(self.keep_listing(tree_id, listing)),
             Err(error) => {
                 // Not worth a line per directory when the stop refused the
                 // read.
                 if may_fetch(context) {
                     tracing::warn!("cannot tell what the commit tracks in {path:?}: {error}");
                 }
-                return None;
+                None
             }
-        };
+        }
+    }
+
+    /// The listing of the tree `tree_id`, if it was read before.
+    pub fn kept_listing(&self, tree_id: &TreeId) -> Option<Arc<TreeListing>> {
+        let listings = self.listings.lock();
+        let listings = listings.unwrap_or_else(std::sync::PoisonError::into_inner);
+        listings.get(tree_id).cloned()
+    }
+
+    /// Keeps the whole `listing` of the tree `tree_id`.
+    pub fn keep_listing(&self, tree_id: &TreeId, listing: TreeListing) -> Arc<TreeListing> {
+        let listing = Arc::new(listing);
         let mut listings = self
             .listings
             .lock()
@@ -1700,7 +1707,7 @@ impl Overlay {
             listings.clear();
         }
         listings.insert(tree_id.clone(), Arc::clone(&listing));
-        Some(listing)
+        listing
     }
 
     /// Sets how many dead index lines beyond twice the live ones a compaction

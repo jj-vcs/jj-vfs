@@ -44,9 +44,21 @@ struct Kernel {
     told: Mutex<Vec<String>>,
     /// How many more flushes run into their limit.
     late: AtomicUsize,
+    /// Hears of each flush as it begins.
+    flushing: Option<mpsc::Sender<()>>,
 }
 
 impl Kernel {
+    /// Never done. The other end hears of each flush as it begins.
+    fn never_done() -> (Self, mpsc::Receiver<()>) {
+        let (flushing, flushes) = mpsc::channel();
+        let kernel = Self {
+            flushing: Some(flushing),
+            ..Self::late(usize::MAX)
+        };
+        (kernel, flushes)
+    }
+
     fn late(times: usize) -> Self {
         Self {
             late: times.into(),
@@ -78,6 +90,9 @@ impl KernelCaches for Kernel {
 
     fn flush(&self, limit: Duration) -> VfsResult<()> {
         self.note("flush".to_owned());
+        if let Some(flushing) = &self.flushing {
+            flushing.send(()).ok();
+        }
         let less = |left: usize| left.checked_sub(1);
         if self
             .late

@@ -160,13 +160,18 @@ fn a_checkout_ends_with_its_stream_also_before_the_limit() {
     let (_hold, _ended) = waiting(&files, move |files| files.read_open(open));
     let root = files.tree(&[("a", "other")], &[]);
     let (workspace, overlay) = (files.f.workspace.clone(), files.overlay.clone());
-    let control = WorkspaceControl::new(workspace, overlay, Box::new(Kernel::late(usize::MAX)));
+    let (kernel, flushes) = Kernel::never_done();
+    let control = WorkspaceControl::new(workspace, overlay, Box::new(kernel));
     let control = Arc::new(control.with_reads_that_take(SOON));
     control.answers_are_awaited(true);
     let (sender, ended) = mpsc::channel();
     let (asked, to) = (control.clone(), root.clone());
     std::thread::spawn(move || sender.send(asked.checkout(&to, None)));
-    ended.recv_timeout(Duration::from_millis(300)).unwrap_err();
+    // The second flush: the first, which failed, did not end it.
+    for _ in 0..2 {
+        flushes.recv_timeout(SOON).unwrap();
+    }
+    ended.try_recv().unwrap_err();
     control.answers_are_awaited(false);
     ended.recv_timeout(SOON / 4).unwrap().unwrap();
     assert_eq!(files.snapshot().unwrap().base_root_tree_id, root);
@@ -182,13 +187,18 @@ fn a_stop_does_not_wait_for_a_checkout_that_waits_for_the_kernel() {
     files.write("dir/b", 0, b"TWO");
     let root = files.tree(&[("a", "other")], &[("b", "NEW b")]);
     let (workspace, overlay) = (files.f.workspace.clone(), files.overlay.clone());
-    let control = WorkspaceControl::new(workspace, overlay, Box::new(Kernel::late(usize::MAX)));
+    let (kernel, flushes) = Kernel::never_done();
+    let control = WorkspaceControl::new(workspace, overlay, Box::new(kernel));
     let control = Arc::new(control.with_reads_that_take(Duration::from_millis(20)));
     control.answers_are_awaited(true);
     let (sender, ended) = mpsc::channel();
     let (asked, to) = (control.clone(), root.clone());
     std::thread::spawn(move || sender.send(asked.checkout(&to, Some(generation))));
-    ended.recv_timeout(Duration::from_millis(300)).unwrap_err();
+    // The second flush: the first, which failed, did not end it.
+    for _ in 0..2 {
+        flushes.recv_timeout(SOON).unwrap();
+    }
+    ended.try_recv().unwrap_err();
     assert_eq!(files.overlay.close_checkouts(), CheckoutPhase::Retired);
     assert!(control.has_dirty_entries());
     let last = control.snapshot().unwrap();

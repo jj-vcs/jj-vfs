@@ -26,6 +26,8 @@ use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -120,7 +122,24 @@ fn the_process() {
             && fs::remove_file(directory.join("ask-to-drop")).is_ok()
         {
             let root = tree().without("big-0").load(&server.daemon.fake);
-            let answer = match checkout(&server, session, &root, Some(0), &["big-0"]) {
+            let reads = || {
+                let is_one =
+                    |call: &&String| call.starts_with("read_file") && call.ends_with("big-0");
+                server.daemon.fake.seen().iter().filter(is_one).count()
+            };
+            let (before, over) = (reads(), AtomicBool::new(false));
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while reads() == before && !over.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    fs::write(directory.join("sends-big-0"), "").unwrap();
+                });
+                let result = checkout(&server, session, &root, Some(0), &["big-0"]);
+                over.store(true, Ordering::SeqCst);
+                result
+            });
+            let answer = match result {
                 Ok(()) => "checked out".to_owned(),
                 Err(error) => format!("error: {}", error.message),
             };
@@ -217,7 +236,19 @@ impl RemoteDaemon {
     /// is to stay. Every change is kept.
     pub fn ask_to_drop_big_0(&self) {
         let _ = fs::remove_file(self.dir.path().join("answer"));
+        let _ = fs::remove_file(self.dir.path().join("sends-big-0"));
         fs::write(self.dir.path().join("ask-to-drop"), "").unwrap();
+    }
+
+    /// Waits until jjfsd has asked for `big-0` for that checkout.
+    pub fn wait_until_it_sends_big_0(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.dir.path().join("sends-big-0").exists() {
+            assert_runs(&mut self.process.lock().unwrap(), &self.dir);
+            assert!(Instant::now() < deadline, "nobody reads big-0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!self.dir.path().join("answer").exists(), "it was too fast");
     }
 
     /// What came back: the files with their bytes, or the error.

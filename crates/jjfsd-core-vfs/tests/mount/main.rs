@@ -41,6 +41,7 @@ mod recorded;
 mod changes_refused;
 mod checkouts;
 mod command_line;
+mod differences;
 mod faults;
 mod kernel_cache;
 mod left_behind;

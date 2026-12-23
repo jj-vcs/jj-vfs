@@ -764,7 +764,7 @@ fn a_directory_whose_change_panicked_says_so() {
     })));
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
-    tracing::subscriber::with_default(subscriber.finish(), || {
+    crate::telemetry::with_test_subscriber(subscriber.finish(), || {
         assert_eq!(create("bad").unwrap_err().errno(), libc::EIO);
     });
     let log = std::fs::read_to_string(log.path()).unwrap();

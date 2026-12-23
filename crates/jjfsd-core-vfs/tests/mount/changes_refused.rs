@@ -56,10 +56,6 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
             "truncating open",
             open(File::options().write(true).truncate(true), "a.txt"),
         ),
-        ("create", File::create_new(at("new")).map(drop)),
-        ("create below", File::create_new(at("src/new")).map(drop)),
-        ("unlink", fs::remove_file(at("a.txt"))),
-        ("unlink a symlink", fs::remove_file(at("link"))),
         ("rename", fs::rename(at("a.txt"), at("b.txt"))),
         ("rename over", fs::rename(at("a.txt"), at("src/lib.rs"))),
         ("mkdir", fs::create_dir(at("dir"))),
@@ -78,7 +74,18 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
             "write into .jj",
             open(File::options().write(true), ".jj/working_copy/type"),
         ),
+        ("create", File::create_new(at("new")).map(drop)),
+        ("create below", File::create_new(at("src/new")).map(drop)),
         ("create in .jj", File::create_new(at(".jj/new")).map(drop)),
+    ]
+}
+
+/// Those that remove a file.
+fn attempts_to_remove(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
+    let at = |name: &str| mount.join(name);
+    vec![
+        ("unlink", fs::remove_file(at("a.txt"))),
+        ("unlink a symlink", fs::remove_file(at("link"))),
     ]
 }
 
@@ -95,7 +102,9 @@ fn every_change_is_refused_and_nothing_is_left_behind() {
     for start in ["first", "second"] {
         let jjfsd = place.start(Which::CoreVfs, &server);
         let read = |name: &str| fs::read(place.mount().join(name)).unwrap();
-        for (what, result) in attempts(&place.mount()) {
+        let mut all = attempts(&place.mount());
+        all.extend(attempts_to_remove(&place.mount()));
+        for (what, result) in all {
             let error = result.expect_err(what);
             assert_eq!(error.raw_os_error(), Some(libc::EROFS), "{start}: {what}");
         }

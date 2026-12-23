@@ -632,3 +632,200 @@ fn a_panic_in_a_change_loses_nothing_after_a_restart() {
         }
     }
 }
+
+impl Target {
+    fn unlink(&self, path: &str) -> VfsResult<()> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        wait(
+            self.workspace
+                .unlink(&self.op, self.ino(dir), name.as_ref()),
+        )
+    }
+
+    fn generation(&self) -> u64 {
+        self.overlay.current_generation()
+    }
+}
+
+fn errno<T>(result: VfsResult<T>) -> i32 {
+    result.err().expect("an error").errno()
+}
+
+/// No record says that a tracked name went: it is back as in the tree, never
+/// with an edit that went with it. Everything else stays gone.
+#[test]
+fn a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    target.write("a.txt", 0, b"EDIT");
+    // The last one has three names.
+    let gone = ["target/secret", "target/latest", "target/top.o"];
+    for path in gone.iter().chain(&["a.txt", "link", "src/lib.rs"]) {
+        target.unlink(path).unwrap();
+        assert_eq!(errno(target.unlink(path)), libc::ENOENT, "{path}");
+    }
+    assert_eq!(errno(target.unlink("src")), libc::EISDIR);
+    let now = target.show();
+    assert!(!now.contains_key("a.txt") && !now.contains_key("target/top.o"));
+    assert_eq!(now["target/debug/top-again.o"].2, 2);
+
+    let killed = copy(state.path());
+    let mut shown = same_in_both(&cas, &root, killed.path());
+    assert_eq!(shown.remove("a.txt").unwrap().3, b"alpha");
+    assert_eq!(shown.remove("src/lib.rs").unwrap().3, b"lib");
+    assert!(shown.remove("link").is_some());
+    assert_eq!(shown, now);
+}
+
+/// Its path may be another file's by then.
+#[test]
+fn a_file_without_a_name_changes_no_record() {
+    let (cas, root) = write_support_dirs::fixture();
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let (ws, op) = (&target.workspace, &target.op);
+    let flags = OpenFlags::new(libc::O_RDWR);
+    let ino = target.ino("a.txt");
+    let fh = ws.open(op, ino, flags).unwrap().fh;
+    target.unlink("a.txt").unwrap();
+    wait(ws.write(op, ino, fh, 0, b"AL", flags)).unwrap();
+    let mode = AttrChanges {
+        perm: Some(0o700),
+        ..Default::default()
+    };
+    wait(ws.setattr(op, ino, Some(fh), mode)).unwrap();
+    assert_eq!(wait(ws.read(op, ino, fh, 0, 10)).unwrap(), b"ALpha");
+    let shown = same_in_both(&cas, &root, copy(state.path()).path());
+    let (_, mode, _, bytes) = &shown["a.txt"];
+    assert_eq!((*mode, &bytes[..]), (0o644, &b"alpha"[..]));
+}
+
+/// At each step, as a kill leaves it and as a panic does. What is listed can be
+/// looked up, and the other way round.
+#[test]
+fn an_unlink_that_ends_early_happens_or_not() {
+    // With the step from which on it is gone for the next jjfsd.
+    const STEPS: [&str; 3] = ["remove:begin", "remove:listed", "remove:recorded"];
+    for path in ["target/secret", "a.txt"] {
+        for (at, step) in STEPS.iter().enumerate() {
+            let (cas, root, state) = left_by_legacy();
+            let target = Target::start(&cas, &root, state.path());
+            target.write("a.txt", 0, b"EDIT");
+            target.write("src/lib.rs", 0, b"L");
+            let mut others = target.show();
+            let was = others.remove(path).unwrap();
+            let killed = Arc::new(Mutex::new(None));
+            target.overlay.set_test_hook(Some(Arc::new({
+                let (killed, state) = (killed.clone(), state.path().to_owned());
+                move |point| {
+                    if point == *step {
+                        *killed.lock().unwrap() = Some(copy(&state));
+                        panic!("on purpose");
+                    }
+                }
+            })));
+            assert_eq!(errno(target.unlink(path)), libc::EIO, "{path} {step}");
+            target.overlay.set_test_hook(None);
+
+            // `show` looks up each name that is listed.
+            let mut shown = target.show();
+            assert_eq!(shown.remove(path).is_some(), at == 0, "{path} {step}");
+            assert_eq!(shown, others, "{path} {step}");
+            assert_eq!(errno(target.unlink("src/lib.rs")), libc::EROFS);
+            drop(target);
+
+            let killed = killed.lock().unwrap().take().unwrap();
+            for left in [killed.path(), state.path()] {
+                let mut shown = same_in_both(&cas, &root, left);
+                let kept = shown.remove(path);
+                if at < 2 {
+                    assert_eq!(kept.as_ref(), Some(&was), "{path} {step}");
+                } else {
+                    let tree = (path == "a.txt").then_some(&b"alpha"[..]);
+                    assert_eq!(kept.as_ref().map(|kept| &kept.3[..]), tree);
+                }
+                assert_eq!(shown, others, "{path} {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_jj_has_to_know_is_announced() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let ino = target.ino("target/secret").into();
+    target.unlink("target/secret").unwrap();
+    assert_eq!(target.generation(), 0);
+    // For a snapshot to clean up after.
+    assert_eq!(target.overlay.take_orphans(), [ino]);
+    target.unlink("src/lib.rs").unwrap();
+    assert_eq!(target.generation(), 1);
+}
+
+/// `rm -r` removes what it has read and goes on from there.
+#[test]
+fn a_listing_goes_on_while_names_go() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let mut names = target.list("target").unwrap();
+    names.retain(|name| !["debug", "none"].contains(&&name[..]));
+    assert!(names.len() > 6);
+    let (ws, op, dir) = (&target.workspace, &target.op, target.ino("target"));
+    let fh = wait(ws.opendir(op, dir, READ)).unwrap().directory_handle;
+    let mut offset = 0;
+    while let Some(entry) = wait(ws.readdir(op, dir, fh, offset, 1)).unwrap().pop() {
+        offset = entry.offset;
+        let name = entry.name.to_str().unwrap();
+        if names.iter().any(|other| other == name) {
+            target.unlink(&join("target", name)).unwrap();
+        }
+    }
+    let mut left = target.list("target").unwrap();
+    left.sort();
+    assert_eq!(left, ["debug", "none"]);
+}
+
+/// `make` compares times: a file that comes back must look new.
+#[test]
+fn a_deleted_file_that_comes_back_does_not_show_its_old_time() {
+    let (cas, root) = write_support_dirs::fixture();
+    let times = |target: &Target| {
+        ["src", "src/lib.rs"].map(|path| {
+            let attr = wait(target.workspace.getattr(&target.op, target.ino(path)));
+            attr.unwrap().attr.mtime
+        })
+    };
+    // Also if it goes while the time is being stored.
+    for meanwhile in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let target = Arc::new(Target::start(&cas, &root, state.path()));
+        if meanwhile {
+            let same = target.clone();
+            let first = Mutex::new(true);
+            target.overlay.set_test_hook(Some(Arc::new(move |point| {
+                if point == "time:shown" && std::mem::take(&mut *first.lock().unwrap()) {
+                    same.unlink("src/lib.rs").unwrap();
+                }
+            })));
+        }
+        // The lookup shows it, too.
+        let src = target.ino("src");
+        let found = wait(target.workspace.lookup(&target.op, src, "lib.rs".as_ref())).unwrap();
+        let LookupResult::Found(found) = found else {
+            panic!("it is not there");
+        };
+        let shown = found.attr.mtime;
+        target.overlay.set_test_hook(None);
+        if !meanwhile {
+            target.unlink("src/lib.rs").unwrap();
+        }
+        assert_eq!(target.list("src").unwrap().len(), 2);
+        let src = wait(target.workspace.getattr(&target.op, target.ino("src")));
+        let src = src.unwrap().attr.mtime;
+        std::thread::sleep(Duration::from_millis(5));
+        let left = copy(state.path());
+        let next = times(&Target::start(&cas, &root, left.path()));
+        assert!(next[0] > src && next[1] > shown, "{meanwhile}");
+    }
+}

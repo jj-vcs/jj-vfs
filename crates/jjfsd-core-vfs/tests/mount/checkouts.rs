@@ -771,6 +771,61 @@ fn an_open_file_shows_the_new_content_and_a_removed_one_the_old() {
     stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
+/// jj-daemon commits something else than what the snapshot took, as after a `jj
+/// restore`. Who has the file open sees the one or the other, never a mix.
+#[test]
+fn a_changed_file_gets_other_content_while_programs_read_it() {
+    if !can_mount() {
+        return;
+    }
+    const LENGTH: usize = 100_000;
+    let base = workspace_tree().file("big", vec![b'o'; LENGTH]);
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let path = place.mount().join("big");
+    let mut options = File::options();
+    let file = options.read(true).write(true).open(&path).unwrap();
+    let read = || -> Vec<u8> {
+        let mut bytes = vec![0; 2 * LENGTH];
+        let length = file.read_at(&mut bytes, 0).unwrap();
+        bytes.truncate(length);
+        bytes
+    };
+    for round in 0..5 {
+        let mine = vec![b'0' + round; LENGTH];
+        file.write_all_at(&mine, 0).unwrap();
+        let taken = snapshot(&server, &mut session).unwrap();
+        assert_eq!(taken.entries.len(), 1, "{taken:?}");
+        let other = vec![b'a' + round; LENGTH / 2];
+        let next = base.clone().without("big").file("big", other.clone());
+        let root = next.load(&server.daemon.fake);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let mut page = [0; 4096];
+                    file.read_exact_at(&mut page, 0).unwrap();
+                    assert!(page == mine[..4096] || page == other[..4096]);
+                }
+            });
+            let keep = Some(taken.snapshot_gen);
+            let changed = checkout(&server, &mut session, &root, keep, &[]);
+            done.store(true, Ordering::SeqCst);
+            changed.unwrap();
+            reader.join().unwrap();
+        });
+        assert!(read() == other, "round {round}");
+        assert!(fs::read(&path).unwrap() == other, "round {round}");
+        let taken = snapshot(&server, &mut session).unwrap();
+        assert!(taken.entries.is_empty(), "{taken:?}");
+        file.set_len(LENGTH as u64).unwrap();
+    }
+    drop(file);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+}
+
 /// With a stop only what somebody still needs is set aside. These files were
 /// removed for good, one by a program and two by a checkout.
 #[test]

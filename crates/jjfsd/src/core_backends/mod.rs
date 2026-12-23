@@ -63,7 +63,7 @@ mod symlink;
 #[cfg(feature = "test-hooks")]
 mod test_access;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod turns;
 mod workspace;
 

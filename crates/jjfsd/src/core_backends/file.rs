@@ -880,7 +880,8 @@ impl FileBinding {
             recorded.map_err(|error| index_error(&error))?;
         }
         overlay.test_point("change:recorded");
-        inner.file.change_to(overlay, prepared.use_up());
+        let is_cut = kept != Kept::All;
+        inner.file.change_to(overlay, prepared.use_up(), is_cut);
         inner.file.own_bytes_by(overlay.classifier_handle());
         inner.content_replaced();
         Ok(())

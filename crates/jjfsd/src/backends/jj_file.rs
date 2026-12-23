@@ -547,6 +547,11 @@ impl JjFile {
                 buffer,
             )
         {
+            // So a later read that falls back to `ReadFile` still looks
+            // sequential and fetches a window.
+            if let Ok(n) = &read {
+                self.read_end = offset + *n as u64;
+            }
             return read;
         }
         let (start, want, ask, windowed) = self.fetch_range(offset, buffer.len(), size);

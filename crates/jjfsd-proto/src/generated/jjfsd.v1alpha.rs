@@ -333,9 +333,15 @@ pub mod open_content_response {
         #[prost(message, tag = "1")]
         Pending(super::OpenContentPending),
         /// Carries exactly one descriptor: the content, open read-only, a regular
-        /// file of `size` bytes. jj-daemon keeps nothing for it: the content stays
-        /// readable through the descriptor after jj-daemon evicts it, until jjfsd
-        /// closes it. Every other response carries no descriptor.
+        /// file of `size` bytes. The content is complete (the whole file, not a
+        /// download in progress) and was checked against `file_id` (or read by
+        /// that id from a local Git store), so jjfsd serves any range of it
+        /// without checking the content against `file_id` again. jj-daemon never
+        /// writes the file after it is complete, so never while jjfsd holds it: it
+        /// replaces or removes a cached file, never rewrites it in place. jj-daemon
+        /// keeps nothing for it: the content stays readable through the
+        /// descriptor after jj-daemon evicts it, until jjfsd closes it. Every
+        /// other response carries no descriptor.
         #[prost(message, tag = "2")]
         File(super::OpenContentFile),
         /// No descriptor for this file, for a reason ReadFile can get past: no

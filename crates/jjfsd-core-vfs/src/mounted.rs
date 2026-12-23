@@ -19,6 +19,8 @@
 //!   and the FUSE crate knows no jj-daemon.
 //! * **Kinds of waits map one to one** ([`wait_of`]), so a stuck large file
 //!   takes no thread from a listing or a small file.
+//! * **What the kernel forgets** may leave memory (see
+//!   [`Workspace::forgotten`]).
 //! * **The end of the connection** cancels each answer that the session waits
 //!   for (see [`Pending::canceller`]), and nothing else that uses the
 //!   workspace. The session drops the file system when it is over, and that
@@ -160,6 +162,10 @@ impl ReadOperations for MountedWorkspace {
     fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
         self.workspace.releasedir(op, ino, fh)
     }
+
+    fn forgotten(&self, ino: InodeId, references: u64) {
+        self.workspace.forgotten(ino, references);
+    }
 }
 
 /// Files can change. Every change of a name is refused, as the defaults do.
@@ -289,10 +295,14 @@ impl WriteOperations for MountedWorkspace {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
     use core_vfs::core_vfs::user_context::UserContext;
     use jjfsd::cas::TreeEntry;
     use jjfsd::cas::TreeEntryKind;
     use jjfsd::cas::WorkspaceRef;
+    use jjfsd::clean_times::CleanTimes;
     use jjfsd::core_backends::CommittedTree;
     use jjfsd::fake_cas::FakeCas;
 
@@ -321,6 +331,134 @@ mod tests {
             panic!("nothing to fetch");
         };
         listing.run().unwrap();
+    }
+
+    /// A file, two directories deep, in a workspace that remembers times.
+    struct Deep {
+        runtime: tokio::runtime::Runtime,
+        cas: Arc<FakeCas>,
+        mounted: MountedWorkspace,
+        _state_dir: tempfile::TempDir,
+    }
+
+    fn op() -> OpContext {
+        OpContext::new(UserContext::new(1, 1))
+    }
+
+    impl Deep {
+        fn new(files: usize) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let cas = Arc::new(FakeCas::new());
+            let file = |n: usize| TreeEntry {
+                name: n.to_string(),
+                kind: TreeEntryKind::File {
+                    file_id: cas.insert_file(b"text"),
+                    executable: false,
+                    size: Some(4),
+                },
+            };
+            let below = |name: &str, entries| TreeEntry {
+                name: name.to_owned(),
+                kind: TreeEntryKind::Tree {
+                    tree_id: cas.insert_tree(entries),
+                },
+            };
+            let b = below("b", (0..files).map(file).collect());
+            let state_dir = tempfile::tempdir().unwrap();
+            let tree = CommittedTree {
+                root: cas.insert_tree(vec![below("a", vec![b])]),
+                cas: cas.clone(),
+                workspace: WorkspaceRef::new("repo", "ws"),
+                marker: None,
+                times: Some(Arc::new(CleanTimes::open(state_dir.path()))),
+                owner: op().user,
+            };
+            let (mounted, _over) = MountedWorkspace::new(tree.open(runtime.handle()).unwrap());
+            Self {
+                runtime,
+                cas,
+                mounted,
+                _state_dir: state_dir,
+            }
+        }
+
+        /// What the kernel asks to find `a/b/<n>`, with the inodes it gets.
+        fn stat(&self, n: usize) -> [InodeId; 3] {
+            let mut parent = InodeId::ROOT;
+            ["a", "b", &n.to_string()].map(|name| {
+                let found = self.mounted.lookup(&op(), parent, name.as_ref()).wait();
+                let LookupResult::Found(found) = found.unwrap() else {
+                    panic!("{name} is not there");
+                };
+                parent = found.attr.ino;
+                parent
+            })
+        }
+
+        fn is_there(&self, ino: InodeId) -> bool {
+            match self.mounted.getattr(&op(), ino).wait() {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(error.errno(), libc::ENOENT);
+                    false
+                }
+            }
+        }
+
+        fn forget(&self, inodes: [InodeId; 3]) {
+            for ino in inodes {
+                self.mounted.forgotten(ino, 1);
+            }
+            let start = Instant::now();
+            // The directory above goes last.
+            while self.is_there(inodes[0]) {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_kernel_forgets_is_gone() {
+        let deep = Deep::new(1);
+        let inodes = deep.stat(0);
+        assert_eq!(deep.stat(0), inodes);
+        deep.mounted.forgotten(inodes[2], 1);
+        assert!(deep.is_there(inodes[2]));
+        deep.mounted.forgotten(inodes[2], 1);
+        deep.mounted.forgotten(inodes[1], 1);
+        deep.mounted.forgotten(inodes[0], 1);
+        deep.forget(inodes);
+        assert!(!inodes.iter().any(|ino| deep.is_there(*ino)));
+        assert_ne!(deep.stat(0)[2], inodes[2]);
+        drop(deep.runtime);
+    }
+
+    /// What a kernel that forgets a name right after its use would cost.
+    #[test]
+    fn a_kernel_that_forgets_at_once_reads_listings_again() {
+        const FILES: usize = 100;
+        let deep = Deep::new(FILES);
+        deep.stat(0);
+        let read = || deep.cas.calls().read_tree;
+        let kept = read();
+        for n in 1..FILES {
+            deep.stat(n);
+        }
+        assert_eq!(read(), kept, "nothing was forgotten yet");
+        let deep = Deep::new(FILES);
+        let read = || deep.cas.calls().read_tree;
+        for n in 0..FILES {
+            let inodes = deep.stat(n);
+            deep.forget(inodes);
+        }
+        let again = read();
+        // The root stays, and the two below it are read each time.
+        assert!(again <= 1 + 2 * FILES as u64, "{again}");
+        eprintln!(
+            "MEASURED {FILES} stats in one directory, two deep: {kept} trees read, and {again} if \
+             the kernel forgets after each"
+        );
     }
 
     /// On a mount a handle that stays shows as nothing but memory.

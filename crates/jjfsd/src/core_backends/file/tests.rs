@@ -896,3 +896,31 @@ fn a_cancel_that_meets_the_answer_gives_one_of_the_two() {
         }
     }
 }
+
+/// The index has to forget it before its bytes go: a record without bytes would
+/// say after a crash that something is missing.
+#[test]
+fn a_changed_file_that_a_checkout_takes_back_leaves_the_index() {
+    let state = tempfile::tempdir().unwrap();
+    let signal = crate::control::DirtySignal::new().0;
+    let overlay = Overlay::new(state.path(), crate::cas::TreeId::new(vec![1]), signal);
+    let f = Arc::new(changed_fixture(&Arc::new(overlay.unwrap()), |_| Vec::new()));
+    let tree = f.tree_file("f", b"hello", true);
+    let staged = f.states.stage_file(InodeId::ROOT, tree.clone()).unwrap();
+    let ino = staged.publish(&f.op.user);
+    let fh = f.workspace.open(&f.op, ino, OpenFlags::new(libc::O_RDWR));
+    let fh = fh.unwrap().fh;
+    let write = f.workspace.write(&f.op, ino, fh, 0, b"J");
+    write.wait().unwrap();
+    let index = || std::fs::read_to_string(state.path().join("overlay/index")).unwrap();
+    let lines = index().lines().count();
+    let file = f.states.file(ino).unwrap();
+    let mut inner = file.lock().unwrap();
+    inner
+        .file
+        .retire(tree.file_id, tree.origin_path, false, None);
+    drop(inner);
+    assert!(index().lines().count() > lines, "{}", index());
+    let data = std::fs::read_dir(state.path().join("overlay/data"));
+    assert_eq!(data.unwrap().count(), 0);
+}

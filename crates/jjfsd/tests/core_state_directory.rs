@@ -24,6 +24,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use core_vfs::core_vfs::error::VfsError;
@@ -38,6 +39,7 @@ use core_vfs_reimpl::filesystem::SetAttrRequest;
 use jjfsd::cas::TreeId;
 use jjfsd::control::DirtyReceiver;
 use jjfsd::control::DirtySignal;
+use jjfsd::core_backends::AttrChanges;
 use jjfsd::core_backends::CommittedTree;
 use jjfsd::core_backends::Reply;
 use jjfsd::core_backends::Workspace;
@@ -125,6 +127,41 @@ impl Target {
         let read = wait(self.workspace.read(&self.op, ino, fh, 0, 1 << 20));
         self.workspace.release(&self.op, ino, fh).unwrap();
         read
+    }
+
+    fn write(&self, path: &str, offset: u64, data: &[u8]) {
+        let (ws, op, ino) = (&self.workspace, &self.op, self.ino(path));
+        let fh = ws.open(op, ino, OpenFlags::new(libc::O_WRONLY)).unwrap().fh;
+        let written = wait(ws.write(op, ino, fh, offset, data)).unwrap();
+        assert_eq!(written as usize, data.len());
+        ws.release(op, ino, fh).unwrap();
+    }
+
+    fn set(&self, path: &str, changes: AttrChanges) {
+        let ino = self.ino(path);
+        wait(self.workspace.setattr(&self.op, ino, None, changes)).unwrap();
+    }
+
+    fn chmod(&self, path: &str, mode: u16) {
+        let perm = Some(mode);
+        self.set(
+            path,
+            AttrChanges {
+                perm,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn truncate(&self, path: &str, size: u64) {
+        let size = Some(size);
+        self.set(
+            path,
+            AttrChanges {
+                size,
+                ..Default::default()
+            },
+        );
     }
 
     fn list(&self, path: &str) -> VfsResult<Vec<String>> {
@@ -472,4 +509,86 @@ fn bytes_that_cannot_be_read_are_an_error_and_never_an_empty_file() {
     assert_eq!(looked.err().unwrap().errno(), libc::EIO);
     fs::rename(&away, &bytes).unwrap();
     assert_eq!(target.read("target/secret").unwrap(), b"for me");
+}
+
+/// The bytes are in no snapshot yet: the record is all that says whose they
+/// are.
+#[test]
+fn an_edit_is_there_after_a_crash_in_both() {
+    let (cas, root) = write_support_dirs::fixture();
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.write("a.txt", 2, b"PH");
+    target.write("a.txt", 5, b"!");
+    target.chmod("src/lib.rs", 0o4755);
+    target.truncate("src/main.rs", 2);
+    target.write("src/deep/x", 0, b"y");
+    target.chmod("src/deep/x", 0o600);
+    // As a kill leaves it: nothing here runs before the end.
+    let killed = copy(state.path());
+    let shown = same_in_both(&cas, &root, killed.path());
+    assert_eq!(shown, target.show());
+    let of = |path: &str| (shown[path].1, &shown[path].3[..]);
+    assert_eq!(of("a.txt"), (0o644, &b"alPHa!"[..]));
+    assert_eq!(of("src/lib.rs"), (0o4755, &b"lib"[..]));
+    assert_eq!(of("src/main.rs"), (0o644, &b"ma"[..]));
+    assert_eq!(of("src/deep/x"), (0o600, &b"y"[..]));
+    assert!(lost(killed.path()).is_empty());
+
+    // And changed further by the next one.
+    let next = Target::start(&cas, &root, killed.path());
+    next.write("a.txt", 0, b"AL");
+    next.chmod("a.txt", 0o755);
+    next.truncate("src/lib.rs", 0);
+    let shown = same_in_both(&cas, &root, copy(killed.path()).path());
+    let of = |path: &str| (shown[path].1, &shown[path].3[..]);
+    assert_eq!(of("a.txt"), (0o755, &b"ALPHa!"[..]));
+    assert_eq!(of("src/lib.rs"), (0o4755, &b""[..]));
+    // The index is rewritten from memory now and then.
+    next.overlay.set_compaction_slack(0);
+    next.overlay.compact_index();
+    let compacted = copy(killed.path());
+    assert_eq!(same_in_both(&cas, &root, compacted.path()), shown);
+}
+
+/// Killed at each step of the first change of a file, which has not been
+/// answered yet: the file has all its old bytes, or all that the change keeps.
+#[test]
+fn a_crash_in_the_middle_of_a_first_change_leaves_a_whole_file() {
+    type Change = fn(&Target);
+    let changes: [(Change, &[u8]); 4] = [
+        (|target| target.write("a.txt", 0, b"X"), b"alpha"),
+        (|target| target.chmod("a.txt", 0o755), b"alpha"),
+        (|target| target.truncate("a.txt", 2), b"al"),
+        (|target| target.truncate("a.txt", 0), b""),
+    ];
+    let (cas, root) = write_support_dirs::fixture();
+    for (change, kept) in changes {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        target.overlay.set_test_hook(Some(Arc::new({
+            let (steps, state) = (steps.clone(), state.path().to_owned());
+            move |step| {
+                if step.starts_with("change:") {
+                    let left = copy(&state);
+                    steps.lock().unwrap().push((step.to_owned(), left));
+                }
+            }
+        })));
+        change(&target);
+        target.overlay.set_test_hook(None);
+        let steps = std::mem::take(&mut *steps.lock().unwrap());
+        let names: Vec<_> = steps.iter().map(|(step, _)| &step[..]).collect();
+        assert_eq!(names, ["change:kept", "change:recorded"]);
+        for (step, left) in &steps {
+            let shown = same_in_both(&cas, &root, left.path());
+            let expected = if step == "change:kept" {
+                b"alpha"
+            } else {
+                kept
+            };
+            assert_eq!(shown["a.txt"].3, expected, "{step}");
+        }
+    }
 }

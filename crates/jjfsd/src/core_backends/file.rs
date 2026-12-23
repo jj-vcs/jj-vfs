@@ -29,16 +29,33 @@
 //! * **One fetch at a time** for each file. The other reads that lack bytes
 //!   wait for it and look again, so they find what it brought, or its failure.
 //!   Most fetches bring all the bytes there are.
+//! * **A failure** stands for a second, but only for reads: the kernel tries a
+//!   failed one again. A change takes it only if that fetch began while the
+//!   change waited. The kernel drops a page of a mapping whose write is
+//!   refused, so an error that is out of date would cost what was stored.
 //! * **What a request fetched is its own.** Each fetched [`Piece`] belongs to
 //!   the request, and the file refers to it weakly. So a read finds its bytes
 //!   also when another one replaced the window meanwhile, and a request that
 //!   ends leaves nothing.
-//! * Read-only: every change fails with `EROFS`.
+//! * **The first change** of a file of the tree needs what it keeps of the
+//!   content (see [`super::change`]). Then `FileState::begin` writes the record
+//!   into the index, before the file has a changed byte. So no answer promises
+//!   more than a restart finds. If the record can't be written, the change is
+//!   refused and the file stays as it is. From then on the file is a
+//!   [`LocalFile`] with its bytes in the state directory, and needs no
+//!   jj-daemon.
+//! * **Not a change:** times, and mode bits other than the executable ones. jj
+//!   records neither, so they stay in memory, as in the default jjfsd.
+//! * Without a state directory every change fails with `EROFS`.
 //!
 //! [`InodeStates::file`]: super::InodeStates::file
 
 use std::os::unix::fs::FileExt as _;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::sync::Weak;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -51,20 +68,27 @@ use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::fs_context::FsContext;
 use core_vfs::core_vfs::types::BackendAttr;
-use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::OpenAccessMode;
 use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs_reimpl::types::INodeNo;
 use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
+use super::change::ChangeFetch;
+use super::change::Kept;
+use super::change::Prepared;
+use super::inode_states::InodeStates;
 use super::inode_states::Registration;
+use super::order::Held;
 use super::order::NodeGuard;
 use super::order::NodeState;
+use super::order::Rank;
 use super::read_only;
 use super::workspace::ObjectSource;
 use super::workspace::RequestSource;
 use crate::cas::FileId;
+use crate::classify::index_error;
 use crate::content::Content;
 use crate::content::FAILURE_HOLD;
 use crate::content::FetchRange;
@@ -74,7 +98,11 @@ use crate::content::check_reply;
 use crate::content::copy_from_window;
 use crate::content::fetch_range;
 use crate::content::usable;
+use crate::local_file::JjFileState;
+use crate::local_file::LocalChanges;
 use crate::local_file::LocalFile;
+use crate::overlay::Overlay;
+use crate::overlay_index::PersistKind;
 
 #[cfg(test)]
 mod tests;
@@ -93,27 +121,24 @@ pub struct TreeFile {
 /// The state of one file inode.
 pub struct FileState {
     inner: NodeState<Inner>,
-}
-
-/// What a file is.
-enum Body {
-    /// As in the tree.
-    Tree(TreeFile),
-    /// Its bytes are in the state directory.
-    Local(Box<LocalFile>),
+    /// Held across a call of the core by who hands something past it, see
+    /// [`Self::hand_mode`].
+    turn: Mutex<()>,
 }
 
 struct Inner {
-    body: Body,
-    /// Counts the replacements of `body`. What was fetched for one version is
-    /// never used for another.
+    /// Clean for as long as the content is the tree's.
+    file: LocalFile,
+    /// Counts the times that `file` got other content or stopped being clean.
+    /// What was fetched for one version is never used for another.
     version: u64,
-    /// Fires when `body` is replaced.
+    /// Fires when `version` changes.
     replaced: CancellationToken,
-    /// Every time field: the clock at the first `getattr`, then fixed.
-    time: Option<SystemTime>,
-    /// The time that is stored for after a restart.
-    recorded: Option<SystemTime>,
+    /// What some running request has fetched for the first change.
+    prepared: Weak<Prepared>,
+    /// The mode of the last `chmod`, with the bits that the core drops. Each
+    /// one hands its own before it asks the core.
+    asked_mode: Option<u16>,
     /// Open handles. Without one, no content is kept.
     opens: usize,
     /// Every piece that somebody still holds: a running request, or `window`.
@@ -125,11 +150,25 @@ struct Inner {
     content: Arc<Content>,
     /// Where the last read ended: one that goes on there gets a whole window.
     read_end: u64,
-    /// The last fetch failed, and that stands until then.
-    failed: Option<(VfsError, Instant)>,
+    /// The last fetch failed.
+    failed: Option<Failure>,
+    /// How many fetches have begun, so the number of the last one.
+    fetches: u64,
     /// Held by the one read that fetches bytes of this version.
     fetching: Arc<tokio::sync::Mutex<()>>,
 }
+
+struct Failure {
+    error: VfsError,
+    /// Until then it stands for reads: the kernel tries a failed one again.
+    until: Instant,
+    /// The number of the fetch.
+    fetch: u64,
+}
+
+/// When a change came: the number of the last fetch by then.
+#[derive(Clone, Copy)]
+pub(super) struct Came(u64);
 
 /// Bytes of a file from `start` on.
 pub(super) struct Piece {
@@ -161,6 +200,20 @@ pub(super) struct ContentFetch {
     local: Vec<Arc<Piece>>,
 }
 
+/// What a change needs before the core can make it.
+pub(super) enum ChangePlan {
+    /// Nothing, for as long as this is held.
+    Ready(Option<Arc<Prepared>>),
+    Size,
+    Content(ChangeFetch),
+}
+
+/// The mode of a `chmod`, until the core has passed on its part of it.
+pub(super) struct HandedMode<'a> {
+    _turn: MutexGuard<'a, ()>,
+    _held: Held,
+}
+
 /// Whether jj-daemon is asked for a descriptor of a file of `size` bytes.
 pub(super) fn is_large(size: u64) -> bool {
     size > HANDOFF_MIN_BYTES
@@ -172,19 +225,80 @@ enum Fetched {
     Pieces(Vec<Arc<Piece>>, Option<Arc<Piece>>),
 }
 
-enum FetchError {
+pub(super) enum FetchError {
     /// jj-daemon could not fetch the content.
     Failed(VfsError),
-    /// It answered with something else than what was asked for.
-    WrongReply(VfsError),
+    /// It answered, but with something else than what was asked for, or there
+    /// is no room for it. The next request may have better luck at once.
+    NotKept(VfsError),
 }
 
 impl Inner {
-    fn tree(&self) -> Option<&TreeFile> {
-        match &self.body {
-            Body::Tree(tree) => Some(tree),
-            Body::Local(_) => None,
+    /// The entry of the tree whose content this is; `None` once changed.
+    fn tree(&self) -> Option<TreeFile> {
+        match self.file.state() {
+            JjFileState::Clean {
+                file_id,
+                origin_path,
+            } => Some(TreeFile {
+                file_id: file_id.clone(),
+                origin_path: origin_path.clone(),
+                executable: self.file.executable(),
+                size: self.file.size,
+            }),
+            JjFileState::Dirty { .. } => None,
         }
+    }
+
+    /// The failure of the last fetch, while it stands. For reads only.
+    fn standing(&self) -> VfsResult<()> {
+        match &self.failed {
+            Some(failure) if Instant::now() < failure.until => Err(failure.error.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The failure of a fetch that began after a change `came`, and that it has
+    /// waited for. Without this each of many changes would wait for a deadline
+    /// of its own. An older one it must not take: jj-daemon may be back, and
+    /// the kernel drops a page of a mapping whose write is refused.
+    fn failed_since(&self, came: Came) -> VfsResult<()> {
+        match &self.failed {
+            Some(failure) if failure.fetch > came.0 => Err(failure.error.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Begins a fetch: its number.
+    fn begin_fetch(&mut self) -> u64 {
+        self.fetches += 1;
+        self.fetches
+    }
+
+    /// Keeps the failure of `fetch` for those who ask next. A cancelled one
+    /// says nothing about the content.
+    fn failed(&mut self, fetch: u64, error: &VfsError) {
+        if self.opens > 0 && error.kind() != VfsErrorKind::Cancelled {
+            self.fail_waits(fetch, error.clone());
+        }
+    }
+
+    fn fail_waits(&mut self, fetch: u64, error: VfsError) {
+        self.failed = Some(Failure {
+            error,
+            until: Instant::now() + FAILURE_HOLD,
+            fetch,
+        });
+    }
+
+    /// The content is another one now, so nothing that was fetched counts, nor
+    /// what is being fetched.
+    fn content_replaced(&mut self) {
+        self.version += 1;
+        self.fetching = Arc::default();
+        std::mem::take(&mut self.replaced).cancel();
+        self.pieces.clear();
+        self.forget_content();
     }
 
     fn pieces(&self) -> impl Iterator<Item = Arc<Piece>> + '_ {
@@ -260,7 +374,7 @@ impl ContentFetch {
         let fetched = self.download(source).await;
         turn.end(match &fetched {
             Err(FetchError::Failed(error)) => Some(error),
-            Ok(_) | Err(FetchError::WrongReply(_)) => None,
+            Ok(_) | Err(FetchError::NotKept(_)) => None,
         });
         fetched
     }
@@ -287,7 +401,7 @@ impl ContentFetch {
         }
         let read = self.read_ranges(source).await;
         let read = read.map_err(FetchError::Failed)?;
-        self.pieces(read).map_err(FetchError::WrongReply)
+        self.pieces(read).map_err(FetchError::NotKept)
     }
 
     /// The bytes of each range, one after the other.
@@ -332,30 +446,32 @@ impl ContentFetch {
 impl FileState {
     /// `time` is the one that the file showed before a restart, if any.
     pub(super) fn new(tree: TreeFile, time: Option<SystemTime>) -> Self {
-        Self::with(Body::Tree(tree), time)
+        let mut file = clean(tree);
+        if let Some(time) = time {
+            file.remember_time(time);
+        }
+        Self::local(file)
     }
 
-    /// A file that is not as in the tree.
+    /// A file that may be not as in the tree.
     pub(super) fn local(file: LocalFile) -> Self {
-        Self::with(Body::Local(Box::new(file)), None)
-    }
-
-    fn with(body: Body, time: Option<SystemTime>) -> Self {
         Self {
+            turn: Mutex::default(),
             inner: NodeState::new(
                 "file",
                 Inner {
-                    body,
+                    file,
                     version: 0,
                     replaced: CancellationToken::new(),
-                    time,
-                    recorded: time,
+                    prepared: Weak::new(),
+                    asked_mode: None,
                     opens: 0,
                     pieces: Vec::new(),
                     window: None,
                     content: Arc::new(Content::Unasked),
                     read_end: 0,
                     failed: None,
+                    fetches: 0,
                     fetching: Arc::default(),
                 },
             ),
@@ -366,7 +482,7 @@ impl FileState {
     /// directory.
     pub fn tree_file(&self) -> VfsResult<TreeFile> {
         let changed = || VfsError::internal("the file is not as in the tree");
-        self.lock()?.tree().cloned().ok_or_else(changed)
+        self.lock()?.tree().ok_or_else(changed)
     }
 
     /// Asks jj-daemon for the size, unless it is known by now. An answer for
@@ -376,9 +492,7 @@ impl FileState {
         let (tree, version, replaced) = {
             let inner = self.lock()?;
             match inner.tree() {
-                Some(tree) if tree.size.is_none() => {
-                    (tree.clone(), inner.version, inner.replaced.clone())
-                }
+                Some(tree) if tree.size.is_none() => (tree, inner.version, inner.replaced.clone()),
                 _ => return Ok(()),
             }
         };
@@ -389,11 +503,8 @@ impl FileState {
             return Ok(());
         };
         let mut inner = self.lock()?;
-        if inner.version == version
-            && let Body::Tree(tree) = &mut inner.body
-            && tree.size.is_none()
-        {
-            tree.size = Some(size?);
+        if inner.version == version && inner.file.size.is_none() {
+            inner.file.size = Some(size?);
         }
         Ok(())
     }
@@ -412,13 +523,9 @@ impl FileState {
         if ranges.is_empty() || matches!(*inner.content, Content::File { .. }) {
             return Ok(ReadPlan::Local(local));
         }
-        if let Some((error, until)) = &inner.failed
-            && Instant::now() < *until
-        {
-            return Err(error.clone());
-        }
+        inner.standing()?;
         Ok(ReadPlan::Content(ContentFetch {
-            tree: tree.clone(),
+            tree,
             size,
             version: inner.version,
             replaced: inner.replaced.clone(),
@@ -460,6 +567,7 @@ impl FileState {
             ReadPlan::Content(plan) if plan.version != version => return Ok(Vec::new()),
             ReadPlan::Content(plan) => plan,
         };
+        let fetch = self.lock()?.begin_fetch();
         let Some(fetched) = source.fetch(&plan.replaced, plan.run(source))? else {
             return Ok(Vec::new());
         };
@@ -488,51 +596,149 @@ impl FileState {
                 inner.add(&pieces);
                 local.extend(pieces);
             }
-            Err(FetchError::WrongReply(error)) => return Err(error),
+            Err(FetchError::NotKept(error)) => return Err(error),
             Err(FetchError::Failed(error)) => {
-                // A cancelled fetch says nothing about the content.
-                if keep && error.kind() != VfsErrorKind::Cancelled {
-                    inner.failed = Some((error.clone(), Instant::now() + FAILURE_HOLD));
-                }
+                inner.failed(fetch, &error);
                 return Err(error);
             }
         }
         Ok(local)
     }
 
+    /// Take it when a change comes, before it waits for anything.
+    pub(super) fn now(&self) -> VfsResult<Came> {
+        Ok(Came(self.lock()?.fetches))
+    }
+
+    /// What a change needs first that goes on with the first `keep` bytes, or
+    /// all for `None`. Fails if a fetch has failed that began after it `came`.
+    pub(super) fn plan_change(&self, keep: Option<u64>, came: Came) -> VfsResult<ChangePlan> {
+        let inner = self.lock()?;
+        let Some(tree) = inner.tree() else {
+            return Ok(ChangePlan::Ready(None));
+        };
+        let Some(size) = tree.size else {
+            return Ok(ChangePlan::Size);
+        };
+        let kept = Kept::of(keep, tree.size);
+        let prepared = inner.prepared.upgrade();
+        if let Some(prepared) = prepared.filter(|it| it.serves(inner.version, kept)) {
+            return Ok(ChangePlan::Ready(Some(prepared)));
+        }
+        inner.failed_since(came)?;
+        Ok(ChangePlan::Content(ChangeFetch {
+            tree,
+            size,
+            version: inner.version,
+            replaced: inner.replaced.clone(),
+            keep,
+            kept,
+            came,
+        }))
+    }
+
+    /// Fetches what the change of `plan` needs by the time it is its turn, like
+    /// [`Self::fetch_content`], and returns what it has to hold until the core
+    /// has made it.
+    pub(super) fn fetch_change(
+        &self,
+        plan: ChangeFetch,
+        source: &RequestSource<'_>,
+        overlay: &Overlay,
+        wanted: impl Fn() -> bool,
+    ) -> VfsResult<Option<Arc<Prepared>>> {
+        let fetching = Arc::clone(&self.lock()?.fetching);
+        let _alone = source.alone(&fetching)?;
+        if !wanted() {
+            return Ok(None);
+        }
+        let version = plan.version;
+        let plan = match self.plan_change(plan.keep, plan.came)? {
+            ChangePlan::Ready(prepared) => return Ok(prepared),
+            ChangePlan::Content(plan) if plan.version == version => plan,
+            // Of other content, whose fetches wait for each other.
+            ChangePlan::Size | ChangePlan::Content(_) => return Ok(None),
+        };
+        let fetch = self.lock()?.begin_fetch();
+        let Some(fetched) = source.fetch(&plan.replaced, plan.run(source, overlay))? else {
+            return Ok(None);
+        };
+        let mut inner = self.lock()?;
+        if inner.version != plan.version {
+            return Ok(None);
+        }
+        match fetched {
+            Ok(prepared) => {
+                let prepared = Arc::new(prepared);
+                inner.prepared = Arc::downgrade(&prepared);
+                Ok(Some(prepared))
+            }
+            Err(FetchError::NotKept(error)) => Err(error),
+            Err(FetchError::Failed(error)) => {
+                inner.failed(fetch, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Hands `mode` to the backend for the one `chmod` that the caller asks the
+    /// core for next: the core drops the bits above `0o777`. One at a time for
+    /// each file. Takes no inode lock, so call it before the core.
+    pub(super) fn hand_mode(&self, mode: u16) -> VfsResult<HandedMode<'_>> {
+        let held = Held::take(Rank::Turn);
+        // Guards nothing itself.
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.lock()?.asked_mode = Some(mode);
+        Ok(HandedMode {
+            _turn: turn,
+            _held: held,
+        })
+    }
+
     /// Gives the file other content, as a checkout will.
     #[cfg(test)]
     pub(super) fn replace(&self, tree: TreeFile) {
         let mut inner = self.lock().unwrap();
-        inner.body = Body::Tree(tree);
-        inner.version += 1;
-        inner.fetching = Arc::default();
-        std::mem::take(&mut inner.replaced).cancel();
         // Changed now, so never the time of the old one, stored or not.
-        (inner.time, inner.recorded) = (None, None);
-        inner.pieces.clear();
-        inner.forget_content();
+        inner.file = clean(tree);
+        inner.content_replaced();
     }
 
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeFile, SystemTime)>> {
         let inner = self.lock()?;
-        let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
+        let Some(time) = inner.file.time_to_store() else {
             return Ok(None);
         };
-        Ok(inner.tree().map(|tree| (tree.clone(), time)))
+        Ok(inner.tree().map(|tree| (tree, time)))
     }
 
-    /// `time` is stored now.
-    pub(super) fn time_recorded(&self, time: SystemTime) -> VfsResult<()> {
-        self.lock()?.recorded = Some(time);
-        Ok(())
+    /// `time` is stored now for `stored`. Returns whether that is what the file
+    /// still is. Otherwise the stored time must go again.
+    pub(super) fn time_recorded(&self, stored: &TreeFile, time: SystemTime) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        let same = inner.tree().is_some_and(|tree| {
+            tree.file_id == stored.file_id && tree.origin_path == stored.origin_path
+        });
+        if same {
+            inner.file.time_stored(time);
+        }
+        Ok(same)
     }
 
     fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
         self.inner.lock()
     }
+}
+
+fn clean(tree: TreeFile) -> LocalFile {
+    LocalFile::clean(tree.file_id, tree.origin_path, tree.executable, tree.size)
+}
+
+/// For the changes of a file whose bytes are all here.
+fn nothing_to_fetch(_file: &mut LocalFile, _keep: Option<u64>) -> VfsResult<Vec<u8>> {
+    Err(VfsError::internal("a changed file has all its bytes"))
 }
 
 /// The backend of a file inode.
@@ -550,8 +756,63 @@ impl FileBinding {
         }
     }
 
-    fn lacks(&self, missing: Missing, tree: &TreeFile) -> VfsError {
-        NotLocal::error(self.registration.ino(), missing, &tree.origin_path)
+    fn lacks(&self, missing: Missing, inner: &Inner) -> VfsError {
+        let path = inner.file.origin_path().unwrap_or_default();
+        NotLocal::error(self.registration.ino(), missing, path)
+    }
+
+    /// Where the changes are. `EROFS` if there can be none.
+    fn overlay(&self) -> VfsResult<Arc<Overlay>> {
+        let states = self.registration.states();
+        let overlay = states.as_deref().and_then(InodeStates::overlay);
+        overlay.cloned().ok_or_else(read_only)
+    }
+
+    /// Makes a file of the tree a changed one that goes on with the first
+    /// `keep` bytes, all for `None`, and shows the mode `perm`, if any. Its
+    /// record is in the index before that, so a restart finds the same. On an
+    /// error the file is as before.
+    fn begin(
+        &self,
+        inner: &mut Inner,
+        overlay: &Overlay,
+        keep: Option<u64>,
+        perm: Option<u16>,
+    ) -> VfsResult<()> {
+        let kept = Kept::of(keep, inner.file.size);
+        let prepared = inner.prepared.upgrade();
+        let prepared = match prepared.filter(|it| it.serves(inner.version, kept)) {
+            Some(prepared) => prepared,
+            None if kept == Kept::First(0) => Arc::new(Prepared::empty(overlay, inner.version)?),
+            None => return Err(self.lacks(Missing::Kept { keep }, inner)),
+        };
+        let path = inner.file.origin_path().unwrap_or_default().to_owned();
+        let mut entry = inner.file.overlay_entry(prepared.path());
+        if let Some(perm) = perm {
+            entry.perm = Some(perm);
+            entry.kind = PersistKind::File {
+                executable: perm & 0o111 != 0,
+            };
+        }
+        overlay.test_point("change:kept");
+        let ino = INodeNo::from(self.registration.ino());
+        let recorded = overlay.classifier().record_change(&path, &entry, ino);
+        recorded.map_err(|error| index_error(&error))?;
+        overlay.test_point("change:recorded");
+        inner.file.change_to(overlay, prepared.use_up());
+        inner.file.own_bytes_by(overlay.classifier_handle());
+        inner.content_replaced();
+        Ok(())
+    }
+
+    /// Writes `perm` into the record of a changed file, which is no ignored
+    /// one. Returns the mode there was.
+    fn record_mode(&self, inner: &Inner, overlay: &Overlay, perm: u16) -> VfsResult<u16> {
+        let entry = inner.file.overlay_entry(inner.file.staging_path()?);
+        let recorded = overlay.classifier().record_change_perm(&entry.data, perm);
+        recorded.map_err(|error| index_error(&error))?;
+        // An entry of a file always has one.
+        Ok(entry.perm.unwrap_or(perm))
     }
 }
 
@@ -569,20 +830,17 @@ impl FileBackend for FileBinding {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let tree = match &inner.body {
-            Body::Tree(tree) => tree,
-            Body::Local(file) => {
-                let offset = usize::try_from(offset)
-                    .map_err(|_large| VfsError::invalid_argument("read offset too large"))?;
-                return file.read_dirty(offset, buffer);
-            }
-        };
+        if inner.file.is_dirty() {
+            let offset = usize::try_from(offset)
+                .map_err(|_large| VfsError::invalid_argument("read offset too large"))?;
+            return inner.file.read_dirty(offset, buffer);
+        }
         let missing = Missing::Content {
             offset,
             len: buffer.len(),
         };
-        let Some(size) = tree.size else {
-            return Err(self.lacks(missing, tree));
+        let Some(size) = inner.file.size else {
+            return Err(self.lacks(missing, &inner));
         };
         let Some(rest) = size.checked_sub(offset).filter(|rest| *rest > 0) else {
             return Ok(0);
@@ -593,9 +851,9 @@ impl FileBackend for FileBinding {
         if !inner.copy(offset, buffer) {
             let content = Arc::clone(&inner.content);
             let Content::File { file, .. } = &*content else {
-                return Err(self.lacks(missing, tree));
+                return Err(self.lacks(missing, &inner));
             };
-            let path = tree.origin_path.clone();
+            let path = inner.file.origin_path().unwrap_or_default().to_owned();
             drop(inner);
             let read = file.read_exact_at(buffer, offset);
             inner = self.state.lock()?;
@@ -615,52 +873,121 @@ impl FileBackend for FileBinding {
 
     fn write(
         &mut self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _fh: Option<FileDescriptor>,
-        _offset: i64,
-        _data: &[u8],
+        offset: i64,
+        data: &[u8],
     ) -> VfsResult<u32> {
-        Err(read_only())
+        let offset = u64::try_from(offset)
+            .map_err(|_negative| VfsError::invalid_argument("negative write offset"))?;
+        let overlay = self.overlay()?;
+        let mut inner = self.state.lock()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if !inner.file.is_dirty() {
+            self.begin(&mut inner, &overlay, None, None)?;
+        }
+        let fetch = &mut nothing_to_fetch;
+        inner
+            .file
+            .write_and_keep_time(context.clock, &overlay, offset, data, fetch)
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
         let mut inner = self.state.lock()?;
-        let tree = match &mut inner.body {
-            Body::Tree(tree) => tree,
-            Body::Local(file) => return file.dirty_attr(context.clock),
-        };
-        let Some(size) = tree.size else {
-            return Err(self.lacks(Missing::Size, tree));
-        };
-        let perm = if tree.executable { 0o755 } else { 0o644 };
-        let time = *inner.time.get_or_insert_with(|| context.clock.now());
-        Ok(BackendAttr {
-            size,
-            blksize: 4096,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            perm,
-            kind: FileType::RegularFile,
-        })
+        if inner.file.is_dirty() {
+            return inner.file.shown_attr(context.clock);
+        }
+        match inner.file.size {
+            // The time is stored without this lock, see `record_time`.
+            Some(size) => inner.file.clean_attr(size, None, context.clock),
+            None => Err(self.lacks(Missing::Size, &inner)),
+        }
     }
 
     fn setattr(
         &mut self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _fh: Option<FileDescriptor>,
-        _size: Option<u64>,
-        _atime: Option<SystemTime>,
-        _mtime: Option<SystemTime>,
-        _ctime: Option<SystemTime>,
-        _perm: Option<u16>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        Err(read_only())
+        let overlay = self.overlay()?;
+        let clock = context.clock;
+        let mut inner = self.state.lock()?;
+        let perm = perm.map(|perm| inner.asked_mode.unwrap_or(perm));
+        let mut changes = LocalChanges {
+            size,
+            atime,
+            mtime,
+            ctime,
+            perm,
+        };
+        // The mode to put back into the record if the rest fails.
+        let mut mode_was = None;
+        if inner.file.is_dirty() {
+            if let Some(perm) = perm.filter(|_| !inner.file.is_overlay(&overlay)) {
+                mode_was = Some(self.record_mode(&inner, &overlay, perm)?);
+            }
+        } else if inner.file.size.is_none() && size != Some(0) {
+            return Err(self.lacks(Missing::Size, &inner));
+        } else if inner.file.stages(size, perm) {
+            let before = inner.file.overlay_entry(Path::new("")).perm;
+            // The new bytes file has the length of a cut then, so that nothing
+            // of the cut can fail after the record.
+            let cut =
+                size.filter(|size| *size == 0 || inner.file.size.is_some_and(|old| *size < old));
+            self.begin(&mut inner, &overlay, size, perm)?;
+            if cut.is_some() {
+                changes.size = None;
+                changes.mtime = mtime.or_else(|| Some(clock.now()));
+            }
+            mode_was = perm.and(before);
+        }
+        // The size first: only that can fail, and then nothing else may change.
+        let sized = match changes.size.take() {
+            Some(_) => {
+                let changes = LocalChanges {
+                    size,
+                    ..Default::default()
+                };
+                let fetch = &mut nothing_to_fetch;
+                inner.file.setattr(clock, Some(&overlay), changes, fetch)
+            }
+            None => Ok(None),
+        };
+        let changed = sized.and_then(|_| {
+            let fetch = &mut nothing_to_fetch;
+            inner.file.setattr(clock, Some(&overlay), changes, fetch)
+        });
+        if changed.is_err()
+            && let Some(mode) = mode_was
+            && let Err(error) = self.record_mode(&inner, &overlay, mode)
+        {
+            tracing::warn!("a chmod failed, but a restart will show it: {error}");
+        }
+        match (changed?, inner.file.size) {
+            (Some(_), _) => {
+                inner.file.forget_kept_time();
+                inner.file.shown_attr(clock)
+            }
+            (None, Some(size)) => inner.file.clean_attr(size, None, clock),
+            (None, None) => Err(self.lacks(Missing::Size, &inner)),
+        }
     }
 
     fn open(&mut self, _context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpenResult> {
-        if flags.access_mode() != OpenAccessMode::ReadOnly || flags.contains(libc::O_TRUNC) {
-            return Err(read_only());
+        let truncates = flags.contains(libc::O_TRUNC);
+        if truncates || flags.access_mode() != OpenAccessMode::ReadOnly {
+            self.overlay()?;
+        }
+        if truncates {
+            let unsupported = "a file is truncated before it is opened";
+            return Err(VfsError::internal(unsupported));
         }
         self.state.lock()?.opens += 1;
         Ok(OpenResult {

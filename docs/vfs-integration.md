@@ -107,8 +107,8 @@ exactly one, so a build cannot select both or neither by mistake. The
 read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
-directory. Files can change on it. It refuses every change of a name,
-snapshot and checkout. The target
+directory. Files can change on it and be removed. It refuses every rename, new
+name, snapshot and checkout. The target
 is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
@@ -359,7 +359,9 @@ A change can lock several inodes, and a panic then poisons all of them. So
 after a panic in a change the [workspace](../crates/jjfsd/src/core_backends/workspace.rs)
 takes no further one: each gets `EROFS` until a restart. Reads, `fsync` and the
 connection to jj-daemon go on. The restart finds every write that was answered.
-A panic in a read ends no writes.
+A panic in a read ends no writes. The directory backend catches a panic in a
+change of a name before it gets to the core. So the directory can still be read,
+which for the root is the whole mount.
 
 **To do:** a snapshot must fail on a file that it can't read, never skip it.
 

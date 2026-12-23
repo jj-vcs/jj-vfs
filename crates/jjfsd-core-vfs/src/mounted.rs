@@ -166,6 +166,10 @@ impl WriteOperations for MountedWorkspace {
         Answer::Ready(self.open(op, ino, flags))
     }
 
+    fn unlink(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
+        answer(self.workspace.unlink(op, parent, name), identity)
+    }
+
     fn write(
         &self,
         op: &OpContext,

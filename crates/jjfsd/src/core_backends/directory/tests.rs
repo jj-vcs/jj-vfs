@@ -30,9 +30,11 @@ use super::*;
 use crate::cas::TreePage;
 use crate::cas::WorkspaceRef;
 use crate::clean_times::CleanTimes;
+use crate::control::DirtySignal;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 use crate::marker_tree::MarkerConfig;
+use crate::overlay::Overlay;
 
 const ROOT: InodeId = InodeId::ROOT;
 const PAST_FAILURE_HOLD: Duration = FAILURE_HOLD.saturating_add(Duration::from_millis(100));
@@ -740,4 +742,33 @@ fn a_name_that_comes_back_does_not_show_its_old_time() {
     assert_eq!(run(100, &["a", "b"]), [100, 100]);
     assert_eq!(run(200, &["a"]), [100]);
     assert_eq!(run(300, &["a", "b"]), [100, 300]);
+}
+
+/// Its lock is not poisoned, so a snapshot has to ask.
+#[test]
+fn a_directory_whose_change_panicked_says_so() {
+    let state = tempfile::tempdir().unwrap();
+    let (signal, _announced) = DirtySignal::new();
+    let overlay = Overlay::new(state.path(), TreeId::new(vec![1]), signal).unwrap();
+    let overlay = Arc::new(overlay);
+    let f = changed_fixture(&overlay, files);
+    let directory = f.state(ROOT);
+    let unlink = |name: &str| wait(f.workspace.unlink(&f.op, ROOT, name.as_ref()));
+    unlink("b").unwrap();
+    directory.check_whole().unwrap();
+    overlay.set_test_hook(Some(Arc::new(|point| {
+        assert!(point != "remove:listed", "on purpose");
+    })));
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
+    tracing::subscriber::with_default(subscriber.finish(), || {
+        assert_eq!(unlink("c").unwrap_err().errno(), libc::EIO);
+    });
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    assert!(log.contains("a change of a name in it panicked"), "{log}");
+    assert!(log.contains("every further one is refused"), "{log}");
+    overlay.set_test_hook(None);
+    assert!(f.states.changes_ended());
+    assert_eq!(directory.check_whole().unwrap_err().errno(), libc::EIO);
+    assert_eq!(f.names(ROOT), ["a", "d"]);
 }

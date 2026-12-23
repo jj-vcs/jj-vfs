@@ -67,6 +67,8 @@ struct Inner {
     time: Option<SystemTime>,
     /// The time that is stored for after a restart.
     recorded: Option<SystemTime>,
+    /// It has lost its name.
+    unlinked: bool,
 }
 
 impl SymlinkState {
@@ -89,6 +91,7 @@ impl SymlinkState {
                     body,
                     time,
                     recorded: time,
+                    unlinked: false,
                 },
             ),
         }
@@ -117,6 +120,12 @@ impl SymlinkState {
         Ok(())
     }
 
+    /// Its name is gone, so no time may be stored for it any more.
+    pub(super) fn unlink(&self) -> VfsResult<()> {
+        self.lock()?.unlinked = true;
+        Ok(())
+    }
+
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeSymlink, SystemTime)>> {
@@ -125,15 +134,17 @@ impl SymlinkState {
             return Ok(None);
         };
         Ok(match &inner.body {
-            Body::Tree(tree) => Some((tree.clone(), time)),
-            Body::Local(_) => None,
+            Body::Tree(tree) if !inner.unlinked => Some((tree.clone(), time)),
+            Body::Tree(_) | Body::Local(_) => None,
         })
     }
 
-    /// `time` is stored now.
-    pub(super) fn time_recorded(&self, time: SystemTime) -> VfsResult<()> {
-        self.lock()?.recorded = Some(time);
-        Ok(())
+    /// `time` is stored now. Returns whether it still may be. Otherwise it must
+    /// go again.
+    pub(super) fn time_recorded(&self, time: SystemTime) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        inner.recorded = Some(time);
+        Ok(!inner.unlinked)
     }
 
     fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {

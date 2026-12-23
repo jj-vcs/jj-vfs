@@ -563,3 +563,136 @@ fn a_moved_directory_keeps_its_mode_over_a_stale_target_record() {
     let m = m.restart(renamed);
     assert_eq!(perm(&m, "e/f"), 0o600, "after a restart");
 }
+
+/// A record applies only to its content and executable bit: other content at
+/// the path, or the same content made executable by a checkout, shows
+/// 644/755, and the first version shows its mode again when it comes back.
+#[test]
+fn a_record_applies_only_to_its_content_and_executable_bit() {
+    let (m, first) = mount(&[("a.txt", b"alpha")]);
+    chmod(&m, "a.txt", 0o600);
+    let other = tree_of(&m.env.cas, &[("a.txt", b"other")]);
+    m.handler().checkout(&other, None).unwrap();
+    assert_eq!(perm(&m, "a.txt"), 0o644);
+    let executable = m.env.cas.insert_tree(vec![TreeEntry {
+        name: "a.txt".to_owned(),
+        kind: jjfsd::cas::TreeEntryKind::File {
+            file_id: m.env.cas.insert_file(b"alpha"),
+            executable: true,
+            size: None,
+        },
+    }]);
+    m.handler().checkout(&executable, None).unwrap();
+    assert_eq!(perm(&m, "a.txt"), 0o755);
+    let m = m.restart(executable);
+    assert_eq!(perm(&m, "a.txt"), 0o755);
+    m.handler().checkout(&first, None).unwrap();
+    assert_eq!(perm(&m, "a.txt"), 0o600);
+    let m = m.restart(first);
+    assert_eq!(perm(&m, "a.txt"), 0o600);
+}
+
+/// Limitation: a path remembers the mode of one version. A version whose
+/// record was replaced by another version's shows 644 when it comes back
+/// (also on the tree from before a checkout killed in its apply pass).
+#[test]
+fn a_path_remembers_the_mode_of_one_version() {
+    let (m, first) = mount(&[("p", b"one")]);
+    chmod(&m, "p", 0o600);
+    let second = tree_of(&m.env.cas, &[("p", b"two")]);
+    m.handler().checkout(&second, None).unwrap();
+    chmod(&m, "p", 0o640);
+    m.handler().checkout(&first, None).unwrap();
+    assert_eq!(perm(&m, "p"), 0o644);
+    // A crash in a checkout's apply pass, restarted on the tree from before:
+    // the new version's record is on disk.
+    chmod(&m, "p", 0o600);
+    m.write("p", b"three");
+    chmod(&m, "p", 0o640);
+    commit(&m, &[("p", b"three")]);
+    let m = m.crash(first);
+    assert_eq!(perm(&m, "p"), 0o644);
+}
+
+/// Two unread directories with the same content at the same relative path,
+/// exchanged: each file's record matches the other's content too, so only
+/// the mode tells which directory's records arrived.
+#[test]
+fn exchanged_unread_directories_with_equal_content_keep_their_own_modes() {
+    let files: &[(&str, &[u8])] = &[("d1/x", b"same"), ("d2/x", b"same"), ("z", b"z")];
+    let (m, root) = mount(files);
+    chmod(&m, "d1/x", 0o600);
+    chmod(&m, "d2/x", 0o640);
+    let m = m.restart(root.clone());
+    m.rename("d1", "t");
+    m.rename("d2", "d1");
+    m.rename("t", "d2");
+    assert_eq!((perm(&m, "d1/x"), perm(&m, "d2/x")), (0o640, 0o600));
+    let m = m.restart(root.clone());
+    m.rename("d1", "t");
+    m.rename("d2", "d1");
+    m.rename("t", "d2");
+    let root = commit(&m, files);
+    let m = m.restart(root);
+    assert_eq!((perm(&m, "d1/x"), perm(&m, "d2/x")), (0o640, 0o600));
+}
+
+#[test]
+fn an_unreadable_mode_store_fails_the_start() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let path = state_dir.path().join(jjfsd::mode_store::FILE_NAME);
+    std::fs::write(&path, "version 1\nk\t01\tf\t600\n").unwrap();
+    let (signal, _receiver) = jjfsd::control::DirtySignal::new();
+    let root = TreeId::new(b"root".to_vec());
+    let error = jjfsd::overlay::Overlay::new(state_dir.path(), root, signal)
+        .err()
+        .expect("the start fails");
+    assert!(
+        error.to_string().contains(&path.display().to_string()),
+        "{error}"
+    );
+}
+
+/// A file a checkout removes and a later checkout brings back is a new node:
+/// it takes its record.
+#[test]
+fn a_file_removed_and_brought_back_by_checkouts_keeps_its_mode() {
+    let (m, first) = mount(&[("a.txt", b"alpha"), ("b", b"b")]);
+    chmod(&m, "a.txt", 0o600);
+    let without = tree_of(&m.env.cas, &[("b", b"b")]);
+    m.handler().checkout(&without, None).unwrap();
+    m.handler().checkout(&first, None).unwrap();
+    assert_eq!(perm(&m, "a.txt"), 0o600);
+}
+
+/// After a restart, a directory that holds an ignored file is restored with
+/// that entry, and its tracked files are filled in from the tree: they take
+/// their records too.
+#[test]
+fn a_tracked_file_beside_an_ignored_one_keeps_its_mode_after_a_restart() {
+    let files: &[(&str, &[u8])] = &[(".gitignore", b"*.env\n"), ("src/key", b"key")];
+    let (m, root) = mount(files);
+    m.write("src/local.env", b"SECRET");
+    chmod(&m, "src/key", 0o600);
+    let m = m.restart(root);
+    assert_eq!(perm(&m, "src/key"), 0o600);
+}
+
+/// An ignored directory gives way to a tracked file with a record when a
+/// checkout brings the file back: the file is filled in from the tree and
+/// takes its record.
+#[test]
+fn a_tracked_file_that_displaces_an_ignored_directory_takes_its_record() {
+    let files: &[(&str, &[u8])] = &[(".gitignore", b"*.log\n"), ("k.log", b"key")];
+    let (m, first) = mount(files);
+    chmod(&m, "k.log", 0o600);
+    let without = tree_of(&m.env.cas, &[(".gitignore", b"*.log\n")]);
+    m.handler().checkout(&without, None).unwrap();
+    m.mkdir("k.log");
+    m.write("k.log/inner", b"local");
+    let outcome = m.handler().snapshot().unwrap();
+    m.handler()
+        .checkout(&first, Some(outcome.snapshot_gen))
+        .unwrap();
+    assert_eq!(perm(&m, "k.log"), 0o600);
+}

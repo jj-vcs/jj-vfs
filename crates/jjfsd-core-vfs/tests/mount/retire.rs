@@ -193,6 +193,51 @@ fn a_file_that_a_program_keeps_open_is_read_after_the_kernel_forgot_its_name() {
     stop(jjfsd);
 }
 
+/// With other times, the next build after a `mv` compiles all of it once more.
+#[test]
+fn what_a_rename_moved_keeps_its_time_after_the_kernel_forgot_it() {
+    if !can_reclaim() {
+        return;
+    }
+    const FILES: usize = 300;
+    const MOVE: &str = r#"
+set -e
+cd "$1"
+ls -lR . > /dev/null
+sleep 0.05
+mv src moved
+"#;
+    const SHOW: &str = r#"
+cd "$1"
+stat -c '%n %y' moved moved/file moved/link moved/deep moved/deep/file || exit 1
+ls -lR . > /dev/null
+echo 2G > "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.reclaim" 2> /dev/null
+exit 0
+"#;
+    let mut tree = Tree::new()
+        .file("src/file", "text")
+        .symlink("src/link", "file")
+        .file("src/deep/file", "text");
+    for n in 0..FILES {
+        tree = tree.file(&format!("src/{n}"), "text");
+    }
+    let server = Server::new(&tree);
+    let place = Place::new();
+    let mut command = writable::command(&place, &server);
+    command.env("RUST_LOG", "info,jjfsd=debug");
+    let jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    let run = |script: &str| {
+        let output = in_a_cgroup(script, &place.mount(), "");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let first = run(&format!("({MOVE}) || exit 1\n{SHOW}"));
+    until_retired(&place, FILES * 9 / 10);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(run(SHOW), first);
+    crate::writing::kill(jjfsd);
+}
+
 /// With all that a program sees, and with the counts that the kernel has.
 #[test]
 fn what_was_changed_is_the_same_after_the_kernel_forgot_it() {

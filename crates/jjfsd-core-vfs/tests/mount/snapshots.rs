@@ -59,14 +59,14 @@ use crate::writing::open_to_write;
 use crate::writing::with_an_ignored_file;
 
 /// For whatever is not under test here, on a busy machine.
-const PATIENCE: Duration = Duration::from_secs(90);
+pub const PATIENCE: Duration = Duration::from_secs(90);
 
 /// The files of a snapshot, with their bytes and whether they are executable.
 /// `(deleted)` stands for the bytes of a name that is gone.
 type Reported = BTreeMap<String, (String, bool)>;
 
 /// The stream of the jjfsd that started last.
-fn attached(server: &mut Server) -> Session {
+pub fn attached(server: &mut Server) -> Session {
     let mut last = None;
     while let Ok(session) = server.daemon.sessions.try_recv() {
         last = Some(session);
@@ -240,7 +240,7 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
 }
 
 /// Settings whose excludes, those of the user, hold `rules`.
-fn excluding(rules: &str) -> SettingsReply {
+pub fn excluding(rules: &str) -> SettingsReply {
     SettingsReply::good(&[("excludes", rules)])
 }
 

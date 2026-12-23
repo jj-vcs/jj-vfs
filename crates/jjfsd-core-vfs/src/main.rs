@@ -40,10 +40,12 @@
 //! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
 //!   jjfsd left in the state directory, too, and the kernel caches nothing.
 //!   Files can change, and files, directories and symlinks can be made,
-//!   removed, renamed and linked. A snapshot reports that. Checkouts are
-//!   refused (see [`WorkspaceControl`]).
+//!   removed, renamed and linked. A snapshot reports that, and a checkout
+//!   brings another tree (see [`WorkspaceControl`]). Unfinished are the end,
+//!   which does not say what no snapshot has taken, and the caches.
 //! * **`df`** shows a size of 0: there is no room for anything.
 
+mod kernel;
 mod mounted;
 
 use std::mem::ManuallyDrop;
@@ -74,6 +76,7 @@ use jjfsd::control::ControlOptions;
 use jjfsd::control::DirtySignal;
 use jjfsd::control::run_control_with;
 use jjfsd::core_backends::CommittedTree;
+use jjfsd::core_backends::READS_MAY_TAKE;
 use jjfsd::core_backends::WorkspaceControl;
 use jjfsd::marker::MarkerConfig;
 use jjfsd::overlay::Overlay;
@@ -94,6 +97,7 @@ use jjfsd::startup::wait_for_exit;
 use jjfsd::startup::wait_for_first_settings;
 use tokio::sync::oneshot;
 
+use crate::kernel::Kernel;
 use crate::mounted::MountedWorkspace;
 
 /// The name of the binary, also the source of its mounts in the mount table.
@@ -114,6 +118,10 @@ const WAIT_LIMITS: WaitLimits = WaitLimits {
 
 /// The name of the hidden option that serves local changes, too.
 const WRITABLE: &str = "writable";
+
+/// The name of the hidden option with the seconds that reads may hold up a
+/// checkout, for tests: see [`READS_MAY_TAKE`].
+const READS_MAY_HOLD: &str = "reads-may-hold-a-checkout";
 
 fn main() -> ExitCode {
     let (args, writable) = match parse_args() {
@@ -185,20 +193,37 @@ fn command() -> clap::Command {
                 .hide(true)
                 .action(clap::ArgAction::SetTrue),
         )
+        .arg(
+            clap::Arg::new(READS_MAY_HOLD)
+                .long(READS_MAY_HOLD)
+                .hide(true)
+                .requires(WRITABLE)
+                .value_parser(clap::value_parser!(u64).range(1..=60)),
+        )
 }
 
-/// The arguments, checked for what this binary cannot do, and whether to serve
-/// local changes. Exits by itself on `--help`, `--version` and arguments that
-/// clap refuses.
-fn parse_args() -> Result<(Args, bool), String> {
+/// How to serve local changes.
+#[derive(Clone, Copy)]
+struct Writable {
+    reads_may_take: Duration,
+}
+
+/// The arguments, checked for what this binary cannot do, and how to serve
+/// local changes, if at all. Exits by itself on `--help`, `--version` and
+/// arguments that clap refuses.
+fn parse_args() -> Result<(Args, Option<Writable>), String> {
     let matches = command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Passthrough is never used, but a bad value is as wrong here as there.
     args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
-    Ok((args, matches.get_flag(WRITABLE)))
+    let limit = matches.get_one(READS_MAY_HOLD).copied();
+    let writable = matches.get_flag(WRITABLE).then(|| Writable {
+        reads_may_take: limit.map_or(READS_MAY_TAKE, Duration::from_secs),
+    });
+    Ok((args, writable))
 }
 
-fn run(args: Args, writable: bool) -> VfsResult<()> {
+fn run(args: Args, writable: Option<Writable>) -> VfsResult<()> {
     validate_workspace(&args.workspace)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -217,7 +242,11 @@ enum State {
     Writable(Arc<Overlay>),
 }
 
-fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
+fn serve(
+    args: &Args,
+    writable: Option<Writable>,
+    runtime: &tokio::runtime::Handle,
+) -> VfsResult<()> {
     let Places {
         socket,
         mount,
@@ -232,7 +261,7 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
     // Before anything computes how many files it may hold open.
     jjfsd::overlay::raise_open_file_limit();
     let (dirty_signal, dirty_receiver) = DirtySignal::new();
-    let state = if writable {
+    let state = if writable.is_some() {
         Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal)
             .map(|overlay| State::Writable(Arc::new(overlay)))
     } else {
@@ -264,6 +293,8 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
         },
         owner: mount_owner(),
     };
+    // Before the mount: a checkout can come as soon as there is a stream.
+    let invalidator = Invalidator::new();
     let (workspace, handler): (_, Arc<dyn ControlHandler>) = match &*state {
         State::ReadOnly(_) => (
             tree.open(runtime)?,
@@ -272,7 +303,11 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
         State::Writable(overlay) => {
             let workspace = tree.open_with_changes(overlay.clone(), runtime)?;
             workspace.restore_links();
-            let handler = WorkspaceControl::new(workspace.clone(), overlay.clone());
+            let kernel = Box::new(Kernel(invalidator.clone()));
+            let mut handler = WorkspaceControl::new(workspace.clone(), overlay.clone(), kernel);
+            if let Some(writable) = writable {
+                handler = handler.with_reads_that_take(writable.reads_may_take);
+            }
             (workspace, Arc::new(handler))
         }
     };
@@ -320,13 +355,13 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
             Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),
             &mount,
             &SessionConfig::unchanging(NAME, workers),
-            &Invalidator::new(),
+            &invalidator,
         ),
         State::Writable(_) => Session::mount(
             Arc::new(ReadWrite::new(mounted, WAIT_LIMITS)),
             &mount,
             &SessionConfig::with_long_waits(NAME, workers),
-            &Invalidator::new(),
+            &invalidator,
         ),
     };
     let session = match session {
@@ -340,12 +375,12 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
         workspace = %args.workspace,
         mount = %mount.display(),
         "mounted {} by {NAME}",
-        if writable { "read-write" } else { "read-only" }
+        if writable.is_some() { "read-write" } else { "read-only" }
     );
-    if writable {
+    if writable.is_some() {
         tracing::warn!(
-            "--writable is unfinished: files can change on this mount, files, directories and \
-             symlinks can come and go, and be renamed and linked, but it refuses every checkout"
+            "--writable is unfinished: at the end it does not say what no snapshot has taken, and \
+             the kernel caches nothing, so files cannot be read while jj-daemon is away"
         );
     }
 

@@ -43,6 +43,7 @@
 
 mod answers;
 mod change;
+mod checkout;
 mod committed_tree;
 mod control;
 mod directory;
@@ -65,6 +66,8 @@ mod workspace;
 
 use std::ffi::OsString;
 
+pub use checkout::KernelCaches;
+pub use checkout::READS_MAY_TAKE;
 pub use committed_tree::CommittedTree;
 pub use control::WorkspaceControl;
 use core_vfs::core_vfs::error::VfsError;

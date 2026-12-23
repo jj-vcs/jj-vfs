@@ -149,6 +149,15 @@ struct Inner {
     /// and the nodes below a renamed directory, which have no flag, and a path
     /// at which a new entry now stands.
     moved_away: BTreeSet<String>,
+    /// Those of `moved_away` whose times are in `moved`
+    /// ([`CleanTimes::keep_moved_tree`]).
+    kept_moved: BTreeSet<String>,
+    /// The times of what stands elsewhere, under the paths it had. Only here:
+    /// after a restart the rename is undone, and something else may have stood
+    /// at the path. Those are paths of the tree, so however often something is
+    /// renamed, there is at most one entry for each path that the tree has and
+    /// somebody looked at, and never more than [`MAX_RECORDS`] and an eighth.
+    moved: BTreeMap<String, Record>,
     /// Open for append; `None` when it could not be opened (times then stay
     /// in memory only).
     file: Option<fs::File>,
@@ -157,21 +166,22 @@ struct Inner {
 }
 
 impl Inner {
+    /// The tree paths that a rename moved away, of `path` and those above it.
+    fn moves_of<'a>(&self, path: &'a str) -> impl Iterator<Item = &'a str> {
+        let above = |path: &&'a str| path.rfind('/').map(|at| &path[..at]);
+        let first = (!self.moved_away.is_empty()).then_some(path);
+        std::iter::successors(first, above).filter(|path| self.moved_away.contains(*path))
+    }
+
     /// Whether `path` is, or is below, a tree path a rename moved away.
     fn is_moved_away(&self, path: &str) -> bool {
-        if self.moved_away.is_empty() {
-            return false;
-        }
-        let mut prefix = path;
-        loop {
-            if self.moved_away.contains(prefix) {
-                return true;
-            }
-            match prefix.rfind('/') {
-                Some(at) => prefix = &prefix[..at],
-                None => return false,
-            }
-        }
+        self.moves_of(path).next().is_some()
+    }
+
+    /// Whether `moved` has the time of `path`, or takes it.
+    fn keeps_moved(&self, path: &str) -> bool {
+        let mut moves = self.moves_of(path).peekable();
+        moves.peek().is_some() && moves.all(|path| self.kept_moved.contains(path))
     }
 
     fn write_out(&mut self, text: &str) {
@@ -247,16 +257,16 @@ impl Inner {
         self.unsynced = 0;
         self.file.as_ref()?.try_clone().ok()
     }
+}
 
-    /// Back down to 7/8 of the cap, oldest times first (their files show a
-    /// later time next, the safe direction). Runs once per cap/8 inserts.
-    fn evict_oldest(&mut self) {
-        let keep = MAX_RECORDS - MAX_RECORDS / 8;
-        let mut times: Vec<SystemTime> = self.records.values().map(|record| record.time).collect();
-        let (_, cut, _) = times.select_nth_unstable(self.records.len() - keep);
-        let cut = *cut;
-        self.records.retain(|_, record| record.time >= cut);
-    }
+/// Back down to 7/8 of the cap, oldest times first (their files show a later
+/// time next, the safe direction). Runs once per cap/8 inserts.
+fn evict_oldest(records: &mut BTreeMap<String, Record>) {
+    let keep = MAX_RECORDS - MAX_RECORDS / 8;
+    let mut times: Vec<SystemTime> = records.values().map(|record| record.time).collect();
+    let (_, cut, _) = times.select_nth_unstable(records.len() - keep);
+    let cut = *cut;
+    records.retain(|_, record| record.time >= cut);
 }
 
 /// The persisted times of clean files. See the module documentation.
@@ -374,6 +384,29 @@ fn parse(line: &str) -> Option<Line> {
             time,
         },
     ))
+}
+
+/// Drops the times of [`CleanTimes::keep_moved_tree`] at its end, however the
+/// checkout ends, also with an error or a panic: it can have brought something
+/// back at a path that a moved entry still carries. The paths stay moved away.
+#[must_use]
+pub struct EndsMoved<'a>(&'a CleanTimes);
+
+impl Drop for EndsMoved<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner();
+        inner.kept_moved.clear();
+        inner.moved.clear();
+    }
+}
+
+/// The records of `path` and all below it.
+fn tree_of(records: &BTreeMap<String, Record>, path: &str) -> Vec<(String, Record)> {
+    let below = records.range(format!("{path}/")..format!("{path}0"));
+    let own = records.get_key_value(path);
+    let all = own.into_iter().chain(below);
+    all.map(|(path, record)| (path.clone(), record.clone()))
+        .collect()
 }
 
 /// Removes `path` and everything below it; how many records went.
@@ -548,6 +581,8 @@ impl CleanTimes {
                 unsynced: 0,
                 dir_unsynced,
                 moved_away: BTreeSet::new(),
+                kept_moved: BTreeSet::new(),
+                moved: BTreeMap::new(),
                 batching: false,
                 buffer: String::new(),
                 file,
@@ -576,6 +611,8 @@ impl CleanTimes {
                 unsynced: 0,
                 dir_unsynced: false,
                 moved_away: BTreeSet::new(),
+                kept_moved: BTreeSet::new(),
+                moved: BTreeMap::new(),
                 file: None,
                 read_only: true,
             }),
@@ -606,7 +643,7 @@ impl CleanTimes {
 
     fn get_raw(&self, path: &str, id: &[u8], executable: bool) -> Option<SystemTime> {
         let inner = self.inner();
-        let record = inner.records.get(path)?;
+        let record = inner.records.get(path).or_else(|| inner.moved.get(path))?;
         (record.executable == executable && record.id == id).then_some(record.time)
     }
 
@@ -640,13 +677,19 @@ impl CleanTimes {
         }
         // A checkout (a batch) puts the paths its nodes have now.
         if !inner.batching && inner.is_moved_away(path) {
+            if inner.keeps_moved(path) {
+                inner.moved.insert(path.to_owned(), record);
+                if inner.moved.len() > MAX_RECORDS + MAX_RECORDS / 8 {
+                    evict_oldest(&mut inner.moved);
+                }
+            }
             return;
         }
         // Inserted first: an append that compacts rewrites from the map.
         inner.records.insert(path.to_owned(), record.clone());
         inner.append(&line(path, &record));
         if inner.records.len() > MAX_RECORDS + MAX_RECORDS / 8 {
-            inner.evict_oldest();
+            evict_oldest(&mut inner.records);
         }
     }
 
@@ -717,6 +760,7 @@ impl CleanTimes {
     }
 
     fn forget_locked(&self, mut inner: MutexGuard<'_, Inner>, path: &str) {
+        inner.moved.remove(path);
         let held = inner.records.remove(path).is_some();
         inner.append(&forget_line(path));
         if held {
@@ -749,7 +793,8 @@ impl CleanTimes {
     }
 
     /// [`Self::forget`] for `path` and everything below it, for a directory
-    /// that was renamed or removed.
+    /// that was renamed or removed. What [`Self::keep_moved_tree`] keeps for
+    /// something that stands elsewhere now stays.
     pub fn forget_tree(&self, path: &str) {
         let mut inner = self.inner();
         let removed = remove_tree(&mut inner.records, path);
@@ -771,6 +816,61 @@ impl CleanTimes {
         self.forget_tree(path);
     }
 
+    /// [`Self::forget_moved_tree`], but the times that were stored, and those
+    /// that are put later, stay in memory under the paths that the nodes still
+    /// carry, until a checkout ends. So a node can leave memory and be made
+    /// again with its time.
+    pub fn keep_moved_tree(&self, path: &str) {
+        let mut inner = self.inner();
+        // Not if something else that was moved can carry the same paths.
+        if !inner.is_moved_away(path) || inner.keeps_moved(path) {
+            inner.kept_moved.insert(path.to_owned());
+        }
+        inner.moved_away.insert(path.to_owned());
+        for (path, record) in tree_of(&inner.records, path) {
+            if inner.keeps_moved(&path) {
+                inner.moved.insert(path, record);
+            }
+        }
+        drop(inner);
+        self.forget_tree(path);
+    }
+
+    /// The directory that was `from` is `to` in the new tree, with the same
+    /// content, and nobody has listed it. Stores the times kept for what is
+    /// below it. For a checkout, in its batch.
+    pub fn place_moved_tree(&self, from: &str, to: &str) {
+        let below = tree_of(&self.inner().moved, from);
+        for (path, record) in below {
+            let rest = &path[from.len()..];
+            let inner = self.inner();
+            if !rest.is_empty() && inner.keeps_moved(&path) {
+                Self::put_locked(inner, &format!("{to}{rest}"), record);
+            }
+        }
+    }
+
+    /// How many entries there are for what was moved.
+    #[cfg(test)]
+    pub(crate) fn moved_entries(&self) -> [usize; 3] {
+        let inner = self.inner();
+        let paths = [&inner.moved_away, &inner.kept_moved].map(BTreeSet::len);
+        [inner.moved.len(), paths[0], paths[1]]
+    }
+
+    /// Whether a time that is put for `path` is kept, on disk or in memory.
+    pub fn takes(&self, path: &str) -> bool {
+        let inner = self.inner();
+        !inner.is_moved_away(path) || inner.keeps_moved(path)
+    }
+
+    /// Whether a rename moved what was at `path` away, and its time is not
+    /// kept.
+    pub fn lacks_moved(&self, path: &str) -> bool {
+        let inner = self.inner();
+        inner.is_moved_away(path) && !inner.moved.contains_key(path)
+    }
+
     /// Whether a rename moved what was at `path` away, so that no time is
     /// recorded for it.
     pub fn is_moved_away(&self, path: &str) -> bool {
@@ -790,10 +890,14 @@ impl CleanTimes {
     /// everything, and an unrecorded path never gets an older time. A
     /// checkout that failed or was refused calls nothing, so every path stays.
     pub fn placed_again(&self, kept: &HashSet<String>) {
-        if !kept.is_empty() {
-            return;
+        if kept.is_empty() {
+            self.inner().moved_away.clear();
         }
-        self.inner().moved_away.clear();
+    }
+
+    /// For a checkout, which holds this while it changes the workspace.
+    pub fn ends_moved(&self) -> EndsMoved<'_> {
+        EndsMoved(self)
     }
 
     /// Forgets the records of the entries below `dir` (a tree path, `""` for

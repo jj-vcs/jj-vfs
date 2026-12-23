@@ -1,0 +1,215 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The snapshot of a workspace: what changed in it since its tree.
+//!
+//! 1. **What an earlier jjfsd left comes in first.** A changed file from before
+//!    a restart is only in the index until its directory is listed, and the
+//!    walk does not look into a directory that nobody listed. So those
+//!    directories are read, with no lock held. If one cannot be, the snapshot
+//!    fails.
+//! 2. **The walk** (see [`crate::snapshot`]) has the workspace for itself and
+//!    waits for nothing but the disk. If it needs a rule file or a tree that is
+//!    not here, it stops, and begins again once that is fetched. It pins the
+//!    bytes of each changed file, so that a write that comes after it changes
+//!    neither the pin nor what the snapshot says. Such a write has a later
+//!    generation, which the checkout of this snapshot keeps.
+//! 3. **The upload** holds no lock. Its deadlines are those of the
+//!    [`CasClient`], one for each file. A cancel ends it where it waits.
+//!
+//! A snapshot changes nothing that it reports: until a checkout, every change
+//! is still one. So one that fails, is cancelled or is killed loses nothing,
+//! and the next one finds the same.
+//!
+//! After a panic in a change, a snapshot still works if all there is can be
+//! read (see [`super::locked`]). That is the way to save the rest.
+//!
+//! [`CasClient`]: crate::cas::CasClient
+
+use std::sync::Arc;
+
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::op_context::OpContext;
+use tokio_util::sync::CancellationToken;
+
+use super::answers::Answers;
+use super::answers::Missed;
+use super::locked::LockedNodes;
+use super::workspace::Workspace;
+use crate::control::SnapshotOutcome;
+use crate::overlay::Overlay;
+use crate::overlay::StoreWalk;
+use crate::snapshot::Taken;
+use crate::snapshot::any_change;
+use crate::snapshot::reclassify;
+use crate::snapshot::take;
+
+#[cfg(test)]
+mod tests;
+
+/// How far a walk came.
+enum Walked {
+    Taken(Taken),
+    /// It needs these first, and has reported nothing.
+    Missed(Missed),
+}
+
+impl Workspace {
+    /// Reports what changed, with the bytes at jj-daemon. Waits for that, so
+    /// not on a thread that serves requests.
+    pub fn snapshot(self: &Arc<Self>) -> VfsResult<SnapshotOutcome> {
+        let overlay = self.changes_here()?;
+        if self.may_skip_the_walk()
+            && let Some(start) = overlay.begin_clean_snapshot()
+        {
+            return Ok(SnapshotOutcome {
+                snapshot_gen: start.snapshot_gen,
+                base_root_tree_id: start.base_root_tree_id,
+                entries: Vec::new(),
+            });
+        }
+        self.list_what_was_left(overlay)?;
+        let cancelled = CancellationToken::new();
+        let source = self.source.for_request(&cancelled);
+        let mut answers = Answers::default();
+        // Each round fetches something new, or learns that it cannot.
+        let taken = loop {
+            let walked = self.walk_for_snapshot(overlay, &answers);
+            // The walk may have taken the last name of a file.
+            self.retire_removed();
+            let missed = match walked? {
+                Walked::Taken(taken) => break taken,
+                Walked::Missed(missed) => missed,
+            };
+            let fetched = answers.fetch_missed(missed, overlay, &source);
+            fetched.inspect_err(|_| overlay.reannounce())?;
+        };
+        overlay.test_point("snapshot:walked");
+        taken.write_manifest(overlay);
+        let uploaded = source.wait(taken.upload(&*source.cas, &source.workspace));
+        taken.finish(overlay, uploaded.and_then(|uploaded| uploaded))
+    }
+
+    /// Fails if something here cannot be read. The changes count as announced
+    /// again then.
+    fn walk_for_snapshot(&self, overlay: &Overlay, answers: &Answers) -> VfsResult<Walked> {
+        let _alone = self.guard.exclusive();
+        all_is_listed(overlay)?;
+        let reads = overlay.begin_walk(StoreWalk::Snapshot);
+        let mut nodes = LockedNodes::new(&self.states, overlay, answers);
+        settle(&mut nodes, overlay)?;
+        // `take` would find it as well, but only with the pins made.
+        if nodes.missed() {
+            return Ok(Walked::Missed(nodes.into_missed()));
+        }
+        let start = overlay.begin_snapshot();
+        overlay.compact_index();
+        let taken = take(&mut nodes, overlay, start, |nodes| {
+            reads.check()?;
+            let missed = || VfsError::unavailable("a rule file or a tree is not here");
+            (!nodes.missed()).then_some(()).ok_or_else(missed)
+        });
+        match taken {
+            Ok(taken) => Ok(Walked::Taken(taken)),
+            Err(_) if nodes.missed() => {
+                overlay.keep_announced();
+                Ok(Walked::Missed(nodes.into_missed()))
+            }
+            Err(error) => {
+                overlay.reannounce();
+                Err(nodes.blame(error))
+            }
+        }
+    }
+
+    /// Whether a snapshot may report anything: it does not wait for jj-daemon,
+    /// so what an earlier jjfsd left counts as a change until a snapshot has
+    /// looked. An error if something here cannot be read.
+    pub fn has_changes(&self) -> VfsResult<bool> {
+        let overlay = self.changes_here()?;
+        let _alone = self.guard.exclusive();
+        if overlay.has_restored_pending() {
+            return Ok(true);
+        }
+        if self.may_skip_the_walk() && overlay.is_known_clean() {
+            return Ok(false);
+        }
+        let generation = overlay.current_generation();
+        let answers = Answers::default();
+        let mut nodes = LockedNodes::new(&self.states, overlay, &answers);
+        settle(&mut nodes, overlay)?;
+        let changed = any_change(&mut nodes, overlay).map_err(|error| nodes.blame(error))?;
+        if !changed && nodes.missed() && overlay.classifier().examination_due() {
+            // An ignored file may be a change: a rule that says so is not here.
+            return Ok(true);
+        }
+        if !changed {
+            overlay.mark_clean(generation);
+        }
+        Ok(changed)
+    }
+
+    fn changes_here(&self) -> VfsResult<&Arc<Overlay>> {
+        let none = || VfsError::failed_precondition("this workspace takes no changes");
+        self.states.overlay().ok_or_else(none)
+    }
+
+    /// Not after a panic: what it broke may have no generation yet. After a
+    /// restart the overlay itself wants a walk, if anything was left.
+    fn may_skip_the_walk(&self) -> bool {
+        !self.states.changes_ended()
+    }
+
+    fn list_what_was_left(self: &Arc<Self>, overlay: &Overlay) -> VfsResult<()> {
+        let Some(owner) = self.states.owner() else {
+            return Ok(());
+        };
+        let op = OpContext::new(owner);
+        // Parents first. One that is listed can bring back what is below it.
+        for path in overlay.restored_dirs() {
+            if let Err(error) = self.list(&op, &path) {
+                return Err(VfsError::new(
+                    error.kind(),
+                    format!(
+                        "cannot read the directory {path:?}, where an earlier jjfsd left \
+                         something: {error}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Looks at the ignored files again if the rules may have changed. What is not
+/// ignored any more is a change from then on. Fails if one can't become that,
+/// as nothing would report it.
+fn settle(nodes: &mut LockedNodes<'_>, overlay: &Overlay) -> VfsResult<()> {
+    overlay.settle_detached(nodes);
+    if overlay.classifier().reclassify_pending() {
+        reclassify(nodes, overlay)?;
+        nodes.check_splits()?;
+    }
+    Ok(())
+}
+
+fn all_is_listed(overlay: &Overlay) -> VfsResult<()> {
+    match overlay.restored_dirs().first() {
+        None => Ok(()),
+        Some(path) => Err(VfsError::internal(format!(
+            "what an earlier jjfsd left in the directory {path:?} has not come back"
+        ))),
+    }
+}

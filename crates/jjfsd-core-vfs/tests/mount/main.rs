@@ -47,6 +47,7 @@ mod renaming;
 mod reserved;
 mod retire;
 mod same_as_jjfsd;
+mod snapshots;
 mod state_directory;
 mod stop;
 mod stuck_readers;

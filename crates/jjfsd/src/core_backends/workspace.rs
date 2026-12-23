@@ -956,7 +956,7 @@ impl Workspace {
     }
 
     /// Lists the directory `path`, if there is one.
-    fn list(self: &Arc<Self>, op: &OpContext, path: &str) -> VfsResult<()> {
+    pub(super) fn list(self: &Arc<Self>, op: &OpContext, path: &str) -> VfsResult<()> {
         let mut found = Vec::new();
         let listed = self.list_below(op, path, &mut found);
         for ino in found {

@@ -75,6 +75,39 @@ pub(super) struct Answers {
     trees: HashMap<TreeId, Option<Arc<TreeListing>>>,
 }
 
+/// What a look at the whole workspace lacked, with the paths to ask with.
+#[derive(Default)]
+pub(super) struct Missed {
+    pub(super) rules: HashMap<FileId, String>,
+    pub(super) trees: HashMap<TreeId, String>,
+}
+
+impl Missed {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.trees.is_empty()
+    }
+}
+
+fn read_rules(source: &RequestSource<'_>, path: &str, id: &FileId) -> VfsResult<Vec<u8>> {
+    let read = source.cas.read_file(&source.workspace, path, id, 0, None);
+    source.wait(read).flatten()
+}
+
+fn read_names(
+    source: &RequestSource<'_>,
+    overlay: &Overlay,
+    path: &str,
+    id: &TreeId,
+) -> VfsResult<Arc<TreeListing>> {
+    let read = read_whole_tree(&*source.cas, &source.workspace, path, id);
+    let names = source.wait(read).flatten()?.into_iter();
+    let names = names.map(|entry| match entry.kind {
+        TreeEntryKind::Tree { tree_id } => (entry.name, Some(tree_id)),
+        _ => (entry.name, None),
+    });
+    Ok(overlay.keep_listing(id, names.collect()))
+}
+
 impl NewName<'_> {
     fn ask<T>(
         &self,
@@ -169,6 +202,49 @@ impl NewName<'_> {
 }
 
 impl Answers {
+    /// The rule file `id`; `None` if it was not asked for, and `Some(None)` if
+    /// it could not be read.
+    pub(super) fn rules(&self, id: &FileId) -> Option<Option<Vec<u8>>> {
+        self.rules.get(id).cloned()
+    }
+
+    /// The same for the names in the tree `id`.
+    pub(super) fn tree(&self, id: &TreeId) -> Option<Option<Arc<TreeListing>>> {
+        self.trees.get(id).cloned()
+    }
+
+    /// Fetches all of `missed`, called with no lock held. Fails only if the
+    /// request was cancelled. As above, nothing is fetched after a failure, in
+    /// a later call neither.
+    pub(super) fn fetch_missed(
+        &mut self,
+        missed: Missed,
+        overlay: &Overlay,
+        source: &RequestSource<'_>,
+    ) -> VfsResult<()> {
+        let mut failed = self.rules.values().any(Option::is_none);
+        failed |= self.trees.values().any(Option::is_none);
+        for (id, path) in missed.rules {
+            let read = if failed {
+                None
+            } else {
+                kept(&path, read_rules(source, &path, &id))?
+            };
+            failed |= read.is_none();
+            self.rules.insert(id, read);
+        }
+        for (id, path) in missed.trees {
+            let read = if failed {
+                None
+            } else {
+                kept(&path, read_names(source, overlay, &path, &id))?
+            };
+            failed |= read.is_none();
+            self.trees.insert(id, read);
+        }
+        Ok(())
+    }
+
     /// Fetches what the question about `name` lacks, called with no lock held.
     /// `self` has what was fetched for it before. Fails only if the request was
     /// cancelled.
@@ -199,8 +275,7 @@ impl Answers {
                 }
                 let mut read = None;
                 if try_next() {
-                    let fetched = source.cas.read_file(&source.workspace, path, id, 0, None);
-                    match source.wait(fetched).flatten() {
+                    match read_rules(source, path, id) {
                         Ok(bytes) => read = Some(bytes),
                         Err(error) => keep(path, error),
                     }
@@ -218,15 +293,8 @@ impl Answers {
                 }
                 let mut read = None;
                 if try_next() {
-                    let fetched = read_whole_tree(&*source.cas, &source.workspace, path, id);
-                    match source.wait(fetched).flatten() {
-                        Ok(entries) => {
-                            let names = entries.into_iter().map(|entry| match entry.kind {
-                                TreeEntryKind::Tree { tree_id } => (entry.name, Some(tree_id)),
-                                _ => (entry.name, None),
-                            });
-                            read = Some(overlay.keep_listing(id, names.collect()));
-                        }
+                    match read_names(source, overlay, path, id) {
+                        Ok(names) => read = Some(names),
                         Err(error) => keep(path, error),
                     }
                 }
@@ -237,6 +305,18 @@ impl Answers {
         match failed.into_inner() {
             Some(error) if error.kind() == VfsErrorKind::Cancelled => Err(error),
             _ => Ok(answers.into_inner()),
+        }
+    }
+}
+
+/// `None` for a failure, which is an answer, too. An error for a cancel.
+fn kept<T>(path: &str, read: VfsResult<T>) -> VfsResult<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(error) if error.kind() == VfsErrorKind::Cancelled => Err(error),
+        Err(error) => {
+            tracing::warn!("cannot tell yet what is ignored: {path}: {error}");
+            Ok(None)
         }
     }
 }

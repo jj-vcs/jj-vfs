@@ -50,6 +50,7 @@
 //!
 //! [`InodeStates::file`]: super::InodeStates::file
 
+use std::ops::DerefMut;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -756,6 +757,18 @@ impl FileState {
         Ok(())
     }
 
+    /// The local file, for a snapshot. It may move the bytes, but must leave
+    /// the content as it is.
+    pub(super) fn locked(&self) -> VfsResult<impl DerefMut<Target = LocalFile>> {
+        Ok(self
+            .lock()?
+            .part(|inner| &inner.file, |inner| &mut inner.file))
+    }
+
+    pub(super) fn is_open(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.opens > 0)
+    }
+
     /// What an fsync has to flush; `None` for a file of the tree.
     pub(super) fn start_sync(&self) -> VfsResult<Option<std::fs::File>> {
         self.lock()?.file.start_sync()
@@ -913,7 +926,8 @@ impl FileBinding {
             recorded.map_err(|error| index_error(&error))?;
         }
         overlay.test_point("change:recorded");
-        inner.file.change_to(overlay, prepared.use_up());
+        let is_cut = kept != Kept::All;
+        inner.file.change_to(overlay, prepared.use_up(), is_cut);
         inner.file.own_bytes_by(overlay.classifier_handle());
         inner.content_replaced();
         Ok(())

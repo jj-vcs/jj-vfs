@@ -2718,7 +2718,7 @@ impl Overlay {
                 continue;
             }
             self.classifier.forget(ino);
-            if let Some(file) = nodes.unreached_file(ino) {
+            if let Some(mut file) = nodes.unreached_file(ino) {
                 file.discard_unreachable_staging();
             }
         }

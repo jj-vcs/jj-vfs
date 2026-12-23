@@ -76,12 +76,16 @@ jobs:
       - name: Install protoc and FUSE 3
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
 
-      - name: Record the FUSE mounts
-        id: fuse-mounts
-        run: ci/fuse-mounts.sh record "$RUNNER_TEMP/fuse-mounts"
+      # The tests' temporary directory, where they make their mounts. Under
+      # /tmp to keep Unix socket paths short (the conformance test falls back
+      # to /tmp itself beyond 40 bytes).
+      - name: Make a temporary directory for the tests
+        id: fuse-tmp
+        run: echo "dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)" >> "$GITHUB_OUTPUT"
 
       - name: Run Tests
         env:
+          TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
           # Fail, rather than skip, the check that the generated protobuf
           # code in jjfsd-proto matches its .proto file.
           JJFSD_PROTO_REQUIRE_PROTOC: "1"
@@ -90,8 +94,10 @@ jobs:
         run: cargo test --workspace --all-targets --all-features
 
       - name: Check that the tests left no FUSE mount behind
-        if: ${{ !cancelled() && steps.fuse-mounts.outcome == 'success' }}
-        run: ci/fuse-mounts.sh check "$RUNNER_TEMP/fuse-mounts"
+        if: ${{ !cancelled() && steps.fuse-tmp.outcome == 'success' }}
+        env:
+          TESTS_TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
+        run: ci/fuse-mounts.sh "$TESTS_TMPDIR"
 
   conformance:
     # The conformance test (crates/jjfsd/tests/conformance.rs) against a real
@@ -203,12 +209,13 @@ jobs:
           cargo build -p jj-cli -p jj-daemon
           --config "patch.'https://github.com/jj-vcs/jj-vfs'.jjfsd-proto.path='$GITHUB_WORKSPACE/crates/jjfsd-proto'"
 
-      - name: Record the FUSE mounts
-        id: fuse-mounts
-        run: ci/fuse-mounts.sh record "$RUNNER_TEMP/fuse-mounts"
+      - name: Make a temporary directory for the tests
+        id: fuse-tmp
+        run: echo "dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)" >> "$GITHUB_OUTPUT"
 
       - name: Run the conformance test
         env:
+          TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
           JJ_DAEMON_BIN: ${{ github.workspace }}/jj-fork/target/debug/jj-daemon
           JJ_BIN: ${{ github.workspace }}/jj-fork/target/debug/jj
           # Fail, rather than pass without checking, when jj-daemon is missing.
@@ -218,5 +225,7 @@ jobs:
         run: cargo test -p jjfsd --test conformance
 
       - name: Check that the tests left no FUSE mount behind
-        if: ${{ !cancelled() && steps.fuse-mounts.outcome == 'success' }}
-        run: ci/fuse-mounts.sh check "$RUNNER_TEMP/fuse-mounts"
+        if: ${{ !cancelled() && steps.fuse-tmp.outcome == 'success' }}
+        env:
+          TESTS_TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
+        run: ci/fuse-mounts.sh "$TESTS_TMPDIR"

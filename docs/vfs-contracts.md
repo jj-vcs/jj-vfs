@@ -115,10 +115,10 @@ The backends for core_vfs end the listing of a whole directory after 1 h or
 | Request during a slow fetch | Guarantee with a free worker |
 | --- | --- |
 | On another file or directory | It completes. A download may wait for its turn |
-| `fstat` or a cached read of the same file | It completes |
+| `fstat` or a cached read of the same file | It completes. An `fstat` that needs the size asks for it with a call of its own |
 | A second read that needs the same bytes | It waits for the fetch that is under way and uses the result, or fails as that did |
 | Checkout of another path | It completes |
-| Checkout of the file being read | Open. It should complete without waiting for the fetch, but waits today, see below |
+| Checkout of the file being read | The target: it completes without waiting for the fetch. Today it [waits for the read](vfs-integration.md#checkout-of-the-file-being-read) |
 
 In the default jjfsd a fetch holds its worker. When every worker waits, no new
 request starts until one fetch ends. One slow read does this with one worker, eight do it with eight. The
@@ -140,7 +140,9 @@ silent in both cases.
 
 * **Core gap:** `VfsCore::read` keeps the inode locked while the backend
   reads. A fetch there blocks `fstat`, a second reader and a checkout of
-  that file.
+  that file. `lookup`, `getattr`, `readdir` and `readlink` hold an inode lock
+  during the backend call too, so a fetch of a tree, a size or a link target
+  there blocks in the same way.
 * **Consumer approach:** fetch before calling the core, with no core lock
   held. Take the lock again and use the bytes if the content was not replaced
   meanwhile. Otherwise discard them.
@@ -276,8 +278,8 @@ Keep the generated bindings derived from the schema.
 | WriteSymlink | Unary | Snapshot stores a target for its current path and receives the ID |
 | Control | Bidirectional | One stream per attached workspace, one daemon request outstanding, one correlated reply |
 
-The eight object calls are idempotent. `WriteFile` and `WriteSymlink` are
-too, because the content determines the ID. Control is a separate stream. Preserve full workspace identity.
+The eight calls other than Control are idempotent, `WriteFile` and
+`WriteSymlink` because the content determines the ID. Control is a separate stream. Preserve full workspace identity.
 An object ID names bytes. The origin path can also govern routing or access.
 A local rename changes the destination of a write while a clean read retains its origin.
 The core CAS trait has read_blob, read_symlink, write_symlink and fsync.
@@ -329,8 +331,10 @@ kind stays as it is.
 At the CI revision, `backend_status` in daemon/src/vfs/objects.rs sends
 `NOT_FOUND` for a missing object, `INVALID_ARGUMENT` for an ID of the wrong
 length and `INTERNAL` for every other backend error. A corrupt object and a
-jj-server that refuses connections look the same to jjfsd. A stalled content
-download is an exception: it gives `UNAVAILABLE`.
+jj-server that refuses connections look the same to jjfsd. `UNAVAILABLE` comes
+from jj-daemon itself: a content download stalls, its content cache is missing
+or can't be opened, read or written, an upload gets no turn within 5 s or no
+thread, or jj-daemon is stopping.
 
 The split needs a change in the jj fork: `UNAVAILABLE` for an unreachable
 jj-server and for an object that may appear later, `DATA_LOSS` for a corrupt
@@ -349,7 +353,8 @@ can be a short outage. It must never cause a permanent failure.
 The 1 s matters because Linux repeats a failed page read at once. Without it,
 one failed `read` waits for two fetches.
 
-A retried tree costs at most one call per second for each directory in use.
+A retry reads the whole listing again, from its first page. So a failing tree
+costs at most one whole listing per second for each directory in use, not one call.
 A failed fetch must change nothing else: the file keeps its cached window,
 its descriptor and its way of reading.
 
@@ -399,7 +404,9 @@ settle. Check elapsed time and pending work if it waits the full interval.
 jjfsd reserves `.jj` at the root. Test daemon rejection of snapshot paths
 containing `.git` or `.jj` separately. jjfsd reports files
 under `.git` today, and jj-daemon then refuses the whole snapshot. The target
-is that a snapshot leaves them out.
+is that jjfsd keeps them as local-only files, never reported and never retired.
+Skipping them in jj-daemon would delete them, because jjfsd retires every entry
+that a snapshot saw.
 
 ## Persistence and failure review
 
@@ -429,21 +436,31 @@ with existing state without imposing that layout on every future writer.
 1. A/src names inode 12 and B/dst names inode 13.
 2. Fail insertion on B after both removals. Check that neither original
    name, parent link, alias nor byte sequence changes on error.
-3. Kill the process at every step. A restart must show the whole old state or
-   the whole new state, for ignored and for tracked names.
+3. Kill the process at every step. For ignored names a restart must show the
+   whole old state or the whole new state.
 4. Keep the writable candidate blocked until this holds.
 
-Legacy does not meet step 3 for tracked names, so do not use it as the reference:
+Step 3 does not cover tracked names. Crash safety for their renames and
+deletions comes after the migration. Until then a crash has the same result as
+in legacy:
 
 | Rename in legacy | State after a crash |
 | --- | --- |
 | Ignored file over another ignored file | One index record moves the source and replaces the destination, so a restart shows the old state or the new one |
 | Tracked file | No record. The old name returns with the committed content. An edit made before the rename is in a `lost-*` directory |
 
+A deleted tracked file returns with its committed content too.
+
+The first row holds when the process dies, not after a power loss. The index
+line is not synced, and the replaced bytes are deleted right after it. If the
+disk keeps the deletion but not the line, those bytes are gone and a restart
+drops their record. An exchange deletes no bytes. There a power loss can cost
+only the last index lines.
+
 The core removes both names before it adds one and does not undo this on an
 error. A [test prototype](../crates/jjfsd/tests/core_namespace_contract.rs)
 shows that the consumer can meet steps 2 and 3 for ignored entries with the
-unchanged core. Tracked names still need a durable record and a proof.
+unchanged core.
 
 ### Concurrent capture scenario
 

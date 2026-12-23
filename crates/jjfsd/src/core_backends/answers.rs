@@ -46,6 +46,7 @@ use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::classify::tree_tracks;
 use crate::name_rules::Names;
+use crate::name_rules::moves_links;
 use crate::overlay::Overlay;
 use crate::overlay::TreeListing;
 use crate::tree_pages::read_whole_tree;
@@ -59,7 +60,13 @@ pub(super) struct NewName<'a> {
     pub(super) is_dir: bool,
     /// What that tree has under the name.
     pub(super) base_kind: Option<FileType>,
+    /// The entry that a rename brings here. Then [`Self::check_links`] is asked
+    /// for it, too.
+    pub(super) moved: Option<INodeNo>,
 }
+
+/// What [`NewName`] asks.
+type Question<'a, T> = &'a dyn Fn(&Names<'_>) -> T;
 
 /// What was fetched for a question; `None` for what could not be.
 #[derive(Clone, Default)]
@@ -69,12 +76,13 @@ pub(super) struct Answers {
 }
 
 impl NewName<'_> {
-    fn ask(
+    fn ask<T>(
         &self,
         overlay: &Overlay,
+        question: Question<'_, T>,
         rules: &dyn Fn(&FileId, &str) -> Option<Vec<u8>>,
         listing: &dyn Fn(&str, &TreeId) -> Option<Arc<TreeListing>>,
-    ) -> bool {
+    ) -> T {
         let names = Names {
             overlay,
             dir: Some(INodeNo::from(self.dir)),
@@ -82,15 +90,51 @@ impl NewName<'_> {
             tracks: &|path, is_dir| tree_tracks(listing, &overlay.root_tree_id(), "", path, is_dir),
             reader: rules,
         };
-        names.is_ignored(self.name, self.is_dir, self.base_kind)
+        question(&names)
+    }
+
+    fn links_may_move(&self, overlay: &Overlay, names: &Names<'_>) -> VfsResult<()> {
+        let kind = if self.is_dir {
+            FileType::Directory
+        } else {
+            FileType::RegularFile
+        };
+        match self.moved.filter(|ino| moves_links(overlay, *ino, kind)) {
+            Some(ino) => names.check_links_move(self.name, ino, kind, self.base_kind),
+            None => Ok(()),
+        }
     }
 
     /// Whether the name is ignored, by what is here and in `answers`; `None` if
     /// something is missing. Waits for nothing.
     pub(super) fn is_ignored(&self, overlay: &Overlay, answers: &[Arc<Answers>]) -> Option<bool> {
+        self.answer(overlay, answers, &|names| {
+            names.is_ignored(self.name, self.is_dir, self.base_kind)
+        })
+    }
+
+    /// The same for the question whether the hard links that move may do so
+    /// (see [`Names::check_links_move`]).
+    pub(super) fn check_links(
+        &self,
+        overlay: &Overlay,
+        answers: &[Arc<Answers>],
+    ) -> Option<VfsResult<()>> {
+        self.answer(overlay, answers, &|names| {
+            self.links_may_move(overlay, names)
+        })
+    }
+
+    fn answer<T>(
+        &self,
+        overlay: &Overlay,
+        answers: &[Arc<Answers>],
+        question: Question<'_, T>,
+    ) -> Option<T> {
         let missed = Cell::new(false);
-        let ignored = self.ask(
+        let answer = self.ask(
             overlay,
+            question,
             &|id, _path| {
                 let found = answers.iter().find_map(|it| it.rules.get(id));
                 missed.set(missed.get() || found.is_none());
@@ -106,7 +150,7 @@ impl NewName<'_> {
                 found.cloned().flatten()
             },
         );
-        (!missed.get()).then_some(ignored)
+        (!missed.get()).then_some(answer)
     }
 }
 
@@ -130,6 +174,11 @@ impl Answers {
         };
         name.ask(
             overlay,
+            &|names| {
+                // Each fetches what it lacks, and what it says counts later.
+                let _ = name.links_may_move(overlay, names);
+                let _ = names.is_ignored(name.name, name.is_dir, name.base_kind);
+            },
             &|id, path| {
                 if let Some(known) = answers.borrow().rules.get(id) {
                     return known.clone();

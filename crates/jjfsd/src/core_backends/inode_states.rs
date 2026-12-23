@@ -68,6 +68,7 @@ use super::file::FileBinding;
 use super::file::FileState;
 use super::file::TreeFile;
 use super::marker::marker_inodes;
+use super::rename::Renaming;
 use super::retire::give_back_room;
 use super::symlink::SymlinkBinding;
 use super::symlink::SymlinkState;
@@ -87,6 +88,8 @@ pub struct InodeStates {
     changes: Option<Changes>,
     /// A change has panicked.
     changes_ended: AtomicBool,
+    /// The rename that runs, if any (see [`super::rename`]).
+    renaming: Mutex<Option<Renaming>>,
     entries: Mutex<HashMap<InodeId, Entry>>,
 }
 
@@ -218,6 +221,7 @@ impl InodeStates {
             times,
             changes: None,
             changes_ended: AtomicBool::new(false),
+            renaming: Mutex::default(),
             entries: Mutex::default(),
         })
     }
@@ -238,6 +242,7 @@ impl InodeStates {
                 answers: Mutex::default(),
             }),
             changes_ended: AtomicBool::new(false),
+            renaming: Mutex::default(),
             entries: Mutex::default(),
         })
     }
@@ -422,7 +427,7 @@ impl InodeStates {
             TreeNode::File(file) => {
                 let time =
                     times.and_then(|t| t.get(&file.origin_path, &file.file_id, file.executable));
-                Node::File(Arc::new(FileState::new(file, time)))
+                Node::File(Arc::new(FileState::new(file, time, parent)))
             }
             TreeNode::Symlink(symlink) => {
                 let time =
@@ -476,13 +481,18 @@ impl InodeStates {
     /// the same after a restart. When this returns, it is stored, whoever did
     /// it: two requests may both store it. Appends to a file, so call it with
     /// no lock held. A time that is lost costs a rebuild, never a write.
+    ///
+    /// What was renamed has no path to store it for. As the time is then not
+    /// stored, the inode stays in memory.
     pub(super) fn record_time(&self, ino: InodeId) -> VfsResult<()> {
         let Some(times) = self.times() else {
             return Ok(());
         };
         match self.node(ino) {
             Some(Node::File(state)) => {
-                if let Some((file, time)) = state.time_to_record()? {
+                if let Some((file, time)) = state.time_to_record()?
+                    && !times.is_moved_away(&file.origin_path)
+                {
                     if let Some(overlay) = self.overlay() {
                         overlay.test_point("time:shown");
                     }
@@ -495,7 +505,9 @@ impl InodeStates {
                 }
             }
             Some(Node::Symlink(state)) => {
-                if let Some((symlink, time)) = state.time_to_record()? {
+                if let Some((symlink, time)) = state.time_to_record()?
+                    && !times.is_moved_away(&symlink.origin_path)
+                {
                     times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
                     if !state.time_recorded(time)? {
                         times.forget(&symlink.origin_path);
@@ -503,7 +515,9 @@ impl InodeStates {
                 }
             }
             Some(Node::Directory(state)) => {
-                if let Some((tree, time)) = state.time_to_record()? {
+                if let Some((tree, time)) = state.time_to_record()?
+                    && !times.is_moved_away(&tree.origin_path)
+                {
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
                     if !state.time_recorded(&tree, time)? {
                         times.forget(&tree.origin_path);
@@ -513,6 +527,14 @@ impl InodeStates {
             None => {}
         }
         Ok(())
+    }
+
+    /// Forgets the times stored for `path` and all below it, which a rename
+    /// took from there. What moved can store none for its old path any more.
+    pub(super) fn forget_moved_times(&self, path: &str) {
+        if let Some(times) = self.times() {
+            times.forget_moved_tree(path);
+        }
     }
 
     /// Forgets the time stored for `path`.
@@ -572,6 +594,10 @@ impl InodeStates {
     #[cfg(test)]
     pub(super) fn taken(&self) -> usize {
         self.entries().len()
+    }
+
+    pub(super) fn renaming(&self) -> MutexGuard<'_, Option<Renaming>> {
+        lock(&self.renaming)
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<InodeId, Entry>> {

@@ -41,7 +41,8 @@ use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::stop;
 
-/// Tries every kind of change below `mount`.
+/// Tries every kind of change below `mount` that moves, makes and removes no
+/// name.
 pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
     let at = |name: &str| mount.join(name);
     let open = |options: &mut fs::OpenOptions, name| options.open(at(name)).map(drop);
@@ -56,8 +57,6 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
             "truncating open",
             open(File::options().write(true).truncate(true), "a.txt"),
         ),
-        ("rename", fs::rename(at("a.txt"), at("b.txt"))),
-        ("rename over", fs::rename(at("a.txt"), at("src/lib.rs"))),
         (
             "chmod",
             fs::set_permissions(at("a.txt"), fs::Permissions::from_mode(0o755)),
@@ -75,10 +74,12 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
     ]
 }
 
-/// Those that make or remove a name.
+/// Those that move, make or remove a name.
 fn attempts_with_new_and_old_names(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
     let at = |name: &str| mount.join(name);
     vec![
+        ("rename", fs::rename(at("a.txt"), at("b.txt"))),
+        ("rename over", fs::rename(at("a.txt"), at("src/lib.rs"))),
         ("create", File::create_new(at("new")).map(drop)),
         ("create below", File::create_new(at("src/new")).map(drop)),
         ("unlink", fs::remove_file(at("a.txt"))),

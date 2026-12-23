@@ -28,6 +28,7 @@ use core_vfs::core_vfs::types::BackendAttr;
 use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs_reimpl::types::INodeNo;
 
@@ -227,9 +228,13 @@ impl Open {
         shown(&attr.unwrap().attr)
     }
 
-    fn read(&self) -> Vec<u8> {
+    fn start_read(&self) -> Reply<Vec<u8>> {
         let (ws, op) = (&self.f.workspace, &self.f.op);
-        ws.read(op, self.ino, self.fh, 0, 1 << 30).wait().unwrap()
+        ws.read(op, self.ino, self.fh, 0, 1 << 30)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        self.start_read().wait().unwrap()
     }
 
     fn is_changed(&self) -> bool {
@@ -1201,4 +1206,54 @@ fn after_a_panic_in_a_change_every_further_one_is_refused() {
         assert_eq!(files.open(UNTOLD).attr().size, 10);
         changed.sync().unwrap();
     }
+}
+
+/// The panic comes while the core has the inode locked, and then the core
+/// panics at each further use of it. The transport catches that, and the
+/// program gets `EIO`. Nobody waits for good, and nothing else is held up.
+#[test]
+fn after_a_panic_no_reader_of_the_broken_file_waits_for_good() {
+    let files = Files::new();
+    let (broken, other) = (files.open(TOLD), files.open(RUN));
+    let as_the_transport = |call: Box<dyn FnOnce() -> VfsResult<()> + Send>| {
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+            sender.send(matches!(result, Ok(Ok(()))))
+        });
+        result
+    };
+    let read = |open: &Open| {
+        let open = open.clone();
+        as_the_transport(Box::new(move || open.start_read().wait().map(drop)))
+    };
+    let hold = files.f.daemon.hold(|_, path| path == TOLD);
+    let waits = read(&broken);
+    hold.wait_for(1);
+    panics_at(&files, "change:kept", || broken.truncate(0));
+    let later = read(&broken);
+    let stat = {
+        let broken = broken.clone();
+        as_the_transport(Box::new(move || {
+            let (ws, op) = (&broken.f.workspace, &broken.f.op);
+            ws.getattr(op, broken.ino).wait().map(drop)
+        }))
+    };
+    drop(hold);
+    for result in [waits, later, stat] {
+        let worked = result.recv_timeout(SOON).expect("it still waits");
+        assert!(!worked);
+    }
+    assert_eq!(other.read(), b"0123456789");
+    // The kernel lets go of it, and what comes after that is served, too.
+    files.f.workspace.forgotten(broken.ino, 1);
+    assert_eq!(files.open(UNTOLD).read(), b"0123456789");
+    // A rename has to be alone in the core, also to be refused.
+    let change = as_the_transport(Box::new(move || {
+        let (ws, op) = (&other.f.workspace, &other.f.op);
+        let (root, flags) = (InodeId::ROOT, RenameFlags::empty());
+        let renamed = ws.rename(op, root, "a".as_ref(), root, "b".as_ref(), flags);
+        renamed.wait()
+    }));
+    assert!(!change.recv_timeout(SOON).expect("it still waits"));
 }

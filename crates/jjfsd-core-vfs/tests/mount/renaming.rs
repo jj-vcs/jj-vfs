@@ -1,0 +1,452 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Renames as programs do them.
+
+use std::fs;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rustix::fs::CWD;
+use rustix::fs::RenameFlags;
+use rustix::fs::renameat_with;
+
+use crate::fixture::workspace_tree;
+use crate::jjfsd_guard::Jjfsd;
+use crate::naming::until_bytes_files;
+use crate::state_directory::lost;
+use crate::subject::Place;
+use crate::subject::Server;
+use crate::subject::Which;
+use crate::subject::can_mount;
+use crate::subject::contents;
+use crate::subject::stop;
+use crate::writable::command;
+use crate::writable::shown;
+use crate::writable::start;
+
+fn kill(mut jjfsd: Jjfsd) {
+    jjfsd.kill().unwrap();
+}
+
+/// What each attempt gave: an errno, or 0.
+fn rename_all(mount: &Path) -> Vec<(String, i32)> {
+    let at = |name: &str| mount.join(name);
+    for dir in ["made", "made/in", "empty", "target/dir"] {
+        fs::create_dir(at(dir)).unwrap();
+    }
+    for file in [
+        "made/x",
+        "made/in/y",
+        "made/z.tmp",
+        "target/dir/o",
+        "new.txt",
+    ] {
+        fs::write(at(file), file).unwrap();
+    }
+    fs::write(at("src/lib.rs"), "edited").unwrap();
+    let mut results = Vec::new();
+    let mut mv = |from: &str, to: &str, flags: RenameFlags| {
+        let number = |name: &str| fs::symlink_metadata(at(name)).map(|it| it.ino()).ok();
+        let before = number(from);
+        let done = renameat_with(CWD, at(from), CWD, at(to), flags).map_err(io::Error::from);
+        if done.is_ok() {
+            assert_eq!(number(to), before, "{from} -> {to}");
+        }
+        let errno = done.map_or_else(|error| error.raw_os_error().unwrap(), |()| 0);
+        results.push((format!("{from} -> {to} {flags:?}"), errno));
+    };
+    let plain = RenameFlags::empty();
+    for (from, to) in [
+        ("new.txt", "made/new.txt"),
+        ("made/new.txt", "a.txt"),
+        ("src/lib.rs", "made/lib.rs"),
+        ("made/lib.rs", "src/lib.rs"),
+        ("made", "src/made"),
+        ("src/made/in", "empty"),
+        ("target/dir", "target/dir2"),
+        ("target/dir2/o", "target/o"),
+        ("target/o", "visible.txt"),
+        ("target", "target2"),
+        ("target2", "target"),
+        ("empty", "target/dir2"),
+        ("src/made", "src/made/below"),
+        ("src/made", "target"),
+        ("src", "a.txt"),
+        ("a.txt", "src"),
+        ("none", "a.txt"),
+        ("src", "moved"),
+        ("moved/made", "made"),
+        ("a.txt", ".jj/x"),
+        (".jj", "x"),
+    ] {
+        mv(from, to, plain);
+    }
+    mv("visible.txt", "a.txt", RenameFlags::NOREPLACE);
+    mv("visible.txt", "free.txt", RenameFlags::NOREPLACE);
+    results
+}
+
+#[test]
+fn names_move_as_with_the_default_jjfsd() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let mut seen = Vec::new();
+    for which in [Which::Legacy, Which::CoreVfs] {
+        let place = crate::writing::with_an_ignored_file(&server);
+        let begin = || match which {
+            Which::Legacy => place.start(which, &server),
+            Which::CoreVfs => start(&place, &server),
+        };
+        let jjfsd = begin();
+        let results = rename_all(&place.mount());
+        let now = shown(&place);
+        if which == Which::CoreVfs {
+            kill(jjfsd);
+            let jjfsd = begin();
+            let after = contents(&place.mount());
+            for (path, bytes) in [
+                ("a.txt", &b"new.txt"[..]),
+                ("moved/lib.rs", b"edited"),
+                ("made/x", b"made/x"),
+                ("free.txt", b"target/dir/o"),
+            ] {
+                let found = after.get(&place.mount().join(path));
+                assert_eq!(found.map(|(found, _)| &found[..]), Some(bytes), "{path}");
+            }
+            kill(jjfsd);
+        } else {
+            kill(jjfsd);
+        }
+        seen.push((results, now));
+    }
+    assert_eq!(seen[1].0, seen[0].0);
+    assert_eq!(seen[1].1, seen[0].1);
+}
+
+/// What each process of this user has open below `dir`, or as its directory.
+fn open_below(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for process in fs::read_dir("/proc").unwrap().flatten() {
+        let process = process.path();
+        let open = fs::read_dir(process.join("fd")).into_iter().flatten();
+        let mut links: Vec<_> = open.flatten().map(|it| it.path()).collect();
+        links.extend(["cwd", "root", "exe"].map(|name| process.join(name)));
+        for link in links {
+            let to = fs::read_link(&link).unwrap_or_default();
+            if to.starts_with(dir) {
+                let program = fs::read_to_string(process.join("cmdline")).unwrap_or_default();
+                found.push(format!("{link:?} -> {to:?} in {program:?}"));
+            }
+        }
+    }
+    found
+}
+
+/// Readers of a file that others replace get the old content or the new one.
+#[test]
+fn a_file_that_is_replaced_is_always_there_and_whole() {
+    const READERS: usize = 6;
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let mut command = command(&place, &server);
+    command.env("RUST_LOG", "info,jjfsd::core_backends::retire=debug");
+    let ours = place.start_command(Which::CoreVfs, &mut command);
+    for (to, end) in [("t.o", "o"), ("t.txt", "txt"), ("a.txt", "txt")] {
+        let path = place.mount().join(to);
+        fs::write(&path, "content 0").unwrap();
+        let done = AtomicBool::new(false);
+        let reads: usize = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut reads = 0;
+                        while !done.load(Ordering::SeqCst) {
+                            let bytes = fs::read(&path).unwrap_or_else(|error| {
+                                panic!("{to} after {reads} reads: {error:?}")
+                            });
+                            assert!(bytes.starts_with(b"content "), "{to}: {bytes:?}");
+                            reads += 1;
+                        }
+                        reads
+                    })
+                })
+                .collect();
+            let write = scope.spawn(|| {
+                for n in 0..300 {
+                    let next = place.mount().join(format!("next{n}.{end}"));
+                    fs::write(&next, format!("content {n}")).unwrap();
+                    fs::rename(&next, &path).unwrap();
+                }
+            });
+            let written = write.join();
+            done.store(true, Ordering::SeqCst);
+            let reads = readers.into_iter().map(|reader| reader.join().unwrap());
+            let reads = reads.sum();
+            written.unwrap();
+            reads
+        });
+        eprintln!("MEASURED {to}: {reads} reads while it was replaced 300 times");
+        assert!(reads > 300);
+        assert_eq!(fs::read(&path).unwrap(), b"content 299");
+    }
+    // Nobody has the replaced ones open any more.
+    // A program that another test starts can hold them for a while: it has
+    // every open file of this process until it has closed them, and that waits
+    // for any mount that answers late. If they stay, this says who has what
+    // open, and the log what jjfsd counts.
+    let left = std::panic::catch_unwind(|| until_bytes_files(&place, 3));
+    if left.is_err() {
+        eprintln!("open below the mount: {:#?}", open_below(&place.mount()));
+        stop(ours);
+        panic!("replaced files stay, see the log:\n{}", place.log());
+    }
+    stop(ours);
+    let ours = start(&place, &server);
+    assert!(lost(&place.state()).is_empty());
+    stop(ours);
+}
+
+/// As editors save: a new file next to it, synced, and renamed over it.
+#[test]
+fn a_save_is_the_old_content_or_the_new_one_after_a_kill() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    for round in 0..6 {
+        let place = Place::new();
+        let ours = start(&place, &server);
+        let mount = place.mount();
+        let names = ["a.txt", "src/lib.rs", "src/main.rs", "out.tmp"];
+        let (first, has_saved) = std::sync::mpsc::channel();
+        let saved: Vec<Option<usize>> = std::thread::scope(|scope| {
+            let editors: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let (path, first) = (mount.join(name), first.clone());
+                    scope.spawn(move || {
+                        let mut saved = None;
+                        for n in 0.. {
+                            let next = path.with_extension("next");
+                            let save = fs::write(&next, format!("saved {n}"))
+                                .and_then(|()| File::open(&next)?.sync_all())
+                                .and_then(|()| fs::rename(&next, &path));
+                            if save.is_err() {
+                                break;
+                            }
+                            saved = Some(n);
+                            if n == 0 {
+                                first.send(()).unwrap();
+                            }
+                        }
+                        saved
+                    })
+                })
+                .collect();
+            for _ in names {
+                has_saved.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50 * round));
+            kill(ours);
+            editors.into_iter().map(|it| it.join().unwrap()).collect()
+        });
+        let ours = start(&place, &server);
+        for (name, saved) in names.iter().zip(saved) {
+            let saved = saved.expect("a save");
+            let found = String::from_utf8(fs::read(mount.join(name)).unwrap()).unwrap();
+            // The one that the kill met may have come through.
+            let good = [format!("saved {saved}"), format!("saved {}", saved + 1)];
+            assert!(good.contains(&found), "{name}: {found}, not {good:?}");
+            eprintln!("MEASURED {name}: {saved} saves, then {found}");
+        }
+        stop(ours);
+    }
+}
+
+/// The same, but surely in between: a path handle is a lookup without an open.
+#[test]
+fn a_replaced_file_that_was_looked_up_can_still_be_opened() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = start(&place, &server);
+    for (name, next) in [("t.o", "n.o"), ("t.txt", "n.txt"), ("a.txt", "n.txt")] {
+        let (path, next) = (place.mount().join(name), place.mount().join(next));
+        fs::write(&path, "old").unwrap();
+        let mut options = File::options();
+        let options = options.read(true).custom_flags(libc::O_PATH);
+        let found = options.open(&path).unwrap();
+        fs::write(&next, "new").unwrap();
+        fs::rename(&next, &path).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let again = format!("/proc/self/fd/{}", found.as_raw_fd());
+        assert_eq!(fs::read(&again).unwrap(), b"old", "{name}");
+        assert_eq!(fs::read(&path).unwrap(), b"new", "{name}");
+    }
+    stop(ours);
+}
+
+/// Maps two files, moves the first, puts another over the second, and stores
+/// into both mappings before and after. Prints what each file has at the end.
+/// A program of its own, so that the test needs no `mmap`.
+const MAPS_AND_RENAMES: &str = r#"
+import mmap, os, sys
+os.chdir(sys.argv[1])
+def mapped(name):
+    with open(name, "wb") as file: file.write(b"." * 4096)
+    fd = os.open(name, os.O_RDWR)
+    return fd, mmap.mmap(fd, 4096)
+for end in ["o", "txt"]:
+    moved, moved_map = mapped("moved." + end)
+    old, old_map = mapped("old." + end)
+    with open("next." + end, "wb") as file: file.write(b"next")
+    moved_map[0:6] = old_map[0:6] = b"BEFORE"
+    os.rename("moved." + end, "src/moved." + end)
+    os.rename("next." + end, "old." + end)
+    moved_map[10:15] = old_map[10:15] = b"AFTER"
+    moved_map.flush(); old_map.flush()
+    os.fsync(moved); os.fsync(old)
+    for data in [open("src/moved." + end, "rb").read(), os.pread(old, 4096, 0)]:
+        assert data == b"BEFORE....AFTER" + b"." * 4081, data[:20]
+    assert open("old." + end, "rb").read() == b"next"
+print("done")
+"#;
+
+#[test]
+fn what_is_stored_through_a_mapping_stays_with_the_renamed_file() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut program = Command::new("python3");
+    let output = program.args(["-c", MAPS_AND_RENAMES]).arg(place.mount());
+    let output = output.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    kill(ours);
+    let ours = start(&place, &server);
+    for end in ["o", "txt"] {
+        let moved = fs::read(place.mount().join(format!("src/moved.{end}"))).unwrap();
+        assert_eq!((moved.len(), &moved[..15]), (4096, &b"BEFORE....AFTER"[..]));
+        let old = fs::read(place.mount().join(format!("old.{end}"))).unwrap();
+        assert_eq!(old, b"next");
+    }
+    stop(ours);
+}
+
+/// As in the test of the writes: the state directory is on a disk of 1 MiB.
+const FULL_DISK: &str = r#"
+set -u
+state=$1; mount=$2; shift 2
+fail() { echo "FAILED: $*"; kill -9 $pid; exit 1; }
+start() {
+    "$@" & pid=$!
+    for _ in $(seq 300); do mountpoint -q "$mount" && return; sleep 0.1; done
+    fail "no mount"
+}
+mkdir -p "$state"; mount -t tmpfs -o size=1m tmpfs "$state" || exit 77
+start "$@"
+cd "$mount"
+# The line of a rename to a long name is long, so that it does not fit into
+# what is left of the last block when another one did not.
+long=$(printf 'n%.0s' $(seq 200)); two=$(printf 't%.0s' $(seq 210)).o
+echo one > one.o; echo two > "$two"; echo new > new.txt; mkdir dir; echo in > dir/in.txt
+dd if=/dev/zero bs=4k count=1000 of=fill.o status=none 2> /dev/null && fail "it is not full"
+# The index has room up to the end of its last block, and a reserve.
+n=0
+while mv one.o "$long.o" 2> "$state/../mv" && mv "$long.o" one.o 2> "$state/../mv"; do
+    n=$((n + 1)); [ $n -lt 2000 ] || fail "never refused"
+done
+grep -q "No space left" "$state/../mv" || fail "$(cat "$state/../mv")"
+[ -e one.o ] && from=one.o to=$long.o || from=$long.o to=one.o
+check() {
+    [ "$(cat "$from" "$two" new.txt dir/in.txt | tr '\n' ' ')" = "one two new in " ] || fail "$1"
+    [ ! -e "$to" ] || fail "$1: both names"
+}
+check "after the refusal"
+mv -T "$from" "$to" 2> /dev/null && fail "room after all"
+mv -T "$from" "$two" 2> /dev/null && fail "room to replace"
+check "after more refusals"
+rm fill.o
+for _ in $(seq 50); do mv "$from" "$to" 2> /dev/null && break; sleep 0.1; done
+[ "$(cat "$to")" = one ] || fail "no rename with room"
+mv "$to" "$two" || fail "no replacement with room"
+mv dir moved || fail "no directory with room"
+cd /; kill -9 $pid; wait $pid 2> /dev/null; umount -l "$mount"
+
+start "$@"
+cd "$mount"
+[ "$(cat "$two" new.txt moved/in.txt | tr '\n' ' ')" = "one new in " ] || fail "after the kill"
+[ ! -e "$from" ] && [ ! -e "$to" ] && [ ! -e dir ] || fail "an old name is back"
+ls "$state" | grep -q lost- && fail "something was set aside"
+cd /; kill -9 $pid; wait $pid 2> /dev/null; umount -l "$mount"
+echo "DONE, refused after $n rounds"
+"#;
+
+#[test]
+fn a_full_disk_refuses_a_rename_and_both_names_stay() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let jjfsd = command(&place, &server);
+    let mut namespace = Command::new("unshare");
+    namespace
+        .args([
+            "-rm",
+            "--propagation",
+            "slave",
+            "timeout",
+            "100",
+            "bash",
+            "-c",
+            FULL_DISK,
+            "-",
+        ])
+        .args([place.state(), place.mount()])
+        .arg(jjfsd.get_program())
+        .args(jjfsd.get_args())
+        .env("RUST_LOG", "info");
+    let output = namespace.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    if output.status.code() == Some(77) || (output.stdout.is_empty() && !output.status.success()) {
+        eprintln!("skipped: no mount namespace: {output:?}");
+        assert!(
+            std::env::var_os("JJ_VFS_REQUIRE_E2E").is_none(),
+            "{output:?}"
+        );
+        return;
+    }
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("DONE"), "{text}\n{errors}");
+    eprintln!("MEASURED {text}");
+}

@@ -254,6 +254,22 @@ pub trait CasClient: Send + Sync {
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>>;
 
+    /// [`Self::read_file`] of a file of `size` bytes, when known: a client
+    /// may give the whole fetch a deadline that grows with it.
+    async fn read_file_sized(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        size: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        let _ = size;
+        self.read_file(workspace, repo_path, file_id, offset, length)
+            .await
+    }
+
     /// Stores everything `content` yields and returns its id. The same bytes
     /// always get the same id. Implementations stream in chunks of at most
     /// `jjfsd_proto::MAX_CHUNK_BYTES`. `length`, when known, is the number of

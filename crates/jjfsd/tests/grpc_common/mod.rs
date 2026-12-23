@@ -273,6 +273,8 @@ pub struct Fake {
     /// Delay before every `Control` answer, as when jj-daemon reconciles a
     /// re-attach.
     pub control_delay: Mutex<Duration>,
+    /// How long it leaves the first message of a `Control` stream unread.
+    pub attach_delay: Mutex<Duration>,
     /// Delay before every `Hello` answer.
     pub hello_delay: Mutex<Duration>,
     /// Makes `Hello` never answer.
@@ -664,7 +666,9 @@ impl VfsControl for Control {
         let fake = self.0.clone();
         // Weak, so that dropping the `Session` still ends the stream.
         let reply_tx = to_tx.downgrade();
+        let attach_delay = *self.0.attach_delay.lock().unwrap();
         tokio::spawn(async move {
+            tokio::time::sleep(attach_delay).await;
             let mut first = true;
             while let Ok(Some(message)) = inbound.message().await {
                 // Like jj-daemon, answer the attach before anything else.

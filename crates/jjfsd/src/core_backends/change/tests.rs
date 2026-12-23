@@ -45,6 +45,8 @@ use crate::control::DirtySignal;
 use crate::fake_cas::Rpc;
 use crate::local_file::LocalFile;
 
+mod content;
+
 const TOLD: &str = "told";
 const UNTOLD: &str = "untold";
 const LARGE: &str = "large";

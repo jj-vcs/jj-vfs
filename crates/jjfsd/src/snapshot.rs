@@ -225,7 +225,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
                         // back over the held file (which would set the file
                         // aside): a change newer than the snapshot is kept.
                         if let Some(overlay) = self.pinning()
-                            && let Some(table) = self.nodes.changes(ino)?
+                            && let Some(mut table) = self.nodes.changes(ino)?
                         {
                             table.restamp(name, || overlay.take_generation());
                         }
@@ -454,7 +454,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         let entry = match kind {
             FileType::RegularFile => {
                 let target = overlay.new_ignored_path();
-                let Some(file) = self.nodes.file(child)? else {
+                let Some(mut file) = self.nodes.file(child)? else {
                     return Ok(false);
                 };
                 // The index line first: without room for it the file stays a
@@ -467,13 +467,16 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
                     return Ok(false);
                 }
                 let moved = if dirty {
-                    file.demote_to_overlay(overlay, target, child)
+                    let moved = file.demote_to_overlay(overlay, target, child);
+                    drop(file);
+                    moved
                 } else {
+                    drop(file);
                     self.nodes.demote_clean_file(child, target)
                 };
                 match moved {
                     Ok(Some(entry)) => {
-                        if let Some(file) = self.nodes.file(child)? {
+                        if let Some(mut file) = self.nodes.file(child)? {
                             file.own_bytes_by(overlay.classifier_handle());
                         }
                         entry
@@ -493,7 +496,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
                 if clean && self.nodes.load_target(child).is_err() {
                     return Ok(false);
                 }
-                let Some(symlink) = self.nodes.symlink(child)? else {
+                let Some(mut symlink) = self.nodes.symlink(child)? else {
                     return Ok(false);
                 };
                 // The index line first, as for a file.
@@ -516,7 +519,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
             }
         };
         classifier.mark_ignored(child, parent, name.clone(), entry);
-        if let Some(table) = self.nodes.changes(parent)? {
+        if let Some(mut table) = self.nodes.changes(parent)? {
             table.entry_demoted(name, base_kind, || overlay.record_mutation());
         }
         if base_kind.is_some() {
@@ -534,7 +537,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         if classifier.has_cell(ino) {
             return Ok(());
         }
-        if let Some(file) = self.nodes.file(ino)? {
+        if let Some(mut file) = self.nodes.file(ino)? {
             file.attach_rules(classifier.cell_for(ino));
             classifier.mark_rules_changed();
         }
@@ -543,7 +546,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
 
     fn report_file(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
         let overlay = self.pinning();
-        let Some(file) = self.nodes.file(ino)? else {
+        let Some(mut file) = self.nodes.file(ino)? else {
             return Ok(());
         };
         let executable = file.executable();
@@ -554,6 +557,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         }
         if let JjFileState::Clean { file_id, .. } = file.state() {
             let file_id = file_id.clone();
+            drop(file);
             self.push(
                 path,
                 ChangedEntryKind::File {
@@ -572,6 +576,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
             Some(overlay) => file.pin_for_upload(overlay)?,
             None => None,
         };
+        drop(file);
         let index = self.entries.len();
         if let Some(staging) = staging {
             self.staging.push((index, staging));
@@ -601,7 +606,7 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
     fn report_symlink(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
         let overlay = self.pinning();
         let shared = self.overlay;
-        let Some(symlink) = self.nodes.symlink(ino)? else {
+        let Some(mut symlink) = self.nodes.symlink(ino)? else {
             return Ok(());
         };
         if symlink.generation() == Some(OVERLAY_GENERATION)
@@ -609,23 +614,23 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         {
             symlink.heal_generation(overlay.record_mutation());
         }
-        if symlink.target().is_none() && overlay.is_none() && !shared.is_none_or(Overlay::may_fetch)
-        {
+        let known = symlink.target().is_some();
+        drop(symlink);
+        if !known && overlay.is_none() && !shared.is_none_or(Overlay::may_fetch) {
             // The count needs no target, and the manifest says that it is not
             // known by an empty one, which no symlink has.
             let target = String::new();
             self.push(path, ChangedEntryKind::Symlink { target });
             return Ok(());
         }
-        if symlink.target().is_none() {
+        if !known {
             self.nodes.load_target(ino)?;
         }
         let target = self
             .nodes
             .symlink(ino)?
-            .and_then(|symlink| symlink.target())
-            .ok_or_else(|| VfsError::internal("symlink target not loaded"))?
-            .to_owned();
+            .and_then(|symlink| symlink.target().map(str::to_owned))
+            .ok_or_else(|| VfsError::internal("symlink target not loaded"))?;
         self.push(path, ChangedEntryKind::Symlink { target });
         Ok(())
     }
@@ -749,7 +754,7 @@ pub fn reclassify(nodes: &mut impl Nodes, overlay: &Overlay) -> VfsResult<()> {
         if nodes.register(dir, &name, file).is_err() {
             continue;
         }
-        if let Ok(Some(node)) = nodes.file(file) {
+        if let Ok(Some(mut node)) = nodes.file(file) {
             node.attach_rules(classifier.cell_for(file));
         }
     }
@@ -768,9 +773,9 @@ pub fn reclassify(nodes: &mut impl Nodes, overlay: &Overlay) -> VfsResult<()> {
         if !nodes.reach(parent, &name, ino)? {
             continue;
         }
-        if let Ok(Some(file)) = nodes.file(ino) {
+        if let Ok(Some(mut file)) = nodes.file(ino) {
             file.heal_generation(overlay.record_mutation());
-        } else if let Ok(Some(symlink)) = nodes.symlink(ino) {
+        } else if let Ok(Some(mut symlink)) = nodes.symlink(ino) {
             let generation = overlay.record_mutation();
             symlink.heal_generation(generation);
             classifier.note_promoted_link(parent, &name, generation);

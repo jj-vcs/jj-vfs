@@ -1236,7 +1236,8 @@ impl JjDirectory {
     /// stock jj, a file whose path the tree starts to track is snapshotted: an
     /// ignored secret is recorded once the tree tracks its path. Of another
     /// kind the tree wins: the overlay entry is set aside in `lost-` (never
-    /// deleted) and the tree's entry is added by the next call. Entries the
+    /// deleted) and the tree's entry is added by the next call. One that took
+    /// the name after the snapshot of the checkout stays instead. Entries the
     /// overlay index holds below a directory the tree lacks bring it back as an
     /// ordinary directory (the next call does), as stock jj keeps a directory
     /// that holds ignored files.
@@ -1293,21 +1294,25 @@ impl JjDirectory {
             let shared = classifier
                 .entry_of(ino)
                 .is_some_and(|entry| overlay.bytes_shared(&entry));
-            if *base_kind != kind || classifier.name_count(ino) > 1 || shared {
-                clashes.push((name, ino, *base_kind != kind));
+            // An entry that took the name after the snapshot stays, whatever
+            // its kind: the tree's entry is what somebody has removed since.
+            let made = (self.table.changes().get(&name)).is_some_and(|change| change.is_made());
+            let gives_way = *base_kind != kind && !made;
+            if gives_way || classifier.name_count(ino) > 1 || shared {
+                clashes.push((name, ino, gives_way));
             } else {
                 classifier.unmark(ino);
             }
         }
         let mut gave_way = Vec::new();
-        for (name, ino, other_kind) in clashes {
+        for (name, ino, gives_way) in clashes {
             // Names taken earlier in this loop may have left this one the
             // last name of its file: it is then a file of one name, which
             // keeps its bytes (they may be open) like the one-name case above.
             let shared = classifier
                 .entry_of(ino)
                 .is_some_and(|entry| overlay.bytes_shared(&entry));
-            if !other_kind && classifier.name_count(ino) <= 1 && !shared {
+            if !gives_way && classifier.name_count(ino) <= 1 && !shared {
                 classifier.unmark(ino);
                 continue;
             }

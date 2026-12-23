@@ -12,17 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The nodes of a workspace as its snapshot sees them, whichever dispatcher
-//! serves them.
+//! The nodes of a workspace as its snapshot and its checkout see them,
+//! whichever dispatcher serves them.
 //!
 //! * **[`Nodes`]** is what the walk in [`crate::snapshot`] asks for: the names
 //!   in a directory with their changes, the local file or link at a node, and
 //!   the few steps that change a node on the way. The decisions stay in the
 //!   walk, so there is one set of rules about what a snapshot reports.
+//! * **[`MergeNodes`]** adds what [`crate::checkout`] changes.
 //! * **Locks** are the implementation's: whoever hands out a `Nodes` holds
 //!   whatever keeps the workspace still for as long as it lives.
 //!   `backends::locked` implements it over the store of `core_vfs_reimpl` with
-//!   every inode locked.
+//!   every inode locked. A file, a symlink or the changes of a directory are
+//!   handed out as whatever derefs to them, so each may be behind a lock of its
+//!   own. The caller lets go of one before it asks for the next.
 //! * **Waiting:** [`Nodes::listing`] and [`Nodes::rule_file`] may answer
 //!   `None`, "not known". The walk is in doubt then, and what is in doubt stays
 //!   as it is and is reported, never hidden. So an implementation that must not
@@ -32,8 +35,11 @@
 //!   ([`Nodes::is_known`]). They are unchanged. The walk registers one only
 //!   where it has to report it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::ops::DerefMut;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -44,9 +50,11 @@ use core_vfs_reimpl::types::INodeNo;
 use crate::backends::jj_directory::JjNotHydrated;
 use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
+use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
+use crate::name_rules::EntryChange;
 use crate::overlay::TreeListing;
 use crate::overlay_index::Persist;
 
@@ -77,13 +85,16 @@ pub trait Nodes {
     fn children(&mut self, ino: INodeNo) -> VfsResult<Vec<(OsString, INodeNo, FileType)>>;
 
     /// The recorded changes of the directory `ino`.
-    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<&mut ChangeTable>>;
+    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = ChangeTable>>>;
 
     /// The file `ino`; `None` if it is something else.
-    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<&mut LocalFile>>;
+    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = LocalFile>>>;
 
     /// The symlink `ino`; `None` if it is something else.
-    fn symlink(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjSymlinkState>>;
+    fn symlink(
+        &mut self,
+        ino: INodeNo,
+    ) -> VfsResult<Option<impl DerefMut<Target = JjSymlinkState>>>;
 
     /// Reads the target of the symlink `ino` if the tree did not inline it.
     fn load_target(&mut self, ino: INodeNo) -> VfsResult<()>;
@@ -141,4 +152,77 @@ pub trait Reachable {
 
     /// The file `ino`; `None` if it is something else.
     fn unreached_file(&mut self, ino: INodeNo) -> Option<&mut LocalFile>;
+}
+
+/// The nodes of a workspace that a checkout merges with another tree (see
+/// [`crate::checkout::Merge`]). None of these steps waits for jj-daemon, but
+/// for [`Self::copy_for_overlay`], which belongs to the merge's first pass.
+pub trait MergeNodes: Nodes {
+    /// Makes the directory `ino`, whose entries are not in memory, the unread
+    /// tree `tree_id` at `path`. Its times move on if that is another tree.
+    fn reset_to_tree(&mut self, ino: INodeNo, path: &str, tree_id: &TreeId) -> VfsResult<()>;
+
+    /// Has the directory `ino` read its tree again if that failed.
+    fn forget_failure(&mut self, ino: INodeNo) -> VfsResult<()>;
+
+    /// Whether the tree has entries that the directory `ino` could not read
+    /// yet.
+    fn misses_entries(&mut self, ino: INodeNo) -> VfsResult<bool>;
+
+    /// See [`ChangeTable::capture_base`], unless that is done already.
+    fn capture_base(&mut self, ino: INodeNo) -> VfsResult<()>;
+
+    /// Gives the merged directory `ino` its new base and its changes against
+    /// that. Returns the names of overlay entries that gave way to the tree's
+    /// entry, each with the inode it named.
+    fn rebase(
+        &mut self,
+        ino: INodeNo,
+        base: Option<JjNotHydrated>,
+        base_kinds: BTreeMap<OsString, FileType>,
+        changes: BTreeMap<OsString, EntryChange>,
+    ) -> VfsResult<Vec<(OsString, INodeNo)>>;
+
+    /// Settles the times of the merged directory `ino`, now `new_tree` at
+    /// `path`.
+    fn settle_times(
+        &mut self,
+        ino: INodeNo,
+        path: &str,
+        new_tree: Option<&TreeId>,
+        listing_changed: bool,
+    ) -> VfsResult<()>;
+
+    /// Takes the entry `name -> ino` out of `parent`. Nothing is recorded.
+    fn remove_entry(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<()>;
+
+    /// Adds a new node for `entry`, at `path` in its tree, as `name` in
+    /// `parent`. Nothing is recorded.
+    fn insert_entry(
+        &mut self,
+        parent: INodeNo,
+        name: &OsStr,
+        path: &str,
+        entry: &TreeEntryKind,
+    ) -> VfsResult<()>;
+
+    /// See [`LocalFile::copy_for_overlay`]; reads the content if the file `ino`
+    /// is clean.
+    fn copy_for_overlay(&mut self, ino: INodeNo, dest: &Path) -> VfsResult<()>;
+
+    /// See [`LocalFile::become_overlay`].
+    fn become_overlay(&mut self, ino: INodeNo, data: PathBuf) -> VfsResult<u16>;
+
+    /// See [`LocalFile::retire`].
+    fn retire(
+        &mut self,
+        ino: INodeNo,
+        file_id: FileId,
+        origin_path: String,
+        executable: bool,
+        size: Option<u64>,
+    ) -> VfsResult<()>;
+
+    /// Whether a handle of the file `ino` is open.
+    fn is_open(&self, ino: INodeNo) -> VfsResult<bool>;
 }

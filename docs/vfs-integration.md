@@ -48,9 +48,12 @@ the [Filesystem trait](../crates/core_vfs_reimpl/src/filesystem.rs) through
 the [read-only gate](../crates/jjfsd/src/read_only.rs). The
 [dispatcher](../crates/core_vfs_reimpl/src/vfs_core.rs) resolves nodes and handles.
 
-[Snapshot capture](../crates/jjfsd/src/snapshot.rs) walks production backends
-through legacy downcasts. [Checkout](../crates/jjfsd/src/checkout.rs) reads
-the required trees and merges in place under the store lock. A failed tree
+[Snapshot capture](../crates/jjfsd/src/snapshot.rs) and
+[checkout](../crates/jjfsd/src/checkout.rs) reach the nodes through
+[traits](../crates/jjfsd/src/nodes.rs) that any dispatcher's nodes can
+implement. Today only the [locked legacy store](../crates/jjfsd/src/backends/locked.rs)
+does, with downcasts. There, checkout reads the
+required trees and merges in place under the store lock. A failed tree
 read leaves the previous view intact. Inode locks alone cannot preserve that
 guarantee across two directory visits.
 

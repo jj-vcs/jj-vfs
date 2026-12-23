@@ -72,17 +72,14 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use core_vfs_reimpl::backends::NewChild;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::filesystem::Filesystem as _;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::inode::Inode;
 use core_vfs_reimpl::inode::InodeKind;
-use core_vfs_reimpl::inode_store::InodeAllocator;
 use core_vfs_reimpl::locking::LockedInodes;
 use core_vfs_reimpl::locking::lock_all;
-use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
 use core_vfs_reimpl::user_context::UserContext;
@@ -90,14 +87,10 @@ use core_vfs_reimpl::vfs_core::VfsCore;
 
 use crate::backends::jj_directory::EntryChange;
 use crate::backends::jj_directory::JjDirectory;
-use crate::backends::jj_directory::JjHydrator;
 use crate::backends::jj_directory::JjNotHydrated;
-use crate::backends::jj_file::JjFile;
 use crate::backends::jj_file::JjFileState;
-use crate::backends::jj_symlink::JjSymlink;
 use crate::backends::jj_symlink::JjSymlinkState;
-use crate::backends::locked::jj_directory;
-use crate::backends::locked::register_child;
+use crate::backends::locked::LockedNodes;
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::PageTokens;
@@ -109,6 +102,8 @@ use crate::control::ControlFailure;
 use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
+use crate::nodes::DirectoryNode;
+use crate::nodes::MergeNodes;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
@@ -338,26 +333,19 @@ pub fn checkout_keeping(
         for path in &keep_paths {
             hydrate_path(&mut locked, &context, &owner, path).map_err(internal)?;
         }
-        let mut merge = Merge {
-            locked: &mut locked,
+        let mut nodes = LockedNodes::new(&mut locked, &context, owner);
+        let mut source = DaemonTrees {
             context: &context,
-            owner,
             cas,
             workspace,
-            overlay,
-            keep,
-            keep_paths: &keep_paths,
-            prepared: HashMap::new(),
-            apply: false,
-            recording: false,
-            kept: HashSet::new(),
-            kept_at: HashSet::new(),
-            trees: HashMap::new(),
-            uploads: HashMap::new(),
-            invalidations: Invalidations::default(),
         };
+        let mut merge = Merge::new(&mut nodes, &mut source, overlay, keep, &keep_paths);
         // First read every tree the merge needs, then change things.
-        merge.merge_root(root_tree_id).map_err(internal)?;
+        if !merge.prepare(root_tree_id).map_err(internal)? {
+            return Err(ControlFailure::Internal(
+                "a tree of the new root is not known".to_owned(),
+            ));
+        }
         // A shutdown that no longer waits for this answer: retiring now
         // would delete staging files that no published operation holds.
         if !overlay.begin_checkout() {
@@ -367,35 +355,11 @@ pub fn checkout_keeping(
         }
         // Taken only once the reads succeeded, so a failed checkout keeps
         // them for the next one.
-        merge.uploads = overlay.take_uploads();
+        let uploads = overlay.take_uploads();
         // From here on a failure may leave some entries retired.
         unfinished.applying = true;
-        // Kept entries first, with their index records: a record that cannot
-        // be written fails here, before any directory has taken the new
-        // tree's entries, so the directories that still hold the tracked
-        // files still know them (a later deletion is then reported).
-        merge.recording = true;
-        let recorded = merge.merge_root(root_tree_id);
-        merge.recording = false;
-        merge.apply = true;
-        overlay.clean_times().begin_batch();
-        let applied = recorded
-            .and_then(|()| merge.merge_root(root_tree_id))
-            .and_then(|()| {
-                // A line a failed attempt left queued (the entry is an overlay
-                // entry already, so the retry keeps nothing again) is written
-                // before this one answers.
-                if !keep_paths.is_empty() && overlay.classifier().index_unwritten() {
-                    overlay.classifier().repair_index()?;
-                }
-                Ok(())
-            });
-        overlay.clean_times().sync();
-        if applied.is_ok() {
-            // Only a checkout that went through gave its nodes their paths.
-            overlay.clean_times().placed_again(&merge.kept_at);
-        }
-        let invalidations = std::mem::take(&mut merge.invalidations);
+        let applied = merge.publish(root_tree_id, uploads);
+        let invalidations = merge.take_invalidations();
         // Releases the borrow of `locked`, and deletes unused kept copies.
         drop(merge);
         if let Err(error) = applied {
@@ -571,83 +535,25 @@ enum Outcome {
     Replace,
 }
 
-fn directory_attr(context: &FsContext<'_>) -> BackendAttr {
-    let now = context.clock.now();
-    BackendAttr {
-        atime: now,
-        mtime: now,
-        ctime: now,
-        perm: 0o755,
-        kind: FileType::Directory,
-        ..BackendAttr::default_for_file()
-    }
+/// Every entry of a tree.
+pub type TreeEntries = BTreeMap<String, TreeEntryKind>;
+
+/// Where a merge gets its trees from.
+pub trait TreeSource {
+    /// Every entry of `tree_id` at `path`, or `None` if it is not here and the
+    /// source does not wait for it.
+    fn entries(&mut self, path: &str, tree_id: &TreeId) -> VfsResult<Option<TreeEntries>>;
 }
 
-fn kind_of(entry: &TreeEntryKind) -> FileType {
-    match entry {
-        TreeEntryKind::File { .. } => FileType::RegularFile,
-        TreeEntryKind::Symlink { .. } => FileType::Symlink,
-        TreeEntryKind::Tree { .. } => FileType::Directory,
-    }
-}
-
-struct Merge<'l, 'a, 'c> {
-    locked: &'l mut LockedInodes<'a>,
+/// The trees of jj-daemon, waited for.
+struct DaemonTrees<'c> {
     context: &'c FsContext<'c>,
-    owner: UserContext,
     cas: &'c dyn CasClient,
     workspace: &'c WorkspaceRef,
-    overlay: &'c Overlay,
-    keep: u64,
-    /// The paths `jj file untrack` asked to keep (see the module docs).
-    keep_paths: &'c HashSet<String>,
-    /// Kept entries made ready by the first pass; whatever is left when the
-    /// checkout ends, failed or not, is deleted again.
-    prepared: HashMap<INodeNo, Prepared>,
-    /// `false` for the first pass, which only reads trees.
-    apply: bool,
-    /// The pass between the first and the apply pass: it walks like the first
-    /// one, changing no directory, but makes the prepared entries overlay
-    /// entries and writes their records.
-    recording: bool,
-    /// The entries that pass made overlay entries.
-    kept: HashSet<INodeNo>,
-    /// Tree paths where the apply pass kept a change or an entry and did not
-    /// look further: while there is any, the clean-time store keeps all its
-    /// moved-away paths (see `CleanTimes::placed_again`).
-    kept_at: HashSet<String>,
-    trees: HashMap<TreeId, BTreeMap<String, TreeEntryKind>>,
-    /// What the last snapshot uploaded (see `Overlay::note_upload`).
-    uploads: HashMap<INodeNo, (u64, FileId)>,
-    invalidations: Invalidations,
 }
 
-impl Drop for Merge<'_, '_, '_> {
-    fn drop(&mut self) {
-        for (_, prepared) in self.prepared.drain() {
-            if let Prepared::File(path) = prepared
-                && let Err(error) = std::fs::remove_file(&path)
-            {
-                tracing::warn!("cannot remove {}: {error}", path.display());
-            }
-        }
-    }
-}
-
-impl Merge<'_, '_, '_> {
-    fn merge_root(&mut self, root_tree_id: &TreeId) -> VfsResult<()> {
-        self.merge_directory(INodeNo::ROOT, "", Some(root_tree_id))
-            .map(|_| ())
-    }
-
-    /// Every entry of `tree_id`, read once per checkout.
-    fn tree(&mut self, path: &str, tree_id: &TreeId) -> VfsResult<BTreeMap<String, TreeEntryKind>> {
-        if let Some(entries) = self.trees.get(tree_id) {
-            return Ok(entries.clone());
-        }
-        if self.apply {
-            return Err(VfsError::internal("tree not read in the first pass"));
-        }
+impl TreeSource for DaemonTrees<'_> {
+    fn entries(&mut self, path: &str, tree_id: &TreeId) -> VfsResult<Option<TreeEntries>> {
         let mut entries = BTreeMap::new();
         let mut tokens = PageTokens::default();
         loop {
@@ -670,12 +576,174 @@ impl Merge<'_, '_, '_> {
                 break;
             }
         }
-        self.trees.insert(tree_id.clone(), entries.clone());
+        Ok(Some(entries))
+    }
+}
+
+fn kind_of(entry: &TreeEntryKind) -> FileType {
+    match entry {
+        TreeEntryKind::File { .. } => FileType::RegularFile,
+        TreeEntryKind::Symlink { .. } => FileType::Symlink,
+        TreeEntryKind::Tree { .. } => FileType::Directory,
+    }
+}
+
+/// The merge of a workspace with another tree. [`Self::prepare`] reads and
+/// checks and changes no entry; [`Self::publish`] then needs no tree and no
+/// content.
+pub struct Merge<'c, N, T> {
+    nodes: &'c mut N,
+    source: &'c mut T,
+    overlay: &'c Overlay,
+    keep: u64,
+    /// The paths `jj file untrack` asked to keep (see the module docs).
+    keep_paths: &'c HashSet<String>,
+    /// Kept entries made ready by the first pass; whatever is left when the
+    /// checkout ends, failed or not, is deleted again.
+    prepared: HashMap<INodeNo, Prepared>,
+    /// `false` for the first pass, which only reads trees.
+    apply: bool,
+    /// The pass between the first and the apply pass: it walks like the first
+    /// one, changing no directory, but makes the prepared entries overlay
+    /// entries and writes their records.
+    recording: bool,
+    /// The entries that pass made overlay entries.
+    kept: HashSet<INodeNo>,
+    /// Tree paths where the apply pass kept a change or an entry and did not
+    /// look further: while there is any, the clean-time store keeps all its
+    /// moved-away paths (see `CleanTimes::placed_again`).
+    kept_at: HashSet<String>,
+    trees: HashMap<TreeId, TreeEntries>,
+    /// The source did not have a tree the first pass needs.
+    missed: bool,
+    /// What the last snapshot uploaded (see `Overlay::note_upload`).
+    uploads: HashMap<INodeNo, (u64, FileId)>,
+    invalidations: Invalidations,
+}
+
+impl<N, T> Drop for Merge<'_, N, T> {
+    fn drop(&mut self) {
+        for (_, prepared) in self.prepared.drain() {
+            if let Prepared::File(path) = prepared
+                && let Err(error) = std::fs::remove_file(&path)
+            {
+                tracing::warn!("cannot remove {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
+    /// A merge that keeps the changes with a generation above `keep`, and the
+    /// entries at `keep_paths`.
+    pub fn new(
+        nodes: &'c mut N,
+        source: &'c mut T,
+        overlay: &'c Overlay,
+        keep: u64,
+        keep_paths: &'c HashSet<String>,
+    ) -> Self {
+        Self {
+            nodes,
+            source,
+            overlay,
+            keep,
+            keep_paths,
+            prepared: HashMap::new(),
+            apply: false,
+            recording: false,
+            kept: HashSet::new(),
+            kept_at: HashSet::new(),
+            trees: HashMap::new(),
+            missed: false,
+            uploads: HashMap::new(),
+            invalidations: Invalidations::default(),
+        }
+    }
+
+    /// The first pass: reads every tree the merge with `root_tree_id` needs,
+    /// and the bytes of the entries to keep. Returns `false` if the source does
+    /// not have some of the trees. It has been asked for each that the merge is
+    /// known to need by then, and nothing has changed.
+    pub fn prepare(&mut self, root_tree_id: &TreeId) -> VfsResult<bool> {
+        self.merge_root(root_tree_id)?;
+        Ok(!self.missed)
+    }
+
+    /// Changes the workspace to `root_tree_id`, which [`Self::prepare`] has
+    /// read; it fails, and changes nothing, if a tree was not there. `uploads`
+    /// is what the last snapshot uploaded. After any other failure some entries
+    /// may be retired.
+    pub fn publish(
+        &mut self,
+        root_tree_id: &TreeId,
+        uploads: HashMap<INodeNo, (u64, FileId)>,
+    ) -> VfsResult<()> {
+        if self.missed {
+            return Err(VfsError::internal("tree not read in the first pass"));
+        }
+        let overlay = self.overlay;
+        self.uploads = uploads;
+        // Kept entries first, with their index records: a record that cannot
+        // be written fails here, before any directory has taken the new
+        // tree's entries, so the directories that still hold the tracked
+        // files still know them (a later deletion is then reported).
+        self.recording = true;
+        let recorded = self.merge_root(root_tree_id);
+        self.recording = false;
+        self.apply = true;
+        overlay.clean_times().begin_batch();
+        let applied = recorded
+            .and_then(|()| self.merge_root(root_tree_id))
+            .and_then(|()| {
+                // A line a failed attempt left queued (the entry is an overlay
+                // entry already, so the retry keeps nothing again) is written
+                // before this one answers.
+                if !self.keep_paths.is_empty() && overlay.classifier().index_unwritten() {
+                    overlay.classifier().repair_index()?;
+                }
+                Ok(())
+            });
+        overlay.clean_times().sync();
+        if applied.is_ok() {
+            // Only a checkout that went through gave its nodes their paths.
+            overlay.clean_times().placed_again(&self.kept_at);
+        }
+        applied
+    }
+
+    /// What the kernel has to drop, also after a failure.
+    pub(crate) fn take_invalidations(&mut self) -> Invalidations {
+        std::mem::take(&mut self.invalidations)
+    }
+
+    fn merge_root(&mut self, root_tree_id: &TreeId) -> VfsResult<()> {
+        self.merge_directory(INodeNo::ROOT, "", Some(root_tree_id))
+            .map(|_| ())
+    }
+
+    /// Every entry of `tree_id`, read once per checkout. `None`, in the first
+    /// pass, if the source does not have it.
+    fn tree(&mut self, path: &str, tree_id: &TreeId) -> VfsResult<Option<TreeEntries>> {
+        if let Some(entries) = self.trees.get(tree_id) {
+            return Ok(Some(entries.clone()));
+        }
+        if self.apply {
+            return Err(VfsError::internal("tree not read in the first pass"));
+        }
+        let entries = self.source.entries(path, tree_id)?;
+        match &entries {
+            Some(entries) => {
+                self.trees.insert(tree_id.clone(), entries.clone());
+            }
+            None => self.missed = true,
+        }
         Ok(entries)
     }
 
-    fn directory(&mut self, ino: INodeNo) -> VfsResult<&mut JjDirectory> {
-        jj_directory(self.locked, ino)?
+    fn directory(&mut self, ino: INodeNo) -> VfsResult<DirectoryNode> {
+        self.nodes
+            .directory(ino)?
             .ok_or_else(|| VfsError::internal(format!("inode {ino} is not a JjDirectory")))
     }
 
@@ -688,69 +756,50 @@ impl Merge<'_, '_, '_> {
         path: &str,
         new_tree: Option<&TreeId>,
     ) -> VfsResult<bool> {
-        let context = self.context;
         let apply = self.apply;
         let overlay = self.overlay;
-        let directory = self.directory(ino)?;
-        // Unread, or its read failed: unchanged either way, it simply becomes
-        // the new tree. A failed one is reset even to the same tree, so it is
-        // read again; its cached failure must not stop the checkout halfway.
-        let failed = directory.read_failed();
-        let unread = directory.not_hydrated().cloned();
-        if failed || unread.is_some() {
-            if let Some(tree_id) = new_tree
-                && (failed
-                    || unread.as_ref().is_some_and(|state| {
-                        state.tree_id != *tree_id || state.origin_path != path
-                    }))
-                && apply
-            {
-                let mut attr = directory.unread_attr();
-                // An unread directory's listing is not known: a new tree may
-                // have changed it, so its mtime moves forward, and the new
-                // time is what a restart must show again.
-                let moved = directory.base().is_none_or(|base| {
-                    Some(&base.tree_id) != Some(tree_id) || base.origin_path != path
-                });
-                if moved {
-                    let now = context.clock.now();
-                    attr.mtime = now;
-                    attr.ctime = now;
-                    overlay.clean_times().put_directory(path, tree_id, now);
+        let base = match self.directory(ino)? {
+            // Unread, or its read failed: unchanged either way, it simply
+            // becomes the new tree. A failed one is reset even to the same
+            // tree, so it is read again; its cached failure must not stop the
+            // checkout halfway.
+            unread @ (DirectoryNode::Unread(_) | DirectoryNode::Failed(_)) => {
+                if let Some(tree_id) = new_tree
+                    && !matches!(&unread, DirectoryNode::Unread(state)
+                        if state.tree_id == *tree_id && state.origin_path == path)
+                    && apply
+                {
+                    self.nodes.reset_to_tree(ino, path, tree_id)?;
+                    self.invalidations.inodes.insert(ino);
                 }
-                directory.reset_to_tree(
-                    JjNotHydrated {
-                        origin_path: path.to_owned(),
-                        tree_id: tree_id.clone(),
-                    },
-                    attr,
-                );
-                self.invalidations.inodes.insert(ino);
+                return Ok(false);
             }
-            return Ok(false);
-        }
+            DirectoryNode::Read(base) => base,
+        };
         // An unchanged directory already showing the new tree needs no
         // ReadTree: after a `grep -r` most hydrated directories are like this.
-        let same_base = directory
-            .base()
-            .is_some_and(|base| Some(&base.tree_id) == new_tree && base.origin_path == path);
+        let same_base =
+            base.is_some_and(|base| Some(&base.tree_id) == new_tree && base.origin_path == path);
         if same_base && self.is_clean(ino)? {
             if apply {
                 self.forget_failures_below(ino)?;
             }
             return Ok(false);
         }
-        let directory = self.directory(ino)?;
-        let changes = directory.changes().clone();
-        let current: BTreeMap<OsString, (INodeNo, FileType)> = directory
-            .hydrated()
-            .map(|hydrated| hydrated.entries())
-            .unwrap_or_default()
+        let changes = self.nodes.changes(ino)?;
+        let changes = changes.map_or_else(BTreeMap::new, |table| table.changes().clone());
+        let current: BTreeMap<OsString, (INodeNo, FileType)> = self
+            .nodes
+            .children(ino)?
             .into_iter()
             .map(|(name, ino, kind)| (name, (ino, kind)))
             .collect();
         let new_entries = match new_tree {
-            Some(tree_id) => self.tree(path, tree_id)?,
+            Some(tree_id) => match self.tree(path, tree_id)? {
+                Some(entries) => entries,
+                // What is below is asked for once this tree is here.
+                None => return Ok(false),
+            },
             None => BTreeMap::new(),
         };
         let mut names: BTreeSet<OsString> = current.keys().cloned().collect();
@@ -805,7 +854,7 @@ impl Merge<'_, '_, '_> {
             let outcome = match cur {
                 None => Outcome::Replace,
                 Some((child, kind)) => {
-                    register_child(self.locked, context, &self.owner, ino, &name, child)?;
+                    self.nodes.register(ino, &name, child)?;
                     self.merge_child(child, kind, &child_path, new)?
                 }
             };
@@ -866,7 +915,7 @@ impl Merge<'_, '_, '_> {
                 .iter()
                 .map(|(name, kind)| (OsString::from(name), kind_of(kind)))
                 .collect();
-            let taken = self.directory(ino)?.rebase(base, base_kinds, new_changes);
+            let taken = self.nodes.rebase(ino, base, base_kinds, new_changes)?;
             // The kernel knows each such name as the overlay entry's inode,
             // which keeps its other names (fewer links now), or is gone.
             listing_changed |= !taken.is_empty();
@@ -874,8 +923,8 @@ impl Merge<'_, '_, '_> {
                 self.invalidations.entries.push((ino, name));
                 self.invalidations.attributes.insert(taken_ino);
             }
-            self.directory(ino)?
-                .settle_times(context, overlay, path, new_tree, listing_changed);
+            self.nodes
+                .settle_times(ino, path, new_tree, listing_changed)?;
             if listing_changed {
                 self.invalidations.inodes.insert(ino);
             }
@@ -898,8 +947,8 @@ impl Merge<'_, '_, '_> {
         if !matches!(kind, FileType::RegularFile | FileType::Symlink) {
             return Ok(false);
         }
-        register_child(self.locked, self.context, &self.owner, parent, name, child)?;
-        let (context, overlay) = (self.context, self.overlay);
+        self.nodes.register(parent, name, child)?;
+        let overlay = self.overlay;
         let classifier = overlay.classifier();
         if self.apply {
             // Made an overlay entry by the recording pass, which left it
@@ -918,45 +967,56 @@ impl Merge<'_, '_, '_> {
                 )));
             }
             let prepared = if kind == FileType::RegularFile {
-                let Some(file) = self.file(child)? else {
+                let Some(file) = self.nodes.file(child)? else {
                     return Ok(false);
                 };
                 if file.generation() == Some(OVERLAY_GENERATION) {
                     return Ok(false);
                 }
+                drop(file);
                 let dest = overlay.new_ignored_path();
-                file.copy_for_overlay(context, &dest)?;
+                self.nodes.copy_for_overlay(child, &dest)?;
                 Prepared::File(dest)
             } else {
-                let Some(symlink) = self.symlink(child)? else {
+                let Some(symlink) = self.nodes.symlink(child)? else {
                     return Ok(false);
                 };
                 if symlink.generation() == Some(OVERLAY_GENERATION) {
                     return Ok(false);
                 }
-                Prepared::Symlink(symlink.load_target(context)?)
+                drop(symlink);
+                self.nodes.load_target(child)?;
+                let target = self
+                    .nodes
+                    .symlink(child)?
+                    .and_then(|symlink| symlink.target().map(str::to_owned))
+                    .ok_or_else(|| VfsError::internal("symlink target not loaded"))?;
+                Prepared::Symlink(target)
             };
             self.prepared.insert(child, prepared);
             return Ok(true);
         }
         // Before the entry stops counting as the tree's: see the method.
-        self.directory(parent)?.capture_base_kinds(classifier);
+        self.nodes.capture_base(parent)?;
         let Some(prepared) = self.prepared.remove(&child) else {
             // Not prepared: the first pass declined it.
             return Ok(false);
         };
         let entry = match prepared {
             Prepared::File(dest) => {
-                let Some(file) = self.file(child)? else {
+                let Some(file) = self.nodes.file(child)? else {
                     return Err(VfsError::internal("a kept file is gone"));
                 };
                 let executable = file.executable();
+                drop(file);
                 let data = dest
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let perm = file.become_overlay(context, overlay, dest, child);
-                file.own_bytes_by(overlay.classifier_handle());
+                let perm = self.nodes.become_overlay(child, dest)?;
+                if let Some(mut file) = self.nodes.file(child)? {
+                    file.own_bytes_by(overlay.classifier_handle());
+                }
                 Persist {
                     kind: PersistKind::File { executable },
                     data,
@@ -964,7 +1024,7 @@ impl Merge<'_, '_, '_> {
                 }
             }
             Prepared::Symlink(target) => {
-                let Some(symlink) = self.symlink(child)? else {
+                let Some(mut symlink) = self.nodes.symlink(child)? else {
                     return Err(VfsError::internal("a kept symlink is gone"));
                 };
                 symlink.become_overlay();
@@ -1034,7 +1094,7 @@ impl Merge<'_, '_, '_> {
                 let apply = self.apply;
                 let upload = self.uploads.get(&ino).cloned();
                 let overlay = self.overlay;
-                let Some(file) = self.file(ino)? else {
+                let Some(mut file) = self.nodes.file(ino)? else {
                     return Ok(Outcome::Replace);
                 };
                 // A file the kernel may have written to since its snapshot
@@ -1075,8 +1135,12 @@ impl Merge<'_, '_, '_> {
                         as_uploaded = uploaded == *file_id;
                         file.note_upload(uploaded);
                     }
-                    file.retire(file_id.clone(), path.to_owned(), *executable, *size);
-                    file.persist_time(overlay.clean_times());
+                    drop(file);
+                    self.nodes
+                        .retire(ino, file_id.clone(), path.to_owned(), *executable, *size)?;
+                    if let Some(mut file) = self.nodes.file(ino)? {
+                        file.persist_time(overlay.clean_times());
+                    }
                     if as_uploaded {
                         self.invalidations.attributes.insert(ino);
                     } else if attr_changed {
@@ -1087,7 +1151,7 @@ impl Merge<'_, '_, '_> {
             }
             (FileType::Symlink, new) => {
                 let keep = self.keep;
-                let Some(symlink) = self.symlink(ino)? else {
+                let Some(symlink) = self.nodes.symlink(ino)? else {
                     return Ok(Outcome::Replace);
                 };
                 if let Some(generation) = symlink.generation()
@@ -1095,7 +1159,7 @@ impl Merge<'_, '_, '_> {
                 {
                     return Ok(Outcome::Kept { generation });
                 }
-                match (symlink.state(), new) {
+                match (&*symlink, new) {
                     (
                         JjSymlinkState::Clean {
                             symlink_id,
@@ -1118,25 +1182,25 @@ impl Merge<'_, '_, '_> {
     /// Whether nothing at or below the directory `ino` differs from its base:
     /// no changed name, no dirty file, no local symlink.
     fn is_clean(&mut self, ino: INodeNo) -> VfsResult<bool> {
-        let directory = self.directory(ino)?;
-        if !directory.changes().is_empty() {
+        let changes = self.nodes.changes(ino)?;
+        if changes.is_some_and(|table| !table.changes().is_empty()) {
             return Ok(false);
         }
-        let Some(hydrated) = directory.hydrated() else {
-            return Ok(true);
-        };
-        for (_, child, kind) in hydrated.entries() {
-            if self.locked.get(child).is_err() {
+        for (_, child, kind) in self.nodes.children(ino)? {
+            if !self.nodes.is_known(child) {
                 // Never handed to vfs_core, so never changed.
                 continue;
             }
             let clean = match kind {
-                FileType::Directory => match jj_directory(self.locked, child)? {
+                FileType::Directory => match self.nodes.directory(child)? {
                     Some(_) => self.is_clean(child)?,
                     None => true,
                 },
-                FileType::RegularFile => !self.file(child)?.is_some_and(|file| file.is_dirty()),
+                FileType::RegularFile => {
+                    !self.nodes.file(child)?.is_some_and(|file| file.is_dirty())
+                }
                 FileType::Symlink => !self
+                    .nodes
                     .symlink(child)?
                     .is_some_and(|symlink| symlink.is_dirty()),
                 _ => true,
@@ -1151,16 +1215,10 @@ impl Merge<'_, '_, '_> {
     /// Has every directory below the unchanged directory `ino` whose read
     /// failed read its tree again at the next call that needs it.
     fn forget_failures_below(&mut self, ino: INodeNo) -> VfsResult<()> {
-        let Some(directory) = jj_directory(self.locked, ino)? else {
-            return Ok(());
-        };
-        directory.forget_failure();
-        let Some(hydrated) = directory.hydrated() else {
-            return Ok(());
-        };
-        for (_, child, kind) in hydrated.entries() {
+        self.nodes.forget_failure(ino)?;
+        for (_, child, kind) in self.nodes.children(ino)? {
             // One that vfs_core has not seen was never read.
-            if kind == FileType::Directory && self.locked.get(child).is_ok() {
+            if kind == FileType::Directory && self.nodes.is_known(child) {
                 self.forget_failures_below(child)?;
             }
         }
@@ -1169,19 +1227,18 @@ impl Merge<'_, '_, '_> {
 
     /// Whether the directory `ino` holds a file or symlink at any depth.
     fn holds_files(&mut self, ino: INodeNo) -> VfsResult<bool> {
-        let directory = self.directory(ino)?;
-        let Some(hydrated) = directory.hydrated() else {
+        let DirectoryNode::Read(_) = self.directory(ino)? else {
             // An unread tree: jj trees are never empty.
             return Ok(true);
         };
-        if directory.misses_entries() {
+        if self.nodes.misses_entries(ino)? {
             // Tree entries that are there but could not be read yet.
             return Ok(true);
         }
-        for (_, child, kind) in hydrated.entries() {
+        for (_, child, kind) in self.nodes.children(ino)? {
             match kind {
                 FileType::Directory => {
-                    if self.locked.get(child).is_err() || self.holds_files(child)? {
+                    if !self.nodes.is_known(child) || self.holds_files(child)? {
                         return Ok(true);
                     }
                 }
@@ -1189,24 +1246,6 @@ impl Merge<'_, '_, '_> {
             }
         }
         Ok(false)
-    }
-
-    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjFile>> {
-        Ok(match &mut self.locked.get_mut(ino)?.kind {
-            InodeKind::File { backend, .. } => backend
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<JjFile>()),
-            _ => None,
-        })
-    }
-
-    fn symlink(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjSymlink>> {
-        Ok(match &mut self.locked.get_mut(ino)?.kind {
-            InodeKind::Symlink { backend } => backend
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<JjSymlink>()),
-            _ => None,
-        })
     }
 
     /// Replaces the entry `name` of `parent` (naming `old`, if any) with the
@@ -1219,31 +1258,21 @@ impl Merge<'_, '_, '_> {
         path: &str,
         new: Option<&TreeEntryKind>,
     ) -> VfsResult<()> {
-        let context = self.context;
         if let Some(old) = old {
-            let directory = self
-                .directory(parent)?
-                .hydrated_mut()
-                .ok_or_else(|| VfsError::internal("merging an unread directory"))?;
-            core_vfs_reimpl::backends::DirectoryBackend::remove_child(directory, context, name)?;
-            self.locked
-                .get_mut(old)?
-                .add_remove_parent(None, Some(parent))?;
+            self.nodes.remove_entry(parent, name, old)?;
             self.discard_subtree(old)?;
         }
         if let Some(new) = new {
-            let ino = context
-                .extensions
-                .require::<InodeAllocator>()?
-                .next_for_workspace(None);
-            let child = self.node(path, new);
-            self.directory(parent)?
-                .hydrated_mut()
-                .ok_or_else(|| VfsError::internal("merging an unread directory"))?
-                .insert_new_child(name.clone(), ino, kind_of(new), child)?;
+            // A new node: whatever time was shown at this path for other
+            // content must not come back for this one.
+            match new {
+                TreeEntryKind::Tree { .. } => self.overlay.clean_times().forget_tree(path),
+                _ => self.overlay.clean_times().forget(path),
+            }
+            self.nodes.insert_entry(parent, name, path, new)?;
         }
         if new.is_none() {
-            // Nothing takes the path (`node` forgets it for a new entry): a
+            // Nothing takes the path (a new entry's is forgotten above): a
             // time recorded for the old entry, or below it, must not come
             // back once something else shows a time there.
             self.overlay.clean_times().forget_tree(path);
@@ -1255,94 +1284,29 @@ impl Merge<'_, '_, '_> {
     /// Drops the staging files of a node the workspace no longer reaches,
     /// and of everything below it. Open files keep theirs until closed.
     fn discard_subtree(&mut self, ino: INodeNo) -> VfsResult<()> {
-        let inode = self.locked.get_mut(ino)?;
-        match &mut inode.kind {
-            InodeKind::File { backend, .. } => {
-                // The checkout removes it, not the user: a lent data file is
-                // set aside by the orphan cleanup, not deleted.
-                if let Some(file) = backend
-                    .as_any_mut()
-                    .and_then(|any| any.downcast_mut::<JjFile>())
-                {
-                    file.set_removed_by_checkout();
-                }
-                self.overlay.add_orphan(ino);
+        if let Some(mut file) = self.nodes.file(ino)? {
+            // The checkout removes it, not the user: a lent data file is
+            // set aside by the orphan cleanup, not deleted.
+            file.set_removed_by_checkout();
+            self.overlay.add_orphan(ino);
+            return Ok(());
+        }
+        if self.nodes.symlink(ino)?.is_some() {
+            return Ok(());
+        }
+        for (_, child, _) in self.nodes.children(ino)? {
+            if !self.nodes.is_known(child) {
+                continue;
             }
-            InodeKind::Directory { backend } => {
-                let children: Vec<INodeNo> = backend
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<JjDirectory>())
-                    .and_then(|directory| directory.hydrated())
-                    .map(|hydrated| {
-                        hydrated
-                            .entries()
-                            .into_iter()
-                            .map(|(_, ino, _)| ino)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for child in children {
-                    if self.locked.get(child).is_ok() {
-                        if let InodeKind::File {
-                            backend,
-                            open_count: 0,
-                            ..
-                        } = &mut self.locked.get_mut(child)?.kind
-                            && let Some(file) = backend
-                                .as_any_mut()
-                                .and_then(|any| any.downcast_mut::<JjFile>())
-                        {
-                            file.discard_staging();
-                        } else {
-                            self.discard_subtree(child)?;
-                        }
-                    }
-                }
+            if !self.nodes.is_open(child)?
+                && let Some(mut file) = self.nodes.file(child)?
+            {
+                file.discard_staging();
+            } else {
+                self.discard_subtree(child)?;
             }
-            InodeKind::Symlink { .. } => {}
         }
         Ok(())
-    }
-
-    /// The backend of a new tree entry at `path`.
-    fn node(&self, path: &str, entry: &TreeEntryKind) -> NewChild {
-        match entry.clone() {
-            TreeEntryKind::File {
-                file_id,
-                executable,
-                size,
-            } => {
-                // A new node: whatever time was shown at this path for other
-                // content must not come back for this one.
-                self.overlay.clean_times().forget(path);
-                NewChild::File(Box::new(JjFile::clean(
-                    file_id,
-                    path.to_owned(),
-                    executable,
-                    size,
-                )))
-            }
-            TreeEntryKind::Symlink { symlink_id, target } => {
-                // As for a file: no older time may come back for a new node.
-                self.overlay.clean_times().forget(path);
-                NewChild::Symlink(Box::new(JjSymlink::clean(
-                    symlink_id,
-                    path.to_owned(),
-                    target,
-                )))
-            }
-            TreeEntryKind::Tree { tree_id } => {
-                self.overlay.clean_times().forget_tree(path);
-                NewChild::Directory(Box::new(JjDirectory::new(
-                    JjNotHydrated {
-                        origin_path: path.to_owned(),
-                        tree_id,
-                    },
-                    directory_attr(self.context),
-                    JjHydrator,
-                )))
-            }
-        }
     }
 }
 

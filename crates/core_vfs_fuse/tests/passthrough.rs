@@ -75,6 +75,7 @@ use core_vfs_fuse::Operations;
 use core_vfs_fuse::Session;
 use core_vfs_fuse::SessionConfig;
 use core_vfs_fuse::WriteReply;
+use core_vfs_fuse::Writer;
 
 /// What to offer for an open.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -334,7 +335,7 @@ impl Operations for Backed {
         _fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _flags: OpenFlags,
+        _writer: Writer,
         reply: WriteReply,
     ) {
         drop(self.call("write"));

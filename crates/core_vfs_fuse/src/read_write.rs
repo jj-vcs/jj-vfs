@@ -49,6 +49,7 @@ use core_vfs::core_vfs::vfs_core::EntryResult;
 use crate::handles::Opened;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
+use crate::operations::Writer;
 use crate::pending::Answer;
 use crate::pending::WaitLimits;
 use crate::read_only::ReadOnly;
@@ -118,9 +119,9 @@ pub trait WriteOperations: ReadOperations {
         refused()
     }
 
-    /// Answers with the number of bytes that were taken. `flags` are those of
-    /// the descriptor now. With `O_APPEND` the kernel guesses `offset` from the
-    /// size it knows, so the end is for the file system to find.
+    /// Answers with the number of bytes that were taken. For a program with
+    /// `O_APPEND` the kernel guesses `offset` from the size it knows, so the
+    /// end is for the file system to find.
     fn write(
         &self,
         op: &OpContext,
@@ -128,7 +129,7 @@ pub trait WriteOperations: ReadOperations {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
     ) -> Answer<u32> {
         refused()
     }
@@ -408,10 +409,10 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
         reply: WriteReply,
     ) {
-        let answer = self.fs().write(caller, ino, fh, offset, data, flags);
+        let answer = self.fs().write(caller, ino, fh, offset, data, writer);
         self.reads
             .send(answer, reply, |reply, result| match result {
                 Ok(written) => reply.written(written),

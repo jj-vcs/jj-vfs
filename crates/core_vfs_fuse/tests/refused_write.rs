@@ -54,6 +54,7 @@ use core_vfs_fuse::Operations;
 use core_vfs_fuse::Session;
 use core_vfs_fuse::SessionConfig;
 use core_vfs_fuse::WriteReply;
+use core_vfs_fuse::Writer;
 
 use crate::common::LONG;
 use crate::common::MountPoint;
@@ -74,6 +75,7 @@ enum Fate {
 struct State {
     bytes: Vec<u8>,
     fate: Fate,
+    writers: Vec<Writer>,
 }
 
 /// One file, `f`, which the kernel may cache for as long as it likes.
@@ -157,10 +159,11 @@ impl Operations for OneFile {
         _fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _flags: OpenFlags,
+        writer: Writer,
         reply: WriteReply,
     ) {
         let mut state = self.state.lock().unwrap();
+        state.writers.push(writer);
         let stored = match state.fate {
             Fate::Stored => data.len(),
             Fate::Refused(errno) => return reply.error(&VfsError::from_errno(errno)),
@@ -221,6 +224,7 @@ impl Fixture {
             state: Mutex::new(State {
                 bytes: vec![b'a'; pages * PAGE],
                 fate: Fate::Stored,
+                writers: Vec::new(),
             }),
         });
         let invalidator = Invalidator::new();
@@ -283,6 +287,13 @@ fn a_refused_write_does_not_lose_what_was_stored_through_a_mapping() {
     let synced = lines.next().unwrap().unwrap();
     program.wait().unwrap();
     f.session.unmount().unwrap();
-    let stored = f.fs.state.lock().unwrap().bytes[2000..2006].to_vec();
-    assert_eq!((synced.as_str(), &stored[..]), ("synced", &b"MAPPED"[..]));
+    let state = f.fs.state.lock().unwrap();
+    let stored = &state.bytes[2000..2006];
+    assert_eq!((synced.as_str(), stored), ("synced", &b"MAPPED"[..]));
+    // The file system can tell them apart.
+    let writers = &state.writers[..];
+    assert!(
+        matches!(writers, [Writer::Program(_), Writer::Kernel]),
+        "{writers:?}"
+    );
 }

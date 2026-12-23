@@ -68,6 +68,7 @@ use core_vfs_fuse::Statfs;
 use core_vfs_fuse::Wait;
 use core_vfs_fuse::WaitLimits;
 use core_vfs_fuse::WriteOperations;
+use core_vfs_fuse::Writer;
 
 use crate::common::LONG;
 use crate::common::MountPoint;
@@ -283,9 +284,9 @@ impl WriteOperations for Changing {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
     ) -> Answer<u32> {
-        let append = flags.contains(libc::O_APPEND);
+        let append = writer.appends();
         let arguments = format!(
             "{offset} {:?} {append}",
             OsStr::new(std::str::from_utf8(data).unwrap())
@@ -675,7 +676,10 @@ fn a_change_that_is_not_implemented_is_refused() {
     let truncates = OpenFlags::new(libc::O_RDONLY | libc::O_TRUNC);
     refused("open to truncate", fs.open_with(&op, ino, truncates));
     refused("create", fs.create(&op, ROOT, name, 0o644, 0, flags));
-    refused("write", fs.write(&op, ino, fh, 0, b"x", flags));
+    refused(
+        "write",
+        fs.write(&op, ino, fh, 0, b"x", Writer::Program(flags)),
+    );
     refused(
         "setattr",
         fs.setattr(&op, ino, None, AttrChanges::default()),

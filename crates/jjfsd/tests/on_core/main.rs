@@ -1,0 +1,92 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The tests of the workspace without a mount, a second time: against
+//! [`core_backends`](jjfsd::core_backends).
+//!
+//! * **The files are the same.** `shared/` links to them and to their helpers,
+//!   and nothing in them knows of this run.
+//! * **The names are not.** `core_vfs_reimpl` and `jjfsd` are this crate here
+//!   (`extern crate self`). It has all that they have, but for the types that a
+//!   test makes a mount of: [`vfs_core::VfsCore`], [`backends::jj_directory`],
+//!   [`checkout::JjControlHandler`] and [`snapshot`]. Those drive a
+//!   `core_backends::Workspace`.
+//! * **What fails is listed,** in [`expected`], each with its reason. A test on
+//!   the list that passes fails the run.
+//! * **What only the default dispatcher has** cannot be reached from here: its
+//!   inode store, its switches for faults. A test that wants it panics with
+//!   [`only_in_the_default_one`](vfs_core::only_in_the_default_one), and does
+//!   not pass by accident.
+
+// Every file declares its helpers itself, as it is a crate elsewhere.
+#![allow(clippy::duplicate_mod)]
+// Not every name of the default dispatcher is asked for yet.
+#![allow(dead_code, unused_imports)]
+
+#[macro_use]
+extern crate expected_failures;
+extern crate self as core_vfs_reimpl;
+extern crate self as jjfsd;
+
+extern crate core_vfs_reimpl as default_dispatcher;
+extern crate jjfsd as real_jjfsd;
+
+mod backends;
+mod checkout;
+mod client;
+mod expected;
+mod snapshot;
+mod vfs_core;
+
+use default_dispatcher::clock;
+use default_dispatcher::error;
+use default_dispatcher::extensions;
+use default_dispatcher::filesystem;
+use default_dispatcher::fs_context;
+use default_dispatcher::inode;
+use default_dispatcher::inode_store;
+use default_dispatcher::locking;
+use default_dispatcher::types;
+use default_dispatcher::user_context;
+use real_jjfsd::cas;
+use real_jjfsd::cas_grpc;
+use real_jjfsd::classify;
+use real_jjfsd::control;
+use real_jjfsd::core_backends;
+use real_jjfsd::fake_cas;
+use real_jjfsd::manifest;
+use real_jjfsd::marker;
+use real_jjfsd::overlay;
+use real_jjfsd::overlay_index;
+use real_jjfsd::read_only;
+use real_jjfsd::settings;
+use real_jjfsd::settling;
+
+#[path = "../grpc_common/mod.rs"]
+mod grpc_common;
+#[path = "../write_support/mod.rs"]
+mod write_support;
+#[path = "../write_support_control/mod.rs"]
+mod write_support_control;
+#[path = "../write_support_crash/mod.rs"]
+mod write_support_crash;
+#[path = "../write_support_dirs/mod.rs"]
+mod write_support_dirs;
+
+#[path = "shared/write_directories.rs"]
+mod write_directories;
+#[path = "shared/write_manifest.rs"]
+mod write_manifest;
+#[path = "shared/write_overlay_recovery.rs"]
+mod write_overlay_recovery;

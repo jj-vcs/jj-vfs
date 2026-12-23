@@ -52,9 +52,12 @@ impl Target for Kernel {
         self.deliver(format!("entry {parent} {}", name.to_string_lossy()))
     }
 
-    fn inode(&self, ino: InodeId, offset: i64, _len: i64) -> VfsResult<()> {
-        let what = if offset < 0 { "attributes" } else { "inode" };
-        self.deliver(format!("{what} {ino}"))
+    fn inode(&self, ino: InodeId, offset: i64, len: i64) -> VfsResult<()> {
+        self.deliver(match (offset, len) {
+            (..0, _) => format!("attributes {ino}"),
+            (0, ..=0) => format!("inode {ino}"),
+            _ => format!("data {ino} {offset} {len}"),
+        })
     }
 }
 
@@ -337,4 +340,19 @@ fn an_inode_is_told_of_again_after_the_lookups_of_a_later_change() {
     }
     f.finish(Ok(()));
     assert_eq!(f.drain(), ["inode 10", "entry 1 /", "inode 10"]);
+}
+
+/// A length of 0 would mean all the rest to the kernel.
+#[test]
+fn a_part_of_a_file_is_told_as_that() {
+    let fixture = Fixture::new();
+    fixture.invalidator.data(A, 0, 1);
+    fixture.invalidator.data(A, 4096, 10);
+    fixture.invalidator.data(A, 4096, 10);
+    fixture.invalidator.data(B, 7, 0);
+    fixture.invalidator.data(B, u64::MAX, 1);
+    fixture.invalidator.data(B, i64::MAX as u64, 1);
+    let told = fixture.drain();
+    let (whole, parts) = ("inode 11", ["data 10 0 1", "data 10 4096 10"]);
+    assert_eq!(told, [parts[0], parts[1], whole]);
 }

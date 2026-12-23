@@ -22,8 +22,10 @@
 //! * A child that a hydrated directory has not handed to vfs_core yet is not in
 //!   the store ([`register_child`]).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,21 +39,27 @@ use core_vfs_reimpl::inode::Inode;
 use core_vfs_reimpl::inode::InodeKind;
 use core_vfs_reimpl::inode_store::InodeAllocator;
 use core_vfs_reimpl::locking::LockedInodes;
+use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
 use core_vfs_reimpl::user_context::UserContext;
 use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 
 use super::jj_directory::JjDirectory;
+use super::jj_directory::JjHydrator;
+use super::jj_directory::JjNotHydrated;
 use super::jj_file::JjFile;
 use super::jj_symlink::JjSymlink;
 use super::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
+use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::classify::clean_reader;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
+use crate::name_rules::EntryChange;
 use crate::nodes::DirectoryNode;
+use crate::nodes::MergeNodes;
 use crate::nodes::Nodes;
 use crate::nodes::Reach;
 use crate::nodes::Reachable;
@@ -236,6 +244,206 @@ impl Reachable for LockedInodes<'_> {
                 .map(JjFile::local_mut),
             _ => None,
         }
+    }
+}
+
+impl LockedNodes<'_, '_, '_> {
+    fn merged(&mut self, ino: INodeNo) -> VfsResult<&mut JjDirectory> {
+        jj_directory(self.locked, ino)?
+            .ok_or_else(|| VfsError::internal(format!("inode {ino} is not a JjDirectory")))
+    }
+
+    fn merged_entries(&mut self, ino: INodeNo) -> VfsResult<&mut VirtualDirectory> {
+        self.merged(ino)?
+            .hydrated_mut()
+            .ok_or_else(|| VfsError::internal("merging an unread directory"))
+    }
+
+    fn merged_file(&mut self, ino: INodeNo) -> VfsResult<&mut JjFile> {
+        self.jj_file(ino)?
+            .ok_or_else(|| VfsError::internal(format!("inode {ino} is not a JjFile")))
+    }
+
+    fn overlay(&self) -> VfsResult<&'_ Arc<Overlay>> {
+        self.context.extensions.require::<Arc<Overlay>>()
+    }
+}
+
+impl MergeNodes for LockedNodes<'_, '_, '_> {
+    fn reset_to_tree(&mut self, ino: INodeNo, path: &str, tree_id: &TreeId) -> VfsResult<()> {
+        let context = self.context;
+        let directory = self.merged(ino)?;
+        let mut attr = directory.unread_attr();
+        // An unread directory's listing is not known: a new tree may
+        // have changed it, so its mtime moves forward, and the new
+        // time is what a restart must show again.
+        let moved = directory
+            .base()
+            .is_none_or(|base| base.tree_id != *tree_id || base.origin_path != path);
+        if moved {
+            let now = context.clock.now();
+            attr.mtime = now;
+            attr.ctime = now;
+            let overlay = context.extensions.require::<Arc<Overlay>>()?;
+            overlay.clean_times().put_directory(path, tree_id, now);
+        }
+        directory.reset_to_tree(
+            JjNotHydrated {
+                origin_path: path.to_owned(),
+                tree_id: tree_id.clone(),
+            },
+            attr,
+        );
+        Ok(())
+    }
+
+    fn forget_failure(&mut self, ino: INodeNo) -> VfsResult<()> {
+        if let Some(directory) = jj_directory(self.locked, ino)? {
+            directory.forget_failure();
+        }
+        Ok(())
+    }
+
+    fn misses_entries(&mut self, ino: INodeNo) -> VfsResult<bool> {
+        Ok(self.merged(ino)?.misses_entries())
+    }
+
+    fn capture_base(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let overlay = Arc::clone(self.overlay()?);
+        self.merged(ino)?.capture_base_kinds(overlay.classifier());
+        Ok(())
+    }
+
+    fn rebase(
+        &mut self,
+        ino: INodeNo,
+        base: Option<JjNotHydrated>,
+        base_kinds: BTreeMap<OsString, FileType>,
+        changes: BTreeMap<OsString, EntryChange>,
+    ) -> VfsResult<Vec<(OsString, INodeNo)>> {
+        Ok(self.merged(ino)?.rebase(base, base_kinds, changes))
+    }
+
+    fn settle_times(
+        &mut self,
+        ino: INodeNo,
+        path: &str,
+        new_tree: Option<&TreeId>,
+        listing_changed: bool,
+    ) -> VfsResult<()> {
+        let context = self.context;
+        let overlay = context.extensions.require::<Arc<Overlay>>()?;
+        self.merged(ino)?
+            .settle_times(context, overlay, path, new_tree, listing_changed);
+        Ok(())
+    }
+
+    fn remove_entry(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<()> {
+        let context = self.context;
+        DirectoryBackend::remove_child(self.merged_entries(parent)?, context, name)?;
+        self.locked
+            .get_mut(ino)?
+            .add_remove_parent(None, Some(parent))
+    }
+
+    fn insert_entry(
+        &mut self,
+        parent: INodeNo,
+        name: &OsStr,
+        path: &str,
+        entry: &TreeEntryKind,
+    ) -> VfsResult<()> {
+        let context = self.context;
+        let ino = context
+            .extensions
+            .require::<InodeAllocator>()?
+            .next_for_workspace(None);
+        let (kind, child) = new_node(context, path, entry);
+        self.merged_entries(parent)?
+            .insert_new_child(name.to_owned(), ino, kind, child)
+    }
+
+    fn copy_for_overlay(&mut self, ino: INodeNo, dest: &Path) -> VfsResult<()> {
+        let context = self.context;
+        self.merged_file(ino)?.copy_for_overlay(context, dest)
+    }
+
+    fn become_overlay(&mut self, ino: INodeNo, data: PathBuf) -> VfsResult<u16> {
+        let context = self.context;
+        let overlay = context.extensions.require::<Arc<Overlay>>()?;
+        Ok(self
+            .merged_file(ino)?
+            .become_overlay(context, overlay, data, ino))
+    }
+
+    fn retire(
+        &mut self,
+        ino: INodeNo,
+        file_id: FileId,
+        origin_path: String,
+        executable: bool,
+        size: Option<u64>,
+    ) -> VfsResult<()> {
+        self.merged_file(ino)?
+            .retire(file_id, origin_path, executable, size);
+        Ok(())
+    }
+
+    fn is_open(&self, ino: INodeNo) -> VfsResult<bool> {
+        Ok(matches!(
+            &self.locked.get(ino)?.kind,
+            InodeKind::File { open_count, .. } if *open_count > 0
+        ))
+    }
+}
+
+fn directory_attr(context: &FsContext<'_>) -> BackendAttr {
+    let now = context.clock.now();
+    BackendAttr {
+        atime: now,
+        mtime: now,
+        ctime: now,
+        perm: 0o755,
+        kind: FileType::Directory,
+        ..BackendAttr::default_for_file()
+    }
+}
+
+/// The backend of a new tree entry at `path`.
+fn new_node(context: &FsContext<'_>, path: &str, entry: &TreeEntryKind) -> (FileType, NewChild) {
+    match entry.clone() {
+        TreeEntryKind::File {
+            file_id,
+            executable,
+            size,
+        } => (
+            FileType::RegularFile,
+            NewChild::File(Box::new(JjFile::clean(
+                file_id,
+                path.to_owned(),
+                executable,
+                size,
+            ))),
+        ),
+        TreeEntryKind::Symlink { symlink_id, target } => (
+            FileType::Symlink,
+            NewChild::Symlink(Box::new(JjSymlink::clean(
+                symlink_id,
+                path.to_owned(),
+                target,
+            ))),
+        ),
+        TreeEntryKind::Tree { tree_id } => (
+            FileType::Directory,
+            NewChild::Directory(Box::new(JjDirectory::new(
+                JjNotHydrated {
+                    origin_path: path.to_owned(),
+                    tree_id,
+                },
+                directory_attr(context),
+                JjHydrator,
+            ))),
+        ),
     }
 }
 

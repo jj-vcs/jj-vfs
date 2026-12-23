@@ -256,9 +256,13 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [Hydrator](../crates/core_vfs_reimpl/src/hydrating_directory_backend.rs)
   * [JjHydrator in jj_directory.rs](../crates/jjfsd/src/backends/jj_directory.rs)
   * [MarkerHydrator in marker.rs](../crates/jjfsd/src/marker.rs)
+* [Nodes, MergeNodes and Reachable](../crates/jjfsd/src/nodes.rs)
+  * [LockedNodes in locked.rs](../crates/jjfsd/src/backends/locked.rs)
 * [SymlinkBackend](../crates/core_vfs_reimpl/src/backends/symlink_backend.rs)
   * [JjSymlink in jj_symlink.rs](../crates/jjfsd/src/backends/jj_symlink.rs)
   * [MarkerSymlink in marker.rs](../crates/jjfsd/src/marker.rs)
+* [TreeSource](../crates/jjfsd/src/checkout.rs)
+  * [DaemonTrees in checkout.rs](../crates/jjfsd/src/checkout.rs)
 
 ## Daemon and object protocol
 

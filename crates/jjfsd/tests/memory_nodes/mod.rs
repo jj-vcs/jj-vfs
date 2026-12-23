@@ -13,14 +13,16 @@
 // limitations under the License.
 
 //! A workspace of a few nodes in memory, for the code that knows its nodes
-//! only as [`Nodes`]. Nothing here waits: a tree or a content that
-//! [`Memory::missing`] names is not known, and is noted in [`Memory::missed`].
+//! only as [`Nodes`] and [`MergeNodes`]. Nothing here waits: a tree or a
+//! content that [`Memory::missing`] names is not known, and is noted in
+//! [`Memory::missed`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -33,12 +35,14 @@ use core_vfs_reimpl::types::INodeNo;
 use jjfsd::backends::jj_directory::JjNotHydrated;
 use jjfsd::backends::jj_symlink::JjSymlinkState;
 use jjfsd::cas::FileId;
+use jjfsd::cas::TreeEntryKind;
 use jjfsd::cas::TreeId;
 use jjfsd::control::DirtySignal;
 use jjfsd::local_file::LocalFile;
 use jjfsd::name_rules::ChangeTable;
 use jjfsd::name_rules::EntryChange;
 use jjfsd::nodes::DirectoryNode;
+use jjfsd::nodes::MergeNodes;
 use jjfsd::nodes::Nodes;
 use jjfsd::nodes::SplitCopy;
 use jjfsd::overlay::Overlay;
@@ -208,6 +212,15 @@ impl Memory {
     }
 }
 
+/// The content of the clean `file`, whose id is its path.
+fn content_of(contents: &BTreeMap<FileId, Vec<u8>>, file: &LocalFile) -> VfsResult<Vec<u8>> {
+    let at = file.origin_path().unwrap_or_default();
+    let content = contents.get(&FileId::new(id(at)));
+    content
+        .cloned()
+        .ok_or_else(|| VfsError::unavailable("no content"))
+}
+
 impl Nodes for Memory {
     fn directory(&mut self, ino: INodeNo) -> VfsResult<Option<DirectoryNode>> {
         Ok(match self.nodes.get(&ino) {
@@ -267,11 +280,7 @@ impl Nodes for Memory {
         let (overlay, contents) = (Arc::clone(&self.overlay), self.contents.clone());
         let file = self.file(ino)?.unwrap();
         file.demote_clean_to_overlay(&Epoch, &overlay, target, ino, &mut |file, _| {
-            let at = file.origin_path().unwrap_or_default();
-            let content = contents.get(&FileId::new(id(at)));
-            content
-                .cloned()
-                .ok_or_else(|| VfsError::unavailable("no content"))
+            content_of(&contents, file)
         })
     }
 
@@ -309,5 +318,124 @@ impl Nodes for Memory {
     fn rule_file(&self, file_id: &FileId, _origin_path: &str) -> Option<Vec<u8>> {
         self.known(file_id.as_bytes())
             .then(|| self.contents[file_id].clone())
+    }
+}
+
+impl MergeNodes for Memory {
+    fn reset_to_tree(&mut self, ino: INodeNo, path: &str, tree_id: &TreeId) -> VfsResult<()> {
+        let tree = JjNotHydrated {
+            origin_path: path.to_owned(),
+            tree_id: tree_id.clone(),
+        };
+        self.nodes.insert(ino, Node::Unread(tree));
+        Ok(())
+    }
+
+    fn forget_failure(&mut self, ino: INodeNo) -> VfsResult<()> {
+        if let Some(Node::Failed(tree)) = self.nodes.get(&ino) {
+            let tree = tree.clone();
+            self.nodes.insert(ino, Node::Unread(tree));
+        }
+        Ok(())
+    }
+
+    fn misses_entries(&mut self, _ino: INodeNo) -> VfsResult<bool> {
+        Ok(false)
+    }
+
+    fn capture_base(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let (entries, overlay) = (self.children(ino)?, Arc::clone(&self.overlay));
+        let table = &mut self.dir_mut(ino).table;
+        if table.base_kinds().is_none() {
+            table.capture_base(entries, overlay.classifier());
+        }
+        Ok(())
+    }
+
+    fn rebase(
+        &mut self,
+        ino: INodeNo,
+        base: Option<JjNotHydrated>,
+        base_kinds: BTreeMap<OsString, FileType>,
+        changes: BTreeMap<OsString, EntryChange>,
+    ) -> VfsResult<Vec<(OsString, INodeNo)>> {
+        let directory = self.dir_mut(ino);
+        directory.base = base;
+        directory.table.rebase(base_kinds, changes);
+        Ok(Vec::new())
+    }
+
+    fn settle_times(
+        &mut self,
+        _ino: INodeNo,
+        _path: &str,
+        _new_tree: Option<&TreeId>,
+        _listing_changed: bool,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn remove_entry(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<()> {
+        let removed = self.dir_mut(parent).entries.remove(name);
+        assert_eq!(removed.map(|(ino, _)| ino), Some(ino));
+        Ok(())
+    }
+
+    fn insert_entry(
+        &mut self,
+        parent: INodeNo,
+        name: &OsStr,
+        path: &str,
+        entry: &TreeEntryKind,
+    ) -> VfsResult<()> {
+        let path = path.to_owned();
+        let node = match entry.clone() {
+            TreeEntryKind::File {
+                file_id,
+                executable,
+                size,
+            } => Node::File(Box::new(LocalFile::clean(file_id, path, executable, size))),
+            TreeEntryKind::Symlink { symlink_id, target } => Node::Symlink(JjSymlinkState::Clean {
+                symlink_id,
+                origin_path: path,
+                target,
+            }),
+            TreeEntryKind::Tree { tree_id } => Node::Unread(JjNotHydrated {
+                origin_path: path,
+                tree_id,
+            }),
+        };
+        self.put(parent, name.to_str().unwrap(), node);
+        Ok(())
+    }
+
+    fn copy_for_overlay(&mut self, ino: INodeNo, dest: &Path) -> VfsResult<()> {
+        let contents = self.contents.clone();
+        self.file(ino)?
+            .unwrap()
+            .copy_for_overlay(dest, &mut |file, _| content_of(&contents, file))
+    }
+
+    fn become_overlay(&mut self, ino: INodeNo, data: PathBuf) -> VfsResult<u16> {
+        let overlay = Arc::clone(&self.overlay);
+        let file = self.file(ino)?.unwrap();
+        Ok(file.become_overlay(&Epoch, &overlay, data, ino))
+    }
+
+    fn retire(
+        &mut self,
+        ino: INodeNo,
+        file_id: FileId,
+        origin_path: String,
+        executable: bool,
+        size: Option<u64>,
+    ) -> VfsResult<()> {
+        let file = self.file(ino)?.unwrap();
+        file.retire(file_id, origin_path, executable, size);
+        Ok(())
+    }
+
+    fn is_open(&self, _ino: INodeNo) -> VfsResult<bool> {
+        Ok(false)
     }
 }

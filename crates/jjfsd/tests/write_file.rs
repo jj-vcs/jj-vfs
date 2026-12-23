@@ -31,6 +31,7 @@ use jjfsd::backends::jj_file::JjFile;
 use jjfsd::backends::jj_file::JjFileState;
 use jjfsd::backends::jj_symlink::JjSymlink;
 use jjfsd::cas::TreeId;
+use jjfsd::cas_grpc::status_to_vfs_error;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
 use write_support::Env;
@@ -427,6 +428,39 @@ fn a_failed_fetch_leaves_the_file_clean() {
     assert_eq!(error.kind(), VfsErrorKind::Unavailable);
     assert!(!file.is_dirty());
     assert_eq!(env.drain_signals(), 0);
+}
+
+/// The first write or truncate of a clean file copies its content up from
+/// jj-daemon: a store error there is `EIO`, never `ENOENT` or `EINVAL`, for
+/// a name that exists, and the cause stays in the kind. The file stays
+/// clean.
+#[test]
+fn a_store_error_on_the_copy_up_is_eio() {
+    for (status, kind) in [
+        (
+            tonic::Status::not_found("no such file"),
+            VfsErrorKind::DataLoss,
+        ),
+        (
+            tonic::Status::invalid_argument("bad id"),
+            VfsErrorKind::Internal,
+        ),
+    ] {
+        let mut env = env();
+        let mut file = clean_file(&env, b"hello");
+        env.cas
+            .inject_error(Rpc::ReadFile, status_to_vfs_error(&status));
+        let error = file.write(&env.context(), None, 0, b"x").unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "write: {error}");
+        assert_eq!(error.kind(), kind, "write: {error}");
+        let error = file
+            .setattr(&env.context(), None, Some(2), None, None, None, None)
+            .unwrap_err();
+        assert_eq!(error.errno(), libc::EIO, "truncate: {error}");
+        assert_eq!(error.kind(), kind, "truncate: {error}");
+        assert!(!file.is_dirty());
+        assert_eq!(env.drain_signals(), 0);
+    }
 }
 
 #[test]

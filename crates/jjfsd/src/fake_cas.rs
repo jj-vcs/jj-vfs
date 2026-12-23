@@ -28,7 +28,10 @@
 //! [`FakeCas::hold_open_content`]).
 //!
 //! Workspace and path arguments are logged but do not change the result, as
-//! with a content store.
+//! with a content store. It fails as the gRPC client does for the status
+//! jj-daemon would send ([`status_to_vfs_error`]): an unknown id is
+//! `DataLoss`, a bad page token or a write of the wrong length `Internal`,
+//! all errno `EIO`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,6 +56,7 @@ use crate::cas::TreeId;
 use crate::cas::TreePage;
 use crate::cas::WorkspaceInfo;
 use crate::cas::WorkspaceRef;
+use crate::cas_grpc::status_to_vfs_error;
 
 const FILE_TAG: u8 = b'f';
 const SYMLINK_TAG: u8 = b's';
@@ -142,7 +146,10 @@ impl<T: Clone + Eq + std::hash::Hash> Objects<T> {
 
     fn get(&self, id: &[u8], what: &str) -> VfsResult<&T> {
         self.by_id.get(id).ok_or_else(|| {
-            VfsError::not_found_with_message(format!("{what} {} not found", hex(id)))
+            status_to_vfs_error(&tonic::Status::not_found(format!(
+                "{what} {} not found",
+                hex(id)
+            )))
         })
     }
 }
@@ -455,8 +462,8 @@ impl CasClient for FakeCas {
             match page_token.parse::<usize>() {
                 Ok(start) if start <= entries.len() => start,
                 _ => {
-                    return Err(VfsError::invalid_argument(format!(
-                        "invalid page token {page_token:?}"
+                    return Err(status_to_vfs_error(&tonic::Status::invalid_argument(
+                        format!("invalid page token {page_token:?}"),
                     )));
                 }
             }
@@ -569,9 +576,11 @@ impl CasClient for FakeCas {
         if let Some(length) = length
             && length != bytes.len() as u64
         {
-            return Err(VfsError::invalid_argument(format!(
-                "write_file announced {length} bytes but carried {}",
-                bytes.len()
+            return Err(status_to_vfs_error(&tonic::Status::invalid_argument(
+                format!(
+                    "write_file announced {length} bytes but carried {}",
+                    bytes.len()
+                ),
             )));
         }
         Ok(FileId::new(self.state().files.insert(bytes)))

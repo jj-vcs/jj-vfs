@@ -77,7 +77,7 @@ fn files_are_linked_as_with_the_default_jjfsd_and_stay_so_after_a_kill() {
     let server = Server::new(&workspace_tree());
     let mut seen = Vec::new();
     for which in [Which::Legacy, Which::CoreVfs] {
-        let place = crate::writing::with_an_ignored_file(&server);
+        let place = crate::writing::with_an_ignored_file();
         let legacy = which == Which::Legacy;
         let begin = || match legacy {
             true => place.start(which, &server),

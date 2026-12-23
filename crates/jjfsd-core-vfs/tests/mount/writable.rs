@@ -38,6 +38,7 @@ use crate::fixture::workspace_tree;
 use crate::grpc_common::Session;
 use crate::grpc_common::SettingsReply;
 use crate::jjfsd_guard::Jjfsd;
+use crate::left_behind::left;
 use crate::state_directory::lost;
 use crate::state_directory::lost_bytes;
 use crate::subject::Left;
@@ -64,6 +65,12 @@ pub fn command(place: &Place, server: &Server) -> Command {
 pub fn start(place: &Place, server: &Server) -> Jjfsd {
     let mut command = command(place, server);
     place.start_command(Which::CoreVfs, command.args(["--shutdown-wait", "1"]))
+}
+
+/// A place with ignored files in `target`, as [`with_ignored_files`] makes
+/// them.
+fn with_recorded_files() -> Place {
+    left("built")
 }
 
 /// A place where the default jjfsd has made ignored files, in `target`.
@@ -102,7 +109,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     let legacy = place.start(Which::Legacy, &server);
     let expected = shown(&place);
     // The kernel looks at the mode of `.jj` before it asks for the change.
@@ -229,13 +236,11 @@ fn only_a_change_that_was_left_is_announced() {
     }
     for (name, expected) in [("target/more", false), ("new.txt", true)] {
         let mut server = Server::new(&workspace_tree());
-        let place = with_ignored_files(&server);
+        let place = with_recorded_files();
         let ours = start(&place, &server);
         fs::write(place.mount().join(name), "left").unwrap();
         kill(ours);
-        for _ in 0..2 {
-            server.runtime.block_on(server.daemon.next_session());
-        }
+        server.runtime.block_on(server.daemon.next_session());
         let late = Arc::new(Notify::new());
         let replies = &server.daemon.fake.settings_replies;
         let held = SettingsReply::Held(late.clone());
@@ -319,7 +324,7 @@ fn an_index_that_cannot_be_read_ends_the_start() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     let index = place.state().join("overlay/index");
     let good = fs::read(&index).unwrap();
     let refused = |why: &str| {
@@ -367,7 +372,7 @@ fn a_start_that_is_killed_loses_nothing() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     let ours = start(&place, &server);
     let expected = shown(&place);
     stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
@@ -395,7 +400,7 @@ fn too_few_open_files_hide_nothing() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     let ours = start(&place, &server);
     let expected = shown(&place);
     stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
@@ -461,7 +466,7 @@ fn an_unreadable_directory_does_not_end_the_start() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     let fails = &server.daemon.fake.read_tree_status;
     *fails.lock().unwrap() = Some(tonic::Code::Unavailable);
     let ours = start(&place, &server);
@@ -486,7 +491,7 @@ fn an_ignored_file_that_the_tree_has_now_is_served_as_a_change() {
     if !can_mount() {
         return;
     }
-    let place = with_ignored_files(&Server::new(&workspace_tree()));
+    let place = with_recorded_files();
     let tracked = Tree::new()
         .file("target/large", "committed")
         .file("target/out", "committed")
@@ -513,19 +518,11 @@ fn changes_without_a_record_are_kept_and_named_in_the_log() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = Place::new();
-    let mut legacy = place.start(Which::Legacy, &server);
-    fs::write(place.mount().join("new"), "new bytes").unwrap();
-    fs::write(place.mount().join("a.txt"), "changed").unwrap();
-    legacy.kill().unwrap();
-    // The guard removes the dead mount.
-    drop(legacy);
-
-    let before = place.log().len();
+    let place = left("two-changes");
     let ours = start(&place, &server);
     let dirs = lost(&place.state());
     let [dir] = &dirs[..] else { panic!("{dirs:?}") };
-    let log = place.log()[before..].to_owned();
+    let log = place.log();
     assert!(log.contains(dir.to_str().unwrap()), "{log}");
     let origins = fs::read_to_string(dir.join("origins")).unwrap();
     let mut kept: Vec<_> = origins
@@ -556,7 +553,7 @@ fn an_index_with_a_cut_last_line_keeps_the_others() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     let ours = start(&place, &server);
     let mut expected = shown(&place);
     stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
@@ -595,7 +592,7 @@ fn a_state_directory_that_cannot_be_opened_ends_the_start() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = with_ignored_files(&server);
+    let place = with_recorded_files();
     for closed in ["lock", "overlay", "overlay/data"] {
         eprintln!("without access to {closed}");
         let closed = place.state().join(closed);
@@ -630,14 +627,9 @@ fn a_link_count_is_right_at_the_first_look() {
         return;
     }
     let server = Server::new(&workspace_tree());
-    let place = Place::new();
+    let place = left("linked");
     let one = place.mount().join("src/one.env");
     let two = place.mount().join("src/deep/two.env");
-    let legacy = place.start(Which::Legacy, &server);
-    fs::write(&one, "bytes").unwrap();
-    fs::hard_link(&one, &two).unwrap();
-    end_default(legacy);
-
     let ours = start(&place, &server);
     let first = fs::metadata(&one).unwrap();
     assert_eq!(first.nlink(), 2);

@@ -342,7 +342,12 @@ impl Naive {
 
     pub fn file(&self, parent: InodeId, name: &str) -> InodeId {
         self.core
-            .mknod(&self.op(), parent, name.as_ref(), libc::S_IFREG | 0o644)
+            .mknod(
+                &self.op(),
+                parent,
+                name.as_ref(),
+                FileType::RegularFile.to_mode(0o644),
+            )
             .unwrap()
             .attr
             .ino

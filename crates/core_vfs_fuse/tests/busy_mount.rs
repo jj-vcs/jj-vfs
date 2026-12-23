@@ -18,6 +18,9 @@
 //! A new process has copies of the descriptors of this one until it runs its
 //! program. Closing one that is on a FUSE mount asks that mount, and waits.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::fs::File;

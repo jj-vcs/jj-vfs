@@ -26,6 +26,9 @@
 //! filesystem core holds, which is where a lost or mis-counted request
 //! would show.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::io::ErrorKind;
 use std::io::Read as _;

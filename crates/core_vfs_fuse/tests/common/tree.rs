@@ -91,7 +91,7 @@ impl Tree {
     }
 
     pub fn file(&self, parent: InodeId, name: &str, content: &[u8]) -> InodeId {
-        let mode = libc::S_IFREG | 0o644;
+        let mode = FileType::RegularFile.to_mode(0o644);
         let made = self.core.mknod(&self.op, parent, OsStr::new(name), mode);
         let ino = made.unwrap().attr.ino;
         self.write(ino, content);

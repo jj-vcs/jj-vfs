@@ -15,6 +15,9 @@
 //! Every handle that a file system gave out comes back once, however the mount
 //! ends and whatever programs do at that moment.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::collections::HashMap;

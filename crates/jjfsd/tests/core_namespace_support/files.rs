@@ -41,6 +41,7 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::io::IoSlice;
 use std::io::Seek as _;
 use std::io::Write as _;
@@ -352,6 +353,7 @@ impl DiskFile {
 
     /// The kernel appends to a lent file without the inode lock, so only the
     /// file system below can choose the end.
+    #[cfg(target_os = "linux")]
     fn append_beside_the_kernel(&self, data: &[u8]) -> io::Result<usize> {
         let flags = rustix::io::ReadWriteFlags::APPEND;
         Ok(rustix::io::pwritev2(
@@ -360,6 +362,12 @@ impl DiskFile {
             0,
             flags,
         )?)
+    }
+
+    /// Only Linux lends files to the kernel and has a call for this.
+    #[cfg(not(target_os = "linux"))]
+    fn append_beside_the_kernel(&self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -642,7 +650,7 @@ impl Workspace {
             }];
             let record = Record::Set(path, entry);
             self.dispatch(record, expected, Some(inode), &Arc::default(), || {
-                let mode = libc::S_IFREG | 0o644;
+                let mode = FileType::RegularFile.to_mode(0o644);
                 self.core.mknod(&self.op, parent, name.as_ref(), mode)?;
                 // New and empty: a truncation could only fail.
                 let flags = without(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC);

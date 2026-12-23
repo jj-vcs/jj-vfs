@@ -181,7 +181,7 @@ fn every_change_in_the_marker_is_eperm() {
             let kind = FileType::RegularFile;
             eperm(directory.add_child(context, new.into(), ROOT, kind));
             eperm(directory.remove_child(context, old).map(drop));
-            let mode = libc::S_IFREG | 0o644;
+            let mode = FileType::RegularFile.to_mode(0o644);
             eperm(directory.mknod(context, new, mode).map(drop));
             eperm(directory.mkdir(context, new, 0o755).map(drop));
             eperm(directory.symlink(context, new, old).map(drop));

@@ -209,7 +209,7 @@ fn core_limit_a_failed_timestamp_reports_an_applied_operation_as_failed() {
         assert_eq!(unlink.unwrap_err().errno(), libc::EIO);
         assert_eq!(naive.find(Naive::A, "gone"), None);
 
-        let mode = libc::S_IFREG | 0o644;
+        let mode = FileType::RegularFile.to_mode(0o644);
         let create = naive.core.mknod(&op, Naive::A, "made".as_ref(), mode);
         assert_eq!(create.unwrap_err().errno(), libc::EIO);
         assert!(naive.find(Naive::A, "made").is_some());
@@ -1009,7 +1009,7 @@ fn a_mutation_that_bypasses_the_gate_is_refused_before_its_first_edit() {
     }
     assert!(core.unlink(op, a, "src".as_ref()).is_err());
     assert!(core.link(op, src, b, "more".as_ref()).is_err());
-    let mode = libc::S_IFREG | 0o644;
+    let mode = FileType::RegularFile.to_mode(0o644);
     assert!(core.mknod(op, b, "made".as_ref(), mode).is_err());
     assert_eq!(ws.dump(), before);
     assert_eq!(restarted(state.path()), contents(&before));

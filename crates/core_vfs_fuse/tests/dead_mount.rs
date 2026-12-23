@@ -18,6 +18,9 @@
 //! These tests also run among the unit tests of the crate, where it does not
 //! see the IDs of Linux 6.8 (see `own_mount.rs`).
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 pub(crate) mod common;
 
 use std::ffi::OsStr;

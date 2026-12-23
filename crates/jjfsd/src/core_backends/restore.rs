@@ -47,6 +47,7 @@ use super::inode_states::InodeStates;
 use super::inode_states::Node;
 use super::inode_states::Registration;
 use super::symlink::SymlinkState;
+use crate::classify::OVERLAY_GENERATION;
 use crate::local_file::LocalFile;
 use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::Restored;
@@ -172,7 +173,7 @@ impl Place<'_> {
                 (FileType::RegularFile, Node::File(state))
             }
             PersistKind::Symlink => {
-                let state = Arc::new(SymlinkState::local(entry.data));
+                let state = Arc::new(SymlinkState::local(entry.data, OVERLAY_GENERATION));
                 (FileType::Symlink, Node::Symlink(state))
             }
             PersistKind::Dir => {

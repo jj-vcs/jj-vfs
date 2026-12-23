@@ -37,6 +37,7 @@ use super::order::NodeGuard;
 use super::order::NodeState;
 use super::read_only;
 use super::workspace::RequestSource;
+use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::SymlinkId;
 
 /// A symlink as its tree entry describes it.
@@ -54,16 +55,9 @@ pub struct SymlinkState {
     inner: NodeState<Inner>,
 }
 
-/// What a symlink is.
-enum Body {
-    /// As in the tree.
-    Tree(TreeSymlink),
-    /// Made here or by an earlier jjfsd, with this target.
-    Local(String),
-}
-
 struct Inner {
-    body: Body,
+    /// Clean for as long as it is the tree's.
+    symlink: JjSymlinkState,
     /// The clock at the first `getattr`, until a change sets them.
     times: Option<Times>,
     /// The time that is stored for after a restart.
@@ -72,24 +66,52 @@ struct Inner {
     unlinked: bool,
 }
 
+impl Inner {
+    /// The entry of the tree that this is; `None` for one that no tree has.
+    fn tree(&self) -> Option<TreeSymlink> {
+        match &self.symlink {
+            JjSymlinkState::Clean {
+                symlink_id,
+                origin_path,
+                target,
+            } => Some(TreeSymlink {
+                symlink_id: symlink_id.clone(),
+                origin_path: origin_path.clone(),
+                target: target.clone(),
+            }),
+            JjSymlinkState::Local { .. } => None,
+        }
+    }
+}
+
 impl SymlinkState {
     /// `time` is the one that the symlink showed before a restart, if any.
     pub(super) fn new(tree: TreeSymlink, time: Option<SystemTime>) -> Self {
-        Self::with(Body::Tree(tree), time)
+        let TreeSymlink {
+            symlink_id,
+            origin_path,
+            target,
+        } = tree;
+        let symlink = JjSymlinkState::Clean {
+            symlink_id,
+            origin_path,
+            target,
+        };
+        Self::with(symlink, time)
     }
 
-    /// A symlink that no tree has. It shows the clock, as one that was just
-    /// made.
-    pub(super) fn local(target: String) -> Self {
-        Self::with(Body::Local(target), None)
+    /// A symlink that no tree has, made by the change `generation`. It shows
+    /// the clock, as one that was just made.
+    pub(super) fn local(target: String, generation: u64) -> Self {
+        Self::with(JjSymlinkState::Local { target, generation }, None)
     }
 
-    fn with(body: Body, time: Option<SystemTime>) -> Self {
+    fn with(symlink: JjSymlinkState, time: Option<SystemTime>) -> Self {
         Self {
             inner: NodeState::new(
                 "symlink",
                 Inner {
-                    body,
+                    symlink,
                     times: time.map(Times::all),
                     recorded: time,
                     unlinked: false,
@@ -100,9 +122,8 @@ impl SymlinkState {
 
     /// Asks jj-daemon for the target, unless it is known by now.
     pub(super) fn fetch_target(&self, source: &RequestSource<'_>) -> VfsResult<()> {
-        let tree = match &self.lock()?.body {
-            Body::Tree(tree) => tree.clone(),
-            Body::Local(_) => return Ok(()),
+        let Some(tree) = self.lock()?.tree() else {
+            return Ok(());
         };
         if tree.target.is_some() {
             return Ok(());
@@ -113,10 +134,10 @@ impl SymlinkState {
             &tree.symlink_id,
         ))?;
         let mut inner = self.lock()?;
-        if let Body::Tree(tree) = &mut inner.body
-            && tree.target.is_none()
+        if let JjSymlinkState::Clean { target: known, .. } = &mut inner.symlink
+            && known.is_none()
         {
-            tree.target = Some(target?);
+            *known = Some(target?);
         }
         Ok(())
     }
@@ -136,16 +157,13 @@ impl SymlinkState {
     pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeSymlink>> {
         let inner = self.lock()?;
         let Inner {
-            body,
+            symlink: _,
             times,
             recorded,
             unlinked,
         } = &*inner;
         let same = !unlinked && *times == recorded.map(Times::all);
-        Ok(match body {
-            Body::Tree(tree) => same.then(|| tree.clone()),
-            Body::Local(_) => None,
-        })
+        Ok(inner.tree().filter(|_| same))
     }
 
     /// The time that is not stored yet, if any, and the entry it is for. Call
@@ -156,10 +174,8 @@ impl SymlinkState {
         let Some(time) = time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
-        Ok(match &inner.body {
-            Body::Tree(tree) if !inner.unlinked => Some((tree.clone(), time)),
-            Body::Tree(_) | Body::Local(_) => None,
-        })
+        let tree = inner.tree().filter(|_| !inner.unlinked);
+        Ok(tree.map(|tree| (tree, time)))
     }
 
     /// `time` is stored now. Returns whether it still may be. Otherwise it must
@@ -191,13 +207,22 @@ impl SymlinkBinding {
     }
 
     fn target<'a>(&self, inner: &'a Inner) -> VfsResult<&'a str> {
-        let tree = match &inner.body {
-            Body::Local(target) => return Ok(target),
-            Body::Tree(tree) => tree,
-        };
-        tree.target.as_deref().ok_or_else(|| {
-            NotLocal::error(self.registration.ino(), Missing::Target, &tree.origin_path)
-        })
+        match &inner.symlink {
+            JjSymlinkState::Clean {
+                target: None,
+                origin_path,
+                ..
+            } => Err(NotLocal::error(
+                self.registration.ino(),
+                Missing::Target,
+                origin_path,
+            )),
+            JjSymlinkState::Clean {
+                target: Some(target),
+                ..
+            }
+            | JjSymlinkState::Local { target, .. } => Ok(target),
+        }
     }
 }
 

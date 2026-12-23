@@ -92,6 +92,7 @@ pub use workspace::Pending;
 pub use workspace::PendingKind;
 pub use workspace::Reply;
 pub use workspace::Workspace;
+pub use workspace::WrittenTo;
 
 /// The format of a regular file in a mode, and the mask of all formats: those
 /// of `libc` are `u16` on macOS.

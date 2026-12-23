@@ -820,3 +820,24 @@ fn a_node_that_leaves_the_store_meanwhile_is_no_error_of_the_disk() {
     assert_eq!(gone.errno(), libc::ENOENT);
     assert_eq!(*left.lock().unwrap(), [ino]);
 }
+
+#[test]
+fn a_directory_that_jjfsd_lists_for_itself_leaves_memory() {
+    let f = tree_fixture(|fake| {
+        let below = |entries| TreeEntryKind::Tree {
+            tree_id: fake.insert_tree(entries),
+        };
+        let entry = |name: &str, kind| TreeEntry {
+            name: name.to_owned(),
+            kind,
+        };
+        vec![entry("dir", below(vec![entry("deep", below(Vec::new()))]))]
+    });
+    let dir = found(pending(f.workspace.lookup(&f.op, InodeId::ROOT, "dir".as_ref())).run()).0;
+    f.workspace.list(&f.op, "dir/deep").unwrap();
+    assert!(f.workspace.uses.is_used(dir));
+    f.workspace.forgotten(dir, 1);
+    assert!(!f.workspace.uses.is_used(dir));
+    f.workspace.list(&f.op, "dir/missing").unwrap();
+    assert!(!f.workspace.uses.is_used(dir));
+}

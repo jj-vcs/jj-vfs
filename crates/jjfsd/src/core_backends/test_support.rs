@@ -445,6 +445,15 @@ pub fn soon<T>(started: &mpsc::Receiver<VfsResult<T>>) -> VfsResult<T> {
     result.expect("the operation waits for something else")
 }
 
+/// The result of an operation that no held call may delay. It may have to wait
+/// for another one, or not.
+pub fn answer_soon<T: Send + 'static>(reply: Reply<T>) -> VfsResult<T> {
+    match reply {
+        Reply::Ready(result) => result,
+        Reply::Pending(pending) => soon(&start(pending)),
+    }
+}
+
 /// An operation that must have to wait.
 pub fn pending<T>(reply: Reply<T>) -> Pending<T> {
     match reply {

@@ -648,6 +648,11 @@ impl DirectoryState {
         Ok(child.map(|child| (child.ino, child.kind)))
     }
 
+    /// Whether a tree has it. Then no record says where it is.
+    pub(super) fn is_of_a_tree(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.tree.is_some())
+    }
+
     /// Whether nothing is in it. One that nobody has listed is as in its tree,
     /// and jj has no empty directories.
     pub(super) fn is_known_empty(&self) -> VfsResult<bool> {

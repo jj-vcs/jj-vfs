@@ -102,6 +102,16 @@ fn rename_all(mount: &Path) -> Vec<(String, i32)> {
     }
     mv("visible.txt", "a.txt", RenameFlags::NOREPLACE);
     mv("visible.txt", "free.txt", RenameFlags::NOREPLACE);
+    for (from, to) in [
+        ("free.txt", "made/z.tmp"),
+        ("target", "made/in"),
+        ("made/in", "target"),
+        ("moved", "moved/lib.rs"),
+        ("free.txt", "none"),
+        ("made", ".jj"),
+    ] {
+        mv(from, to, RenameFlags::EXCHANGE);
+    }
     results
 }
 
@@ -129,7 +139,8 @@ fn names_move_as_with_the_default_jjfsd() {
                 ("a.txt", &b"new.txt"[..]),
                 ("moved/lib.rs", b"edited"),
                 ("made/x", b"made/x"),
-                ("free.txt", b"target/dir/o"),
+                ("free.txt", b"made/z.tmp"),
+                ("made/z.tmp", b"target/dir/o"),
             ] {
                 let found = after.get(&place.mount().join(path));
                 assert_eq!(found.map(|(found, _)| &found[..]), Some(bytes), "{path}");

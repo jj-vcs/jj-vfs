@@ -635,8 +635,7 @@ impl Workspace {
     }
 
     /// Renames `name` in `parent` to `new_name` in `new_parent`, over what is
-    /// there. An exchange is refused with `EINVAL` until the step that makes
-    /// it.
+    /// there, or exchanges the two.
     pub fn rename(
         self: &Arc<Self>,
         op: &OpContext,

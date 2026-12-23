@@ -1243,6 +1243,25 @@ impl Overlay {
         Ok(())
     }
 
+    /// The same for an exchange (see
+    /// [`crate::classify::Classifier::exchange`]).
+    pub(crate) fn note_exchanged(
+        &self,
+        one: &RenamedEntry,
+        other: &RenamedEntry,
+    ) -> std::io::Result<()> {
+        /// No path in the mount.
+        const ASIDE: &str = "\0";
+        let _busy = self.index_busy();
+        let (old, new) = self.classifier.exchange(one, other)?;
+        if one.is_dir || other.is_dir {
+            self.rekey_restored(&old, ASIDE);
+            self.rekey_restored(&new, &old);
+            self.rekey_restored(ASIDE, &new);
+        }
+        Ok(())
+    }
+
     /// An overlay entry got the name `name` in `parent` (the second half of a
     /// rename); see `Classifier::move_ignored`.
     pub fn note_ignored_moved(

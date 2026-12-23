@@ -757,6 +757,15 @@ impl Workspace {
         }
     }
 
+    /// The inode of `name` in `parent`, if that is here.
+    pub fn inode_of(&self, parent: InodeId, name: &OsStr) -> Option<InodeId> {
+        let Some(Node::Directory(state)) = self.states.node(parent) else {
+            return None;
+        };
+        let found = state.find(parent, name).ok()??;
+        Some(found.0)
+    }
+
     /// Makes all changes or none, and answers with what the file shows then.
     pub fn setattr(
         self: &Arc<Self>,

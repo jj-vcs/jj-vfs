@@ -21,6 +21,9 @@
 //!   takes no thread from a listing or a small file.
 //! * **What the kernel forgets** may leave memory (see
 //!   [`Workspace::forgotten`]).
+//! * **What the kernel gets wrong** it has to forget. It keeps what it knows
+//!   from its own requests, but it does not know that a change was made whose
+//!   answer is an error.
 //! * **The end of the connection** cancels each answer that the session waits
 //!   for (see [`Pending::canceller`]), and nothing else that uses the
 //!   workspace. The session drops the file system when it is over, and that
@@ -28,11 +31,13 @@
 //!
 //! [`Pending::canceller`]: jjfsd::core_backends::Pending::canceller
 
+use std::collections::BTreeSet;
 use std::convert::identity;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::sync::Arc;
 
+use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
@@ -50,6 +55,7 @@ use core_vfs_fuse::ReadOperations;
 use core_vfs_fuse::Wait;
 use core_vfs_fuse::WriteOperations;
 use jjfsd::core_backends::AttrChanges as WorkspaceChanges;
+use jjfsd::core_backends::KernelCaches;
 use jjfsd::core_backends::PendingKind;
 use jjfsd::core_backends::Reply;
 use jjfsd::core_backends::Workspace;
@@ -62,20 +68,70 @@ const LISTED: usize = 256;
 /// A workspace behind a FUSE session.
 pub struct MountedWorkspace {
     workspace: Arc<Workspace>,
+    kernel: Arc<dyn KernelCaches>,
     /// Closed by dropping it.
     _in_use: oneshot::Sender<()>,
 }
 
 impl MountedWorkspace {
     /// The receiver ends, with an error, when the session is over.
-    pub fn new(workspace: Arc<Workspace>) -> (Self, oneshot::Receiver<()>) {
+    pub fn new(
+        workspace: Arc<Workspace>,
+        kernel: Arc<dyn KernelCaches>,
+    ) -> (Self, oneshot::Receiver<()>) {
         let (in_use, over) = oneshot::channel();
         let mounted = Self {
             workspace,
+            kernel,
             _in_use: in_use,
         };
         (mounted, over)
     }
+
+    /// Before a change of the entries `names`: what to do with its result. If
+    /// it fails, it may have been made even so, all but the time of the
+    /// directory, say. The kernel takes an error for no change, so it must ask
+    /// again, for the link count of the inodes, too.
+    fn changes<T>(
+        &self,
+        names: &[(InodeId, &OsStr)],
+        ino: Option<InodeId>,
+    ) -> impl FnOnce(&VfsResult<T>) + Send + 'static {
+        let found = names
+            .iter()
+            .filter_map(|(parent, name)| self.workspace.inode_of(*parent, name));
+        let inodes: BTreeSet<_> = found
+            .chain(ino)
+            .chain(names.iter().map(|it| it.0))
+            .collect();
+        let names: Vec<_> = names
+            .iter()
+            .map(|(parent, name)| (*parent, (*name).to_owned()))
+            .collect();
+        let kernel = self.kernel.clone();
+        move |result| {
+            if !result.as_ref().is_err_and(may_be_made) {
+                return;
+            }
+            for (parent, name) in names {
+                kernel.entry(parent, &name);
+            }
+            for ino in inodes {
+                kernel.attributes(ino);
+            }
+        }
+    }
+}
+
+/// Whether a change that failed with `error` may have been made. Not with these
+/// errors: they are found before anything is changed, and say what is at the
+/// name. Programs meet them all the time (`mkdir -p`, `rm -f`, a lock file that
+/// is there), and the kernel must not have to ask again each time.
+fn may_be_made(error: &VfsError) -> bool {
+    !matches!(
+        error.errno(),
+        libc::ENOENT | libc::EEXIST | libc::ENOTEMPTY | libc::ENOTDIR | libc::EISDIR
+    )
 }
 
 fn wait_of(kind: PendingKind) -> Wait {
@@ -89,11 +145,24 @@ fn wait_of(kind: PendingKind) -> Wait {
 
 /// The answer with the result as the session wants it.
 fn answer<T: 'static, U: 'static>(reply: Reply<T>, convert: fn(T) -> U) -> Answer<U> {
+    answer_and(reply, convert, |_result| {})
+}
+
+/// The same, and `first` sees the result before the session does.
+fn answer_and<T: 'static, U: 'static>(
+    reply: Reply<T>,
+    convert: fn(T) -> U,
+    first: impl FnOnce(&VfsResult<T>) + Send + 'static,
+) -> Answer<U> {
+    let finish = move |result: VfsResult<T>| {
+        first(&result);
+        result.map(convert)
+    };
     match reply {
-        Reply::Ready(result) => Answer::Ready(result.map(convert)),
+        Reply::Ready(result) => Answer::Ready(finish(result)),
         Reply::Pending(pending) => {
             let (kind, cancel) = (wait_of(pending.kind()), pending.canceller());
-            match Answer::pending(kind, move || pending.run().map(convert)) {
+            match Answer::pending(kind, move || finish(pending.run())) {
                 Answer::Pending(answer) => Answer::Pending(answer.cancelled_by(cancel)),
                 ready => ready,
             }
@@ -184,8 +253,9 @@ impl WriteOperations for MountedWorkspace {
         _umask: u32,
         flags: OpenFlags,
     ) -> Answer<Created> {
+        let changes = self.changes(&[(parent, name)], None);
         let created = self.workspace.create(op, parent, name, mode, flags);
-        answer(created, |(entry, fh)| Created { entry, fh })
+        answer_and(created, |(entry, fh)| Created { entry, fh }, changes)
     }
 
     fn mknod(
@@ -197,7 +267,12 @@ impl WriteOperations for MountedWorkspace {
         _umask: u32,
         _rdev: u32,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.mknod(op, parent, name, mode), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(
+            self.workspace.mknod(op, parent, name, mode),
+            identity,
+            changes,
+        )
     }
 
     fn mkdir(
@@ -208,7 +283,12 @@ impl WriteOperations for MountedWorkspace {
         mode: u32,
         _umask: u32,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.mkdir(op, parent, name, mode), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(
+            self.workspace.mkdir(op, parent, name, mode),
+            identity,
+            changes,
+        )
     }
 
     fn symlink(
@@ -218,15 +298,22 @@ impl WriteOperations for MountedWorkspace {
         name: &OsStr,
         target: &OsStr,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.symlink(op, parent, name, target), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(
+            self.workspace.symlink(op, parent, name, target),
+            identity,
+            changes,
+        )
     }
 
     fn unlink(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
-        answer(self.workspace.unlink(op, parent, name), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(self.workspace.unlink(op, parent, name), identity, changes)
     }
 
     fn rmdir(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
-        answer(self.workspace.rmdir(op, parent, name), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(self.workspace.rmdir(op, parent, name), identity, changes)
     }
 
     fn rename(
@@ -238,9 +325,10 @@ impl WriteOperations for MountedWorkspace {
         new_name: &OsStr,
         flags: RenameFlags,
     ) -> Answer<()> {
+        let changes = self.changes(&[(parent, name), (new_parent, new_name)], None);
         let workspace = &self.workspace;
         let renamed = workspace.rename(op, parent, name, new_parent, new_name, flags);
-        answer(renamed, identity)
+        answer_and(renamed, identity, changes)
     }
 
     fn link(
@@ -250,7 +338,9 @@ impl WriteOperations for MountedWorkspace {
         new_parent: InodeId,
         new_name: &OsStr,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.link(op, ino, new_parent, new_name), identity)
+        let changes = self.changes(&[(new_parent, new_name)], Some(ino));
+        let linked = self.workspace.link(op, ino, new_parent, new_name);
+        answer_and(linked, identity, changes)
     }
 
     fn write(
@@ -282,7 +372,12 @@ impl WriteOperations for MountedWorkspace {
             mtime: changes.mtime,
             ctime: changes.ctime,
         };
-        answer(self.workspace.setattr(op, ino, fh, changes), identity)
+        let failed = self.changes(&[], Some(ino));
+        answer_and(
+            self.workspace.setattr(op, ino, fh, changes),
+            identity,
+            failed,
+        )
     }
 
     fn fallocate(
@@ -320,6 +415,7 @@ impl WriteOperations for MountedWorkspace {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -328,10 +424,166 @@ mod tests {
     use jjfsd::cas::TreeEntryKind;
     use jjfsd::cas::WorkspaceRef;
     use jjfsd::clean_times::CleanTimes;
+    use jjfsd::control::DirtySignal;
     use jjfsd::core_backends::CommittedTree;
     use jjfsd::fake_cas::FakeCas;
+    use jjfsd::overlay::Overlay;
 
     use super::*;
+
+    /// What the kernel has to forget.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<String>>);
+
+    impl Told {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        fn note(&self, what: String) {
+            self.0.lock().unwrap().push(what);
+        }
+    }
+
+    impl KernelCaches for Told {
+        fn entry(&self, parent: InodeId, name: &OsStr) {
+            self.note(format!("{parent}/{}", name.display()));
+        }
+
+        fn lookups(&self, parent: InodeId) {
+            self.note(format!("lookups {parent}"));
+        }
+
+        fn attributes(&self, ino: InodeId) {
+            self.note(format!("attributes {ino}"));
+        }
+
+        fn inode(&self, ino: InodeId) {
+            self.note(format!("inode {ino}"));
+        }
+
+        fn flush(&self, _limit: Duration) -> VfsResult<()> {
+            Ok(())
+        }
+
+        fn refused(&self) -> Option<InodeId> {
+            None
+        }
+    }
+
+    /// A workspace with the files `a` and `b`, which changes unless it is
+    /// `read_only`: then every change fails.
+    struct Files {
+        mounted: MountedWorkspace,
+        told: Arc<Told>,
+        inodes: [InodeId; 2],
+        _over: oneshot::Receiver<()>,
+        _runtime: tokio::runtime::Runtime,
+        _state_dir: tempfile::TempDir,
+    }
+
+    impl Files {
+        fn new(read_only: bool) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let cas = Arc::new(FakeCas::new());
+            let files = ["a", "b"].map(|name| TreeEntry {
+                name: name.to_owned(),
+                kind: TreeEntryKind::File {
+                    file_id: cas.insert_file(b"text"),
+                    executable: false,
+                    size: Some(4),
+                },
+            });
+            let root = cas.insert_tree(files.to_vec());
+            let tree = CommittedTree {
+                root: root.clone(),
+                cas,
+                workspace: WorkspaceRef::new("repo", "ws"),
+                marker: None,
+                times: None,
+                owner: op().user,
+            };
+            let state_dir = tempfile::tempdir().unwrap();
+            let workspace = if read_only {
+                tree.open(runtime.handle())
+            } else {
+                let overlay = Overlay::new(state_dir.path(), root, DirtySignal::new().0);
+                tree.open_with_changes(Arc::new(overlay.unwrap()), runtime.handle())
+            };
+            let told = Arc::new(Told::default());
+            let (mounted, over) = MountedWorkspace::new(workspace.unwrap(), told.clone());
+            let inodes = ["a", "b"].map(|name| {
+                let found = mounted.lookup(&op(), InodeId::ROOT, name.as_ref()).wait();
+                let LookupResult::Found(found) = found.unwrap() else {
+                    panic!("{name} is not there");
+                };
+                found.attr.ino
+            });
+            Self {
+                mounted,
+                told,
+                inodes,
+                _over: over,
+                _runtime: runtime,
+                _state_dir: state_dir,
+            }
+        }
+    }
+
+    /// The change may have been made, as far as anybody here knows.
+    #[test]
+    fn after_a_failed_change_the_kernel_asks_again() {
+        let files = Files::new(true);
+        let (fs, root, [a, b]) = (&files.mounted, InodeId::ROOT, files.inodes);
+        let (op, name) = (&op(), OsStr::new);
+        let check = |what: &str, failed: bool, names: &[&str], inodes: &[InodeId]| {
+            assert!(failed, "{what}");
+            let names = names.iter().map(|name| format!("{root}/{name}"));
+            let inodes = inodes.iter().map(|ino| format!("attributes {ino}"));
+            let mut expected: Vec<_> = names.chain(inodes).collect();
+            let mut told = files.told.take();
+            expected.sort();
+            told.sort();
+            assert_eq!(told, expected, "{what}");
+        };
+        let flags = OpenFlags::new(libc::O_RDWR | libc::O_CREAT);
+        let failed = fs.create(op, root, name("n"), 0o644, 0, flags).wait();
+        check("create", failed.is_err(), &["n"], &[root]);
+        let failed = fs.mknod(op, root, name("n"), libc::S_IFREG, 0, 0).wait();
+        check("mknod", failed.is_err(), &["n"], &[root]);
+        let failed = fs.mkdir(op, root, name("n"), 0o755, 0).wait();
+        check("mkdir", failed.is_err(), &["n"], &[root]);
+        let failed = fs.symlink(op, root, name("n"), name("to")).wait();
+        check("symlink", failed.is_err(), &["n"], &[root]);
+        let failed = fs.unlink(op, root, name("a")).wait();
+        check("unlink", failed.is_err(), &["a"], &[root, a]);
+        let failed = fs.link(op, a, root, name("n")).wait();
+        check("link", failed.is_err(), &["n"], &[root, a]);
+        let none = RenameFlags::empty();
+        let failed = fs.rename(op, root, name("a"), root, name("b"), none).wait();
+        check("rename", failed.is_err(), &["a", "b"], &[root, a, b]);
+        let changes = AttrChanges {
+            perm: Some(0o600),
+            ..AttrChanges::default()
+        };
+        let failed = fs.setattr(op, a, None, changes).wait();
+        check("setattr", failed.is_err(), &[], &[a]);
+    }
+
+    /// `mkdir -p` and `rm -f` meet these all the time.
+    #[test]
+    fn a_change_that_is_made_or_not_needed_tells_the_kernel_nothing() {
+        let files = Files::new(false);
+        let (fs, root) = (&files.mounted, InodeId::ROOT);
+        let (op, name) = (&op(), OsStr::new);
+        fs.mkdir(op, root, name("d"), 0o755, 0).wait().unwrap();
+        let there = fs.mkdir(op, root, name("d"), 0o755, 0).wait();
+        assert_eq!(there.unwrap_err().errno(), libc::EEXIST);
+        fs.unlink(op, root, name("a")).wait().unwrap();
+        let gone = fs.unlink(op, root, name("a")).wait();
+        assert_eq!(gone.unwrap_err().errno(), libc::ENOENT);
+        assert_eq!(files.told.take(), Vec::<String>::new());
+    }
 
     /// Another transport, or jjfsd's own work, goes on with the workspace.
     #[test]
@@ -347,7 +599,7 @@ mod tests {
             owner: UserContext::new(1, 1),
         };
         let workspace = tree.open(runtime.handle()).unwrap();
-        let (mounted, _over) = MountedWorkspace::new(workspace.clone());
+        let (mounted, _over) = MountedWorkspace::new(workspace.clone(), Arc::new(Told::default()));
         mounted.connection_ended();
         let op = OpContext::new(UserContext::new(1, 1));
         let Reply::Pending(listing) =
@@ -398,7 +650,10 @@ mod tests {
                 times: Some(Arc::new(CleanTimes::open(state_dir.path()))),
                 owner: op().user,
             };
-            let (mounted, _over) = MountedWorkspace::new(tree.open(runtime.handle()).unwrap());
+            let (mounted, _over) = MountedWorkspace::new(
+                tree.open(runtime.handle()).unwrap(),
+                Arc::new(Told::default()),
+            );
             Self {
                 runtime,
                 cas,
@@ -508,7 +763,10 @@ mod tests {
             times: None,
             owner,
         };
-        let (mounted, _over) = MountedWorkspace::new(tree.open(runtime.handle()).unwrap());
+        let (mounted, _over) = MountedWorkspace::new(
+            tree.open(runtime.handle()).unwrap(),
+            Arc::new(Told::default()),
+        );
         let op = OpContext::new(owner);
         let flags = OpenFlags::new(libc::O_RDONLY);
         let found = mounted.lookup(&op, InodeId::ROOT, "a".as_ref()).wait();

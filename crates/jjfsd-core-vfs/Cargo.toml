@@ -11,13 +11,13 @@ clap = { workspace = true }
 core_vfs = { workspace = true }
 core_vfs_fuse = { workspace = true }
 jjfsd = { path = "../jjfsd" }
+libc = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
 jjfsd-proto = { workspace = true }
-libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true }

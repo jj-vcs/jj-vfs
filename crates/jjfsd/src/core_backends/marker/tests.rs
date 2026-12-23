@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use core_vfs::core_vfs::clock::RealClock;
+use core_vfs::core_vfs::extensions::Extensions;
+use core_vfs::core_vfs::inode::InodeKind;
+use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 
 use super::super::test_support::*;
@@ -211,4 +214,81 @@ fn a_store_that_has_a_root_is_refused() {
     let again = f.states.publish_root(tree, Some(&config), &f.op.user);
     assert_eq!(again.unwrap_err().errno(), libc::EIO);
     assert_eq!(f.states.taken(), taken);
+}
+
+/// Other programs know these names.
+#[test]
+fn the_marker_has_these_entries_and_no_others() {
+    fn walk(f: &Fixture, path: &str, found: &mut Vec<String>) {
+        for (_, name) in f.listed(f.at(path)).into_iter().skip(2) {
+            let path = format!("{path}/{name}");
+            let attr = ready(f.workspace.getattr(&f.op, f.at(&path)));
+            let is_directory = attr.unwrap().attr.kind == FileType::Directory;
+            found.push(path.clone());
+            if is_directory {
+                walk(f, &path, found);
+            }
+        }
+    }
+    let f = marked();
+    load_root(&f);
+    let mut found = Vec::new();
+    walk(&f, ".jj", &mut found);
+    found.sort();
+    let expected = [
+        ".jj/daemon.sock",
+        ".jj/repo",
+        ".jj/repo/store",
+        ".jj/repo/store/type",
+        ".jj/working_copy",
+        ".jj/working_copy/type",
+        ".jj/working_copy/workspace",
+    ];
+    assert_eq!(found, expected);
+}
+
+/// `chmod`, `truncate` and `touch` need no handle.
+#[test]
+fn a_node_of_the_marker_keeps_its_attributes_and_content() {
+    let f = marked();
+    load_root(&f);
+    let (ws, op) = (&f.workspace, &f.op);
+    let file = f.at(".jj/working_copy/type");
+    let changes = [
+        AttrChanges {
+            size: Some(0),
+            ..Default::default()
+        },
+        AttrChanges {
+            perm: Some(0o777),
+            ..Default::default()
+        },
+        AttrChanges {
+            mtime: Some(TimeOrNow::Now),
+            ..Default::default()
+        },
+    ];
+    for change in changes {
+        let set = ready(ws.setattr(op, file, None, change));
+        assert_eq!(set.unwrap_err().errno(), libc::EPERM);
+    }
+    let made = ready(ws.mkdir(op, f.at(".jj/working_copy"), "x".as_ref(), 0o755));
+    assert_eq!(made.unwrap_err().errno(), libc::EPERM);
+    let inode = f.store.get_inode(file).unwrap();
+    let mut inode = inode.lock().unwrap();
+    let InodeKind::File { backend, .. } = &mut inode.inode_kind else {
+        panic!("not a file");
+    };
+    let clock = RealClock;
+    let extensions = Extensions::empty();
+    let context = FsContext {
+        user_context: op.user,
+        origin: op.origin,
+        inode_store: &f.store,
+        clock: &clock,
+        extensions: &extensions,
+        rt: f.runtime.handle(),
+    };
+    let written = backend.write(&context, None, 0, b"x");
+    assert_eq!(written.unwrap_err().errno(), libc::EPERM);
 }

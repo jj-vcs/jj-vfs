@@ -57,16 +57,11 @@ use crate::types::OpenFlags;
 /// `fuser::ReplyDirectory::add`.
 pub type ReaddirCallback<'a> = dyn FnMut(INodeNo, u64, FileType, &OsStr) -> bool + 'a;
 
-/// Result of [`DirectoryBackend::opendir`] (README).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpendirResult {
-    /// The backend's own handle for this open stream, passed back to
-    /// `readdir` and `releasedir`. vfs_core maps it to the handle the kernel
-    /// sees. A stateless backend may return any value.
-    pub directory_handle: FileHandle,
-    /// Whether the kernel may cache the listing (`FOPEN_CACHE_DIR`).
-    pub can_cache: bool,
-}
+/// Result of [`DirectoryBackend::opendir`] (README), shared with `core_vfs`.
+/// `directory_handle` is the backend's own: vfs_core maps it to the handle the
+/// kernel sees, so a stateless backend may return any value. `can_cache` is
+/// `FOPEN_CACHE_DIR`.
+pub use core_vfs::core_vfs::backends::OpendirResult;
 
 /// The backend of a child node handed from a directory to vfs_core.
 pub enum NewChild {

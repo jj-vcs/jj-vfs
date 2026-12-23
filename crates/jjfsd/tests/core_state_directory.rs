@@ -26,6 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
@@ -1036,7 +1037,7 @@ fn a_deleted_file_that_comes_back_does_not_show_its_old_time() {
     }
 }
 
-/// A snapshot deletes the bytes, once nobody has the file open.
+/// So that a snapshot or a stop finds what the kernel has not forgotten yet.
 #[test]
 fn what_was_deleted_is_left_for_a_snapshot_to_clean_up() {
     let (cas, root) = fixture_with_rules("*.o\n");
@@ -1589,4 +1590,519 @@ fn a_deletion_that_was_not_recorded_does_not_take_a_later_symlink() {
         let shown = same_in_both(&cas, &root, state.path());
         assert_eq!(shown[path].3, b"later", "{path}");
     }
+}
+
+impl Target {
+    /// What the kernel does once nothing uses the inode any more.
+    fn forget(&self, ino: InodeId) {
+        self.workspace.forgotten(ino, u64::MAX);
+    }
+
+    fn is_there(&self, ino: InodeId) -> bool {
+        wait(self.workspace.getattr(&self.op, ino)).is_ok()
+    }
+
+    /// Changes `path`, or makes it, and removes it. Its inode has no reference
+    /// then.
+    fn make_and_remove(&self, path: &str, data: &[u8]) -> InodeId {
+        if path == "a.txt" {
+            self.truncate(path, 0);
+            self.write(path, 0, data);
+        } else {
+            self.create(path, data);
+        }
+        let ino = self.ino(path);
+        self.unlink(path).unwrap();
+        self.forget(ino);
+        ino
+    }
+}
+
+/// Waits until the state directory has `count` bytes files.
+fn until_bytes_files(state: &Path, count: usize) {
+    let start = Instant::now();
+    while bytes_files(state) != count {
+        let left = bytes_files(state);
+        assert!(start.elapsed() < SOON, "{left} bytes files, not {count}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Long enough for what must not happen.
+fn a_while() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+const SOON: Duration = Duration::from_secs(10);
+
+/// Ignored, new for jj, and in the tree.
+const REMOVED: [&str; 3] = ["new.o", "new.txt", "a.txt"];
+
+#[test]
+fn a_removed_file_goes_with_its_bytes_once_nobody_can_get_to_it() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let flags = OpenFlags::new(libc::O_RDWR);
+    for path in REMOVED {
+        for closed_last in [false, true] {
+            let state = tempfile::tempdir().unwrap();
+            let target = Target::start(&cas, &root, state.path());
+            let (ws, op) = (&target.workspace, &target.op);
+            if path != "a.txt" {
+                target.create(path, b"");
+            }
+            target.write(path, 0, b"12345");
+            let ino = target.ino(path);
+            let fh = ws.open(op, ino, flags).unwrap().fh;
+            target.unlink(path).unwrap();
+            if closed_last {
+                target.forget(ino);
+            }
+            a_while();
+            assert_eq!(bytes_files(state.path()), 1);
+            // The program that has it open goes on with it.
+            wait(ws.write(op, ino, fh, 5, b"67890", flags)).unwrap();
+            assert_eq!(wait(ws.read(op, ino, fh, 0, 100)).unwrap(), b"1234567890");
+            assert_eq!(wait(ws.getattr(op, ino)).unwrap().attr.nlink, 0);
+            ws.release(op, ino, fh).unwrap();
+            if !closed_last {
+                // Whoever looked it up before may still open it.
+                a_while();
+                let fh = ws.open(op, ino, flags).unwrap().fh;
+                assert_eq!(wait(ws.read(op, ino, fh, 0, 100)).unwrap(), b"1234567890");
+                ws.release(op, ino, fh).unwrap();
+                target.forget(ino);
+            }
+            until_bytes_files(state.path(), 0);
+            assert!(!target.is_there(ino), "{path}");
+            assert!(target.overlay.take_orphans().is_empty());
+            drop(target);
+            same_in_both(&cas, &root, state.path());
+            assert!(lost(state.path()).is_empty());
+        }
+    }
+}
+
+/// Nothing but its number leads to it, so there are no bytes to delete.
+#[test]
+fn a_removed_directory_or_symlink_leaves_memory() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    for name in ["new", "new.o"] {
+        target.mkdir(name, 0o755).unwrap();
+        let dir = target.ino(name);
+        target.rmdir(name).unwrap();
+        target.symlink(name, "x").unwrap();
+        let link = target.ino(name);
+        target.unlink(name).unwrap();
+        assert!(target.is_there(dir) && target.is_there(link));
+        for ino in [dir, link] {
+            target.forget(ino);
+            let start = Instant::now();
+            while target.is_there(ino) {
+                assert!(start.elapsed() < SOON, "{name} stays");
+                std::thread::yield_now();
+            }
+        }
+    }
+    assert!(target.overlay.take_orphans().is_empty());
+}
+
+#[test]
+fn the_bytes_stay_until_the_last_of_several_names_has_gone() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let before = bytes_files(state.path());
+    let names = [
+        "target/top.o",
+        "target/debug/top-again.o",
+        "src/deep/top.env",
+    ];
+    let ino = target.ino(names[0]);
+    for (at, name) in names.iter().enumerate() {
+        target.unlink(name).unwrap();
+        target.forget(ino);
+        if let Some(next) = names.get(at + 1) {
+            a_while();
+            assert_eq!(bytes_files(state.path()), before);
+            assert_eq!(target.read(next).unwrap(), b"top");
+            let shown = same_in_both(&cas, &root, copy(state.path()).path());
+            assert_eq!(shown[*next].3, b"top");
+        }
+    }
+    until_bytes_files(state.path(), before - 1);
+}
+
+#[test]
+fn a_later_file_of_the_same_name_keeps_its_bytes() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in REMOVED {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        target.create(path, b"");
+        target.write(path, 0, b"old");
+        let old = target.ino(path);
+        target.unlink(path).unwrap();
+        target.create(path, b"later");
+        target.forget(old);
+        until_bytes_files(state.path(), 1);
+        assert_eq!(target.read(path).unwrap(), b"later");
+        let shown = same_in_both(&cas, &root, copy(state.path()).path());
+        assert_eq!(shown[path].3, b"later", "{path}");
+    }
+}
+
+/// A restart could still find the record, and then needs the bytes.
+#[test]
+fn the_bytes_stay_as_long_as_the_removal_cannot_be_recorded() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in REMOVED {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        target.overlay.fail_index_appends_after(1, usize::MAX);
+        let tried = target.overlay.classifier().index_syncs_made();
+        target.make_and_remove(path, b"bytes");
+        a_while();
+        assert_eq!(bytes_files(state.path()), 1, "{path}");
+
+        let left = copy(state.path());
+        let shown = same_in_both(&cas, &root, left.path());
+        let back = shown.get(path).map(|(.., bytes)| &bytes[..]);
+        let mut found = lost(left.path());
+        found.extend(back.map(<[u8]>::to_vec));
+        assert!(found.contains(&b"bytes".to_vec()), "{path}: {found:?}");
+
+        // Once the disk takes it, the next file that goes takes this one along.
+        target.overlay.fail_index_appends(0);
+        assert_eq!(target.overlay.classifier().index_syncs_made(), tried);
+        target.make_and_remove("other.o", b"other");
+        until_bytes_files(state.path(), 0);
+        let shown = same_in_both(&cas, &root, state.path());
+        assert_eq!(
+            shown.get(path).map(|(.., bytes)| &bytes[..]),
+            match path {
+                "a.txt" => Some(&b"alpha"[..]),
+                _ => None,
+            }
+        );
+    }
+}
+
+#[test]
+fn a_kill_while_bytes_are_deleted_loses_nothing() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in REMOVED {
+        for step in ["bytes:left", "bytes:recorded"] {
+            let state = tempfile::tempdir().unwrap();
+            let target = Target::start(&cas, &root, state.path());
+            target.create("kept.o", b"kept");
+            target.create("kept.txt", b"kept");
+            let killed = Arc::new(Mutex::new(None));
+            target.overlay.set_test_hook(Some(Arc::new({
+                let (killed, state) = (killed.clone(), state.path().to_owned());
+                move |point| {
+                    if point == step {
+                        *killed.lock().unwrap() = Some(copy(&state));
+                    }
+                }
+            })));
+            target.make_and_remove(path, b"bytes");
+            until_bytes_files(state.path(), 2);
+            target.overlay.set_test_hook(None);
+            let now = target.show();
+            let killed = killed.lock().unwrap().take().expect(step);
+            assert_eq!(bytes_files(killed.path()), 3, "{step}");
+            let mut shown = same_in_both(&cas, &root, killed.path());
+            if path == "a.txt" {
+                // As in the tree, see above.
+                assert_eq!(shown.remove(path).unwrap().3, b"alpha");
+            }
+            assert_eq!(shown, now, "{path} {step}");
+            // The next start finds them without a name.
+            let again = Target::start(&cas, &root, killed.path());
+            drop(again);
+            assert_eq!(lost(killed.path()), [b"bytes"], "{path} {step}");
+        }
+    }
+}
+
+#[test]
+fn requests_go_on_while_bytes_are_deleted() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let (arrived, arrives) = std::sync::mpsc::channel();
+    let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+    let goes_on = Mutex::new(goes_on);
+    target.overlay.set_test_hook(Some(Arc::new(move |point| {
+        if point == "bytes:recorded" {
+            arrived.send(()).unwrap();
+            let _ = goes_on.lock().unwrap().recv_timeout(SOON);
+        }
+    })));
+    target.make_and_remove("new.o", b"bytes");
+    arrives.recv_timeout(SOON).expect("nothing is deleted");
+    // Those with the shared guard, and those that wait for the exclusive one.
+    target.create("other.o", b"other");
+    target.unlink("a.txt").unwrap();
+    assert_eq!(target.read("other.o").unwrap(), b"other");
+    assert_eq!(bytes_files(state.path()), 2);
+    go_on.send(()).unwrap();
+    until_bytes_files(state.path(), 1);
+}
+
+/// The lines are in the file, but a crash of the machine could drop them.
+#[test]
+fn the_bytes_stay_when_the_index_cannot_be_synced() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let classifier = target.overlay.classifier();
+    let (failed, fails) = std::sync::mpsc::channel();
+    classifier.before_index_sync(Box::new(move || {
+        failed.send(()).unwrap();
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }));
+    target.make_and_remove("new.o", b"bytes");
+    fails.recv_timeout(SOON).expect("nothing is synced");
+    a_while();
+    assert_eq!(bytes_files(state.path()), 1);
+    target.make_and_remove("other.o", b"other");
+    until_bytes_files(state.path(), 0);
+}
+
+/// Else each deletion of a program waits for the disk.
+#[test]
+fn requests_go_on_while_a_deletion_waits_for_the_disk() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let (arrived, arrives) = std::sync::mpsc::channel();
+    let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+    target
+        .overlay
+        .classifier()
+        .before_index_sync(Box::new(move || {
+            arrived.send(()).unwrap();
+            let _ = goes_on.recv_timeout(SOON);
+            Ok(())
+        }));
+    target.make_and_remove("new.o", b"bytes");
+    arrives.recv_timeout(SOON).expect("nothing is synced");
+    std::thread::scope(|scope| {
+        let others = scope.spawn(|| {
+            target.create("other.o", b"other");
+            target.write("src/lib.rs", 0, b"LIB");
+            target.unlink("a.txt").unwrap();
+            target.unlink("other.o").unwrap();
+        });
+        let start = Instant::now();
+        while !others.is_finished() && start.elapsed() < SOON / 5 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let went_on = others.is_finished();
+        go_on.send(()).unwrap();
+        assert!(went_on, "they wait for the disk");
+    });
+}
+
+/// The bytes never had a name: jjfsd saw it go before the first of them.
+#[test]
+fn bytes_written_after_the_name_went_go_with_the_file() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let (ws, op, flags) = (&target.workspace, &target.op, OpenFlags::new(libc::O_RDWR));
+    let ino = target.ino("a.txt");
+    let fh = ws.open(op, ino, flags).unwrap().fh;
+    target.unlink("a.txt").unwrap();
+    wait(ws.write(op, ino, fh, 0, b"AL", flags)).unwrap();
+    assert_eq!(wait(ws.read(op, ino, fh, 0, 10)).unwrap(), b"ALpha");
+    let killed = copy(state.path());
+    ws.release(op, ino, fh).unwrap();
+    a_while();
+    assert_eq!(bytes_files(state.path()), 1);
+    target.forget(ino);
+    until_bytes_files(state.path(), 0);
+    assert!(!target.is_there(ino));
+
+    // Killed while it was open: the next start cannot know what they were.
+    drop(Target::start(&cas, &root, killed.path()));
+    assert_eq!(lost(killed.path()), [b"ALpha"]);
+}
+
+/// Only what this jjfsd saw go is deleted.
+#[test]
+fn bytes_that_nobody_knows_are_set_aside() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    for dir in ["overlay/data", "staging"] {
+        fs::create_dir_all(state.path().join(dir)).unwrap();
+        fs::write(state.path().join(dir).join("987654"), dir).unwrap();
+    }
+    target.make_and_remove("new.o", b"bytes");
+    until_bytes_files(state.path(), 1);
+    target.workspace.mount_gone();
+    drop(target);
+    drop(Target::start(&cas, &root, state.path()));
+    assert_eq!(lost(state.path()), [&b"overlay/data"[..], b"staging"]);
+}
+
+/// What the kernel sends late, as for a file that was mapped.
+#[test]
+fn a_change_after_the_last_close_brings_no_name_back() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in REMOVED {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        target.create(path, b"");
+        target.write(path, 0, b"bytes");
+        let (ws, op, ino) = (&target.workspace, &target.op, target.ino(path));
+        target.unlink(path).unwrap();
+        let changes = [
+            AttrChanges {
+                size: Some(9),
+                ..Default::default()
+            },
+            AttrChanges {
+                mtime: Some(TimeOrNow::Now),
+                ..Default::default()
+            },
+            AttrChanges {
+                perm: Some(0o600),
+                ..Default::default()
+            },
+        ];
+        for change in changes {
+            wait(ws.setattr(op, ino, None, change)).unwrap();
+        }
+        assert_eq!(wait(ws.getattr(op, ino)).unwrap().attr.size, 9);
+        let left = copy(state.path());
+        target.forget(ino);
+        until_bytes_files(state.path(), 0);
+        for left in [left.path(), state.path()] {
+            let shown = same_in_both(&cas, &root, left);
+            let back = shown.get(path).map(|(.., bytes)| &bytes[..]);
+            assert_eq!(back, (path == "a.txt").then_some(&b"alpha"[..]), "{path}");
+        }
+    }
+}
+
+/// Stopped at each step: a request that comes then finds the file whole or
+/// not at all.
+#[test]
+fn a_request_during_the_deletion_gets_the_content_or_hears_that_it_is_gone() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in REMOVED {
+        for step in ["bytes:decided", "bytes:left", "bytes:recorded"] {
+            let state = tempfile::tempdir().unwrap();
+            let target = Target::start(&cas, &root, state.path());
+            let (arrived, arrives) = std::sync::mpsc::channel();
+            let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+            let goes_on = Mutex::new(goes_on);
+            target.overlay.set_test_hook(Some(Arc::new(move |point| {
+                if point == step {
+                    arrived.send(()).unwrap();
+                    let _ = goes_on.lock().unwrap().recv_timeout(SOON);
+                }
+            })));
+            let ino = target.make_and_remove(path, b"bytes");
+            arrives.recv_timeout(SOON).expect("nothing is deleted");
+            std::thread::scope(|scope| {
+                let open = scope.spawn(|| {
+                    let (ws, op) = (&target.workspace, &target.op);
+                    let fh = ws.open(op, ino, READ)?.fh;
+                    let read = wait(ws.read(op, ino, fh, 0, 100));
+                    ws.release(op, ino, fh).unwrap();
+                    read
+                });
+                let look = scope.spawn(|| {
+                    let name = path.as_ref();
+                    let found = target.workspace.lookup(&target.op, InodeId::ROOT, name);
+                    matches!(wait(found).unwrap(), LookupResult::Found(_))
+                });
+                // The decision holds everything up, and what follows nothing.
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(step == "bytes:decided" || (open.is_finished() && look.is_finished()));
+                go_on.send(()).unwrap();
+                match open.join().unwrap() {
+                    Ok(bytes) => assert_eq!(bytes, b"bytes", "{path} {step}"),
+                    Err(error) => assert_eq!(error.errno(), libc::ENOENT, "{path} {step}"),
+                }
+                assert!(!look.join().unwrap(), "{path} {step}");
+            });
+            until_bytes_files(state.path(), 0);
+        }
+    }
+}
+
+/// What was half done when it came may be anything.
+#[test]
+fn no_bytes_are_deleted_after_a_panic_in_a_change() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.create("new.o", b"bytes");
+    let ino = target.ino("new.o");
+    target.unlink("new.o").unwrap();
+    target.overlay.set_test_hook(Some(Arc::new(|point| {
+        assert!(point != "create:recorded", "on purpose");
+    })));
+    assert!(target.create_with("other.o", 0o644, NEW).is_err());
+    target.overlay.set_test_hook(None);
+    let before = bytes_files(state.path());
+    target.forget(ino);
+    a_while();
+    target.workspace.mount_gone();
+    assert_eq!(bytes_files(state.path()), before);
+}
+
+/// No kernel is left then that could give its references back.
+#[test]
+fn removed_files_go_at_the_end_and_those_with_a_name_stay() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    for path in REMOVED {
+        let kept = format!("kept-{path}");
+        target.create(&kept, b"kept");
+        target.create(path, b"");
+        target.write(path, 0, b"bytes");
+        target.unlink(path).unwrap();
+    }
+    target.write("src/lib.rs", 0, b"LIB");
+    let shown = target.show();
+    // Without the word that the mount is gone, nothing is deleted.
+    let cut_short = copy(state.path());
+    assert_eq!(bytes_files(cut_short.path()), 7);
+    drop(Target::start(&cas, &root, cut_short.path()));
+    assert_eq!(lost(cut_short.path()).len(), 3);
+
+    target.workspace.mount_gone();
+    assert_eq!(bytes_files(state.path()), 4);
+    drop(target);
+    let mut after = same_in_both(&cas, &root, state.path());
+    assert_eq!(after.remove("a.txt").unwrap().3, b"alpha");
+    assert_eq!(after, shown);
+    assert!(lost(state.path()).is_empty());
+}
+
+#[test]
+fn a_removed_file_that_is_open_at_the_end_keeps_its_bytes() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let opened = |path: &str| {
+        target.create(path, b"bytes");
+        let ino = target.ino(path);
+        let fh = target.workspace.open(&target.op, ino, READ).unwrap().fh;
+        target.unlink(path).unwrap();
+        (ino, fh)
+    };
+    opened("open.o");
+    let (ino, fh) = opened("closed.o");
+    target.workspace.release(&target.op, ino, fh).unwrap();
+    target.workspace.mount_gone();
+    assert_eq!(bytes_files(state.path()), 1);
 }

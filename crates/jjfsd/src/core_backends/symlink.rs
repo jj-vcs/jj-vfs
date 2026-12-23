@@ -127,6 +127,10 @@ impl SymlinkState {
         Ok(())
     }
 
+    pub(super) fn is_unlinked(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.unlinked)
+    }
+
     /// The entry that the symlink can be made from again, or `None`; as for a
     /// file.
     pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeSymlink>> {

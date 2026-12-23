@@ -1254,6 +1254,23 @@ impl Classifier {
         }
     }
 
+    /// The same, but nobody else waits for the disk meanwhile.
+    pub fn sync_index_apart(&self) -> io::Result<()> {
+        let unsynced = match &mut self.state().journal {
+            Some(journal) => journal.sync_later()?,
+            None => return Ok(()),
+        };
+        unsynced.sync()
+    }
+
+    /// Runs `then` where the next [`Self::sync_index_apart`] would wait.
+    #[cfg(feature = "test-hooks")]
+    pub fn before_index_sync(&self, then: Box<dyn FnOnce() -> io::Result<()> + Send>) {
+        if let Some(journal) = &mut self.state().journal {
+            journal.before_sync(then);
+        }
+    }
+
     /// How many times the index was synced so far.
     #[cfg(feature = "test-hooks")]
     pub fn index_syncs_made(&self) -> usize {

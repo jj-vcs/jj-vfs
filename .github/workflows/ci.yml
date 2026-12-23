@@ -176,9 +176,9 @@ jobs:
     # jj-daemon. The Test job runs it without JJ_DAEMON_BIN, where it passes
     # without checking anything. This job builds jj-daemon and jj from the jj
     # fork at the commit in ci/jj-fork-rev, with the fork's jjfsd-proto patched
-    # to this checkout, and runs the test with the daemon required. The
-    # acceptance harness in pashadia/jj#49 pins jjfsd and jj-daemon the same
-    # way: one commit, bumped deliberately.
+    # to this checkout, and runs the test with the daemon required, once for
+    # each of the two jjfsd binaries. The acceptance harness in pashadia/jj#49
+    # pins jjfsd and jj-daemon the same way: one commit, bumped deliberately.
     name: Conformance (real jj-daemon)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -296,7 +296,9 @@ jobs:
           JJ_VFS_REQUIRE_DAEMON: "1"
           # Fail, rather than skip, the FUSE mount test.
           JJ_VFS_REQUIRE_E2E: "1"
-        run: cargo test -p jjfsd --test conformance
+        run: |
+          cargo test -p jjfsd --test conformance
+          cargo test -p jjfsd-core-vfs --test conformance_as_jjfsd
 
       - name: Check that the tests left no FUSE mount behind
         if: ${{ !cancelled() && steps.fuse-tmp.outcome == 'success' }}

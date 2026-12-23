@@ -33,6 +33,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -87,6 +88,8 @@ struct Watch {
     openers: HashSet<Option<u32>>,
     /// The operation that panics, at once or while its answer waits.
     panics: Option<(&'static str, bool)>,
+    /// The answer of this operation is made and waits while this is set.
+    late: Option<&'static str>,
     /// Writes wait while this is set, until they are cancelled.
     hold: bool,
     /// The same for creates.
@@ -142,7 +145,7 @@ impl Changing {
     }
 
     /// Notes the change, and answers with what `run` does to the core.
-    fn change<T: 'static>(
+    fn change<T: Send + 'static>(
         &self,
         op: &'static str,
         arguments: String,
@@ -156,6 +159,14 @@ impl Changing {
         let changing = self.clone();
         if panics.is_some() {
             return Answer::pending(Wait::Short, || panic!("expected by the test"));
+        }
+        if self.watch().late == Some(op) {
+            let result = run(&self.fs.tree().core);
+            return Answer::pending(Wait::Short, move || {
+                changing.update(|watch| watch.waiting += 1);
+                changing.wait("the answer to go", |watch| watch.late != Some(op));
+                result
+            });
         }
         if !self.watch().holds(op) {
             return Answer::Ready(run(&self.fs.tree().core));
@@ -996,4 +1007,186 @@ fn a_create_of_a_killed_program_is_made() {
     let handles = (state.open.len(), state.wrong_releases);
     drop(state);
     assert_eq!(handles, (0, 0));
+}
+
+/// Like [`mount`], but the kernel keeps what it gets, for longer than a test.
+fn mount_kept(at: &MountPoint, fill: impl FnOnce(&Tree)) -> (Session, Changing, Invalidator) {
+    let tree = Tree::new(at.owner);
+    fill(&tree);
+    let fs = Changing::new(tree);
+    let invalidator = Invalidator::new();
+    let two = NonZeroUsize::new(2).unwrap();
+    let operations = Arc::new(ReadWrite::invalidated(fs.clone(), limits(two)));
+    let mut config = SessionConfig::invalidated("read-write", two);
+    config.cache = LONG;
+    let session = Session::mount(operations, &at.path, &config, &invalidator).unwrap();
+    (session, fs, invalidator)
+}
+
+/// The answers to its own changes included.
+#[test]
+fn the_kernel_does_not_ask_again_for_what_it_got() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let (session, fs, _) = mount_kept(&at, |tree| {
+        tree.file(ROOT, "f", b"text");
+        tree.symlink(ROOT, "link", "f");
+    });
+    let path = |name: &str| at.path.join(name);
+    fs::write(path("new"), b"new text").unwrap();
+    fs::create_dir(path("made")).unwrap();
+    fs::rename(path("new"), path("made/moved")).unwrap();
+    fs::set_permissions(path("f"), Permissions::from_mode(0o600)).unwrap();
+    let look = || {
+        assert_eq!(fs::read(path("f")).unwrap(), b"text");
+        assert_eq!(fs::metadata(path("f")).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_link(path("link")).unwrap(), Path::new("f"));
+        assert_eq!(fs::read(path("made/moved")).unwrap(), b"new text");
+        assert_eq!(fs::metadata(path("made/moved")).unwrap().len(), 8);
+        assert!(fs::metadata(&at.path).unwrap().is_dir());
+        assert_eq!(errno(fs::metadata(path("none"))), libc::ENOENT);
+    };
+    look();
+    let asked = || ["lookup", "getattr", "read", "readlink"].map(|op| fs.fs.calls(op));
+    let before = asked();
+    look();
+    assert_eq!(asked(), before);
+    session.unmount().unwrap();
+}
+
+#[test]
+fn the_kernel_keeps_no_failure() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let mut ino = ROOT;
+    let (session, fs, _) = mount_kept(&at, |tree| ino = tree.file(ROOT, "f", b"text"));
+    let path = at.path.join("f");
+    fs.fs.update(|state| {
+        state.broken.insert(ino);
+    });
+    for _ in 0..2 {
+        fs::read(&path).unwrap_err();
+    }
+    fs.fs.update(|state| state.broken.clear());
+    assert_eq!(fs::read(&path).unwrap(), b"text");
+    session.unmount().unwrap();
+}
+
+/// The file `d/f` grows from 4 to 8 bytes while `ask` waits for its answer,
+/// which is from before. `known` says whether the kernel knows the file.
+fn after_an_old_answer(
+    ask: impl FnOnce(&Path) + Send + 'static,
+    known: bool,
+    hold: impl FnOnce(&Changing, InodeId),
+) {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let (mut dir, mut ino) = (ROOT, ROOT);
+    let (session, fs, invalidator) = mount_kept(&at, |tree| {
+        dir = tree.directory(ROOT, "d");
+        ino = tree.file(dir, "f", b"text");
+    });
+    let path = at.path.join("d/f");
+    fs::metadata(at.path.join("d")).unwrap();
+    if known {
+        assert_eq!(fs::read(&path).unwrap(), b"text");
+        invalidator.attributes(ino);
+        invalidator.flush(PATIENCE).unwrap();
+    }
+    fs.fs.update(|state| state.answered_before = true);
+    hold(&fs, ino);
+    let asked = path.clone();
+    let asking = thread::spawn(move || ask(&asked));
+    let deadline = Instant::now() + PATIENCE;
+    while fs.fs.state().started + fs.watch().waiting == 0 {
+        assert!(Instant::now() < deadline, "nobody asks");
+        thread::sleep(Duration::from_millis(5));
+    }
+    fs.fs.tree().write(ino, b"new text");
+    invalidator.lookups(dir);
+    invalidator.inode(ino);
+    // It may have to wait for the answer, or not.
+    let told = invalidator.flush(Duration::from_millis(300));
+    fs.fs.release_all();
+    fs.update(|watch| watch.late = None);
+    asking.join().unwrap();
+    if told.is_err() {
+        invalidator.flush(PATIENCE).unwrap();
+    }
+    assert_eq!(fs::metadata(&path).unwrap().len(), 8);
+    assert_eq!(fs::read(&path).unwrap(), b"new text");
+    session.unmount().unwrap();
+}
+
+fn stat(path: &Path) {
+    fs::metadata(path).unwrap();
+}
+
+/// The kernel has no inode yet that it could be told of.
+#[test]
+fn an_old_answer_to_a_first_lookup_is_not_kept() {
+    after_an_old_answer(stat, false, |fs, _| {
+        fs.fs.update(|state| {
+            state.held_names.insert("f".into());
+        });
+    });
+}
+
+#[test]
+fn old_attributes_are_not_kept() {
+    after_an_old_answer(stat, true, |fs, ino| {
+        fs.fs.update(|state| {
+            state.held_attributes.insert(ino);
+        });
+    });
+}
+
+#[test]
+fn an_old_answer_to_a_change_of_attributes_is_not_kept() {
+    let chmod = |path: &Path| {
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    };
+    after_an_old_answer(chmod, true, |fs, _| {
+        fs.update(|watch| watch.late = Some("setattr"));
+    });
+}
+
+/// The kernel makes this change itself, so nobody tells it.
+#[test]
+fn old_attributes_of_a_directory_are_not_kept_after_a_new_name() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let mut dir = ROOT;
+    let (session, fs, invalidator) = mount_kept(&at, |tree| dir = tree.directory(ROOT, "d"));
+    let path = at.path.join("d");
+    let times = |shown: &fs::Metadata| (shown.modified().unwrap(), shown.nlink());
+    let before = times(&fs::metadata(&path).unwrap());
+    invalidator.attributes(dir);
+    invalidator.flush(PATIENCE).unwrap();
+    fs.fs.update(|state| {
+        state.answered_before = true;
+        state.held_attributes.insert(dir);
+    });
+    let asked = path.clone();
+    let asking = thread::spawn(move || fs::metadata(asked).unwrap());
+    fs.fs.wait("the answer", |state| state.started > 0);
+    // Only that one waits.
+    fs.fs.update(|state| state.held_attributes.clear());
+    fs::create_dir(path.join("made")).unwrap();
+    fs.fs.release_all();
+    assert_eq!(times(&asking.join().unwrap()), before);
+    let tree = fs.fs.tree();
+    let now = tree.core.getattr(&tree.op, dir).unwrap().attr;
+    let now = (now.mtime, u64::from(now.nlink));
+    assert_ne!(now, before);
+    assert_eq!(times(&fs::metadata(&path).unwrap()), now);
+    session.unmount().unwrap();
 }

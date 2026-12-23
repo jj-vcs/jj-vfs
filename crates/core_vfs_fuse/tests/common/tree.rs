@@ -136,6 +136,9 @@ pub struct State {
     pub holds_targets: bool,
     /// Opens of these files block their caller.
     pub held_opens: HashSet<InodeId>,
+    /// What is held is answered before the wait, so it can be out of date, and
+    /// waits until this is cleared.
+    pub answered_before: bool,
     /// The end of the connection comes too late for what is held: it succeeds.
     pub cancels_nothing: bool,
     /// Every held answer says how to cancel it, and it alone.
@@ -208,6 +211,7 @@ impl HeldFs {
     /// Lets every held answer go on, and holds no more.
     pub fn release_all(&self) {
         self.update(|state| {
+            state.answered_before = false;
             state.held.clear();
             state.held_names.clear();
             state.held_attributes.clear();
@@ -263,7 +267,7 @@ impl HeldFs {
     }
 
     /// The answer of `run`, once `held` is false.
-    fn hold<T>(
+    fn hold<T: Send + 'static>(
         &self,
         wait: Wait,
         held: impl Fn(&State) -> bool + Send + 'static,
@@ -273,6 +277,12 @@ impl HeldFs {
             return Answer::Ready(run(&self.0.tree.core));
         }
         self.update(|state| state.offered += 1);
+        let before = self.state().answered_before;
+        let (run, answered) = if before {
+            (None, Some(run(&self.0.tree.core)))
+        } else {
+            (Some(run), None)
+        };
         let mut offer = Offer {
             fs: self.clone(),
             started: false,
@@ -286,7 +296,11 @@ impl HeldFs {
             let (state, timeout) = shared
                 .changed
                 .wait_timeout_while(offer.fs.state(), PATIENCE, |state| {
-                    held(state) && !is_cancelled.load(Ordering::SeqCst)
+                    let held = match before {
+                        true => state.answered_before,
+                        false => held(state),
+                    };
+                    held && !is_cancelled.load(Ordering::SeqCst)
                 })
                 .unwrap();
             if is_cancelled.load(Ordering::SeqCst) {
@@ -299,7 +313,11 @@ impl HeldFs {
                 return Err(VfsError::from_errno(errno));
             }
             drop(state);
-            run(&shared.tree.core)
+            match (answered, run) {
+                (Some(result), _) => result,
+                (None, Some(run)) => run(&shared.tree.core),
+                (None, None) => unreachable!(),
+            }
         });
         match answer {
             Answer::Pending(pending) if self.state().cancels_each => {

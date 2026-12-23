@@ -320,3 +320,20 @@ fn a_refusal_after_a_flush_gave_up_fails_the_next_one() {
     assert_eq!(error.errno(), libc::ENOMEM);
     f.invalidator.flush(PATIENCE).unwrap();
 }
+
+/// The wait for the lookups comes before the inode, also if the inode was to be
+/// told of already: a lookup may bring what is out of date since.
+#[test]
+fn an_inode_is_told_of_again_after_the_lookups_of_a_later_change() {
+    let f = Fixture::new();
+    // In the way, so that the rest is pending together.
+    f.invalidator.inode(B);
+    assert_eq!(f.next(), "inode 11");
+    f.invalidator.inode(A);
+    for _ in 0..2 {
+        f.invalidator.lookups(InodeId::ROOT);
+        f.invalidator.inode(A);
+    }
+    f.finish(Ok(()));
+    assert_eq!(f.drain(), ["inode 10", "entry 1 /", "inode 10"]);
+}

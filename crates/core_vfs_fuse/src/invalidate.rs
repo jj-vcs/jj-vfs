@@ -20,11 +20,12 @@
 //!   sends.
 //! * Recording takes no lock but the queue's own and never waits for the
 //!   kernel, so it is allowed under inode locks.
-//! * The queue holds each pending invalidation once, so a blocked sender costs
-//!   memory for what changed, not for how often.
+//! * The queue holds each pending invalidation once, or once more after a new
+//!   wait for lookups, so a blocked sender costs memory for what changed, not
+//!   for how often.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -101,9 +102,16 @@ impl KernelCache {
     }
 }
 
+/// No entry can have this name. To drop an entry the kernel takes the lock of
+/// the directory, which a lookup holds until it has used its answer. Only then
+/// it finds that there is no such entry.
+const NO_NAME: &str = "/";
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Invalidation {
     Entry(InodeId, OsString),
+    /// Nothing to forget: a wait for the lookups in this directory.
+    Lookups(InodeId),
     Attributes(InodeId),
     /// Attributes and data. For a directory, its cached listing.
     Inode(InodeId),
@@ -134,8 +142,10 @@ struct Queue {
     /// was still in the kernel when the next one came.
     mounts: u64,
     pending: VecDeque<Invalidation>,
-    /// The content of `pending`.
-    known: HashSet<Invalidation>,
+    /// What is in `pending`, each with the number of its last delivery.
+    known: HashMap<Invalidation, u64>,
+    /// The number of the last [`Invalidation::Lookups`].
+    lookups: u64,
     /// Invalidations ever queued and ever delivered. The sender works in
     /// order, so the first `delivered` ones are done.
     queued: u64,
@@ -204,6 +214,17 @@ impl Invalidator {
         self.record(Invalidation::Entry(parent, name.to_owned()));
     }
 
+    /// Has the kernel finish the lookups in `parent` that run now, before it
+    /// hears of anything recorded after this.
+    ///
+    /// For a change of an inode in place, to be recorded before it: the answer
+    /// to a first lookup may be older than the change and still on its way. The
+    /// kernel has no inode yet then, so telling it of that one does nothing,
+    /// and it would keep the old attributes.
+    pub fn lookups(&self, parent: InodeId) {
+        self.record(Invalidation::Lookups(parent));
+    }
+
     /// Records that attributes of `ino` changed, and its data did not.
     pub fn attributes(&self, ino: InodeId) {
         self.record(Invalidation::Attributes(ino));
@@ -268,11 +289,23 @@ impl Invalidator {
 
     fn record(&self, invalidation: Invalidation) {
         let mut queue = self.queue();
-        if queue.attached && queue.known.insert(invalidation.clone()) {
-            queue.pending.push_back(invalidation);
-            queue.queued += 1;
-            self.shared.changed.notify_all();
+        if !queue.attached {
+            return;
         }
+        // Not enough if it comes before a wait for lookups.
+        let is_wait = matches!(invalidation, Invalidation::Lookups(_));
+        let known = queue.known.get(&invalidation);
+        if known.is_some_and(|number| is_wait || *number >= queue.lookups) {
+            return;
+        }
+        queue.queued += 1;
+        let number = queue.queued;
+        if is_wait {
+            queue.lookups = number;
+        }
+        queue.known.insert(invalidation.clone(), number);
+        queue.pending.push_back(invalidation);
+        self.shared.changed.notify_all();
     }
 
     /// Starts sending to `target`, until [`Self::detach`]. Fails if there is a
@@ -328,10 +361,13 @@ impl Invalidator {
                 continue;
             };
             // A change from now on needs another invalidation.
-            queue.known.remove(&next);
+            if queue.known.get(&next) == Some(&(queue.delivered + 1)) {
+                queue.known.remove(&next);
+            }
             drop(queue);
             let result = match &next {
                 Invalidation::Entry(parent, name) => target.entry(*parent, name),
+                Invalidation::Lookups(parent) => target.entry(*parent, OsStr::new(NO_NAME)),
                 Invalidation::Attributes(ino) => target.inode(*ino, -1, 0),
                 Invalidation::Inode(ino) => target.inode(*ino, 0, -1),
             };

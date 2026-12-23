@@ -101,7 +101,7 @@ use crate::classify::OVERLAY_GENERATION;
 use crate::control::ControlFailure;
 use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
-use crate::marker::MARKER_NAME;
+use crate::marker_tree::MARKER_NAME;
 use crate::nodes::DirectoryNode;
 use crate::nodes::MergeNodes;
 use crate::overlay::Overlay;

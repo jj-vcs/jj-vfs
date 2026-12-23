@@ -112,7 +112,7 @@ use crate::control::ControlFailure;
 use crate::control::SnapshotOutcome;
 use crate::local_file::JjFileState;
 use crate::local_file::LocalFile;
-use crate::marker::MARKER_NAME;
+use crate::marker_tree::MARKER_NAME;
 use crate::nodes::DirectoryNode;
 use crate::nodes::Nodes;
 use crate::nodes::SplitCopy;

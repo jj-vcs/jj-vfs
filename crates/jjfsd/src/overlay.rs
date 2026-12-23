@@ -112,6 +112,7 @@ use crate::overlay_index;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
+use crate::settling::NextStart;
 
 /// What the snapshot walk reads at its start, atomically.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -443,8 +444,9 @@ pub(crate) fn has_content(path: &Path) -> io::Result<bool> {
 }
 
 /// Moves every non-empty directory or file of `paths` into a new
-/// `<state_dir>/lost-<unix seconds>/`, keeping its name.
-fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
+/// `<state_dir>/lost-<unix seconds>/`, keeping its name. Returns that, if
+/// anything went there.
+fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<PathBuf>> {
     let mut lost: Option<PathBuf> = None;
     for dir in paths {
         if !has_content(dir)? {
@@ -470,15 +472,26 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
         let name = dir.file_name().unwrap_or_default();
         fs::rename(dir, target.join(name))?;
     }
-    if let Some(lost) = lost {
-        tracing::warn!(
-            "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` \
-             name the path of each staging file",
-            lost.display(),
-            manifest::MANIFEST,
-            manifest::ORIGINS,
+    Ok(lost)
+}
+
+/// Says what became of what an earlier jjfsd left, some of which is in `lost`.
+fn tell_of_leftovers(lost: &Path, next_start: NextStart) -> io::Result<()> {
+    if next_start == NextStart::ShowsThem && !has_content(&lost.join(LEFTOVER_DIRS[0]))? {
+        // `lost` has a list of the changes, and at most a copy of an upload.
+        tracing::info!(
+            "new and edited files that an earlier jjfsd left, and that no commit has, are at \
+             their places again. Renames and deletions of files that jj has may be undone"
         );
+        return Ok(());
     }
+    tracing::warn!(
+        "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` name \
+         the path of each staging file",
+        lost.display(),
+        manifest::MANIFEST,
+        manifest::ORIGINS,
+    );
     Ok(())
 }
 
@@ -1802,6 +1815,17 @@ impl Overlay {
     /// state directory. Files left by an earlier run are moved aside to a
     /// `lost-<unix seconds>` directory, never deleted.
     pub fn new(state_dir: &Path, root_tree_id: TreeId, signal: DirtySignal) -> io::Result<Self> {
+        Self::open(state_dir, root_tree_id, signal, NextStart::MovesThem)
+    }
+
+    /// [`Self::new`] for a mount that does `next_start` with the changes that
+    /// an earlier jjfsd left. Only what it says about them depends on that.
+    pub fn open(
+        state_dir: &Path,
+        root_tree_id: TreeId,
+        signal: DirtySignal,
+        next_start: NextStart,
+    ) -> io::Result<Self> {
         create_state_dir(state_dir)?;
         let lock = lock_state_dir(state_dir)?;
         let [staging_name, pins_name] = LEFTOVER_DIRS;
@@ -1809,10 +1833,13 @@ impl Overlay {
         let pins_dir = state_dir.join(pins_name);
         let manifest_path = state_dir.join(manifest::MANIFEST);
         let origins_path = state_dir.join(manifest::ORIGINS);
-        move_leftovers_aside(
+        let lost_dir = move_leftovers_aside(
             state_dir,
             &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
         )?;
+        if let Some(lost_dir) = lost_dir {
+            tell_of_leftovers(&lost_dir, next_start)?;
+        }
         let ignored_dir = state_dir.join(OVERLAY_DIR_NAME);
         let data_dir = ignored_dir.join("data");
         for dir in [&staging_dir, &pins_dir, &data_dir] {

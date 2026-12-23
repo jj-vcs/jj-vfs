@@ -90,6 +90,7 @@ use jjfsd::settling::CONTROL_ENDED;
 use jjfsd::settling::CountsChanges;
 use jjfsd::settling::EXIT_CHANGES_LEFT;
 use jjfsd::settling::NOT_ATTACHED;
+use jjfsd::settling::NextStart;
 use jjfsd::settling::Settle;
 use jjfsd::settling::Stopped;
 use jjfsd::settling::close_for_good;
@@ -276,8 +277,14 @@ fn serve(
     jjfsd::overlay::raise_open_file_limit();
     let (dirty_signal, dirty_receiver) = DirtySignal::new();
     let state = if writable.is_some() {
-        Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal.clone())
-            .map(|overlay| State::Writable(Arc::new(overlay)))
+        let signal = dirty_signal.clone();
+        Overlay::open(
+            &state_dir,
+            root_tree_id.clone(),
+            signal,
+            NextStart::ShowsThem,
+        )
+        .map(|overlay| State::Writable(Arc::new(overlay)))
     } else {
         // Nothing raises the signal: there are no changes to announce.
         ReadOnlyState::open(&state_dir).map(State::ReadOnly)

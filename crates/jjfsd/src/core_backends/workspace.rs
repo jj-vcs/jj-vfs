@@ -648,10 +648,11 @@ impl Workspace {
                 if let Some(fh) = fh {
                     workspace.check_open(ino, fh)?;
                 }
-                let file = perm.and_then(|perm| Some((workspace.states.file(ino)?, perm)));
-                let _handed = match &file {
-                    Some((file, perm)) => Some(file.hand_mode(*perm)?),
-                    None => None,
+                let node = perm.and_then(|perm| Some((workspace.states.node(ino)?, perm)));
+                let _handed = match &node {
+                    Some((Node::File(file), perm)) => Some(file.hand_mode(*perm)?),
+                    Some((Node::Directory(directory), perm)) => Some(directory.hand_mode(*perm)?),
+                    Some((Node::Symlink(_), _)) | None => None,
                 };
                 let mode = perm.map(u32::from);
                 core.setattr(&op, ino, mode, uid, gid, size, atime, mtime, ctime, fh)

@@ -995,20 +995,19 @@ impl DirectoryBackend for DirectoryBinding {
         Ok(self.children(&mut *self.state.lock()?)?.entries.len() as u64)
     }
 
-    /// The core asks for it only after a rename has taken the name away, and
-    /// that has added it, too. A hard link is refused: its step is missing.
+    /// The core asks for it for a hard link, and after a rename has taken the
+    /// name away, which has added it, too.
     fn add_child(
         &mut self,
         _context: &FsContext<'_>,
-        _name: OsString,
-        _inode_id: InodeId,
-        _file_type: FileType,
+        name: OsString,
+        ino: InodeId,
+        kind: FileType,
     ) -> VfsResult<()> {
         if self.is_renamed()? {
-            Ok(())
-        } else {
-            Err(read_only())
+            return Ok(());
         }
+        self.change_names(|directory| directory.link(&name, ino, kind))
     }
 
     fn remove_child(

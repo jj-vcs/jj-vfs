@@ -29,6 +29,9 @@
 //!   is back as in the tree, as with the default jjfsd. The record of what was
 //!   deleted goes, but if the disk refuses that line, a crash can bring the
 //!   file back, too.
+//! * **A hard link** is one more record, of the same bytes. Only ignored files
+//!   and symlinks get further names, and only ignored ones, as with the default
+//!   jjfsd. A file whose last name went gets no other: `ENOENT`.
 //! * **A file without a name** lives on while it is open. It writes no record
 //!   from then on: its path may belong to another file by now, whose record
 //!   that would replace.
@@ -373,6 +376,39 @@ impl DirectoryBinding {
         let node = Node::Directory(Arc::new(DirectoryState::local(children, perm)));
         let change = (!new.ignored).then(|| new.overlay.record_mutation());
         self.show(new, node, entry, change)
+    }
+
+    /// Gives the ignored file or symlink `child` the further name `name`, which
+    /// is ignored, too. The core has looked whether the name is free, and has
+    /// the locks of both.
+    pub(super) fn link(&self, name: &OsStr, child: InodeId, kind: FileType) -> VfsResult<()> {
+        let (states, overlay) = self.changes()?;
+        if name.len() > NAME_MAX {
+            return Err(VfsError::from_errno(libc::ENAMETOOLONG));
+        }
+        let before = self.state().before(self.ino(), &overlay, name)?;
+        // One that is only open still. A new name would bring nothing back that
+        // a restart could find.
+        let node = states.node(child);
+        if node.map_or(Ok(true), |node| node.is_unlinked())? {
+            return Err(VfsError::from_errno(libc::ENOENT));
+        }
+        let (dir, ino) = (INodeNo::from(self.ino()), INodeNo::from(child));
+        let new = before.new_name(self.ino(), false, None);
+        new.check_new_link(&overlay, &states.answers(), ino, kind)
+            .unwrap_or_else(|| Err(before.lacks_answers(&new)))?;
+
+        let (classifier, owned) = (overlay.classifier(), name.to_owned());
+        overlay.test_point("link:begin");
+        let recorded = classifier.record_link(ino, dir, &owned);
+        recorded.map_err(|error| index_error(&error))?;
+        overlay.test_point("link:recorded");
+        classifier.add_link(ino, dir, owned);
+        self.state().list(self.ino(), before.text, child, kind)?;
+        overlay.test_point("link:listed");
+        // A snapshot could report nothing of it: the name is ignored.
+        self.state()
+            .changed(self.ino(), &states, &overlay, &before, (None, Some(kind)))
     }
 
     /// Gives the directory itself the mode `perm`. Only an ignored one keeps it

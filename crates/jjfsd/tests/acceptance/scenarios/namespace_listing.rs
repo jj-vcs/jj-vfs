@@ -30,7 +30,7 @@ use crate::subject::Subject;
 
 #[test]
 fn namespace_listing() {
-    harness::run("namespace_listing", harness::MOUNT, |implementation| {
+    harness::run_reading("namespace_listing", harness::MOUNT, |implementation| {
         let mut tree = Tree::new()
             .file("top", "t")
             .file("l1/l2/l3/l4/deep", "d")
@@ -83,6 +83,9 @@ fn namespace_listing() {
             "an empty directory"
         );
 
+        if !harness::takes_changes("new and removed names, and changes of the marker") {
+            return;
+        }
         // New and removed names show in a listing.
         fs::write(at("wide/new"), "n").expect("create");
         fs::remove_file(at("wide/z")).expect("unlink");

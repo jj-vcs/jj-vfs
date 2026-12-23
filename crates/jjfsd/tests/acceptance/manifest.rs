@@ -41,7 +41,8 @@ pub fn record(name: &str, outcome: &str, binaries: &[(&str, &Binary)], details: 
     };
     let passthrough: Vec<String> = (binaries.iter())
         .map(|(_, binary)| match outcome {
-            "skipped" => "not measured".to_owned(),
+            // Nothing ran, so nothing is mounted to measure either.
+            "skipped" | "left out" => "not measured".to_owned(),
             _ => passthrough::measured(binary),
         })
         .collect();

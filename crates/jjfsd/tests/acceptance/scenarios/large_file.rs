@@ -45,7 +45,7 @@ fn big() -> Vec<u8> {
 
 #[test]
 fn large_file() {
-    harness::run("large_file", harness::MOUNT, |implementation| {
+    harness::run_reading("large_file", harness::MOUNT, |implementation| {
         let tree = Tree::new()
             .file("tracked-medium", medium())
             .file("tracked-big", big());
@@ -68,6 +68,9 @@ fn large_file() {
             "the size of the big tracked file"
         );
 
+        if !harness::takes_changes("files written through the mount, and their snapshot") {
+            return;
+        }
         // Written through the mount, then read back.
         fs::write(subject.join("new-medium"), medium()).expect("write medium");
         fs::write(subject.join("new-big"), big()).expect("write big");

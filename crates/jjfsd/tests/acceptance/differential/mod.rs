@@ -184,6 +184,17 @@ fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
         let binaries = [("baseline", pair.baseline), ("candidate", pair.candidate)];
         manifest::record(&format!("differential/{name}"), outcome, &binaries, details);
     };
+    if leaves_all_out(&pair) {
+        // Every sequence snapshots and checks out at least.
+        record(
+            "left out",
+            &[("left_out", "both mounts have to take changes".to_owned())],
+        );
+        harness::loud(&format!(
+            "LEFT OUT differential/{name}: it needs two mounts that take changes"
+        ));
+        return;
+    }
     let (result, expired) = watch::watched(STEP_LIMIT, || {
         harness::prerequisites(&format!("differential/{name}"), harness::MOUNT).then(|| body(&pair))
     });
@@ -200,7 +211,15 @@ fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
     }
 }
 
+/// Whether a run leaves every sequence out: one of the two only reads.
+fn leaves_all_out(pair: &Pair) -> bool {
+    [pair.baseline, pair.candidate]
+        .iter()
+        .any(|binary| binary.implementation.only_reads())
+}
+
 fn run_profile(profile: &Profile) {
+    let left_out = leaves_all_out(&pair());
     let seeds: Vec<u64> = match std::env::var("JJFSD_DIFF_SEEDS") {
         Err(_) => profile.seeds.to_vec(),
         Ok(list) => list
@@ -235,7 +254,7 @@ fn run_profile(profile: &Profile) {
             succeeded.extend(report.succeeded.iter().cloned());
             settle(pair, &trace, &report)
         });
-        if trace.steps.is_empty() {
+        if trace.steps.is_empty() && !left_out {
             return; // FUSE is missing, and `run` has said so.
         }
         trace.mode = Mode::Sparse;
@@ -248,6 +267,9 @@ fn run_profile(profile: &Profile) {
         "the profile {} has no seeds",
         profile.name
     );
+    if left_out {
+        return; // Nothing ran, so no operation has succeeded.
+    }
     if std::env::var_os("JJFSD_DIFF_SEEDS").is_none() && length >= profile.steps {
         let idle: Vec<_> = (profile.weights.iter().map(|(_, verb)| *verb))
             .filter(|verb| !succeeded.contains(*verb))
@@ -402,6 +424,65 @@ mod self_test {
     use super::side::Aspect;
     use super::*;
 
+    /// Every sequence of a profile is listed in the manifest as left out, so
+    /// that a run of a jjfsd that only reads can be read back from it. The
+    /// profile runs in a child, which names a stand-in for that jjfsd: nothing
+    /// asks more of it than its `--version`.
+    #[test]
+    fn a_profile_left_out_is_recorded_sequence_by_sequence() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stand_in = dir.path().join("jjfsd-core-vfs");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&stand_in)
+            .unwrap()
+            .write_all(b"#!/bin/sh\necho 'dispatcher: core_vfs'\necho 'jj-lib: none'\n")
+            .unwrap();
+        let manifest = dir.path().join("manifest");
+        let mut child = std::process::Command::new("timeout");
+        child
+            .arg("60")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "differential::read_only_profile"])
+            .env(crate::harness::IMPL_VAR, "core_vfs_read_only")
+            .env(BIN_VAR, &stand_in)
+            .env(manifest::MANIFEST_VAR, &manifest);
+        for name in [
+            BASELINE_BIN,
+            "JJFSD_DIFF_BASELINE_IMPL",
+            CANDIDATE_BIN,
+            CANDIDATE_IMPL,
+            "JJFSD_DIFF_SEEDS",
+        ] {
+            child.env_remove(name);
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let recorded = std::fs::read_to_string(&manifest).unwrap();
+        assert_eq!(
+            recorded.lines().count(),
+            2 * READ_ONLY.seeds.len(),
+            "{recorded}"
+        );
+        for seed in READ_ONLY.seeds {
+            for mode in ["every-step", "sparse"] {
+                let name = format!("\"differential/read-only-{seed}/{mode}\"");
+                assert!(
+                    recorded.lines().any(|line| line.contains(&name)
+                        && line.contains("\"outcome\":\"left out\"")
+                        && line.contains("\"left_out\":")),
+                    "{name}: {recorded}"
+                );
+            }
+        }
+    }
+
     /// A fault of the observing side alone: the executable bits of the
     /// candidate's files are not seen. Production code knows nothing of it.
     fn hide_executable_bits(facts: &mut side::Facts) {
@@ -415,7 +496,7 @@ mod self_test {
     }
 
     fn legacy_twice(tamper: Option<fn(&mut side::Facts)>) -> Option<Pair<'static>> {
-        let legacy = Binary::under_test(Implementation::from_env());
+        let legacy = Binary::for_self_tests();
         harness::prerequisites("differential self test", harness::MOUNT).then_some(Pair {
             baseline: legacy,
             candidate: legacy,
@@ -436,7 +517,7 @@ mod self_test {
             (CANDIDATE_BIN, CANDIDATE_IMPL)
         );
 
-        let one = Binary::under_test(Implementation::from_env());
+        let one = Binary::for_self_tests();
         let mut other = one.clone();
         assert_eq!(check_two(false, one, &other), Ok(()));
         let error = check_two(true, one, &other).unwrap_err();

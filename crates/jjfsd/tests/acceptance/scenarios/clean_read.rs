@@ -50,7 +50,7 @@ fn tree() -> Tree {
 
 #[test]
 fn clean_read() {
-    harness::run("clean_read", harness::MOUNT, |implementation| {
+    harness::run_reading("clean_read", harness::MOUNT, |implementation| {
         let mut subject = Subject::start(implementation, &tree());
 
         // Recorded from the legacy implementation.
@@ -95,6 +95,9 @@ fn clean_read() {
             "reading through a dangling symlink"
         );
 
+        if !harness::takes_changes("a snapshot") {
+            return;
+        }
         let changes = subject.snapshot().expect("snapshot of a clean mount");
         check!(
             changes.is_empty(),

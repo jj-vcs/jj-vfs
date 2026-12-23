@@ -230,6 +230,33 @@ fn a_wait_of_zero_still_removes_the_mount() {
     assert_eq!(mounted_source(&place.mount()), None);
 }
 
+/// A stop that was cut short leaves a session behind that still answers and
+/// notes file times. Nobody else may take the state directory before it is
+/// gone, and that is when the process is.
+#[test]
+fn the_state_directory_stays_locked_until_the_process_ends() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let place = Place::new();
+    let mut jjfsd = start_with_wait(&place, &server, Which::CoreVfs, "0");
+    let _shell = Shell::new(&place);
+    let lock = File::open(place.state().join("lock")).unwrap();
+    jjfsd.sigterm();
+    let deadline = Instant::now() + SOON;
+    // The lock first: then a process that still runs had let go of it.
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "it keeps the lock");
+        std::hint::spin_loop();
+    }
+    // An ending process loses its memory, and with it this link, before its
+    // open files.
+    let runs = fs::read_link(format!("/proc/{}/exe", jjfsd.id()));
+    assert!(runs.is_err(), "it let go of the lock and still runs");
+    assert_eq!(exit_within(&mut jjfsd, SOON).code(), Some(0));
+}
+
 /// Stops ours with `--shutdown-wait 0` and a helper that runs `unmount` instead
 /// of unmounting. Returns the exit status, the log and the helper's directory.
 fn stop_with_helper(unmount: &str) -> (Option<i32>, String, tempfile::TempDir) {

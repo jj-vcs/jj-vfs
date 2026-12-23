@@ -28,6 +28,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -261,6 +262,70 @@ fn changes_of_one_file_from_many_threads_keep_every_byte() {
         assert_eq!(shown(&place), before);
         kill(ours);
     }
+}
+
+/// Like the log of several processes: each thread opens the file itself. What
+/// was answered is there after a kill, once and in the order of its writer.
+#[test]
+fn appends_of_many_writers_are_all_there_after_a_kill() {
+    const WRITERS: usize = 8;
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let mut checked = 0;
+    for round in 0..6 {
+        let place = Place::new();
+        let ours = start(&place, &server);
+        let path = place.mount().join("a.txt");
+        // The kill comes after every open, however slow the machine is.
+        let opened = Arc::new(Barrier::new(WRITERS + 1));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (path, opened) = (path.clone(), opened.clone());
+                std::thread::spawn(move || {
+                    let mut file = File::options().append(true).open(path).unwrap();
+                    opened.wait();
+                    // One write for each.
+                    let line = |n| format!("{writer}-{n:06}\n").into_bytes();
+                    (0..)
+                        .take_while(|n| file.write_all(&line(*n)).is_ok())
+                        .count()
+                })
+            })
+            .collect();
+        opened.wait();
+        std::thread::sleep(Duration::from_millis(40 + round * 20));
+        kill(ours);
+        let answered = writers.into_iter().map(|writer| writer.join().unwrap());
+        let answered: Vec<usize> = answered.collect();
+        for which in [Which::CoreVfs, Which::Legacy] {
+            let jjfsd = match which {
+                Which::CoreVfs => start(&place, &server),
+                Which::Legacy => place.start(which, &server),
+            };
+            let read = fs::read_to_string(&path).unwrap();
+            let lines = read.strip_prefix("alpha").unwrap();
+            // The kill can cut the last one, which nobody was told of.
+            for (writer, answered) in answered.iter().enumerate() {
+                let own = lines.lines().filter(|line| line.len() == 8);
+                let own: Vec<_> = own
+                    .filter(|line| line.starts_with(&format!("{writer}-")))
+                    .collect();
+                assert!(
+                    own.len() >= *answered,
+                    "{writer}: {} of {answered}",
+                    own.len()
+                );
+                let expected = (0..own.len()).map(|n| format!("{writer}-{n:06}"));
+                assert!(own.into_iter().eq(expected), "writer {writer}");
+            }
+            kill(jjfsd);
+        }
+        checked += answered.iter().sum::<usize>();
+    }
+    eprintln!("MEASURED {checked} answered appends were checked");
+    assert!(checked > 0);
 }
 
 /// Writers that note each write once it is answered, and a kill in between.

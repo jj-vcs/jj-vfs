@@ -107,6 +107,12 @@ use crate::overlay_index::PersistKind;
 #[cfg(test)]
 mod tests;
 
+/// The offset of a write that goes to the end of the file. The core hands an
+/// offset on as it is, and has no word for an append. Only under its inode lock
+/// can nothing move the end between the look at it and the write. No file is
+/// that long.
+pub(super) const AT_THE_END: u64 = i64::MAX as u64;
+
 /// A file as its tree entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeFile {
@@ -888,6 +894,11 @@ impl FileBackend for FileBinding {
         if !inner.file.is_dirty() {
             self.begin(&mut inner, &overlay, None, None)?;
         }
+        let offset = if offset == AT_THE_END {
+            inner.file.dirty_attr(context.clock)?.size
+        } else {
+            offset
+        };
         let fetch = &mut nothing_to_fetch;
         inner
             .file

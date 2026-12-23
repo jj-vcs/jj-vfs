@@ -99,6 +99,7 @@ use super::change::ChangeFetch;
 use super::change::Prepared;
 use super::directory::DIRECTORY_HANDLE;
 use super::directory::DirectoryState;
+use super::file::AT_THE_END;
 use super::file::Came;
 use super::file::ChangePlan;
 use super::file::ContentFetch;
@@ -474,7 +475,9 @@ impl Workspace {
     }
 
     /// Writes all of `data`, or fails. Bytes before a failure may be there
-    /// then, as with any file.
+    /// then, as with any file. With `O_APPEND` among the `flags` it writes at
+    /// the end that the file has when its turn comes, whatever `offset` is. So
+    /// no two appends overwrite each other.
     pub fn write(
         self: &Arc<Self>,
         op: &OpContext,
@@ -482,7 +485,13 @@ impl Workspace {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
+        flags: OpenFlags,
     ) -> Reply<u32> {
+        let offset = match offset {
+            _ if flags.contains(libc::O_APPEND) => AT_THE_END,
+            AT_THE_END.. => return Reply::Ready(Err(VfsError::from_errno(libc::EFBIG))),
+            offset => offset,
+        };
         let op = *op;
         let write = move |workspace: &Self, data: &[u8]| {
             workspace.shared(|core| {

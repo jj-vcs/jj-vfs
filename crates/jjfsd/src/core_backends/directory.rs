@@ -36,8 +36,8 @@
 //! * **Directories without a tree** are made here or by an earlier jjfsd, and
 //!   have their listing from the start. What an earlier jjfsd left in one that
 //!   has a tree is there when its listing first shows (see [`super::restore`]).
-//! * **Files and symlinks can be removed** (see [`super::names`]). Every other
-//!   change fails with `EROFS`.
+//! * **Files can be made, and files and symlinks removed** (see
+//!   [`super::names`]). Every other change fails with `EROFS`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -66,6 +66,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
+use super::answers::Answers;
+use super::answers::NewName;
 use super::file::TreeFile;
 use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
@@ -81,9 +83,11 @@ use crate::cas::TreeEntry;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::classify::Classifier;
+use crate::classify::GITIGNORE_NAME;
 use crate::content::FAILURE_HOLD;
 use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::ChangeTable;
+use crate::overlay::Overlay;
 use crate::tree_pages::read_whole_tree;
 
 #[cfg(test)]
@@ -295,6 +299,36 @@ impl Children {
         }
     }
 
+    /// Tells the classifier which file has the rules of the directory `dir`.
+    /// One that is as in the tree gets its inode here, which says where its
+    /// bytes are from then on. The caller holds no state lock.
+    pub(super) fn bind_rules(
+        &mut self,
+        states: &InodeStates,
+        overlay: &Overlay,
+        dir: InodeId,
+        tree: Option<&TreeDirectory>,
+        owner: &UserContext,
+    ) -> VfsResult<()> {
+        let classifier = overlay.classifier();
+        let file = self.get_mut(OsStr::new(GITIGNORE_NAME));
+        let file = file.filter(|child| child.kind == FileType::RegularFile);
+        let slot = file.as_ref().map(|child| INodeNo::from(child.ino));
+        if let Some(child) = file {
+            if let (Some(tree), Some(entry)) = (tree, &child.entry)
+                && let Some(registration) = child.reserved.take()
+            {
+                let node = tree.child(GITIGNORE_NAME, entry.clone());
+                states.staged(dir, registration, node).publish(owner);
+            }
+            if let Some(state) = states.file(child.ino) {
+                state.attach_rules(classifier.cell_for(INodeNo::from(child.ino)))?;
+            }
+        }
+        classifier.set_dir_gitignore(INodeNo::from(dir), slot);
+        Ok(())
+    }
+
     /// Makes the tree entry `name` one of `kind` that is not as in the tree,
     /// and returns the number it had. The caller publishes the inode under it.
     pub(super) fn replace(&mut self, name: &str, kind: FileType) -> Option<Registration> {
@@ -437,7 +471,7 @@ impl DirectoryState {
             states.forget_other_times(&tree.origin_path, children.offsets.keys());
         }
         let error = match loaded {
-            Ok(children) => return self.show(ino, version, children, states, guard),
+            Ok(children) => return self.show(ino, (&tree, version), children, states, guard),
             Err(error) => error,
         };
         let mut inner = self.lock()?;
@@ -451,12 +485,12 @@ impl DirectoryState {
         Err(error)
     }
 
-    /// Lists `children`, which were read for `version`, and what an earlier
-    /// jjfsd left here.
+    /// Lists `children`, which were read from `tree` for `version`, and what an
+    /// earlier jjfsd left here.
     fn show(
         &self,
         ino: InodeId,
-        version: u64,
+        (tree, version): (&TreeDirectory, u64),
         mut children: Children,
         states: &Arc<InodeStates>,
         guard: &WorkspaceGuard,
@@ -484,8 +518,15 @@ impl DirectoryState {
                 return Err(error);
             }
             drop(ManuallyDrop::into_inner(index));
+            states.bind_rules(ino, Some(tree), &mut children)?;
             self.lock()?.listing = Listing::Loaded(children);
             return Ok(());
+        }
+        // So that no checkout comes between the look at the version and the
+        // end.
+        let _with_others = guard.shared();
+        if self.lock()?.version == version {
+            states.bind_rules(ino, Some(tree), &mut children)?;
         }
         let mut inner = self.lock()?;
         if inner.version == version {
@@ -503,6 +544,30 @@ impl DirectoryState {
             ));
         }
         Ok(())
+    }
+
+    /// Fetches what is missing to judge the new entry `name` of the directory
+    /// `ino`, on top of the `known`. Called with no lock held.
+    pub(super) fn fetch_answers(
+        &self,
+        (ino, name, is_dir): (InodeId, &OsStr, bool),
+        known: Answers,
+        overlay: &Overlay,
+        source: &RequestSource<'_>,
+    ) -> VfsResult<Answers> {
+        let (base_path, base_kind) = {
+            let inner = self.lock()?;
+            let base_path = inner.tree.as_ref().map(|tree| tree.origin_path.clone());
+            (base_path, inner.table.base_kind(name))
+        };
+        let new = NewName {
+            dir: ino,
+            base_path: base_path.as_deref(),
+            name,
+            is_dir,
+            base_kind,
+        };
+        known.fetch(&new, overlay, source)
     }
 
     /// Shows `time` instead of the clock at the first `getattr`, unless a time
@@ -732,8 +797,12 @@ impl DirectoryBackend for DirectoryBinding {
         self.change_names(|directory| directory.remove(name))
     }
 
-    fn mknod(&mut self, _context: &FsContext<'_>, _name: &OsStr, _mode: u32) -> VfsResult<InodeId> {
-        Err(read_only())
+    fn mknod(&mut self, _context: &FsContext<'_>, name: &OsStr, mode: u32) -> VfsResult<InodeId> {
+        if !matches!(mode & libc::S_IFMT, 0 | libc::S_IFREG) {
+            // As in the default jjfsd: jj has no such entries.
+            return Err(VfsError::from_errno(libc::ENOTSUP));
+        }
+        self.change_names(|directory| directory.make_file(name, (mode & 0o7777) as u16))
     }
 
     fn mkdir(&mut self, _context: &FsContext<'_>, _name: &OsStr, _mode: u32) -> VfsResult<InodeId> {

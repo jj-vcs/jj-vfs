@@ -14,11 +14,17 @@
 
 //! How the entries of a directory come and go.
 //!
-//! * **In this order:** what can be missing or refused, the state in memory,
-//!   the record in the index.
+//! * **In this order:** what can be missing or refused, the bytes file, the
+//!   record in the index, the state in memory. A request that lacks something
+//!   of jj-daemon's or that fails leaves everything as it was. Nothing after
+//!   the record can fail. So a restart finds a new file from the moment it is
+//!   answered, and an empty bytes file without a record at the worst.
 //! * **The inode locks order it.** The core holds that of the directory, and
 //!   that of an entry that goes. The guard is held with others, so no lookup in
 //!   another directory waits while the index is written.
+//! * **Every new file has a record,** like every changed one. For an ignored
+//!   one it says that. A record of another one is kept until a checkout has the
+//!   file in its tree.
 //! * **A deletion is in no record** if the tree has the name: after a crash it
 //!   is back as in the tree, as with the default jjfsd. The record of what was
 //!   deleted goes, but if the disk refuses that line, a crash can bring the
@@ -38,19 +44,36 @@ use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs_reimpl::types::INodeNo;
 
+use super::Missing;
+use super::NotLocal;
+use super::answers::NewName;
+use super::change::Prepared;
 use super::directory::DirectoryBinding;
+use super::file::FileState;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
 use super::read_only;
+use crate::classify::GITIGNORE_NAME;
+use crate::classify::index_error;
+use crate::local_file::LocalFile;
 use crate::name_rules::EntryChange;
+use crate::name_rules::already_exists;
 use crate::name_rules::check_name;
 use crate::overlay::Overlay;
+use crate::overlay_index::Persist;
+use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;
+
+/// The longest name that can be made, in bytes, as on Linux. The default jjfsd
+/// can't look up a longer one.
+const NAME_MAX: usize = 255;
 
 /// A name before it changes.
 struct Before<'a> {
     name: &'a OsStr,
     text: &'a str,
+    /// Of the directory, in the mount.
+    dir_path: String,
     /// Of the tree that the directory was read from, if any.
     base_path: Option<String>,
     /// What that tree has under the name.
@@ -107,6 +130,11 @@ impl DirectoryBinding {
             .to_str()
             .ok_or_else(|| VfsError::invalid_argument("not UTF-8"))?;
         let classifier = overlay.classifier();
+        // A directory that was removed has no place for a name.
+        let gone = || VfsError::from_errno(libc::ENOENT);
+        let dir_path = classifier
+            .dir_path(INodeNo::from(self.ino()))
+            .ok_or_else(gone)?;
         let mut inner = self.lock()?;
         let children = self.children(&mut inner)?;
         let child = children.get(name).map(|child| (child.ino, child.kind));
@@ -114,10 +142,105 @@ impl DirectoryBinding {
         Ok(Before {
             name,
             text,
+            dir_path,
             base_path: inner.tree.as_ref().map(|tree| tree.origin_path.clone()),
             base_kind: inner.table.base_kind(name),
             child,
         })
+    }
+
+    /// Whether the new entry is ignored. Fails if something is missing to tell.
+    fn is_ignored(
+        &self,
+        states: &InodeStates,
+        overlay: &Overlay,
+        before: &Before<'_>,
+        is_dir: bool,
+    ) -> VfsResult<bool> {
+        let new = NewName {
+            dir: self.ino(),
+            base_path: before.base_path.as_deref(),
+            name: before.name,
+            is_dir,
+            base_kind: before.base_kind,
+        };
+        new.is_ignored(overlay, &states.answers()).ok_or_else(|| {
+            let missing = Missing::Answers {
+                name: before.name.to_owned(),
+                is_dir,
+            };
+            NotLocal::error(self.ino(), missing, &before.dir_path)
+        })
+    }
+
+    /// Makes an empty file with the mode `perm`.
+    pub(super) fn make_file(&self, name: &OsStr, perm: u16) -> VfsResult<InodeId> {
+        let (states, overlay) = self.changes()?;
+        if name.len() > NAME_MAX {
+            return Err(VfsError::from_errno(libc::ENAMETOOLONG));
+        }
+        let before = self.before(&overlay, name)?;
+        if before.child.is_some() {
+            return Err(already_exists(name));
+        }
+        let ignored = self.is_ignored(&states, &overlay, &before, false)?;
+
+        let classifier = overlay.classifier();
+        let registration = states.reserve(self.ino())?;
+        let (dir, ino) = (INodeNo::from(self.ino()), INodeNo::from(registration.ino()));
+        let bytes = Prepared::empty(&overlay, 0)?;
+        let data = bytes.path().file_name().unwrap_or_default();
+        let entry = Persist {
+            kind: PersistKind::File {
+                executable: perm & 0o111 != 0,
+            },
+            data: data.to_string_lossy().into_owned(),
+            perm: Some(perm),
+        };
+        overlay.test_point("create:kept");
+        let owned = before.name.to_owned();
+        let recorded = if ignored {
+            classifier.record_new(dir, &owned, &entry)
+        } else {
+            let path = join_path(&before.dir_path, before.text);
+            classifier.record_change(&path, &entry, ino)
+        };
+        recorded.map_err(|error| index_error(&error))?;
+        overlay.test_point("create:recorded");
+
+        let bytes = bytes.use_up();
+        let (mut file, change) = if ignored {
+            (LocalFile::new_overlay(bytes, perm, ino), None)
+        } else {
+            let generation = overlay.record_mutation();
+            let file = LocalFile::new_empty(bytes, generation, perm);
+            (file, Some(generation))
+        };
+        file.local.unwritten = false;
+        file.own_bytes_by(overlay.classifier_handle());
+        if name == GITIGNORE_NAME {
+            file.attach_rules(classifier.cell_for(ino));
+        }
+        if ignored {
+            classifier.mark_ignored(ino, dir, owned, entry);
+        }
+        let node = Node::File(Arc::new(FileState::local(file)));
+        let ino = states.publish_local(self.ino(), registration, node)?;
+        overlay.test_point("create:published");
+        {
+            let mut inner = self.lock()?;
+            let children = self.children(&mut inner)?;
+            children.add(before.text.to_owned(), ino, FileType::RegularFile);
+        }
+        overlay.test_point("create:listed");
+        self.changed(
+            &states,
+            &overlay,
+            &before,
+            change,
+            Some(FileType::RegularFile),
+        )?;
+        Ok(ino)
     }
 
     /// Takes the name of a file or symlink away. `None` if nothing has it.
@@ -156,7 +279,7 @@ impl DirectoryBinding {
         let reported = before.base_kind.is_some() || !ignored;
         let change = reported.then(|| overlay.record_mutation());
         overlay.add_orphan(ino);
-        self.changed(&states, &before, change)?;
+        self.changed(&states, &overlay, &before, change, None)?;
         Ok(Some(child))
     }
 
@@ -165,8 +288,10 @@ impl DirectoryBinding {
     fn changed(
         &self,
         states: &InodeStates,
+        overlay: &Overlay,
         before: &Before<'_>,
         generation: Option<u64>,
+        now: Option<FileType>,
     ) -> VfsResult<()> {
         let mut own_time = false;
         if let Some(generation) = generation {
@@ -186,6 +311,15 @@ impl DirectoryBinding {
         }
         if let (true, Some(path)) = (own_time, &before.base_path) {
             states.forget_time(path);
+        }
+        if before.name == GITIGNORE_NAME {
+            let classifier = overlay.classifier();
+            let mut inner = self.lock()?;
+            let file = self.children(&mut inner)?.get(before.name);
+            let file = file.filter(|_| now == Some(FileType::RegularFile));
+            let file = file.map(|child| INodeNo::from(child.ino));
+            classifier.set_dir_gitignore(INodeNo::from(self.ino()), file);
+            classifier.mark_rules_changed();
         }
         Ok(())
     }

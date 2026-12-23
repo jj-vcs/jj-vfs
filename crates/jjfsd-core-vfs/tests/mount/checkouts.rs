@@ -22,6 +22,7 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -659,7 +660,7 @@ fn a_full_disk_refuses_a_checkout_that_needs_room_and_loses_nothing() {
     let place = Place::new();
     let meet = tempfile::tempdir().unwrap();
     let jjfsd = command(&place, &server);
-    let mut namespace = std::process::Command::new("unshare");
+    let mut namespace = Command::new("unshare");
     namespace
         .args([
             "-rm",
@@ -962,6 +963,126 @@ fn a_new_stream_does_not_wait_for_a_checkout_that_is_held_up() {
         &mut command(&held.place, &held.server),
         held.ours,
     );
+}
+
+/// The mount goes away while the kernel still has something to forget. There is
+/// nobody left who could see old content then.
+#[test]
+fn an_unmount_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
+    if !can_mount() {
+        return;
+    }
+    let mut held = held_up();
+    let asked = Instant::now();
+    let unmounted = Command::new("fusermount3")
+        .arg("-uz")
+        .arg(held.place.mount())
+        .status();
+    assert!(unmounted.unwrap().success());
+    let ended = within(PATIENCE, move || held.ours.wait()).0.unwrap();
+    eprintln!(
+        "MEASURED an unmount in a checkout: {:?}, {ended}",
+        asked.elapsed()
+    );
+    held.read.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    *held.server.daemon.fake.read_stall_after.lock().unwrap() = None;
+    applied(&held.server, &held.root);
+    let ours = start(&held.place, &held.server);
+    let mut session = attached(&mut held.server);
+    let text = |name: &str| fs::read_to_string(held.place.mount().join(name)).unwrap();
+    assert_eq!(text("a.txt"), "another");
+    assert_eq!(text("b.txt"), "meanwhile");
+    let result = snapshot(&held.server, &mut session).unwrap();
+    assert_eq!(reported(&held.server, &result)["b.txt"].0, "meanwhile");
+    stop_with(
+        Left::Changes,
+        &held.place,
+        &mut command(&held.place, &held.server),
+        ours,
+    );
+}
+
+/// A lookup, a read, a write and a `mkdir` in a directory that a checkout
+/// changes, while jj-daemon answers none of them. The kernel holds the lock of
+/// the directory for the lookup, and the `mkdir` and the checkout wait for
+/// that.
+#[test]
+fn requests_in_a_directory_that_a_checkout_changes_all_end_and_so_does_that() {
+    if !can_mount() {
+        return;
+    }
+    let base = Tree::new()
+        .symlink("dir/link", "old target")
+        .file("dir/read", "old")
+        .file("dir/written", "old")
+        .file("dir/gone", "gone");
+    let next = Tree::new()
+        .symlink("dir/link", "new target")
+        .file("dir/read", "new")
+        .file("dir/written", "new")
+        .file("dir/added", "added");
+    let mut server = Server::new(&base);
+    let root = next.load(&server.daemon.fake);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let dir = place.mount().join("dir");
+    // So that the opens below need no answer.
+    for name in ["read", "written", "gone"] {
+        fs::metadata(dir.join(name)).unwrap();
+    }
+    let fake = server.daemon.fake.clone();
+    *fake.read_stall_after.lock().unwrap() = Some(0);
+    *fake.hang_read_symlink.lock().unwrap() = true;
+    let (done, ended) = mpsc::channel();
+    let request = |name: &'static str, call: Box<dyn FnOnce() + Send>| {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            call();
+            done.send(name).unwrap();
+        });
+    };
+    let at = |name: &str| dir.join(name);
+    let (link, read, written, made) = (at("link"), at("read"), at("written"), at("made"));
+    // What each gets is for other tests.
+    request("lookup", Box::new(move || drop(fs::symlink_metadata(link))));
+    request("read", Box::new(move || drop(fs::read(read))));
+    request(
+        "write",
+        Box::new(move || drop(open_to_write(written).map(|file| file.write_all_at(b"W", 0)))),
+    );
+    let deadline = Instant::now() + PATIENCE;
+    let waits = |call: &str| fake.seen().iter().any(|seen| seen.starts_with(call));
+    while !waits("read_symlink") || !waits("read_file") {
+        assert!(Instant::now() < deadline, "{:?}", fake.seen());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    request("mkdir", Box::new(move || fs::create_dir(made).unwrap()));
+    std::thread::sleep(Duration::from_millis(200));
+    let asked = Instant::now();
+    ask(&session, &root, Some(0), &[]);
+    let mut names: Vec<_> = (0..4)
+        .map(|_| ended.recv_timeout(PATIENCE * 2).unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["lookup", "mkdir", "read", "write"]);
+    // The answer has a deadline of its own here.
+    answer(&server, &mut session).unwrap();
+    let took = asked.elapsed();
+    eprintln!("MEASURED a checkout with requests in its directory: {took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    applied(&server, &root);
+    *fake.read_stall_after.lock().unwrap() = None;
+    *fake.hang_read_symlink.lock().unwrap() = false;
+    // The errors stand for a second.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(fs::read_link(at("link")).unwrap(), Path::new("new target"));
+    assert_eq!(fs::read_to_string(at("read")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(at("added")).unwrap(), "added");
+    assert!(!at("gone").exists());
+    assert!(at("made").is_dir());
+    // An empty directory is no change.
+    stop(ours);
 }
 
 #[test]

@@ -135,7 +135,8 @@ fn namespace_errnos() {
         check_eq!(
             observe::errno(fs::remove_file(at("empty"))),
             Some(libc::EISDIR),
-            "unlink of a directory"
+            "unlink of a directory (the kernel refuses it before FUSE sees the call, so every \
+             implementation passes)"
         );
         check_eq!(
             observe::errno(fs::remove_file(at("missing"))),

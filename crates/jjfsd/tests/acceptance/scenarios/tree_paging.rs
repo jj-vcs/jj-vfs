@@ -55,7 +55,7 @@ fn tree() -> Tree {
 
 #[test]
 fn tree_paging() {
-    harness::run("tree_paging", harness::MOUNT, |implementation| {
+    harness::run_reading("tree_paging", harness::MOUNT, |implementation| {
         let mut subject = Subject::start(implementation, &tree());
         *subject.fake().read_tree_page.lock().unwrap() = Some(4);
         *subject.fake().inline_targets.lock().unwrap() = true;
@@ -96,20 +96,22 @@ fn tree_paging() {
             "a target was asked for that jjfsd had: {seen:?}"
         );
 
-        // A checkout reads pages too.
-        let next = tree().file("wide/f24", "new").without("wide/f00");
-        subject.checkout_strict(&next).expect("the checkout");
-        expected.remove(0);
-        check_eq!(
-            observe::listing(&subject.join("wide")).unwrap(),
-            expected,
-            "the directory after the checkout"
-        );
-        check_eq!(
-            fs::read(subject.join("wide/f24")).ok(),
-            Some(b"new".to_vec()),
-            "a file of a later page after the checkout"
-        );
+        if harness::takes_changes("a checkout, which reads pages too") {
+            // A checkout reads pages too.
+            let next = tree().file("wide/f24", "new").without("wide/f00");
+            subject.checkout_strict(&next).expect("the checkout");
+            expected.remove(0);
+            check_eq!(
+                observe::listing(&subject.join("wide")).unwrap(),
+                expected,
+                "the directory after the checkout"
+            );
+            check_eq!(
+                fs::read(subject.join("wide/f24")).ok(),
+                Some(b"new".to_vec()),
+                "a file of a later page after the checkout"
+            );
+        }
         drop(subject);
 
         // A token that leads nowhere: no part of the directory is shown as if

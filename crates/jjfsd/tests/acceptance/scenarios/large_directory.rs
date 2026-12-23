@@ -35,7 +35,7 @@ fn name(n: usize) -> String {
 
 #[test]
 fn large_directory() {
-    harness::run("large_directory", harness::MOUNT, |implementation| {
+    harness::run_reading("large_directory", harness::MOUNT, |implementation| {
         let tree = (0..NAMES).fold(Tree::new(), |tree, n| {
             tree.file(&format!("big/{}", name(n)), "x")
         });
@@ -45,6 +45,9 @@ fn large_directory() {
         check_eq!(observe::listing(&big).unwrap(), all, "the first listing");
         check_eq!(observe::listing(&big).unwrap(), all, "a second one");
 
+        if !harness::takes_changes("names removed during a listing") {
+            return;
+        }
         // Remove what was listed, as `rm -r` does, and list on.
         let mut seen = Vec::new();
         for (n, entry) in fs::read_dir(&big).unwrap().enumerate() {

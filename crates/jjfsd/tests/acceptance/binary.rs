@@ -113,6 +113,20 @@ impl Binary {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
+    /// The binary for tests of the harness itself: the one under test, or the
+    /// built one when that only reads, as those tests write.
+    pub fn for_self_tests() -> &'static Binary {
+        static BUILT_ONE: OnceLock<Result<Binary, String>> = OnceLock::new();
+        let implementation = Implementation::from_env();
+        if !implementation.only_reads() {
+            return Self::under_test(implementation);
+        }
+        BUILT_ONE
+            .get_or_init(|| Self::identify(Path::new(BUILT), Implementation::Legacy))
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
     /// Asks the binary at `path` what it is and checks that it is
     /// `implementation`.
     pub fn identify(path: &Path, implementation: Implementation) -> Result<Binary, String> {

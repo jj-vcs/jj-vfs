@@ -298,8 +298,9 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
 * **`JJ_VFS_REQUIRE_E2E=1`:** a missing FUSE prerequisite fails the scenario.
   Without it, the scenario prints SKIPPED on stderr. The prerequisite is a real
   mount, tried once per test process.
-* **`JJFSD_ACCEPTANCE_IMPL`:** `legacy` (the default) or `core_vfs`, the
-  implementation the run is about. Any other value fails the run.
+* **`JJFSD_ACCEPTANCE_IMPL`:** `legacy` (the default), `core_vfs` or
+  `core_vfs_read_only`, the implementation the run is about. Any other value
+  fails the run. See below for the one that only reads.
 * **`JJFSD_ACCEPTANCE_BIN`:** the jjfsd binary to run, by default the one cargo
   built with the tests. `jjfsd --version` names the crate of the dispatcher the
   binary serves with, and the jj-lib it links. A binary that is missing, names
@@ -315,11 +316,13 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
   so an ordinary run never tests it. The script fails if the manifest does not
   say that passthrough was active.
 * **`JJFSD_ACCEPTANCE_MANIFEST`:** a file that gets one JSON line per scenario:
-  its name, its outcome (`green`, `known red`, `skipped`, `failed`), the FUSE
+  its name, its outcome (`green`, `known red`, `skipped`, `left out`,
+  `failed`), the FUSE
   threads and the binary's path, SHA-256 and dispatcher. `passthrough` says
   whether the kernel really served a file without jjfsd (`active` or
   `inactive`), measured once per binary; `inactive` is usual without
-  `CAP_SYS_ADMIN`. Lines are appended, so name a new file for each run.
+  `CAP_SYS_ADMIN`. It is `not measured` for a run that was skipped or left
+  out, and for a jjfsd that only reads. Lines are appended, so name a new file for each run.
 
 Each scenario prints one outcome:
 
@@ -327,6 +330,8 @@ Each scenario prints one outcome:
 * **KNOWN RED:** a recorded defect failed as expected.
 * **FIXED:** a known red passed, so its `expect_red_for` wrapper has to go.
 * **SKIPPED:** a prerequisite is missing.
+* **LEFT OUT:** the scenario, or the part of it that is named, changes
+  something, and the run is about a jjfsd that only reads.
 * **FAILED:** a message that starts with `RED:` is about jjfsd, any other about
   the harness. A scenario that takes longer than 10 minutes fails: a watchdog
   kills the jjfsd it started, so that calls blocked on the mount return.
@@ -336,6 +341,32 @@ if the scenario says that it leaves changes that no checkout has retired.
 Status 3 with only the message that ignored files could not be checked is
 neither: a scenario that expects it also checks, after the next start, that
 nothing is missing and that a snapshot finds no change.
+
+### A jjfsd That Only Reads
+
+`jjfsd-core-vfs` serves the committed tree. It refuses every change and every
+checkout to another tree, and a snapshot finds no changes. To run what only
+reads:
+
+```sh
+JJ_VFS_REQUIRE_E2E=1 \
+    JJFSD_ACCEPTANCE_IMPL=core_vfs_read_only \
+    JJFSD_ACCEPTANCE_BIN=<jjfsd-core-vfs> \
+    JJFSD_ACCEPTANCE_MANIFEST=<new file> \
+    cargo test -p jjfsd --test acceptance
+```
+
+It gets `--fuse-threads 1`. A scenario runs up to its first change, or only the
+parts without one, and says what it left out; one that is about changes is left
+out whole, and so are the differential runs. Only this value of
+`JJFSD_ACCEPTANCE_IMPL` does that, and every start then checks that the mount
+refuses a new file, so a jjfsd that takes changes fails. The run is complete
+when this holds, and the second command lists what was left out:
+
+```sh
+jq -s -e 'map(select(.name | startswith("differential/") | not)) | (map(.name) | unique | length == 47) and all(.outcome == "green" or .outcome == "known red" or .outcome == "left out")' <file>
+jq -r 'select(.left_out) | "\(.name): \(.left_out)"' <file>
+```
 
 ### Differential Runs
 
@@ -360,13 +391,13 @@ and each binary has to prove its implementation as above.
 | Test | What it runs |
 | --- | --- |
 | `full_profile` | Generated sequences of every operation, on tracked and ignored paths, with commits, checkouts and restarts |
-| `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that serves reads only |
+| `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that refuses changes there but takes snapshots and checkouts |
 | `workflows` | The sequences in `tests/acceptance/differential/traces`: an editor's saves, a cargo build, restarts |
 | `stress_profile` | Threads that race on each mount while snapshots run, with checks that hold in every order |
 | `self_test::*` | The harness itself: a fault put into what it sees is found, shrunk, saved and replayed |
 | `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
 
-A candidate that serves reads only runs
+Such a candidate runs
 `cargo test -p jjfsd --test acceptance -- differential::read_only_profile`.
 
 * **What is compared:** after each step its result or errno, a snapshot with its

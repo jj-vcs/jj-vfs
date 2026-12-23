@@ -50,7 +50,7 @@ fn tree() -> Tree {
 
 #[test]
 fn clean_read() {
-    harness::run("clean_read", harness::MOUNT, |implementation| {
+    harness::run_reading("clean_read", harness::MOUNT, |implementation| {
         let mut subject = Subject::start(implementation, &tree());
 
         // Recorded from the legacy implementation.

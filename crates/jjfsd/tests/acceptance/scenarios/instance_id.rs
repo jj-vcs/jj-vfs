@@ -31,7 +31,7 @@ use crate::subject::Subject;
 
 #[test]
 fn instance_id() {
-    harness::run("instance_id", harness::MOUNT, |implementation| {
+    harness::run_reading("instance_id", harness::MOUNT, |implementation| {
         let tree = workspace_tree();
         let mut subject = Subject::start(implementation, &tree);
         let first = subject.instance_id().to_owned();
@@ -44,8 +44,12 @@ fn instance_id() {
         );
 
         // The write is still held after jj-daemon came back, and the id says
-        // so.
-        fs::write(subject.join("a.txt"), "unretired").unwrap();
+        // so. A jjfsd that only reads holds none, and keeps its id all the
+        // same.
+        let writes = harness::takes_changes("a write held across restarts");
+        if writes {
+            fs::write(subject.join("a.txt"), "unretired").unwrap();
+        }
         subject.stop_daemon();
         subject.restart_daemon();
         check_eq!(
@@ -55,7 +59,7 @@ fn instance_id() {
         );
         check_eq!(
             subject.snapshot().expect("a snapshot").len(),
-            1,
+            usize::from(writes),
             "the write is still held"
         );
 

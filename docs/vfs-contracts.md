@@ -473,9 +473,11 @@ whole.
 
 The first row holds when the process dies, not after a power loss. The index
 line is not synced, and the replaced bytes are deleted right after it. If the
-disk keeps the deletion but not the line, those bytes are gone and a restart
-drops their record. An exchange deletes no bytes. There a power loss can cost
-only the last index lines.
+disk keeps the deletion but not the line, the rename is undone and the target
+name is gone: the new bytes are back at their old name, and the replaced ones
+are lost. A program that syncs the file, renames it and then syncs the directory
+is safe once that last sync returns: `fsyncdir` syncs the index. An exchange
+deletes no bytes. There a power loss can cost only the last index lines.
 
 The core removes both names before it adds one and does not undo this on an
 error. A [test prototype](../crates/jjfsd/tests/core_namespace_contract.rs)

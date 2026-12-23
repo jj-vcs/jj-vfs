@@ -2676,6 +2676,18 @@ impl Overlay {
     /// by the `fsync` of an ignored file, whose bytes are in `overlay/data`
     /// and whose record is in the index, not in `staging/`.
     pub fn sync_overlay_files(&self) -> io::Result<()> {
+        self.sync_overlay_dirs()?;
+        self.classifier.sync_index()
+    }
+
+    /// The same for the `fsync` of a directory, which has no bytes of its own:
+    /// it only waits for the disk if the index has a new line.
+    pub fn sync_overlay_names(&self) -> io::Result<()> {
+        self.classifier
+            .sync_new_index_lines(|| self.sync_overlay_dirs())
+    }
+
+    fn sync_overlay_dirs(&self) -> io::Result<()> {
         sync_dir(&self.data_dir)?;
         #[cfg(feature = "test-hooks")]
         self.data_dir_syncs
@@ -2683,7 +2695,7 @@ impl Overlay {
         if let Some(overlay_dir) = self.data_dir.parent() {
             sync_dir(overlay_dir)?;
         }
-        self.classifier.sync_index()
+        Ok(())
     }
 
     /// How many times `sync_overlay_files` synced the data directory and the

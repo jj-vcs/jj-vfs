@@ -165,6 +165,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_restart::a_promoted_file_renamed_before_a_restart_comes_back_at_its_promoted_path", Documented("an edited file that was renamed is served at the new name")),
     ("write_overlay_restart::a_restored_file_recreated_under_a_rule_before_a_snapshot_stays_tracked", Documented("a new `.gitignore` is served again after a restart, so the file is ignored. See `by_hand`")),
     ("write_overlay_restart::an_entry_that_became_visible_is_not_brought_back_as_ignored", Documented("a new file that no snapshot has taken is served again")),
+    ("write_overlay_write_ahead::a_failed_index_sync_at_fsyncdir_is_returned_and_retried", ByHand("fails the sync that is made without the lock of the index, and counts none where no line is new. Here every `fsyncdir` syncs. See `change/tests.rs`: `an_fsync_that_fails_says_so`")),
     ("write_overlay_write_ahead::a_link_that_fails_after_its_line_was_written_takes_the_line_back", NO_ROLLBACK),
     ("write_overlay_write_ahead::a_rename_of_an_ignored_file_to_a_visible_name_writes_only_a_removal_on_a_full_disk", Documented("`ENOSPC`: a file that is not ignored has a record here, which needs room. The default dispatcher makes the rename")),
     ("write_overlay_write_ahead::a_rename_refused_after_removing_its_target_puts_the_target_back", ONE_APPEND),

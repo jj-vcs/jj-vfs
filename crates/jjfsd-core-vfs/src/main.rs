@@ -383,6 +383,8 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
     if let State::Writable(overlay) = &*state {
         if let Ok(Ended::MountGone) = ended {
             workspace.mount_gone();
+        } else {
+            workspace.log_removed();
         }
         overlay.repair_index_at_shutdown();
         overlay.clean_times().sync();

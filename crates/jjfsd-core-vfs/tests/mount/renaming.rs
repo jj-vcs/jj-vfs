@@ -32,6 +32,7 @@ use rustix::fs::renameat_with;
 
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
+use crate::naming::until_bytes_files;
 use crate::state_directory::lost;
 use crate::subject::Place;
 use crate::subject::Server;
@@ -155,6 +156,25 @@ fn names_move_as_with_the_default_jjfsd() {
     assert_eq!(seen[1].1, seen[0].1);
 }
 
+/// What each process of this user has open below `dir`, or as its directory.
+fn open_below(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for process in fs::read_dir("/proc").unwrap().flatten() {
+        let process = process.path();
+        let open = fs::read_dir(process.join("fd")).into_iter().flatten();
+        let mut links: Vec<_> = open.flatten().map(|it| it.path()).collect();
+        links.extend(["cwd", "root", "exe"].map(|name| process.join(name)));
+        for link in links {
+            let to = fs::read_link(&link).unwrap_or_default();
+            if to.starts_with(dir) {
+                let program = fs::read_to_string(process.join("cmdline")).unwrap_or_default();
+                found.push(format!("{link:?} -> {to:?} in {program:?}"));
+            }
+        }
+    }
+    found
+}
+
 /// Readers of a file that others replace get the old content or the new one.
 #[test]
 fn a_file_that_is_replaced_is_always_there_and_whole() {
@@ -164,7 +184,9 @@ fn a_file_that_is_replaced_is_always_there_and_whole() {
     }
     let server = Server::new(&workspace_tree());
     let place = Place::new();
-    let ours = start(&place, &server);
+    let mut command = command(&place, &server);
+    command.env("RUST_LOG", "info,jjfsd::core_backends::retire=debug");
+    let ours = place.start_command(Which::CoreVfs, &mut command);
     for (to, end) in [("t.o", "o"), ("t.txt", "txt"), ("a.txt", "txt")] {
         let path = place.mount().join(to);
         fs::write(&path, "content 0").unwrap();
@@ -203,6 +225,17 @@ fn a_file_that_is_replaced_is_always_there_and_whole() {
         assert!(reads > 300);
         assert_eq!(fs::read(&path).unwrap(), b"content 299");
     }
+    // Nobody has the replaced ones open any more.
+    // A program that another test starts can hold them for a while: it has
+    // every open file of this process until it has closed them, and that waits
+    // for any mount that answers late. If they stay, this says who has what
+    // open, and the log what jjfsd counts.
+    let left = std::panic::catch_unwind(|| until_bytes_files(&place, 3));
+    if left.is_err() {
+        eprintln!("open below the mount: {:#?}", open_below(&place.mount()));
+        stop(ours);
+        panic!("replaced files stay, see the log:\n{}", place.log());
+    }
     stop(ours);
     let ours = start(&place, &server);
     assert!(lost(&place.state()).is_empty());
@@ -221,11 +254,12 @@ fn a_save_is_the_old_content_or_the_new_one_after_a_kill() {
         let ours = start(&place, &server);
         let mount = place.mount();
         let names = ["a.txt", "src/lib.rs", "src/main.rs", "out.tmp"];
+        let (first, has_saved) = std::sync::mpsc::channel();
         let saved: Vec<Option<usize>> = std::thread::scope(|scope| {
             let editors: Vec<_> = names
                 .iter()
                 .map(|name| {
-                    let path = mount.join(name);
+                    let (path, first) = (mount.join(name), first.clone());
                     scope.spawn(move || {
                         let mut saved = None;
                         for n in 0.. {
@@ -237,12 +271,18 @@ fn a_save_is_the_old_content_or_the_new_one_after_a_kill() {
                                 break;
                             }
                             saved = Some(n);
+                            if n == 0 {
+                                first.send(()).unwrap();
+                            }
                         }
                         saved
                     })
                 })
                 .collect();
-            std::thread::sleep(Duration::from_millis(100 + 50 * round));
+            for _ in names {
+                has_saved.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50 * round));
             kill(ours);
             editors.into_iter().map(|it| it.join().unwrap()).collect()
         });

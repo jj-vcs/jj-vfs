@@ -461,7 +461,7 @@ fn bytes_files(place: &Place) -> usize {
         .count()
 }
 
-fn until_bytes_files(place: &Place, count: usize) {
+pub fn until_bytes_files(place: &Place, count: usize) {
     let start = Instant::now();
     while bytes_files(place) != count {
         let left = bytes_files(place);
@@ -642,10 +642,11 @@ fn a_kill_while_files_come_and_go_loses_none_that_has_a_name() {
         let ours = start(&place, &server);
         let mount = place.mount();
         // Each says what it was told about its files.
+        let (first, has_both) = std::sync::mpsc::channel();
         let (kept, removed) = std::thread::scope(|scope| {
             let programs: Vec<_> = (0..4)
                 .map(|n| {
-                    let mount = &mount;
+                    let (mount, first) = (&mount, first.clone());
                     scope.spawn(move || {
                         let (mut kept, mut removed) = (Vec::new(), Vec::new());
                         for at in 0.. {
@@ -661,12 +662,18 @@ fn a_kill_while_files_come_and_go_loses_none_that_has_a_name() {
                             } else {
                                 break;
                             }
+                            if at == 1 {
+                                first.send(()).unwrap();
+                            }
                         }
                         (kept, removed)
                     })
                 })
                 .collect();
-            std::thread::sleep(Duration::from_millis(150 + 70 * round));
+            for _ in 0..4 {
+                has_both.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50 + 70 * round));
             kill(ours);
             let all = programs.into_iter().map(|program| program.join().unwrap());
             let (kept, removed): (Vec<_>, Vec<_>) = all.unzip();

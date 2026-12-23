@@ -998,7 +998,7 @@ impl Workspace {
 
     /// Every change under the lock is one map operation, so a poisoned lock
     /// guards a whole map.
-    fn handles(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
+    pub(super) fn handles(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
         self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

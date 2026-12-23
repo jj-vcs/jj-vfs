@@ -32,6 +32,7 @@
 //!   other way round. Under a node's state lock there is no I/O but closing a
 //!   file, no call to jj-daemon, no other lock and no call into the core.
 
+mod committed_tree;
 mod directory;
 mod file;
 mod inode_states;
@@ -42,6 +43,7 @@ mod test_support;
 mod turns;
 mod workspace;
 
+pub use committed_tree::CommittedTree;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::types::InodeId;

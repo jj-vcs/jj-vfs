@@ -393,7 +393,7 @@ fn sync_lost_dirs(state_dir: &Path) -> io::Result<()> {
 }
 
 /// Takes an exclusive, non-blocking `flock` on `<state_dir>/lock`.
-fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
+pub(crate) fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
     let path = state_dir.join("lock");
     let file = fs::OpenOptions::new()
         .create(true)
@@ -428,10 +428,10 @@ pub const OVERLAY_DIR_NAME: &str = "overlay";
 /// The directories under the state directory that a restart moves aside.
 /// [`OVERLAY_DIR_NAME`] is never in this list: it holds ignored build
 /// outputs that no snapshot reads, so they must survive a restart.
-const LEFTOVER_DIRS: [&str; 2] = ["staging", "pins"];
+pub(crate) const LEFTOVER_DIRS: [&str; 2] = ["staging", "pins"];
 
 /// Whether `path` is a non-empty directory or file.
-fn has_content(path: &Path) -> io::Result<bool> {
+pub(crate) fn has_content(path: &Path) -> io::Result<bool> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -853,7 +853,7 @@ impl LostDir {
 /// How many data files may be held open for passthrough at once: a quarter
 /// of the process's soft limit on open files, which every other open (tracked
 /// files, uploads, sockets) shares.
-fn default_max_held_files() -> usize {
+pub(crate) fn default_max_held_files() -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -930,40 +930,16 @@ fn load_overlay(
     let loaded = overlay_index::load_checked(index_path)?;
     let (lines, intact) = (loaded.lines, loaded.intact);
     let mut entries = loaded.entries;
-    let before = entries.len();
-    // A record whose bytes file is missing names nothing: every overlay file
-    // has its bytes file from its create on (empty until written), and the
-    // line of an operation is written before the operation, so a line with
-    // no bytes is one whose operation never completed (or failed, and its
-    // undo line did not fit). It is dropped.
-    entries.retain(|_, entry| {
-        !matches!(entry.kind, PersistKind::File { .. }) || data_dir.join(&entry.data).exists()
-    });
-    let dropped = entries.len() != before;
-    // What a rename that a crash cut short had set aside gets a path again,
-    // once the records that name nothing are out of the way.
-    let set_aside = overlay_index::recover_set_aside(&mut entries);
+    let (dropped, set_aside) = settle(&mut entries, data_dir);
     let recovered = set_aside.any;
     for homeless in &set_aside.homeless {
         keep_in_lost(state_dir, data_dir, lost, &mut entries, homeless);
     }
-    let named: std::collections::HashSet<&str> = entries
-        .values()
-        .filter(|entry| matches!(entry.kind, PersistKind::File { .. }))
-        .map(|entry| entry.data.as_str())
-        .collect();
-    for stray in fs::read_dir(data_dir)? {
-        let stray = stray?.path();
-        let known = stray
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| named.contains(name));
-        if !known {
-            // Left where it is if it cannot move: nothing deletes it.
-            move_to_lost(state_dir, lost, &stray, "no record of this ignored file");
-        }
+    for stray in strays(&entries, data_dir)? {
+        // Left where it is if it cannot move: nothing deletes it.
+        move_to_lost(state_dir, lost, &stray, "no record of this ignored file");
     }
-    let needed = dropped || recovered || !intact || lines > 2 * entries.len() + REWRITE_SLACK;
+    let needed = dropped > 0 || recovered || !intact || lines > 2 * entries.len() + REWRITE_SLACK;
     // Recovered entries are not where the lines of the file put them: no
     // line may be appended to it until it is rewritten from memory.
     let mut stale = false;
@@ -991,6 +967,83 @@ fn load_overlay(
         })?;
     }
     Ok(Restored { entries, stale })
+}
+
+/// Makes the records of a replayed index what a start shows. Returns how many
+/// it dropped, and what became of those that were set aside.
+fn settle(
+    entries: &mut std::collections::BTreeMap<String, Persist>,
+    data_dir: &Path,
+) -> (usize, overlay_index::SetAside) {
+    let before = entries.len();
+    // A record whose bytes file is missing names nothing: every overlay file
+    // has its bytes file from its create on (empty until written), and the
+    // line of an operation is written before the operation, so a line with
+    // no bytes is one whose operation never completed (or failed, and its
+    // undo line did not fit). It is dropped.
+    entries.retain(|_, entry| {
+        !matches!(entry.kind, PersistKind::File { .. }) || data_dir.join(&entry.data).exists()
+    });
+    let dropped = before - entries.len();
+    // What a rename that a crash cut short had set aside gets a path again,
+    // once the records that name nothing are out of the way.
+    (dropped, overlay_index::recover_set_aside(entries))
+}
+
+/// The files in `data_dir` that no record of `entries` names.
+fn strays(
+    entries: &std::collections::BTreeMap<String, Persist>,
+    data_dir: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let named: std::collections::HashSet<&str> = entries
+        .values()
+        .filter(|entry| matches!(entry.kind, PersistKind::File { .. }))
+        .map(|entry| entry.data.as_str())
+        .collect();
+    let mut strays = Vec::new();
+    for file in fs::read_dir(data_dir)? {
+        let file = file?.path();
+        let known = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| named.contains(name));
+        if !known {
+            strays.push(file);
+        }
+    }
+    Ok(strays)
+}
+
+/// What the next start will do with the ignored files of a state directory.
+pub(crate) struct Forecast {
+    /// The entries that it shows.
+    pub shown: usize,
+    /// The files and entries without a path, which it moves to `lost-*`.
+    pub moved: usize,
+    /// The records without their bytes, which it drops.
+    pub dropped: usize,
+    /// Whether the index can be read to its end.
+    pub intact: bool,
+}
+
+/// Says what [`load_overlay`] would do, and changes nothing. An index of a
+/// newer jjfsd is [`io::ErrorKind::InvalidData`], as it is there.
+pub(crate) fn forecast_overlay(data_dir: &Path, index_path: &Path) -> io::Result<Forecast> {
+    let loaded = overlay_index::load_checked(index_path)?;
+    let mut entries = loaded.entries;
+    let (dropped, set_aside) = settle(&mut entries, data_dir);
+    let strays = match strays(&entries, data_dir) {
+        Ok(strays) => strays.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    let homeless = set_aside.homeless.len();
+    Ok(Forecast {
+        shown: entries.len() - homeless,
+        moved: homeless + strays,
+        dropped,
+        intact: loaded.intact,
+    })
 }
 
 /// What [`load_overlay`] found.

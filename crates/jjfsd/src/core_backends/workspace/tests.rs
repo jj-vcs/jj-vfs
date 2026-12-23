@@ -24,6 +24,7 @@ use core_vfs::core_vfs::clock::Clock;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::types::FileType;
 
+use super::super::restore::tests::with_a_file_left;
 use super::super::test_support::*;
 use super::super::*;
 use super::*;
@@ -575,4 +576,22 @@ fn a_change_does_not_wait_for_what_a_request_fetches() {
     assert_eq!(soon(&target).unwrap(), "target");
     assert!(matches!(soon(&listing), Ok(LookupResult::NotFound { .. })));
     assert_eq!(soon(&content).unwrap(), b"bytes");
+}
+
+/// What comes back takes several steps, in more than one directory.
+#[test]
+fn what_an_earlier_jjfsd_left_comes_back_while_nobody_looks() {
+    let (_dir, overlay) = with_a_file_left();
+    let f = changed_fixture(&overlay, |_| Vec::new());
+    let found = pending(f.workspace.lookup(&f.op, InodeId::ROOT, "left".as_ref()));
+    let look = f.workspace.guard.shared();
+    let found = start(found);
+    let since = Instant::now();
+    while f.workspace.guard.waiting().1 != 1 {
+        assert!(since.elapsed() < SOON, "it does not wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(overlay.has_restored_pending());
+    drop(look);
+    assert!(matches!(soon(&found), Ok(LookupResult::Found(_))));
 }

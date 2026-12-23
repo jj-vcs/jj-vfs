@@ -72,6 +72,7 @@ use crate::content::check_reply;
 use crate::content::copy_from_window;
 use crate::content::fetch_range;
 use crate::content::usable;
+use crate::local_file::LocalFile;
 
 #[cfg(test)]
 mod tests;
@@ -92,9 +93,17 @@ pub struct FileState {
     inner: NodeState<Inner>,
 }
 
+/// What a file is.
+enum Body {
+    /// As in the tree.
+    Tree(TreeFile),
+    /// Its bytes are in the state directory.
+    Local(Box<LocalFile>),
+}
+
 struct Inner {
-    tree: TreeFile,
-    /// Counts the replacements of `tree`. What was fetched for one version is
+    body: Body,
+    /// Counts the replacements of `body`. What was fetched for one version is
     /// never used for another.
     version: u64,
     /// Every time field: the clock at the first `getattr`, then fixed.
@@ -166,6 +175,13 @@ enum FetchError {
 }
 
 impl Inner {
+    fn tree(&self) -> Option<&TreeFile> {
+        match &self.body {
+            Body::Tree(tree) => Some(tree),
+            Body::Local(_) => None,
+        }
+    }
+
     fn pieces(&self) -> impl Iterator<Item = Arc<Piece>> + '_ {
         self.pieces.iter().filter_map(Weak::upgrade)
     }
@@ -311,11 +327,20 @@ impl ContentFetch {
 impl FileState {
     /// `time` is the one that the file showed before a restart, if any.
     pub(super) fn new(tree: TreeFile, time: Option<SystemTime>) -> Self {
+        Self::with(Body::Tree(tree), time)
+    }
+
+    /// A file that is not as in the tree.
+    pub(super) fn local(file: LocalFile) -> Self {
+        Self::with(Body::Local(Box::new(file)), None)
+    }
+
+    fn with(body: Body, time: Option<SystemTime>) -> Self {
         Self {
             inner: NodeState::new(
                 "file",
                 Inner {
-                    tree,
+                    body,
                     version: 0,
                     time,
                     recorded: time,
@@ -331,9 +356,11 @@ impl FileState {
         }
     }
 
-    /// The tree entry the content comes from.
+    /// The tree entry the content comes from. Fails if it is in the state
+    /// directory.
     pub fn tree_file(&self) -> VfsResult<TreeFile> {
-        Ok(self.lock()?.tree.clone())
+        let changed = || VfsError::internal("the file is not as in the tree");
+        self.lock()?.tree().cloned().ok_or_else(changed)
     }
 
     /// Asks jj-daemon for the size, unless it is known by now. An answer for
@@ -342,10 +369,10 @@ impl FileState {
     pub(super) fn fetch_size(&self, source: &ObjectSource) -> VfsResult<()> {
         let (tree, version) = {
             let inner = self.lock()?;
-            if inner.tree.size.is_some() {
-                return Ok(());
+            match inner.tree() {
+                Some(tree) if tree.size.is_none() => (tree.clone(), inner.version),
+                _ => return Ok(()),
             }
-            (inner.tree.clone(), inner.version)
         };
         let size = source.fetch(source.cas.stat_file(
             &source.workspace,
@@ -353,8 +380,11 @@ impl FileState {
             &tree.file_id,
         ))?;
         let mut inner = self.lock()?;
-        if inner.version == version && inner.tree.size.is_none() {
-            inner.tree.size = Some(size?);
+        if inner.version == version
+            && let Body::Tree(tree) = &mut inner.body
+            && tree.size.is_none()
+        {
+            tree.size = Some(size?);
         }
         Ok(())
     }
@@ -363,7 +393,10 @@ impl FileState {
     /// the failure of an earlier fetch stands.
     pub(super) fn plan_read(&self, offset: u64, len: usize) -> VfsResult<ReadPlan> {
         let inner = self.lock()?;
-        let Some(size) = inner.tree.size else {
+        let Some(tree) = inner.tree() else {
+            return Ok(ReadPlan::Local(Vec::new()));
+        };
+        let Some(size) = tree.size else {
             return Ok(ReadPlan::Size);
         };
         let (local, ranges) = inner.find(offset, len, size);
@@ -376,7 +409,7 @@ impl FileState {
             return Err(error.clone());
         }
         Ok(ReadPlan::Content(ContentFetch {
-            tree: inner.tree.clone(),
+            tree: tree.clone(),
             size,
             version: inner.version,
             offset,
@@ -459,7 +492,7 @@ impl FileState {
     #[cfg(test)]
     pub(super) fn replace(&self, tree: TreeFile) {
         let mut inner = self.lock().unwrap();
-        inner.tree = tree;
+        inner.body = Body::Tree(tree);
         inner.version += 1;
         inner.fetching = Arc::default();
         // Changed now, so never the time of the old one, stored or not.
@@ -475,7 +508,7 @@ impl FileState {
         let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
-        Ok(Some((inner.tree.clone(), time)))
+        Ok(inner.tree().map(|tree| (tree.clone(), time)))
     }
 
     /// `time` is stored now.
@@ -523,12 +556,20 @@ impl FileBackend for FileBinding {
         if buffer.is_empty() {
             return Ok(0);
         }
+        let tree = match &inner.body {
+            Body::Tree(tree) => tree,
+            Body::Local(file) => {
+                let offset = usize::try_from(offset)
+                    .map_err(|_large| VfsError::invalid_argument("read offset too large"))?;
+                return file.read_dirty(offset, buffer);
+            }
+        };
         let missing = Missing::Content {
             offset,
             len: buffer.len(),
         };
-        let Some(size) = inner.tree.size else {
-            return Err(self.lacks(missing, &inner.tree));
+        let Some(size) = tree.size else {
+            return Err(self.lacks(missing, tree));
         };
         let Some(rest) = size.checked_sub(offset).filter(|rest| *rest > 0) else {
             return Ok(0);
@@ -539,8 +580,9 @@ impl FileBackend for FileBinding {
         if !inner.copy(offset, buffer) {
             let content = Arc::clone(&inner.content);
             let Content::File { file, .. } = &*content else {
-                return Err(self.lacks(missing, &inner.tree));
+                return Err(self.lacks(missing, tree));
             };
+            let path = tree.origin_path.clone();
             drop(inner);
             let read = file.read_exact_at(buffer, offset);
             inner = self.state.lock()?;
@@ -550,8 +592,7 @@ impl FileBackend for FileBinding {
                     inner.content = Arc::new(Content::ReadFile);
                 }
                 return Err(VfsError::eio(format!(
-                    "cannot read {} from jj-daemon's cached copy: {error}",
-                    inner.tree.origin_path
+                    "cannot read {path} from jj-daemon's cached copy: {error}"
                 )));
             }
         }
@@ -571,9 +612,14 @@ impl FileBackend for FileBinding {
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
         let mut inner = self.state.lock()?;
-        let Some(size) = inner.tree.size else {
-            return Err(self.lacks(Missing::Size, &inner.tree));
+        let tree = match &mut inner.body {
+            Body::Tree(tree) => tree,
+            Body::Local(file) => return file.dirty_attr(context.clock),
         };
+        let Some(size) = tree.size else {
+            return Err(self.lacks(Missing::Size, tree));
+        };
+        let perm = if tree.executable { 0o755 } else { 0o644 };
         let time = *inner.time.get_or_insert_with(|| context.clock.now());
         Ok(BackendAttr {
             size,
@@ -581,7 +627,7 @@ impl FileBackend for FileBinding {
             atime: time,
             mtime: time,
             ctime: time,
-            perm: if inner.tree.executable { 0o755 } else { 0o644 },
+            perm,
             kind: FileType::RegularFile,
         })
     }

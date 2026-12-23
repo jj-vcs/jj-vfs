@@ -50,6 +50,7 @@ pub mod jj_directory {
     pub struct JjDirectory {
         pub(crate) tree_id: TreeId,
         opened: Option<(Arc<Client>, Arc<Workspace>)>,
+        changes: BTreeMap<OsString, Change>,
     }
 
     pub struct Listing(Vec<(OsString, InodeId)>);
@@ -95,8 +96,19 @@ pub mod jj_directory {
             Ok(Listing(listed.map(|it| (it.name, it.ino)).collect()))
         }
 
-        pub fn changes(&self) -> BTreeMap<OsString, Change> {
-            only_in_the_default_one("the changed names of a directory")
+        /// The directory of a mount, with what its workspace counts as changed.
+        pub(crate) fn with_changes(changes: Vec<(OsString, Option<FileType>)>) -> Self {
+            let changes = changes.into_iter();
+            Self {
+                changes: changes
+                    .map(|(name, base_kind)| (name, Change { base_kind }))
+                    .collect(),
+                ..root_directory(TreeId::new(Vec::new()))
+            }
+        }
+
+        pub fn changes(&self) -> &BTreeMap<OsString, Change> {
+            &self.changes
         }
     }
 
@@ -104,6 +116,7 @@ pub mod jj_directory {
         JjDirectory {
             tree_id,
             opened: None,
+            changes: BTreeMap::new(),
         }
     }
 

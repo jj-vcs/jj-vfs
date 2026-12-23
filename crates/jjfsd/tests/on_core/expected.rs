@@ -35,7 +35,6 @@ pub enum Why {
     ByHand(&'static str),
 }
 
-const CHANGED_NAMES: Why = ByHand("reads the changed names of a directory from its backend");
 const STAGING: Why = ByHand("the bytes are in `overlay/data`, not in `staging`");
 const ORIGINS: Why = ByHand("the index has the path of every file, so there is no `origins`");
 const SERVED_AGAIN: Why = Documented(
@@ -46,14 +45,6 @@ const SERVED_AGAIN: Why = Documented(
 /// The path of each test.
 const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     (
-        "write_directories::a_file_that_becomes_a_directory",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::a_rename_whose_target_cannot_be_looked_up_changes_nothing",
-        CHANGED_NAMES,
-    ),
-    (
         "write_directories::a_renamed_file_is_not_an_orphan",
         ByHand("deletes bytes with the inode store"),
     ),
@@ -62,40 +53,8 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
         STAGING,
     ),
     (
-        "write_directories::creating_a_file_records_a_new_name_and_announces_once",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::local_directories_and_symlinks",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::reading_and_hydrating_record_nothing",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::rename_of_a_directory_records_both_names",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::rename_over_an_existing_file",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::rmdir_removes_only_empty_directories",
-        CHANGED_NAMES,
-    ),
-    (
         "write_directories::staging_files_survive_a_shutdown_and_a_restart_moves_them_aside",
         Documented("the next start shows the changes that a stop leaves behind"),
-    ),
-    (
-        "write_directories::the_editor_save_sequence_replaces_the_original",
-        CHANGED_NAMES,
-    ),
-    (
-        "write_directories::unlink_records_what_the_base_had",
-        CHANGED_NAMES,
     ),
     (
         "write_manifest::a_checkout_that_keeps_later_changes_keeps_the_paths",

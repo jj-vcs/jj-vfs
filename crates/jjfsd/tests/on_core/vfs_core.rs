@@ -57,7 +57,7 @@ use crate::filesystem::Opened;
 use crate::filesystem::SetAttrRequest;
 use crate::filesystem::StatFs;
 use crate::fs_context::FsContext;
-use crate::inode_store::InodeStore;
+use crate::locking::Store;
 use crate::marker::MarkerConfig;
 use crate::overlay::Overlay;
 use crate::types::FileHandle;
@@ -198,8 +198,8 @@ impl VfsCore {
         self.kernel.send();
     }
 
-    pub fn store(&self) -> &InodeStore {
-        only_in_the_default_one("the inode store")
+    pub fn store(&self) -> Store<'_> {
+        Store(self)
     }
 }
 

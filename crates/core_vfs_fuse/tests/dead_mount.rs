@@ -299,6 +299,36 @@ fn a_stop_leaves_a_mount_that_replaced_a_live_one() {
     }
 }
 
+/// The first half of a stop does not wait for programs. It says that the mount
+/// is gone, and the second half leaves alone whatever took its place.
+#[test]
+fn a_detach_says_that_the_mount_is_gone_while_it_is_in_use() {
+    if !can_mount() {
+        return;
+    }
+    let _alone = alone();
+    let at = MountPoint::new();
+    let (_first, mut session) = mount(&at);
+    let user = User::inside(&at.path);
+    let (done, detached) = mpsc::channel();
+    thread::spawn(move || {
+        let gone = session.detach();
+        done.send((gone, session)).unwrap();
+    });
+    let (gone, mut session) = detached.recv_timeout(PATIENCE).unwrap();
+    assert!(gone.unwrap());
+    assert_eq!(mount_entry(&at.path), None);
+
+    let (_second, other) = mount(&at);
+    let theirs = mount_entry(&at.path);
+    assert!(session.detach().unwrap(), "ours is still gone");
+    drop(user);
+    end(session, Session::join).unwrap();
+    assert_eq!(mount_entry(&at.path), theirs);
+    assert_eq!(read_direct(&at.path.join("file")).unwrap(), b"hello");
+    end(other, Session::unmount).unwrap();
+}
+
 /// Stops a session whose mount is gone, and whose numbers went to a mount of
 /// someone else at another path. `parent_mode` is that of the directory there.
 fn stop_after_the_numbers_went_elsewhere(parent_mode: u32) {

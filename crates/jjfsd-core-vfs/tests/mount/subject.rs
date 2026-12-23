@@ -1,0 +1,400 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A jjfsd of either kind on a mount of its own, and the workspace it serves.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::ExitStatus;
+use std::process::Output;
+use std::process::Stdio;
+use std::sync::LazyLock;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+
+use jjfsd_proto::v1alpha::WorkspaceInfo;
+use jjfsd_proto::v1alpha::WorkspaceRef;
+use rustix::process::Pid;
+use rustix::process::Signal;
+use rustix::process::kill_process;
+use tempfile::TempDir;
+
+use crate::fixture::Tree;
+use crate::grpc_common::Daemon;
+use crate::jjfsd_guard::Jjfsd;
+
+/// Whether tests can mount. A machine that must be able to and cannot fails.
+pub fn can_mount() -> bool {
+    let found = File::options().read(true).write(true).open("/dev/fuse");
+    if found.is_ok() {
+        return true;
+    }
+    let required = std::env::var_os("JJ_VFS_REQUIRE_E2E").is_some_and(|value| value == "1");
+    assert!(!required, "JJ_VFS_REQUIRE_E2E=1, and /dev/fuse: {found:?}");
+    eprintln!("SKIPPED: no /dev/fuse");
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The default `jjfsd`, on `core_vfs_reimpl`.
+    Legacy,
+    /// `jjfsd-core-vfs`.
+    CoreVfs,
+}
+
+impl Which {
+    pub fn binary(self) -> PathBuf {
+        let ours = PathBuf::from(env!("CARGO_BIN_EXE_jjfsd-core-vfs"));
+        if self == Self::CoreVfs {
+            return ours;
+        }
+        if let Some(chosen) = std::env::var_os("JJFSD_LEGACY_BIN") {
+            return chosen.into();
+        }
+        static BUILT: LazyLock<Result<PathBuf, String>> = LazyLock::new(|| {
+            let sibling = Path::new(env!("CARGO_BIN_EXE_jjfsd-core-vfs")).with_file_name("jjfsd");
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            check_fresh(&sibling, &DEFAULT_SOURCES.map(|dir| crates.join(dir))).map(|()| sibling)
+        });
+        match &*BUILT {
+            Ok(legacy) => legacy.clone(),
+            Err(why) => panic!(
+                "{why}; build it first: touch crates/jjfsd/src/main.rs && cargo build -p jjfsd"
+            ),
+        }
+    }
+
+    /// The source of its mounts in the mount table.
+    fn mount_source(self) -> &'static str {
+        match self {
+            Self::Legacy => "jjfsd",
+            Self::CoreVfs => "jjfsd-core-vfs",
+        }
+    }
+}
+
+/// The directories, next to this package, with the sources of the default
+/// jjfsd.
+const DEFAULT_SOURCES: [&str; 6] = [
+    "core_vfs/src",
+    "core_vfs_fuse/src",
+    "core_vfs_reimpl/src",
+    "jjfsd/src",
+    "jjfsd-proto/proto",
+    "jjfsd-proto/src",
+];
+
+/// Fails if a source in `directories` changed after `binary` was built. `cargo
+/// test -p` of this package alone does not build the default jjfsd.
+pub fn check_fresh(binary: &Path, directories: &[PathBuf]) -> Result<(), String> {
+    let failed = |path: &Path, error| format!("{}: {error}", path.display());
+    let changed = |path: &Path| {
+        let metadata = fs::metadata(path);
+        metadata
+            .and_then(|found| found.modified())
+            .map_err(|error| failed(path, error))
+    };
+    let built = changed(binary)?;
+    let mut todo = directories.to_vec();
+    while let Some(path) = todo.pop() {
+        if path.is_dir() {
+            let entries = fs::read_dir(&path).map_err(|error| failed(&path, error))?;
+            todo.extend(entries.map(|entry| entry.unwrap().path()));
+            continue;
+        }
+        // Unit tests are not in the binary.
+        let name = path.to_str().unwrap();
+        let test = name.contains("/tests/") || name.ends_with("tests.rs");
+        if !test && !name.ends_with("_test.rs") && changed(&path)? > built {
+            return Err(format!("{} is older than {name}", binary.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The source of the mount at `path`, if there is one.
+pub fn mounted_source(path: &Path) -> Option<String> {
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    table.lines().find_map(|line| {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        let at = mount.split(' ').nth(4)?;
+        (at == path.to_str()?).then(|| filesystem.split(' ').nth(1).unwrap().to_owned())
+    })
+}
+
+/// Where the kernel has the setting `name` of the connection of `mount`.
+pub fn connection_file(mount: &Path, name: &str) -> PathBuf {
+    let device = fs::metadata(mount).unwrap().dev();
+    let number = device & 0xff | device >> 12 & 0xfff00;
+    PathBuf::from(format!("/sys/fs/fuse/connections/{number}/{name}"))
+}
+
+pub fn connection_setting(mount: &Path, name: &str) -> String {
+    fs::read_to_string(connection_file(mount, name)).unwrap()
+}
+
+/// A fake jj-daemon that serves one tree as `repo/ws`.
+pub struct Server {
+    pub runtime: tokio::runtime::Runtime,
+    pub daemon: Daemon,
+}
+
+impl Server {
+    pub fn new(tree: &Tree) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let guard = runtime.enter();
+        let daemon = Daemon::start();
+        drop(guard);
+        let root_tree_id = tree.load(&daemon.fake);
+        *daemon.fake.workspaces.lock().unwrap() = vec![WorkspaceInfo {
+            workspace: Some(WorkspaceRef {
+                repository_id: "repo".to_owned(),
+                workspace_name: "ws".to_owned(),
+            }),
+            root_tree_id,
+            operation_id: b"op".to_vec(),
+        }];
+        Self { runtime, daemon }
+    }
+}
+
+/// The directories of one jjfsd. They outlive it, for a restart.
+pub struct Place {
+    dir: TempDir,
+}
+
+impl Place {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("mount")).unwrap();
+        Self { dir }
+    }
+
+    pub fn mount(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join("mount")
+    }
+
+    pub fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.dir.path().join("log")
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.log_path()).unwrap_or_default()
+    }
+
+    pub fn command(&self, which: Which, server: &Server) -> Command {
+        self.command_with_state(which, server, &self.state())
+    }
+
+    pub fn command_with_state(&self, which: Which, server: &Server, state: &Path) -> Command {
+        self.command_to(which, &server.daemon.socket, state)
+    }
+
+    pub fn command_to(&self, which: Which, socket: &Path, state: &Path) -> Command {
+        let threads = std::env::var("JJFSD_MOUNT_FUSE_THREADS").ok();
+        self.command_of(which, socket, state, threads.as_deref())
+    }
+
+    /// With this `--fuse-threads`, or without the option. The others take it
+    /// from `JJFSD_MOUNT_FUSE_THREADS`, so that the tests can run with one.
+    pub fn command_with_threads(
+        &self,
+        which: Which,
+        server: &Server,
+        threads: Option<&str>,
+    ) -> Command {
+        self.command_of(which, &server.daemon.socket, &self.state(), threads)
+    }
+
+    fn command_of(
+        &self,
+        which: Which,
+        socket: &Path,
+        state: &Path,
+        threads: Option<&str>,
+    ) -> Command {
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.path().join("log"))
+            .unwrap();
+        let mut command = Command::new(which.binary());
+        command
+            .arg("--daemon-socket")
+            .arg(socket)
+            .args(["--workspace", "repo/ws", "--mount"])
+            .arg(self.mount())
+            .arg("--state-dir")
+            .arg(state)
+            .env("RUST_LOG", "info")
+            .env_remove("JJFSD_PASSTHROUGH")
+            .stdin(Stdio::null())
+            .stderr(log);
+        if let Some(threads) = threads {
+            command.args(["--fuse-threads", threads]);
+        }
+        command
+    }
+
+    /// Starts one and waits for its mount.
+    pub fn start(&self, which: Which, server: &Server) -> Jjfsd {
+        self.start_command(which, &mut self.command(which, server))
+    }
+
+    pub fn start_command(&self, which: Which, command: &mut Command) -> Jjfsd {
+        let log = self.dir.path().join("log");
+        let mut jjfsd = Jjfsd::spawn_with_log(command, &self.mount(), Some(&log));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(source) = mounted_source(&self.mount()) {
+                assert_eq!(source, which.mount_source(), "another jjfsd is mounted");
+                return jjfsd;
+            }
+            if let Some(status) = jjfsd.try_wait().unwrap() {
+                panic!(
+                    "{which:?} ended before it mounted: {status}\n{}",
+                    self.log()
+                );
+            }
+            assert!(Instant::now() < deadline, "no mount\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Every path below `dir`, with its bytes and its modification time.
+pub fn contents(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut found = BTreeMap::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let bytes = if metadata.is_dir() {
+                todo.push(path.clone());
+                Vec::new()
+            } else if metadata.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                target.into_os_string().into_encoded_bytes()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            found.insert(path, (bytes, metadata.modified().unwrap()));
+        }
+    }
+    found
+}
+
+/// Runs `work` on another thread and returns what it gave and how long it took.
+/// Fails after `limit`, whatever `work` is stuck in.
+pub fn within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> (T, Duration) {
+    let (done, result) = mpsc::channel();
+    let start = Instant::now();
+    std::thread::spawn(move || done.send(work()));
+    let result = result.recv_timeout(limit).expect("not done in time");
+    (result, start.elapsed())
+}
+
+/// The end and the output of `command`, which must not mount anything. Kills it
+/// and fails if it takes longer than 20 s.
+pub fn output_of(command: &mut Command) -> Output {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let process = Pid::from_child(&child);
+    let (done, output) = mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait_with_output()));
+    match output.recv_timeout(Duration::from_secs(20)) {
+        Ok(output) => output.unwrap(),
+        Err(_) => {
+            let _ = kill_process(process, Signal::KILL);
+            panic!("{command:?} does not end");
+        }
+    }
+}
+
+/// Starts one in a place of its own on the state directory `state`, which
+/// another jjfsd holds, and expects that it says so and ends.
+pub fn expect_in_use(which: Which, server: &Server, state: &Path) {
+    let own = Place::new();
+    let mut command = own.command_with_state(which, server, state);
+    let mut jjfsd = Jjfsd::spawn(&mut command, &own.mount());
+    let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+    let text = own.log();
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(text.contains("another jjfsd uses"), "{text}");
+}
+
+/// Waits for the end of `jjfsd`, for at most `limit`.
+pub fn exit_within(jjfsd: &mut Jjfsd, limit: Duration) -> ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = jjfsd.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "still running after {limit:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Stops ours with a signal and expects a clean end.
+pub fn stop(mut jjfsd: Jjfsd) {
+    jjfsd.sigterm();
+    let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0));
+}
+
+/// Ends the default jjfsd, which has no unsaved changes. How it stops is not
+/// what these tests are about, and it waits without a limit for whoever holds
+/// the mount, such as a sandbox that started meanwhile. So it is killed if it
+/// takes long: it keeps nothing in memory that a restart needs.
+pub fn end_default(mut jjfsd: Jjfsd) {
+    jjfsd.sigterm();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while jjfsd.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            eprintln!("NOTE: the default jjfsd did not stop in time and is killed");
+            jjfsd.kill().unwrap();
+            jjfsd.wait().unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// [`stop`] or [`end_default`].
+pub fn end(which: Which, jjfsd: Jjfsd) {
+    match which {
+        Which::CoreVfs => stop(jjfsd),
+        Which::Legacy => end_default(jjfsd),
+    }
+}

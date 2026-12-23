@@ -14,8 +14,9 @@
 
 //! jjfsd's node backends for the `core_vfs` dispatcher.
 //!
-//! * **Not used by the daemon yet.** The legacy backends in [`crate::backends`]
-//!   serve every mount. A mount uses one dispatcher for its whole life.
+//! * **Not used by the default `jjfsd`,** whose mounts the legacy backends in
+//!   [`crate::backends`] serve. The binary `jjfsd-core-vfs` mounts these. A
+//!   mount uses one dispatcher for its whole life.
 //! * **No transport types.** Nothing here knows `fuser`, the kernel or the
 //!   legacy dispatcher, so another transport can serve the same backends.
 //! * **Ownership.** `core_vfs`'s inode store owns the inodes and is the only

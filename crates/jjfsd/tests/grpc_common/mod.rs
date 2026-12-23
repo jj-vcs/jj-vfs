@@ -482,6 +482,8 @@ impl VfsObjects for Objects {
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
         let request = request.into_inner();
+        // Before the note: a test that has seen the call may change it.
+        let stall_after = *self.0.read_stall_after.lock().unwrap();
         self.0
             .note("read_file", &request.workspace, &request.repo_path);
         if let Some(code) = *self.0.read_file_status.lock().unwrap() {
@@ -509,7 +511,6 @@ impl VfsObjects for Objects {
             })
             .collect();
         let delay = *self.0.read_delay.lock().unwrap();
-        let stall_after = *self.0.read_stall_after.lock().unwrap();
         let stream = futures::stream::iter(chunks.into_iter().enumerate()).then(
             move |(index, chunk)| async move {
                 if stall_after.is_some_and(|after| index >= after) {

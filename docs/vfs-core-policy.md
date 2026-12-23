@@ -26,8 +26,9 @@ from the workspace root.
 cargo test --locked -p jjfsd --test core_read_contract
 ```
 
-The test exercises the target dispatcher, which no mount uses yet. This is
-feasibility evidence for a test adapter. Reuse the cases against the production adapter before rollout.
+The test exercises the target dispatcher with a test adapter, so it is
+feasibility evidence. The read-only mount uses the
+[backends of jjfsd](../crates/jjfsd/src/core_backends/mod.rs), which have tests of their own.
 
 The fixture’s `CleanFile` implements the
 target [FileBackend](../crates/core_vfs/src/core_vfs/backends/file_backend.rs)
@@ -75,9 +76,11 @@ shows caller identity, the clock or the operation origin crossing the boundary.
 It also leaves out concurrent fetches, namespace visibility, kernel backing
 loans and restart durability. Keep it out of the production dependency graph.
 
-A test that calls the dispatcher skips the kernel. Once the candidate can
-mount, these cases are required there. The [tests of the transport](../crates/core_vfs_fuse/tests/read_only.rs)
-cover the last one for a mount that caches nothing.
+A test that calls the dispatcher skips the kernel, so these cases are required
+on a mount. The [read-only binary](../crates/jjfsd-core-vfs/tests/mount/main.rs)
+covers the second one, and the [tests of the transport](../crates/core_vfs_fuse/tests/read_only.rs)
+the last one for a mount that caches nothing. The others need tests before
+rollout.
 
 | Kernel behavior | Required result |
 | --- | --- |

@@ -127,6 +127,44 @@ jobs:
           JJ_VFS_REQUIRE_E2E: "1"
         run: cargo test --workspace --all-targets --all-features
 
+      # The run above gives jjfsd-core-vfs its default of eight request threads.
+      # With one, a request that kept its thread while it waits would hold up
+      # everything else on the mount.
+      - name: Run the mount tests of jjfsd-core-vfs with one request thread
+        env:
+          TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
+          JJ_VFS_REQUIRE_E2E: "1"
+          JJFSD_MOUNT_FUSE_THREADS: "1"
+        run: >-
+          cargo test --workspace --all-features --test mount --
+          stuck_readers:: faults:: same_as_jjfsd::
+
+      # The first run tests the default jjfsd. These are the same scenarios
+      # against the binary on core_vfs, each up to its first change. A scenario
+      # that did not run would pass unseen, so each has to say in the manifest
+      # how it ended. With the features of the run above nothing is built twice.
+      - name: Run the acceptance scenarios against jjfsd-core-vfs
+        env:
+          JJ_VFS_REQUIRE_E2E: "1"
+          JJFSD_ACCEPTANCE_IMPL: core_vfs_read_only
+          JJFSD_ACCEPTANCE_BIN: ${{ github.workspace }}/target/debug/jjfsd-core-vfs
+          JJFSD_ACCEPTANCE_MANIFEST: ${{ runner.temp }}/acceptance-core-vfs.jsonl
+        run: |
+          set -o pipefail
+          cargo build --workspace --all-features --bin jjfsd-core-vfs
+          acceptance() {
+            cargo test --workspace --all-features --test acceptance -- scenarios:: "$@"
+          }
+          acceptance
+          expected=$(acceptance --list | grep -c ': test$')
+          echo "$expected scenarios, and what became of them:"
+          jq -r .outcome "$JJFSD_ACCEPTANCE_MANIFEST" | sort | uniq -c
+          jq -s -e --argjson expected "$expected" '
+            (map(.name) | unique | length) == $expected
+            and all(.outcome == "green" or .outcome == "known red" or .outcome == "left out")
+            and any(.outcome == "green")
+          ' "$JJFSD_ACCEPTANCE_MANIFEST"
+
       - name: Check that the tests left no FUSE mount behind
         if: ${{ !cancelled() && steps.fuse-tmp.outcome == 'success' }}
         env:

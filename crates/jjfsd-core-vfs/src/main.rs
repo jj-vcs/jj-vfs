@@ -1,0 +1,408 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Entry point of `jjfsd-core-vfs`: serves the committed tree of a jj workspace
+//! as a FUSE mount, through the `core_vfs` dispatcher and for reading only.
+//! Neither it nor the default `jjfsd` falls back to the other.
+//!
+//! * **The options and the start of `jjfsd`**, with a help that says what
+//!   differs ([`command`]). Nothing is mounted before jj-daemon's `Settings`
+//!   have arrived and passed.
+//! * **Which one runs:** `--version` says `dispatcher: core_vfs`, and [`NAME`]
+//!   is the source of the mount and stands in the log.
+//! * **Local changes are never hidden:** it does not start on a state directory
+//!   that holds any (see [`ReadOnlyState`]). It keeps only file times there.
+//! * **A snapshot finds no changes**, so `jj` commands work as long as they
+//!   leave the tree of `@` alone. A checkout to another tree is refused (see
+//!   [`ReadOnlyControl`]).
+//! * **The end:** a signal, an unmount from outside, an abort of the FUSE
+//!   connection, or the end of the `Control` stream. The mount leaves the tree
+//!   at once. Programs that still use it are served until the last one lets go,
+//!   with a limit after a signal and the end of the stream (see [`finish`]).
+//!   Their files fail after it, and nothing can be lost.
+//! * **Exit status:** 0 after a stop, 1 after an error, 2 for a bad command
+//!   line. Never `jjfsd`'s 3 (changes left behind).
+//! * **`df`** shows a size of 0: there is no room for anything.
+
+mod mounted;
+
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::CommandFactory as _;
+use clap::FromArgMatches as _;
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::vfs_core::VfsCore;
+use core_vfs_fuse::Invalidator;
+use core_vfs_fuse::ReadOnly;
+use core_vfs_fuse::Session;
+use core_vfs_fuse::SessionConfig;
+use core_vfs_fuse::TransportError;
+use core_vfs_fuse::WaitLimits;
+use jjfsd::clean_times::CleanTimes;
+use jjfsd::cli::Args;
+use jjfsd::cli::version_report;
+use jjfsd::control::ControlOptions;
+use jjfsd::control::DirtySignal;
+use jjfsd::control::run_control_with;
+use jjfsd::core_backends::CommittedTree;
+use jjfsd::marker::MarkerConfig;
+use jjfsd::read_only_control::ReadOnlyControl;
+use jjfsd::read_only_state::ReadOnlyState;
+use jjfsd::settings::SettingsHandle;
+use jjfsd::startup::Connected;
+use jjfsd::startup::Exit;
+use jjfsd::startup::Places;
+use jjfsd::startup::Signals;
+use jjfsd::startup::Started;
+use jjfsd::startup::connect;
+use jjfsd::startup::create_private_dir;
+use jjfsd::startup::init_tracing;
+use jjfsd::startup::mount_owner;
+use jjfsd::startup::validate_workspace;
+use jjfsd::startup::wait_for_exit;
+use jjfsd::startup::wait_for_first_settings;
+use tokio::sync::oneshot;
+
+use crate::mounted::MountedWorkspace;
+
+/// The name of the binary, also the source of its mounts in the mount table.
+const NAME: &str = "jjfsd-core-vfs";
+
+/// How many answers of each kind may wait at a time. Each takes a thread, which
+/// starts when it is needed. The library itself lets few reads fetch at once,
+/// so the threads mostly bound how many programs may wait. The requests after
+/// that have not begun, so they take longer than the deadlines that
+/// `jjfsd::core_backends` states. Many programs that wait for one slow
+/// directory can so hold up the first look into another one, but nothing else.
+const WAIT_LIMITS: WaitLimits = WaitLimits {
+    short: NonZeroUsize::new(256).expect("not zero"),
+    listing: NonZeroUsize::new(256).expect("not zero"),
+    small_content: NonZeroUsize::new(256).expect("not zero"),
+    large_content: NonZeroUsize::new(128).expect("not zero"),
+};
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{NAME}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let _spans = init_tracing();
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{NAME}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The command line of `jjfsd`, so that one that works there works here, as far
+/// as it can. The help says what the options do here.
+fn command() -> clap::Command {
+    let about = "Serves the committed files of one jj workspace from jj-daemon as a FUSE mount, \
+                 for reading only";
+    // clap keeps a `&'static str`; this runs once per process.
+    let version: &'static str = version_report::<VfsCore>().leak();
+    let help = |arg: clap::Arg, text: &'static str| arg.help(text).long_help(text);
+    Args::command()
+        .name(NAME)
+        .about(about)
+        .long_about(about)
+        .long_version(version)
+        .mut_arg("state_dir", |arg| {
+            help(
+                arg,
+                "The state directory of `jjfsd` for this workspace, for the file times it showed. \
+                 This binary keeps those up to date, adds a `lock` file, and makes the directory \
+                 private (mode 0700). It changes nothing else there, and does not start if there \
+                 are local changes or ignored files in it. Default: the same as for `jjfsd`, \
+                 under `$XDG_STATE_HOME`.",
+            )
+        })
+        .mut_arg("shutdown_wait", |arg| {
+            help(
+                arg,
+                "After SIGINT, SIGTERM, SIGHUP or SIGQUIT, or when jj-daemon does not serve the \
+                 workspace any more, how long to go on serving programs that still use the mount, \
+                 in seconds. The mount leaves the tree at once. A second signal ends the wait. \
+                 After an unmount from outside there is no limit.",
+            )
+        })
+        .mut_arg("no_passthrough", |arg| {
+            help(
+                arg,
+                "Changes nothing here: this binary never asks the kernel for FUSE passthrough. \
+                 Taken, as `JJFSD_PASSTHROUGH` is, so that a command line of `jjfsd` works.",
+            )
+        })
+        .mut_arg("fuse_threads", |arg| {
+            help(
+                arg,
+                "Threads that read FUSE requests, 1 to 64. The default is 8 on Linux. Elsewhere \
+                 only 1 is possible. Requests that wait for jj-daemon take none of them.",
+            )
+        })
+}
+
+/// The arguments, checked for what this binary cannot do. Exits by itself on
+/// `--help`, `--version` and arguments that clap refuses.
+fn parse_args() -> Result<Args, String> {
+    let matches = command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    // Passthrough is never used, but a bad value is as wrong here as there.
+    args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
+    Ok(args)
+}
+
+fn run(args: Args) -> VfsResult<()> {
+    validate_workspace(&args.workspace)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| VfsError::internal("cannot start the runtime").with_source(error))?;
+    let result = serve(&args, runtime.handle());
+    // Whatever still runs has nobody to answer to.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
+fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
+    let Places {
+        socket,
+        mount,
+        state_dir,
+    } = Places::resolve(args)?;
+    let Connected {
+        channel,
+        cas,
+        root_tree_id,
+    } = runtime.block_on(connect(&socket, &args.workspace))?;
+    create_private_dir(&state_dir)?;
+    // Held until the last answer is out.
+    let _state = ReadOnlyState::open(&state_dir).map_err(|error| {
+        VfsError::failed_precondition(format!(
+            "cannot use --state-dir {}: {error}",
+            state_dir.display()
+        ))
+    })?;
+
+    // Before the tree computes how many files it may hold open.
+    jjfsd::overlay::raise_open_file_limit();
+    let tree = CommittedTree {
+        cas,
+        workspace: args.workspace.clone(),
+        root: root_tree_id.clone(),
+        marker: Some(MarkerConfig {
+            daemon_socket: socket,
+            workspace: args.workspace.clone(),
+        }),
+        times: Some(Arc::new(CleanTimes::open(&state_dir))),
+        owner: mount_owner(),
+    };
+    let workspace = tree.open(runtime)?;
+
+    // Before mounting, so a failure leaves nothing to unmount.
+    let mut signals = {
+        let _guard = runtime.enter();
+        Signals::install().map_err(|error| {
+            VfsError::internal("cannot install signal handlers").with_source(error)
+        })?
+    };
+    // Nothing raises it: there are no changes to announce.
+    let (_dirty_signal, dirty_receiver) = DirtySignal::new();
+    let settings = SettingsHandle::new();
+    let mut control = runtime.spawn(run_control_with(
+        channel,
+        args.workspace.clone(),
+        Arc::new(ReadOnlyControl::new(root_tree_id)),
+        dirty_receiver,
+        ControlOptions {
+            settings: settings.clone(),
+            give_up_before_settings: true,
+            ..ControlOptions::default()
+        },
+    ));
+    match runtime.block_on(wait_for_first_settings(
+        &settings,
+        &mut control,
+        &mut signals,
+    )) {
+        Started::Settings => {}
+        Started::Signal => {
+            tracing::info!("stopped before the settings arrived; nothing was mounted");
+            control.abort();
+            return Ok(());
+        }
+        Started::Failed(error) => {
+            control.abort();
+            return Err(error);
+        }
+    }
+
+    let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
+    let (mounted, session_over) = MountedWorkspace::new(workspace);
+    let session = Session::mount(
+        Arc::new(ReadOnly::new(mounted, WAIT_LIMITS)),
+        &mount,
+        &SessionConfig::with_long_waits(NAME, workers),
+        &Invalidator::new(),
+    );
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => {
+            control.abort();
+            return Err(transport_error(error));
+        }
+    };
+    tracing::info!(
+        workspace = %args.workspace,
+        mount = %mount.display(),
+        "mounted read-only by {NAME}"
+    );
+
+    runtime.block_on(async {
+        let (exit, gone) = tokio::select! {
+            // It says so once nothing is mounted at our path.
+            exit = wait_for_exit(&mount, &mut control, &mut signals) => {
+                let gone = matches!(exit, Exit::Unmounted);
+                (exit, gone)
+            }
+            // After an abort the mount is still there: `join` removes it.
+            _ = session_over => (Exit::Unmounted, false),
+        };
+        // From here on jj-daemon has no mount to ask for anything.
+        control.abort();
+        let (unmount, result) = match exit {
+            Exit::Signal => {
+                tracing::info!("shutting down");
+                (true, Ok(()))
+            }
+            Exit::Unmounted => {
+                tracing::info!("the mount is gone");
+                (false, Ok(()))
+            }
+            Exit::ControlEnded(error) => {
+                tracing::error!(%error, "the Control stream ended; shutting down");
+                (true, Err(error))
+            }
+        };
+        finish(
+            session,
+            unmount.then_some(args.shutdown_wait),
+            gone,
+            &mount,
+            &mut signals,
+        )
+        .await
+        .and(result)
+    })
+}
+
+/// How long to wait for the mount to leave the tree, which is quick, when the
+/// programs that use it are no longer waited for. Longer than the 11 s after
+/// which `core_vfs_fuse` has killed a `fusermount3` that stalls. If this
+/// process ended before, that one could still unmount later, whatever is there
+/// by then.
+const DETACH_WAIT: Duration = Duration::from_secs(15);
+
+/// How long an unmount from outside may take to end the session before the log
+/// says that programs still use the mount.
+const LETTING_GO: Duration = Duration::from_secs(1);
+
+/// Ends the session: unmounts and serves the programs that still use the mount
+/// for at most `limit`, so that a service manager that sends one SIGTERM never
+/// waits without end. Without a `limit` it waits for the end of an unmount from
+/// outside: nobody asked this process to end then. It holds the state directory
+/// meanwhile, and says so in the log. A signal ends either wait.
+///
+/// `gone` says that the mount has left the tree already. From then on the path
+/// may be someone else's mount, so only the session is asked about ours.
+async fn finish(
+    mut session: Session,
+    limit: Option<Duration>,
+    gone: bool,
+    mount: &Path,
+    signals: &mut Signals,
+) -> VfsResult<()> {
+    let (done, mut finished) = oneshot::channel();
+    let (left_the_tree, detached) = oneshot::channel();
+    // A thread of its own, not one of the runtime: it can block for hours, and
+    // the runtime must not wait for it at the end.
+    std::thread::Builder::new()
+        .name("unmount".to_owned())
+        .spawn(move || {
+            let detached = if limit.is_some() {
+                session.detach()
+            } else {
+                Ok(gone)
+            };
+            if let Ok(true) = detached {
+                let _ = left_the_tree.send(());
+            }
+            // Nobody listens once the wait was cut short.
+            let _ = done.send(detached.and_then(|_| session.join()));
+        })
+        .map_err(|error| VfsError::internal("cannot start a thread").with_source(error))?;
+    let left = || {
+        VfsError::internal(format!(
+            "the mount is left at {0}; remove it with: fusermount3 -uz {0}",
+            mount.display()
+        ))
+    };
+    let ended = |result| match result {
+        // The helper refused, or did not do what it said. This process goes
+        // all the same, and with it every answer.
+        Ok(Err(TransportError::Unmount(error))) => Err(left().with_source(error)),
+        Ok(result) => Result::map_err(result, transport_error),
+        Err(_) => Err(VfsError::internal("the unmount thread died")),
+    };
+    let out_of_time = async {
+        if let Some(limit) = limit {
+            return tokio::time::sleep(limit).await;
+        }
+        tokio::time::sleep(LETTING_GO).await;
+        tracing::warn!(
+            "programs still use the unmounted files, so this process stays and holds the lock of \
+             the state directory until they let go or it gets a signal"
+        );
+        std::future::pending().await
+    };
+    let why = tokio::select! {
+        biased;
+        result = &mut finished => return ended(result),
+        () = signals.recv() => "signalled",
+        () = out_of_time => "--shutdown-wait is over",
+    };
+    // The unmount itself may not have happened yet, if the wait was very short.
+    tokio::select! {
+        biased;
+        result = &mut finished => return ended(result),
+        Ok(()) = detached => {}
+        () = tokio::time::sleep(DETACH_WAIT) => return Err(left()),
+    }
+    tracing::warn!("{why}; programs that still use the mount lose their files");
+    Ok(())
+}
+
+fn transport_error(error: TransportError) -> VfsError {
+    VfsError::internal("the FUSE mount failed").with_source(error)
+}

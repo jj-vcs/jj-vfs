@@ -254,6 +254,7 @@ pub struct Signals {
     terminate: Signal,
     hangup: Signal,
     quit: Signal,
+    received: usize,
 }
 
 impl Signals {
@@ -265,7 +266,13 @@ impl Signals {
             terminate: signal(SignalKind::terminate())?,
             hangup: signal(SignalKind::hangup())?,
             quit: signal(SignalKind::quit())?,
+            received: 0,
         })
+    }
+
+    /// How many [`Self::recv`] has told of.
+    pub fn received(&self) -> usize {
+        self.received
     }
 
     /// Waits for the next of them.
@@ -276,6 +283,7 @@ impl Signals {
             _ = self.hangup.recv() => {}
             _ = self.quit.recv() => {}
         }
+        self.received += 1;
     }
 }
 

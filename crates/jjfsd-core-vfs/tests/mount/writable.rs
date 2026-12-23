@@ -35,6 +35,8 @@ use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::state_directory::lost;
+use crate::state_directory::lost_bytes;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
@@ -45,6 +47,7 @@ use crate::subject::exit_within;
 use crate::subject::expect_in_use;
 use crate::subject::mounted_source;
 use crate::subject::stop;
+use crate::subject::stop_with;
 
 pub fn command(place: &Place, server: &Server) -> Command {
     let mut command = place.command(Which::CoreVfs, server);
@@ -52,8 +55,10 @@ pub fn command(place: &Place, server: &Server) -> Command {
     command
 }
 
+/// Its stop does not wait long, as no test here takes a snapshot meanwhile.
 pub fn start(place: &Place, server: &Server) -> Jjfsd {
-    place.start_command(Which::CoreVfs, &mut command(place, server))
+    let mut command = command(place, server);
+    place.start_command(Which::CoreVfs, command.args(["--shutdown-wait", "1"]))
 }
 
 /// A place where the default jjfsd has made ignored files, in `target`.
@@ -139,13 +144,13 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     assert!(log.contains("--writable is unfinished"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 
     let legacy = place.start(Which::Legacy, &server);
     assert_eq!(shown(&place), expected);
     expect_in_use_by_writable(&server, &place.state());
     end_default(legacy);
-    assert!(lost(&place.state()).is_empty());
+    assert!(lost_bytes(&place.state()).is_empty());
 }
 
 /// Those of [`attempts`] that leave every name as it is.
@@ -252,7 +257,7 @@ fn what_was_left_is_announced() {
             assert_eq!(done.request_id, 7);
         }
     });
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// The default jjfsd refuses these, too, and neither changes them.
@@ -300,7 +305,7 @@ fn an_index_that_cannot_be_read_ends_the_start() {
         fs::read(place.mount().join("target/out")).unwrap(),
         b"built"
     );
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// However far a start gets, the next one finds everything.
@@ -313,7 +318,7 @@ fn a_start_that_is_killed_loses_nothing() {
     let place = with_ignored_files(&server);
     let ours = start(&place, &server);
     let expected = shown(&place);
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
     let mut mounted = 0;
     for step in 0..30 {
         let mut ours = Jjfsd::spawn(&mut command(&place, &server), &place.mount());
@@ -326,7 +331,7 @@ fn a_start_that_is_killed_loses_nothing() {
     eprintln!("{mounted} of 30 were mounted when they were killed");
     let ours = start(&place, &server);
     assert_eq!(shown(&place), expected);
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
     assert!(lost(&place.state()).is_empty());
 }
 
@@ -341,7 +346,7 @@ fn too_few_open_files_hide_nothing() {
     let place = with_ignored_files(&server);
     let ours = start(&place, &server);
     let expected = shown(&place);
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
     let mut ran = 0;
     for limit in [8, 12, 16, 20, 24, 28, 32, 40] {
         let plain = command(&place, &server);
@@ -393,7 +398,7 @@ fn too_few_open_files_hide_nothing() {
     assert!(ran > 0, "none was mounted");
     let ours = start(&place, &server);
     assert_eq!(shown(&place), expected);
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// An unread directory with ignored files needs jj-daemon at the start only for
@@ -419,7 +424,7 @@ fn an_unreadable_directory_does_not_end_the_start() {
         fs::read(place.mount().join("target/deep/again")).unwrap(),
         b"built"
     );
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// An edit that the index has is served on top of the tree. Of a file with
@@ -442,7 +447,7 @@ fn an_ignored_file_that_the_tree_has_now_is_served_as_a_change() {
     assert_eq!(read("deep/again"), b"built");
     assert_eq!(read("b"), b"b");
     let expected = shown(&place);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
     let legacy = place.start(Which::Legacy, &server);
     assert_eq!(shown(&place), expected);
     end_default(legacy);
@@ -502,7 +507,7 @@ fn an_index_with_a_cut_last_line_keeps_the_others() {
     let place = with_ignored_files(&server);
     let ours = start(&place, &server);
     let mut expected = shown(&place);
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
     let index = place.state().join("overlay/index");
     let good = fs::read(&index).unwrap();
 
@@ -510,7 +515,7 @@ fn an_index_with_a_cut_last_line_keeps_the_others() {
     fs::write(&index, [&good[..], b"f\tcut"].concat()).unwrap();
     let ours = start(&place, &server);
     assert_eq!(shown(&place), expected);
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
     assert!(lost(&place.state()).is_empty());
 
     // The record of the large file, last and without its end.
@@ -527,7 +532,7 @@ fn an_index_with_a_cut_last_line_keeps_the_others() {
     assert!(place.log().contains(dir.to_str().unwrap()));
     let kept = contents(dir);
     assert!(kept.values().any(|(bytes, _)| *bytes == vec![7; 3 << 20]));
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// The start sets the mode of the state directory itself, but not of what is in
@@ -561,7 +566,7 @@ fn a_state_directory_that_cannot_be_opened_ends_the_start() {
     let ours = start(&place, &server);
     let out = fs::read(place.mount().join("target/out")).unwrap();
     assert_eq!(out, b"built");
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
     assert!(lost(&place.state()).is_empty());
 }
 
@@ -586,5 +591,5 @@ fn a_link_count_is_right_at_the_first_look() {
     assert_eq!(first.nlink(), 2);
     assert_eq!(fs::metadata(&two).unwrap().ino(), first.ino());
     assert_eq!(fs::read(&two).unwrap(), b"bytes");
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }

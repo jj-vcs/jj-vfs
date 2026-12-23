@@ -17,6 +17,7 @@
 
 #![allow(dead_code)]
 
+use std::fs;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::Path;
@@ -83,7 +84,7 @@ impl Drop for Jjfsd {
         if std::thread::panicking()
             && let Some(log) = &self.log
         {
-            let log = std::fs::read_to_string(log).unwrap_or_default();
+            let log = fs::read_to_string(log).unwrap_or_default();
             let tail: Vec<_> = log.lines().rev().take(200).collect();
             eprintln!("jjfsd log, last {} lines:", tail.len());
             for line in tail.into_iter().rev() {
@@ -117,4 +118,29 @@ impl Drop for Jjfsd {
             }
         }
     }
+}
+
+/// Whether the test may mount; panics instead of skipping when e2e is required.
+pub fn can_mount() -> bool {
+    let fuse = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_ok();
+    let fusermount = ["fusermount3", "fusermount"].iter().any(|name| {
+        Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    });
+    if fuse && fusermount {
+        return true;
+    }
+    assert!(
+        std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"),
+        "FUSE is unavailable (/dev/fuse: {fuse}, fusermount: {fusermount}) and \
+         JJ_VFS_REQUIRE_E2E=1"
+    );
+    eprintln!("skipping: FUSE is unavailable");
+    false
 }

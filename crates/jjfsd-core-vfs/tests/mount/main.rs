@@ -52,6 +52,7 @@ mod same_as_jjfsd;
 mod snapshots;
 mod state_directory;
 mod stop;
+mod stopping;
 mod stuck_readers;
 mod subject;
 mod writable;

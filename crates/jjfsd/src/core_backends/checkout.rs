@@ -508,9 +508,36 @@ impl Workspace {
         path.unwrap_or_else(|| format!("inode {ino}"))
     }
 
-    /// The same for changes that nobody can be waiting for.
-    pub(super) fn tell_later(&self, kernel: &dyn KernelCaches, what: &Invalidations) {
-        self.record(kernel, what, &BTreeSet::new());
+    /// Has the kernel forget what a snapshot has `split`: names of a hard link
+    /// that are files of their own now. Until it has, a write to such a name
+    /// goes to the other file, so this fails if that takes longer than `limit`.
+    /// Called with no lock held.
+    pub(super) fn tell_split(
+        &self,
+        kernel: &dyn KernelCaches,
+        split: &Invalidations,
+        limit: Duration,
+    ) -> VfsResult<()> {
+        let record = || self.record(kernel, split, &BTreeSet::new());
+        record();
+        let Some((parent, name)) = split.entries.first() else {
+            // A link count is all that is old.
+            return Ok(());
+        };
+        let waits = Waits {
+            reads_may_take: limit,
+            is_awaited: &|| true,
+        };
+        if holds_up(kernel, &waits, Some(limit), &record).is_none() {
+            return Ok(());
+        }
+        let path = join_path(
+            &self.path_of(InodeId::from(*parent)),
+            &name.to_string_lossy(),
+        );
+        Err(VfsError::deadline_exceeded(format!(
+            "{path}: it is no hard link any more, but the kernel still takes it for one"
+        )))
     }
 
     /// Records all that the kernel has to forget. What waits for a running

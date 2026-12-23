@@ -657,6 +657,7 @@ others. A test shows each on both.
 | A name of a hard link that is not ignored any more, after the snapshot that gives it a file of its own | Shows the time of that snapshot | Shows the times of the link: nobody wrote to it |
 | The time of a directory that jj has and that holds a further name of an ignored file, a hard link, after a restart | Shows the time at which jjfsd put that name back | Shows the time at which its names last changed, so the restart alone does not make a build run again |
 | Such a name that can't get a file of its own, for a full disk say | The snapshot leaves it out, and only the log says so | The snapshot fails and names the path |
+| Such a name, while the kernel still takes it for the other file | The snapshot is answered, and a write to the name can still go to the other file | The snapshot waits up to 5 s for the kernel. Then it fails and names a path, and the next one waits again |
 | A new file that only the user's excludes ignored, when jj-daemon comes back with others | Not announced. The next snapshot has it | Announced at once |
 | Changes that a stop leaves behind, with exit status 3 | The next start moves the bytes to `lost-*` | The next start shows new and edited files again. A rename or deletion of a file that jj has may be undone |
 | An exchange (`RENAME_EXCHANGE`) of something as in the tree with something new or changed | Done | `EXDEV`: see [above](#failure-during-a-rename) |

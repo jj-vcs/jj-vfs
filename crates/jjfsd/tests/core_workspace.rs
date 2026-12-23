@@ -640,6 +640,9 @@ impl Both<'_> {
                 errno(core.symlink(op, new, name, target)),
                 &|| errno(fs.symlink(user(), old, name, target)),
             );
+            if path.is_empty() {
+                self.compare_making_the_marker(old, new);
+            }
         } else if core.getattr(op, new).unwrap().attr.kind == FileType::RegularFile {
             for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_RDONLY | libc::O_TRUNC] {
                 let flags = OpenFlags::new(flags);
@@ -649,6 +652,73 @@ impl Both<'_> {
             }
         }
     }
+
+    /// Its name is in the root, which can be changed otherwise. For a symlink
+    /// the core looks first whether the name is there, and says `EEXIST`, as
+    /// the kernel does before it asks either of them.
+    fn compare_making_the_marker(&self, old: LegacyIno, new: InodeId) {
+        let (fs, core, op) = (self.old, &self.new.core, &self.new.op);
+        let name: &OsStr = ".jj".as_ref();
+        let pairs = [
+            (
+                "mknod",
+                errno(core.mknod(op, new, name, 0o100_644)),
+                errno(fs.mknod(user(), old, name, 0o100_644, 0, 0)),
+            ),
+            (
+                "mkdir",
+                errno(core.mkdir(op, new, name, 0o755)),
+                errno(fs.mkdir(user(), old, name, 0o755, 0)),
+            ),
+        ];
+        for (what, ours, theirs) in pairs {
+            assert_eq!((what, ours), (what, theirs));
+        }
+    }
+}
+
+/// Where nothing has the name yet. Otherwise the core and the kernel look first
+/// what is there.
+#[test]
+fn nothing_gets_the_name_of_the_marker_on_a_read_only_mount() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let (root, _) = read_support::fixture(&env.cas);
+    let old = legacy_core(&env, root.clone());
+    let new = Target::with_root(&env, root);
+    let (ws, op) = (&new.workspace, &new.op);
+    let (file, marker): (&OsStr, &OsStr) = ("a.txt".as_ref(), ".jj".as_ref());
+    let theirs = old.lookup(user(), LegacyIno::ROOT, file).unwrap().ino;
+    let LookupResult::Found(ours) = wait(ws.lookup(op, InodeId::ROOT, file)).unwrap() else {
+        panic!("the file is not there");
+    };
+    let link = (
+        errno(wait(ws.link(op, ours.attr.ino, InodeId::ROOT, marker))),
+        errno(old.link(user(), theirs, LegacyIno::ROOT, marker)),
+    );
+    let (flags, old_flags) = (
+        core_vfs::core_vfs::types::RenameFlags::empty(),
+        core_vfs_reimpl::types::RenameFlags::new(0),
+    );
+    let rename = (
+        errno(wait(ws.rename(
+            op,
+            InodeId::ROOT,
+            file,
+            InodeId::ROOT,
+            marker,
+            flags,
+        ))),
+        errno(old.rename(
+            user(),
+            LegacyIno::ROOT,
+            file,
+            LegacyIno::ROOT,
+            marker,
+            old_flags,
+        )),
+    );
+    let refused = (Some(libc::EPERM), Some(libc::EPERM));
+    assert_eq!([link, rename], [refused, refused]);
 }
 
 /// Whole attributes of every node, listings with their dot entries, a name

@@ -83,6 +83,7 @@ impl CommittedTree {
         runtime: &tokio::runtime::Handle,
     ) -> VfsResult<Arc<Workspace>> {
         let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+        overlay.classifier().ignore_reserved_names();
         let states = InodeStates::with_changes(store.clone(), overlay.clone(), self.owner);
         let workspace = self.open_with(states, store, runtime)?;
         if overlay.has_restored_pending() {

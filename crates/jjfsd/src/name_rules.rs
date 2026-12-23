@@ -240,6 +240,11 @@ impl Names<'_> {
         // it still sits in answers it with its base entries; a local one, or
         // one that moved, is asked of the working-copy commit's tree.
         let dir_path = classifier.dir_path(dir);
+        if let Some(dir_path) = &dir_path
+            && classifier.is_reserved(&join_path(dir_path, name))
+        {
+            return true;
+        }
         let by_node = match (self.base_path, &dir_path) {
             (Some(base), Some(path)) => base == path,
             _ => false,
@@ -350,6 +355,9 @@ impl Names<'_> {
         for linked in classifier.linked_names_below(ino) {
             let moved = format!("{name}/{}", linked.rel);
             let full = join_path(&dir_path, &moved);
+            if classifier.is_reserved(&full) {
+                continue;
+            }
             if (self.tracks)(&full, false) != Some(false) {
                 return Err(link_leaves());
             }

@@ -2750,6 +2750,12 @@ impl Overlay {
         self.state().uploads.insert(ino, (generation, file_id));
     }
 
+    /// What the last snapshot uploaded of the file `ino`: the generation it
+    /// had, and the id of its content.
+    pub fn uploaded(&self, ino: INodeNo) -> Option<(u64, FileId)> {
+        self.state().uploads.get(&ino).cloned()
+    }
+
     /// Takes every recorded upload, for a checkout.
     pub fn take_uploads(&self) -> HashMap<INodeNo, (u64, FileId)> {
         std::mem::take(&mut self.state().uploads)

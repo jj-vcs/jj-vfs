@@ -24,7 +24,7 @@ use crate::settings::Settings;
 
 impl Files {
     /// With the excludes of the user known: there are none.
-    fn start_with_rules(state_dir: &Path, rules: &str) -> Self {
+    pub(super) fn start_with_rules(state_dir: &Path, rules: &str) -> Self {
         let files = Self::start_with(state_dir, |cas| {
             vec![file(cas, ".gitignore", rules.as_bytes())]
         });

@@ -364,11 +364,16 @@ pub struct Workspace {
     pub(super) states: Arc<InodeStates>,
     pub(super) uses: Uses,
     pub(super) source: ObjectSource,
-    /// The inode of each open file handle.
-    handles: Mutex<HashMap<FileHandle, InodeId>>,
     /// Whether programs may change nothing: see [`Self::set_read_only`]. Read
     /// with the guard, and written with it held alone.
     is_read_only: AtomicBool,
+    /// The inode of each open file handle.
+    handles: Mutex<HashMap<FileHandle, InodeId>>,
+    /// Those of them that read and write. Only through such a one can a program
+    /// change a mapping of the file, and it stays open for as long as that.
+    mappable: Mutex<HashMap<FileHandle, InodeId>>,
+    /// The files that a checkout watches, and whether a write to them failed.
+    pub(super) watched: Mutex<HashMap<InodeId, bool>>,
     /// Between a backend that lacks something and the look for its node.
     #[cfg(test)]
     pub(super) seam: super::test_support::Seam,
@@ -459,6 +464,8 @@ impl Workspace {
             uses: Uses::default(),
             source,
             handles: Mutex::default(),
+            mappable: Mutex::default(),
+            watched: Mutex::default(),
             #[cfg(test)]
             seam: Default::default(),
             #[cfg(test)]
@@ -528,6 +535,9 @@ impl Workspace {
     ) -> VfsResult<OpenOutcome> {
         let done = libc::O_TRUNC | libc::O_CREAT | libc::O_EXCL;
         let opened = core.open(op, ino, OpenFlags::new(flags.bits() & !done))?;
+        if flags.bits() & libc::O_ACCMODE == libc::O_RDWR {
+            self.mappable().insert(opened.fh, ino);
+        }
         self.handles().insert(opened.fh, ino);
         Ok(opened)
     }
@@ -725,11 +735,24 @@ impl Workspace {
         let mut came = None;
         let first = |workspace: &Self| write(workspace, data);
         match self.step(&first, &mut Held::default(), &mut came) {
-            Step::Done(result) => Reply::Ready(result),
+            Step::Done(result) => {
+                self.note_write(ino, &result);
+                Reply::Ready(result)
+            }
             Step::Fetch(fetch) => {
                 let data = data.to_vec();
                 let call = move |workspace: &Self| write(workspace, &data);
-                self.pending(content_kind, Some((ino, fh)), (fetch, came), call)
+                let reply = self.pending(content_kind, Some((ino, fh)), (fetch, came), call);
+                let Reply::Pending(mut pending) = reply else {
+                    return reply;
+                };
+                let (workspace, run) = (Arc::clone(self), pending.run);
+                pending.run = Box::new(move || {
+                    let result = run();
+                    workspace.note_write(ino, &result);
+                    result
+                });
+                Reply::Pending(pending)
             }
         }
     }
@@ -805,6 +828,7 @@ impl Workspace {
                 }
                 handles.remove(&fh);
             }
+            self.mappable().remove(&fh);
             core.release(op, ino, fh)
         });
         self.file_closed(ino);
@@ -1041,6 +1065,26 @@ impl Workspace {
     /// guards a whole map.
     pub(super) fn handles(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
         self.handles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`Self::handles`].
+    pub(super) fn mappable(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
+        self.mappable.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before the answer, so that who waits for the kernel to write back finds
+    /// it.
+    fn note_write<T>(&self, ino: InodeId, result: &VfsResult<T>) {
+        if result.is_err()
+            && let Some(failed) = self.watched().get_mut(&ino)
+        {
+            *failed = true;
+        }
+    }
+
+    /// See [`Self::handles`].
+    pub(super) fn watched(&self) -> MutexGuard<'_, HashMap<InodeId, bool>> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn is_open(&self, ino: InodeId, fh: FileHandle) -> bool {

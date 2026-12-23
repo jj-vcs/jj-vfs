@@ -739,6 +739,10 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         applied
     }
 
+    pub(crate) fn nodes(&self) -> &N {
+        self.nodes
+    }
+
     /// What the kernel has to drop, also after a failure.
     pub(crate) fn take_invalidations(&mut self) -> Invalidations {
         std::mem::take(&mut self.invalidations)
@@ -1151,12 +1155,17 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                         _ => Outcome::Kept { generation },
                     });
                 }
+                let first_pass = !apply && !self.recording;
                 let Some(TreeEntryKind::File {
                     file_id,
                     executable,
                     size,
                 }) = new
                 else {
+                    drop(file);
+                    if first_pass {
+                        self.nodes.will_replace(ino, path, new)?;
+                    }
                     return Ok(Outcome::Replace);
                 };
                 let (same_content, same_path) = match file.state() {
@@ -1167,6 +1176,11 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                     JjFileState::Dirty { .. } => (false, false),
                 };
                 let unchanged = same_content && same_path && file.executable() == *executable;
+                if first_pass && !same_content {
+                    drop(file);
+                    self.nodes.will_replace(ino, path, new)?;
+                    return Ok(Outcome::Merged { kept: false });
+                }
                 if !unchanged && apply {
                     // The executable bit shows in the mode the kernel caches.
                     let attr_changed = !same_content || file.executable() != *executable;

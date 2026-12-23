@@ -27,9 +27,12 @@
 //!    changed. The guard goes, that is fetched, and it begins again. So nothing
 //!    waits for jj-daemon under the guard, and a change that comes meanwhile is
 //!    seen by the next round.
-//! 3. Under the same guard as a preparation that lacked nothing, the merge is
+//! 3. **Without the guard** the kernel writes back what programs have stored
+//!    through mappings of the files that go or get other content (see
+//!    [`write_back`]). Then it begins again, and what was stored is a change.
+//! 4. Under the same guard as a preparation that lacked nothing, the merge is
 //!    published. From there on it needs only the disk.
-//! 4. **Without the guard** the kernel forgets what it had cached. The checkout
+//! 5. **Without the guard** the kernel forgets what it had cached. The checkout
 //!    is done once the kernel has taken that. What it refuses, it is told
 //!    again.
 //!
@@ -65,6 +68,8 @@ use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs_reimpl::types::INodeNo;
 use futures::StreamExt as _;
 use tokio_util::sync::CancellationToken;
+use write_back::Replaced;
+use write_back::WriteBack;
 
 use super::answers::Answers;
 use super::answers::Missed;
@@ -103,6 +108,7 @@ use crate::tree_pages::read_whole_tree;
 
 #[cfg(test)]
 mod tests;
+pub(super) mod write_back;
 
 /// How long reads of replaced content may hold up a checkout before they end.
 /// jj-daemon gives a checkout up after 120 s, and then nobody knows how it
@@ -201,6 +207,8 @@ struct Lacks {
     answers: Missed,
     /// Files whose content is to be kept.
     contents: Vec<InodeId>,
+    /// Files that the kernel may have something to write back to.
+    replaces: Vec<Replaced>,
 }
 
 /// How far a round came.
@@ -283,6 +291,7 @@ impl Workspace {
         let (mut trees, mut answers) = (Trees::default(), Answers::default());
         // Hold the entries to keep and their content until the end.
         let (mut looked_up, mut contents) = (LookedUp::new(self), Vec::new());
+        let mut write_back = WriteBack::new(self);
         for path in keep_paths {
             let Some(ino) = self.look_at(path, &mut looked_up).map_err(internal)? else {
                 continue;
@@ -300,7 +309,7 @@ impl Workspace {
             let round = self.checkout_round(
                 overlay,
                 &asked,
-                (&mut trees, &answers),
+                (&mut trees, &answers, &mut write_back),
                 &mut unfinished,
                 kernel,
             );
@@ -318,10 +327,18 @@ impl Workspace {
                 let content = self.fetch_kept(ino, overlay, &source);
                 contents.extend(content.map_err(internal)?);
             }
+            write_back.run(lacks.replaces, overlay, &source, kernel, waits)?;
         };
         unfinished.done();
         overlay.test_point("checkout:published");
         self.tell(kernel, published, waits);
+        // The program that stored it hears of it, but not from us.
+        for path in write_back.refused() {
+            tracing::error!(
+                "{path}: a write was refused during a checkout; what a program stored through a \
+                 mapping of it may be lost"
+            );
+        }
         Ok(())
     }
 
@@ -362,18 +379,8 @@ impl Workspace {
         source: &RequestSource<'_>,
     ) -> VfsResult<Option<Arc<Prepared>>> {
         match self.states.node(ino) {
-            Some(Node::File(file)) => {
-                let came = file.now()?;
-                if let ChangePlan::Size = file.plan_change(None, came)? {
-                    file.fetch_size(source)?;
-                }
-                match file.plan_change(None, came)? {
-                    ChangePlan::Ready(prepared) => Ok(prepared),
-                    ChangePlan::Content(plan) => file.fetch_change(plan, source, overlay, || true),
-                    // Replaced meanwhile: the next round asks again.
-                    ChangePlan::Size => Ok(None),
-                }
-            }
+            // If it is replaced meanwhile, the next round asks again.
+            Some(Node::File(file)) => file.fetch_all(source, overlay),
             // The lookup has fetched the target of a symlink.
             Some(Node::Symlink(_) | Node::Directory(_)) | None => Ok(None),
         }
@@ -384,13 +391,16 @@ impl Workspace {
         &self,
         overlay: &Overlay,
         asked: &Asked<'_>,
-        (trees, answers): (&mut Trees, &Answers),
+        (trees, answers, write_back): (&mut Trees, &Answers, &mut WriteBack<'_>),
         unfinished: &mut Unfinished<'_>,
         kernel: &dyn KernelCaches,
     ) -> Result<Round, ControlFailure> {
         let _alone = self.guard.exclusive();
+        write_back.check()?;
         all_is_listed(overlay).map_err(internal)?;
+        write_back.look_who_maps();
         let mut nodes = LockedNodes::new(&self.states, overlay, answers);
+        nodes.write_back = Some(write_back);
         let keep = match asked.keep_after {
             Some(keep) => keep,
             None => {
@@ -413,7 +423,8 @@ impl Workspace {
         };
         let mut merge = Merge::new(&mut nodes, trees, overlay, keep, asked.keep_paths);
         let prepared = merge.prepare(asked.root);
-        if !matches!(prepared, Ok(true)) {
+        let lacks_nothing = matches!(prepared, Ok(true));
+        if !lacks_nothing || !merge.nodes().replaces.is_empty() {
             drop(merge);
             if let Err(error) = prepared
                 && nodes.lacks.is_empty()
@@ -422,6 +433,7 @@ impl Workspace {
             }
             return Ok(Round::Lacks(Lacks {
                 contents: std::mem::take(&mut nodes.lacks),
+                replaces: std::mem::take(&mut nodes.replaces),
                 answers: nodes.into_missed(),
             }));
         }
@@ -811,14 +823,60 @@ impl MergeNodes for LockedNodes<'_> {
         executable: bool,
         size: Option<u64>,
     ) -> VfsResult<()> {
+        let fetched = self
+            .write_back
+            .and_then(|done| done.new_content(ino.into(), &file_id));
         let tree = TreeFile {
             file_id,
             origin_path,
             executable,
-            size,
+            size: size.or(fetched.and_then(|fetched| fetched.size)),
         };
-        if self.file_state(ino)?.retire(tree)? {
+        let all = fetched.map(|fetched| &fetched.all);
+        if self.file_state(ino)?.retire(tree, all)? {
             self.awaited.insert(ino);
+        }
+        Ok(())
+    }
+
+    /// Only what a program may have changed through a mapping matters here.
+    fn will_replace(
+        &mut self,
+        ino: INodeNo,
+        path: &str,
+        new: Option<&TreeEntryKind>,
+    ) -> VfsResult<()> {
+        let new = match new {
+            Some(TreeEntryKind::File {
+                file_id,
+                executable,
+                size,
+            }) => Some(TreeFile {
+                file_id: file_id.clone(),
+                origin_path: path.to_owned(),
+                executable: *executable,
+                size: *size,
+            }),
+            _ => None,
+        };
+        let id = InodeId::from(ino);
+        let file_id = new.as_ref().map(|new| &new.file_id);
+        if !self.write_back.is_some_and(|it| it.has_to(id, file_id)) {
+            return Ok(());
+        }
+        let uploaded = self.overlay.uploaded(ino);
+        let state = self.file_state(ino)?;
+        // As the snapshot took it: its pages stay, with what is stored there,
+        // and the kernel writes that back at its time.
+        let generation = state.locked()?.generation();
+        let stays = uploaded
+            .is_some_and(|(at, uploaded)| Some(at) == generation && Some(&uploaded) == file_id);
+        if !stays && state.has_pages()? {
+            self.replaces.push(Replaced {
+                ino: id,
+                path: path.to_owned(),
+                new,
+            });
         }
         Ok(())
     }

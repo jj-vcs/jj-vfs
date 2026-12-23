@@ -1524,3 +1524,42 @@ fn a_time_set_on_a_removed_open_file_is_not_recorded_for_its_path() {
 fn a_time_set_on_a_removed_symlink_is_not_recorded_for_its_path() {
     old_time_of_removed("link");
 }
+
+/// The same for a file that a checkout gave new content while a program held
+/// it, and that has shown no time since: nothing it recorded tells the two
+/// files apart.
+#[test]
+fn a_time_set_on_a_removed_file_that_showed_none_is_not_recorded_for_its_path() {
+    let mut wrong = Vec::new();
+    for by_user in [false, true] {
+        for shown_first in [false, true] {
+            let cas = Arc::new(FakeCas::new());
+            let one = cas.insert_tree(vec![file("a.txt", cas.insert_file(b"one"))]);
+            let two = cas.insert_tree(vec![file("a.txt", cas.insert_file(b"two"))]);
+            let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+            let m = Mount::new(cas.clone(), one);
+            mtime(&m, "a.txt");
+            let (ino, _open) = m.open_write("a.txt");
+            m.handler().checkout(&two, None).unwrap();
+            let generation = by_user.then(|| {
+                let root = core_vfs_reimpl::types::INodeNo::ROOT;
+                m.fs.unlink(owner(), root, "a.txt".as_ref()).unwrap();
+                m.handler().snapshot().unwrap().snapshot_gen
+            });
+            m.handler().checkout(&empty, generation).unwrap();
+            m.handler().checkout(&two, None).unwrap();
+            let shown = shown_first.then(|| mtime(&m, "a.txt"));
+            set_old_time(&m, ino);
+            let new = shown.unwrap_or_else(|| mtime(&m, "a.txt"));
+            let m = m.crash(two);
+            let after = mtime(&m, "a.txt");
+            if after < new || new < SystemTime::UNIX_EPOCH + Duration::from_secs(2000) {
+                wrong.push(format!(
+                    "by user {by_user}, shown first {shown_first}: {new:?}, after a crash \
+                     {after:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

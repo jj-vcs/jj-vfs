@@ -231,7 +231,7 @@ pub struct JjFile {
     /// file.
     digest: Option<write::Digest>,
     /// A checkout removed this file (not the user): see
-    /// `discard_unreachable_staging`.
+    /// `discard_unreachable_staging`. Its times are nobody's to remember.
     removed_by_checkout: bool,
     /// The times shown when the file was last offered, while it is held: a
     /// held file never shows earlier ones.
@@ -870,6 +870,9 @@ impl FileBackend for JjFile {
         let times = context
             .extensions
             .get::<Arc<crate::overlay::Overlay>>()
+            // The path may be another file's by now, and with the same content
+            // nothing tells the two times apart.
+            .filter(|_| !self.removed_by_checkout)
             .map(|overlay| overlay.clean_times());
         let time = match (self.time, times) {
             (Some(time), _) => time,

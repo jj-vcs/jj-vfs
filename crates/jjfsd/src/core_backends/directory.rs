@@ -45,6 +45,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -68,6 +69,7 @@ use super::Missing;
 use super::NotLocal;
 use super::answers::Answers;
 use super::answers::NewName;
+use super::file::HandedMode;
 use super::file::TreeFile;
 use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
@@ -144,6 +146,8 @@ impl TreeDirectory {
 /// The state of one directory inode.
 pub struct DirectoryState {
     inner: NodeState<Inner>,
+    /// As for a file, see [`Self::hand_mode`].
+    turn: Mutex<()>,
 }
 
 pub(super) struct Inner {
@@ -170,7 +174,9 @@ pub(super) struct Inner {
     times: Option<Times>,
     /// The `mtime` that is stored for after a restart.
     pub(super) recorded: Option<SystemTime>,
-    mode: u16,
+    pub(super) mode: u16,
+    /// The mode of the last `chmod`, with the bits that the core drops.
+    asked_mode: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +394,7 @@ impl DirectoryState {
             None => ChangeTable::without_base(),
         };
         Self {
+            turn: Mutex::default(),
             inner: NodeState::new(
                 "directory",
                 Inner {
@@ -403,6 +410,7 @@ impl DirectoryState {
                     times: time.map(Times::all),
                     recorded: time,
                     mode,
+                    asked_mode: None,
                 },
             ),
         }
@@ -582,6 +590,13 @@ impl DirectoryState {
             (inner.times, inner.recorded) = (Some(Times::all(time)), Some(time));
         }
         Ok(())
+    }
+
+    /// Hands `mode` to the backend, as `FileState::hand_mode` does.
+    pub(super) fn hand_mode(&self, mode: u16) -> VfsResult<HandedMode<'_>> {
+        let turn = HandedMode::begin(&self.turn);
+        self.lock()?.asked_mode = Some(mode);
+        Ok(turn)
     }
 
     /// Its name is gone. Nothing can be made in it, and no time may be stored
@@ -856,16 +871,20 @@ impl DirectoryBackend for DirectoryBinding {
         ctime: Option<SystemTime>,
         perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        if self.states()?.overlay().is_none() || size.is_some() || perm.is_some() {
+        if self.states()?.overlay().is_none() || size.is_some() {
             return Err(read_only());
+        }
+        if let Some(perm) = perm {
+            let asked = self.state.lock()?.asked_mode;
+            self.change_names(|directory| directory.change_mode(asked.unwrap_or(perm)))?;
         }
         {
             let mut inner = self.state.lock()?;
-            let now = || Times::all(context.clock.now());
-            let times = inner.times.get_or_insert_with(now);
+            let now = context.clock.now();
+            let times = inner.times.get_or_insert_with(|| Times::all(now));
             times.atime = atime.unwrap_or(times.atime);
             times.mtime = mtime.unwrap_or(times.mtime);
-            times.ctime = ctime.unwrap_or(times.ctime);
+            times.ctime = ctime.unwrap_or(now);
         }
         self.getattr(context)
     }

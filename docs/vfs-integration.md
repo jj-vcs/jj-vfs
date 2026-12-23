@@ -108,8 +108,8 @@ read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
 directory. Files can change on it, and files, directories and symlinks can be
-made and removed. It refuses every rename, link, snapshot and checkout. The
-target is a library that depends on neither fuser nor the legacy crate. Today it
+made, removed and renamed. It refuses every exchange, link, snapshot and
+checkout. The target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
 
@@ -590,8 +590,8 @@ crash. Expect a comparison with it to differ here.
 | --- | --- |
 | Rename, exchange, create, link and unlink of ignored entries | Proven with a test-only prototype on the unchanged core and the existing index format. It fails every step, cuts the record at every byte and kills the process at every step. An exchange has no record type, so it replaces the index file. See the [tests](../crates/jjfsd/tests/core_namespace_contract.rs) |
 | Tracked entries | Whole in memory. Not crash-safe: no record exists, so a restart shows the old names. This comes [after the migration](#sync-and-durability) |
-| Moves between tracked and ignored names, and tracked directories with ignored children | Not proven |
-| `mkdir`, `rmdir` and `symlink` | Not proven |
+| Renames of every kind of entry over every other | [Tests](../crates/jjfsd/tests/core_state_directory/rename.rs) on the real backends compare them with today's jjfsd. They fail the index append, and kill the process before it, after it and at the end |
+| `mkdir`, `rmdir` and `symlink` | [Tests](../crates/jjfsd/tests/core_state_directory.rs) in the same way |
 | Real mounts and power loss | Not proven. The index is not synced after each record |
 
 Keep writes on legacy until each row that a mount offers is proven, except the
@@ -603,12 +603,11 @@ The prototype refuses with `EXDEV` what one index record can't describe:
   and the other is tracked, in both directions;
 * a move of a directory with entries of the other kind below it.
 
-Today's jjfsd does these renames. It gives `EXDEV` only when a hard-linked
-ignored name, alone or in a directory, would move to a name that is not
-ignored or to `.gitignore`. `mv` copies after `EXDEV`. An editor or build tool
-that saves by renaming an ignored temporary file over a tracked one may just
-fail. Whether the candidate may refuse them is open. If it does, list each as an
-expected difference in the comparison of the two binaries.
+The candidate makes these renames, as today's jjfsd does. Every new or changed
+file has a record there, so one index line describes them too. Both give `EXDEV`
+only when a hard-linked ignored name, alone or in a directory, would move to a
+name that is not ignored or to `.gitignore`. `mv` copies after `EXDEV`. An
+exchange is still refused.
 
 ### Expected differences
 
@@ -618,6 +617,8 @@ others. A test shows each on both.
 | What | Default jjfsd | Candidate |
 | --- | --- | --- |
 | A new or edited file, or a new symlink, that no snapshot has taken, after a crash | Its bytes or its target go to `lost-*` | Served again. A symlink in the place of a tracked name still goes to `lost-*` |
+| An edited file that was renamed, after a crash | Its bytes go to `lost-*` | Served at the new name |
+| A file that was renamed to `.gitignore`, until the next snapshot | Its rules are not known, so no new file is ignored | Its rules count at once |
 
 ### Sync and durability
 
@@ -629,10 +630,10 @@ that no record explains. An older jjfsd on the same state still moves the edits
 to `lost-*`.
 
 The migration does not cover renames and deletions of tracked files. Their crash
-safety comes after it. No record gives the current path: `origins` has the path
-at creation, and the manifest the changes that the last snapshot walk saw. So
-after a crash such a file is back at its old name with the committed content,
-and the edit is in `lost-*`. Covering this needs a new record. How to tell bytes
+safety comes after it. No record says that the old name is gone. So after a
+crash such a file is back at its old name with the committed content. An edit
+made before or after the rename is served at the new name, while the default
+jjfsd moves it to `lost-*`. Covering the old name needs a new record. How to tell bytes
 torn by a power loss from an edit is open for every file.
 
 A successful sync must cover the required local records for that operation.

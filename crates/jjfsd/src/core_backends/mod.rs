@@ -30,7 +30,8 @@
 //! * **Changes made here** are in an [`crate::overlay::Overlay`], in the format
 //!   that the default jjfsd has, so each can go on after the other. [`restore`]
 //!   brings back what is there. Files can change (see [`file`]), and entries be
-//!   made and removed (see [`names`]). No name can move yet, or be linked.
+//!   made and removed (see [`names`]) and renamed (see [`rename`]). None can be
+//!   exchanged or linked yet.
 //! * **Lock order:** the workspace's guard (see [`guard`]), the turn of one
 //!   file, inodes by ascending number, the state of one node, then the locks of
 //!   the overlay (see [`order`], which checks it). The store's shard locks and
@@ -51,6 +52,7 @@ mod inode_states;
 mod marker;
 mod names;
 mod order;
+mod rename;
 mod restore;
 mod retire;
 mod symlink;
@@ -65,6 +67,7 @@ pub use committed_tree::CommittedTree;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::types::InodeId;
+use core_vfs_reimpl::types::INodeNo;
 pub use directory::DirectoryState;
 pub use directory::TreeDirectory;
 pub use file::FileState;
@@ -101,8 +104,13 @@ enum Missing {
     /// What the first change of a file keeps of its content: at most the first
     /// `keep` bytes, all for `None`.
     Kept { keep: Option<u64> },
-    /// What tells whether the new entry `name` of a directory is ignored.
-    Answers { name: OsString, is_dir: bool },
+    /// What tells whether the new entry `name` of a directory is ignored, and
+    /// whether `moved` may come there.
+    Answers {
+        name: OsString,
+        is_dir: bool,
+        moved: Option<INodeNo>,
+    },
 }
 
 impl NotLocal {

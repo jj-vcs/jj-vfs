@@ -458,6 +458,13 @@ in legacy:
 
 A deleted tracked file returns with its committed content too.
 
+The candidate has the same limit, but loses sight of no edit. A new or edited
+file has a record, and one index line moves it. So after a crash the edit is at
+the old name or at the new one, never in `lost-*` and never at neither. The old
+name also returns with the committed content if the line was written. An
+editor's save, which renames a new file over a tracked one, is old or new as a
+whole.
+
 The first row holds when the process dies, not after a power loss. The index
 line is not synced, and the replaced bytes are deleted right after it. If the
 disk keeps the deletion but not the line, those bytes are gone and a restart

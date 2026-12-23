@@ -197,13 +197,16 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
         root_tree_id,
     } = runtime.block_on(connect(&socket, &args.workspace))?;
     create_private_dir(&state_dir)?;
-    // Held until the last answer is out.
-    let _state = ReadOnlyState::open(&state_dir).map_err(|error| {
+    let state = ReadOnlyState::open(&state_dir).map_err(|error| {
         VfsError::failed_precondition(format!(
             "cannot use --state-dir {}: {error}",
             state_dir.display()
         ))
     })?;
+    // Never dropped: the lock goes with the process. A stop that is cut short
+    // returns from here while the session still answers and notes file times,
+    // and the next jjfsd must not open them before that has ended.
+    std::mem::forget(state);
 
     // Before the tree computes how many files it may hold open.
     jjfsd::overlay::raise_open_file_limit();

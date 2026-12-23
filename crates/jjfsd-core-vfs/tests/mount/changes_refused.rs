@@ -42,7 +42,7 @@ use crate::subject::contents;
 use crate::subject::stop;
 
 /// Tries every kind of change below `mount`.
-fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
+pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
     let at = |name: &str| mount.join(name);
     let open = |options: &mut fs::OpenOptions, name| options.open(at(name)).map(drop);
     vec![

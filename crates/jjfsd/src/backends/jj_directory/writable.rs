@@ -352,23 +352,9 @@ impl JjDirectory {
         self.base.as_ref()
     }
 
-    /// A snapshot moved the entry `name` into the overlay: a change it made
-    /// goes, as an overlay entry needs none, unless the base has an entry
-    /// there (`base_kind`), whose removal stays recorded with `generation`.
-    pub(crate) fn entry_demoted(
-        &mut self,
-        name: &OsStr,
-        base_kind: Option<FileType>,
-        generation: impl FnOnce() -> u64,
-    ) {
-        self.table.entry_demoted(name, base_kind, generation);
-    }
-
-    /// Gives the recorded change of `name`, if any, a fresh generation: a
-    /// snapshot held its report back, so the checkout of that snapshot must
-    /// keep the change (see `merge_directory`).
-    pub(crate) fn restamp_change(&mut self, name: &OsStr, generation: impl FnOnce() -> u64) {
-        self.table.restamp(name, generation);
+    /// The changes, for a snapshot to edit.
+    pub(crate) fn table_mut(&mut self) -> &mut ChangeTable {
+        &mut self.table
     }
 
     /// Every changed name since the base, sorted by name.

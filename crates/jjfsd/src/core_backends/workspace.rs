@@ -77,6 +77,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::OpendirResult;
@@ -353,8 +355,24 @@ pub struct Workspace {
     core: GuardedCore,
     states: Arc<InodeStates>,
     pub(super) source: ObjectSource,
+    /// A change has panicked, see [`Self::change`].
+    changes_ended: AtomicBool,
     /// The inode of each open file handle.
     handles: Mutex<HashMap<FileHandle, InodeId>>,
+}
+
+/// Held during a change. If that panics, it was the last one.
+struct EndsChanges<'a>(&'a AtomicBool);
+
+impl Drop for EndsChanges<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.0.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                "a change panicked: every further one is refused until jjfsd is started again; \
+                 what was written before is kept"
+            );
+        }
+    }
 }
 
 /// The core, for those who hold the guard.
@@ -411,6 +429,7 @@ impl Workspace {
             core: GuardedCore(core),
             states,
             source,
+            changes_ended: AtomicBool::new(false),
             handles: Mutex::default(),
         })
     }
@@ -447,11 +466,13 @@ impl Workspace {
 
     /// With `O_TRUNC` it makes the file empty first, which needs no jj-daemon.
     pub fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<OpenOutcome> {
+        if flags.contains(libc::O_TRUNC) {
+            let empty = Some(0);
+            self.change(|core| {
+                core.setattr(op, ino, None, None, None, empty, None, None, None, None)
+            })?;
+        }
         self.shared(|core| {
-            if flags.contains(libc::O_TRUNC) {
-                let empty = Some(0);
-                core.setattr(op, ino, None, None, None, empty, None, None, None, None)?;
-            }
             let flags = OpenFlags::new(flags.bits() & !libc::O_TRUNC);
             let opened = core.open(op, ino, flags)?;
             self.handles().insert(opened.fh, ino);
@@ -498,7 +519,7 @@ impl Workspace {
         };
         let op = *op;
         let write = move |workspace: &Self, data: &[u8]| {
-            workspace.shared(|core| {
+            workspace.change(|core| {
                 workspace.check_open(ino, fh)?;
                 core.write(&op, ino, fh, offset, data)
             })
@@ -536,7 +557,7 @@ impl Workspace {
         } = changes;
         let handle = fh.map(|fh| (ino, fh));
         self.serve_as(content_kind, handle, move |workspace| {
-            let attr = workspace.shared(|core| {
+            let attr = workspace.change(|core| {
                 if let Some(fh) = fh {
                     workspace.check_open(ino, fh)?;
                 }
@@ -734,6 +755,20 @@ impl Workspace {
         let opened = self.opendir(op, ino, OpenFlags::new(libc::O_RDONLY));
         let handle = opened.wait()?.directory_handle;
         self.releasedir(op, ino, handle)
+    }
+
+    /// Calls the core for a change. `EROFS` once one has panicked: nobody knows
+    /// what it left half done, and a snapshot could commit that. Reads go on,
+    /// so that what is here can be saved, and a restart finds every write that
+    /// was answered.
+    fn change<T>(&self, call: impl FnOnce(&VfsCore) -> VfsResult<T>) -> VfsResult<T> {
+        self.shared(|core| {
+            if self.changes_ended.load(Ordering::SeqCst) {
+                return Err(super::read_only());
+            }
+            let _watch = EndsChanges(&self.changes_ended);
+            call(core)
+        })
     }
 
     /// Calls the core together with others. `call` may not come back here.

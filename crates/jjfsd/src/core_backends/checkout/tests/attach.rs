@@ -165,3 +165,26 @@ fn a_change_that_has_begun_keeps_the_mount() {
     });
     files.overlay.set_test_hook(None);
 }
+
+/// Nobody knows then whether files are back, and the user is to be told.
+#[test]
+fn a_look_without_an_answer_is_repeated_on_the_next_stream() {
+    let state = tempfile::tempdir().unwrap();
+    let files = after(state.path(), |files| files.create("", "new", b"x"));
+    let control = control(&files);
+    let looks = Arc::new(AtomicUsize::new(0));
+    let counted = looks.clone();
+    files.overlay.set_test_hook(Some(Arc::new(move |point| {
+        counted.fetch_add(usize::from(point == "start:looks"), Ordering::SeqCst);
+    })));
+    let error = VfsError::unavailable("no jj-daemon");
+    let fake = &files.f.daemon.fake;
+    fake.inject_error_at(Rpc::ReadTree, "", error);
+    for (told, expected) in [(false, 1), (true, 2), (true, 2)] {
+        // The settings are the same each time.
+        looked(&control);
+        assert_eq!(files.overlay.has_told_of_files(), told);
+        assert_eq!(looks.load(Ordering::SeqCst), expected);
+        fake.clear_error(Rpc::ReadTree);
+    }
+}

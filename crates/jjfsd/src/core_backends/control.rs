@@ -56,6 +56,9 @@ pub struct WorkspaceControl {
 struct Look {
     /// Whether there was a reason to look yet.
     begun: bool,
+    /// Whether the last look found no change, or the user has been told that
+    /// files are back. If not, the next stream is a reason to look again.
+    is_answered: bool,
     running: usize,
     /// The last look found none, when the classifier had asked for this many
     /// examinations.
@@ -118,10 +121,12 @@ impl WorkspaceControl {
     /// In the background, as it asks jj-daemon for rules and trees.
     fn look_for_what_was_left(&self) {
         let running = Running::new(&self.look);
-        let workspace = self.workspace.clone();
+        let (workspace, overlay) = (self.workspace.clone(), self.overlay.clone());
         self.workspace.source.runtime.spawn_blocking(move || {
             let none_at = workspace.announce_what_was_left(LOOK_MAY_TAKE);
-            locked(&running.0).none_at = none_at;
+            let mut look = locked(&running.0);
+            look.is_answered = none_at.is_some() || overlay.has_told_of_files();
+            look.none_at = none_at;
         });
     }
 
@@ -228,7 +233,11 @@ impl ControlHandler for WorkspaceControl {
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), ControlFailure> {
         let changed = self.overlay.apply_settings(settings);
-        if changed || !locked(&self.look).begun {
+        let is_open = {
+            let look = locked(&self.look);
+            !look.begun || look.running == 0 && !look.is_answered
+        };
+        if changed || is_open {
             self.look_for_what_was_left();
         }
         Ok(())

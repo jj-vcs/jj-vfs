@@ -23,6 +23,7 @@
 //! * **In doubt it announces.** An announcement too many costs a snapshot; one
 //!   that is missing hides a change. So does whatever fails, panics or takes
 //!   too long, and rules or a tree that go on changing meanwhile.
+//! * **It tells the user, too,** if files of an earlier jjfsd are back.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -86,6 +87,15 @@ struct Place {
     rules: Option<Arc<GitIgnoreFile>>,
 }
 
+/// A change that a look found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// An earlier jjfsd left it.
+    Left,
+    /// It may be of this run.
+    New,
+}
+
 struct Judge<'a> {
     overlay: &'a Overlay,
     source: &'a RequestSource<'a>,
@@ -96,6 +106,10 @@ struct Judge<'a> {
     names: RefCell<HashMap<String, usize>>,
     /// Whether the excludes could be parsed.
     excludes_are_known: bool,
+    /// Whether nothing has changed yet in this run.
+    is_untouched: bool,
+    /// Whether to pass over what may be of this run.
+    only_left: bool,
 }
 
 impl Workspace {
@@ -103,6 +117,8 @@ impl Workspace {
     /// told within `limit`. To be called once the settings are applied, and
     /// again when they change. Asks jj-daemon, so not on a thread that serves
     /// requests; it holds no lock meanwhile.
+    ///
+    /// Tells the user once if files of an earlier jjfsd are back.
     ///
     /// If there is none, returns how many examinations the classifier had asked
     /// for: with a later one the answer no longer holds.
@@ -113,26 +129,41 @@ impl Workspace {
         let source = self.source.for_request(&cancelled);
         let deadline = Instant::now() + limit;
         let classifier = overlay.classifier();
+        overlay.test_point("start:looks");
         for _ in 0..ROUNDS {
             let asked = classifier.examinations_asked();
             let (root, (excludes, excludes_are_known, version)) =
                 (overlay.root_tree_id(), classifier.base_rules());
-            let records = classifier.records();
-            let mut names = HashMap::new();
-            for entry in records.values().filter(|entry| is_file(entry)) {
-                *names.entry(entry.data.clone()).or_default() += 1;
-            }
-            let judge = Judge {
-                overlay,
-                source: &source,
-                deadline,
-                records,
-                names: names.into(),
-                excludes_are_known,
+            let find = |only_left| {
+                let records = classifier.records();
+                let mut names = HashMap::new();
+                for entry in records.values().filter(|entry| is_file(entry)) {
+                    *names.entry(entry.data.clone()).or_default() += 1;
+                }
+                let judge = Judge {
+                    overlay,
+                    source: &source,
+                    deadline,
+                    records,
+                    names: names.into(),
+                    excludes_are_known,
+                    is_untouched: overlay.current_generation() == 0,
+                    only_left,
+                };
+                judge.finds_a_change(&root, excludes.clone())
             };
-            match judge.finds_a_change(&root, excludes) {
-                Ok(false) => {}
-                Ok(true) => return None,
+            match find(false) {
+                Ok(None) => {}
+                Ok(Some(found)) => {
+                    // jj-daemon does not wait for what the user is told.
+                    drop(doubt);
+                    if found == Found::Left
+                        || !overlay.has_told_of_files() && matches!(find(true), Ok(Some(_)))
+                    {
+                        overlay.tell_that_files_are_back();
+                    }
+                    return None;
+                }
                 Err(error) => {
                     tracing::warn!(
                         "cannot tell whether an earlier jjfsd left a change, so jj-daemon is \
@@ -169,26 +200,32 @@ impl Workspace {
 }
 
 impl Judge<'_> {
-    fn finds_a_change(&self, root: &TreeId, excludes: Arc<GitIgnoreFile>) -> VfsResult<bool> {
+    /// The first change that it comes to, if there is any.
+    fn finds_a_change(
+        &self,
+        root: &TreeId,
+        excludes: Arc<GitIgnoreFile>,
+    ) -> VfsResult<Option<Found>> {
         let mut places = vec![Place {
             path: String::new(),
             tree: Some(root.clone()),
             rules: Some(excludes),
         }];
         if self.records.keys().all(|path| is_aside(path)) {
-            return Ok(false);
+            return Ok(None);
         }
         while let Some(place) = places.pop() {
-            if self.has_a_change(&place, &mut places)? {
-                return Ok(true);
+            let found = self.change_in(&place, &mut places)?;
+            if found.is_some() {
+                return Ok(found);
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Whether a name in `place` is a change. Adds to `places` the directories
-    /// that need a look of their own.
-    fn has_a_change(&self, place: &Place, places: &mut Vec<Place>) -> VfsResult<bool> {
+    /// The first change among the names in `place`. Adds to `places` the
+    /// directories that need a look of their own.
+    fn change_in(&self, place: &Place, places: &mut Vec<Place>) -> VfsResult<Option<Found>> {
         let tree = match &place.tree {
             Some(id) => self.read_tree(&place.path, id)?,
             None => HashMap::new(),
@@ -211,14 +248,18 @@ impl Judge<'_> {
                 Some(TreeEntryKind::Tree { tree_id }) if is_dir => Some(tree_id.clone()),
                 Some(in_tree) => {
                     let in_tree = matches!(in_tree, TreeEntryKind::Tree { .. });
-                    if own.is_some_and(|entry| self.is_change(entry, in_tree)) {
-                        return Ok(true);
+                    let change = own.filter(|entry| self.is_change(entry, in_tree));
+                    if let Some(found) = change.and_then(|entry| self.found(entry)) {
+                        return Ok(Some(found));
                     }
                     // What is below it, if anything, goes to `lost-*`.
                     continue;
                 }
                 None if rules.is_none() => continue,
-                None if !is_dir => return Ok(true),
+                None if !is_dir => match own.and_then(|entry| self.found(entry)) {
+                    Some(found) => return Ok(Some(found)),
+                    None => continue,
+                },
                 None => None,
             };
             places.push(Place {
@@ -227,7 +268,21 @@ impl Judge<'_> {
                 rules: rules.cloned(),
             });
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Whose change `entry` is, unless this look passes over it. Only the name
+    /// of a file's bytes says which run made it.
+    fn found(&self, entry: &Persist) -> Option<Found> {
+        let is_left = if is_file(entry) {
+            !self.overlay.is_file_of_this_run(entry)
+        } else {
+            self.is_untouched
+        };
+        match is_left {
+            true => Some(Found::Left),
+            false => (!self.only_left).then_some(Found::New),
+        }
     }
 
     /// Whether the record `entry` comes back as a change of what the tree has

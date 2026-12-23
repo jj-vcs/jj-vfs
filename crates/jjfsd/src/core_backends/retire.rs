@@ -19,6 +19,12 @@
 //!   directory takes its listing along, so it goes only after every inode below
 //!   it. Going is the reverse of the first lookup: the number goes back to the
 //!   parent's listing.
+//! * **What was removed goes, too,** once nobody can get to it: it has no name,
+//!   no open handle and no reference. A program may have looked a file up just
+//!   before and open it just after, so the bytes stay as long as the inode.
+//!   They are deleted only once the index says so and is synced. If that fails,
+//!   a later turn tries again. What is left at the end is in `lost-*` after the
+//!   next start.
 //! * **What is not known stays.** The states say what they can be made again
 //!   from (`made_again_from`), and name each of their fields for it, so that a
 //!   new field does not compile before somebody has decided. A node without a
@@ -36,7 +42,9 @@
 //!   queues the number, so one that had to stay is looked at again.
 //! * **Every request waits for the guard,** so a turn ends after [`TURN`]
 //!   inodes or entries of listings. What a listing holds is freed after it.
-//! * **Locks:** the table here is taken for one access and calls nothing.
+//! * **Locks:** the table here is taken for one access and calls nothing. The
+//!   lock for deleting bytes is held while the disk works, and taken before all
+//!   others.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -55,6 +63,7 @@ use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 
 use super::NotLocal;
+use super::file::FileState;
 use super::inode_states::Node;
 use super::workspace::Workspace;
 
@@ -86,16 +95,22 @@ struct Table {
     queued: HashSet<InodeId>,
     /// A job takes numbers out of the queue.
     running: bool,
+    /// Removed files that are out of the store, and whose bytes are to go.
+    removed: Vec<(InodeId, Arc<FileState>)>,
 }
 
 /// Which inodes are used, and which may not be needed any more.
 #[derive(Default)]
-pub(super) struct Uses(Mutex<Table>);
+pub(super) struct Uses {
+    table: Mutex<Table>,
+    /// Held by who deletes bytes, so that the end waits for the job.
+    deleting: Mutex<()>,
+}
 
 impl Uses {
     /// Nothing under this lock can panic half-way through a change.
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn add(&self, ino: InodeId, add: impl FnOnce(&mut Use)) {
@@ -359,7 +374,71 @@ impl Workspace {
                 self.uses.queue(parent);
             }
         }
+        self.delete_bytes();
         gone.states.len()
+    }
+
+    /// Lets go of what lost its last name without a request of the kernel for
+    /// it, as in a checkout or a snapshot. All else is queued by the end of its
+    /// last use, and so is what somebody still uses.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no snapshot and no checkout yet")
+    )]
+    pub(super) fn retire_removed(self: &Arc<Self>) {
+        let Some(overlay) = self.states.overlay() else {
+            return;
+        };
+        for ino in overlay.orphans() {
+            if !self.uses.is_used(ino.into()) {
+                self.unused(ino.into());
+            }
+        }
+    }
+
+    /// Lets go of all that was removed, whatever references were counted. Only
+    /// for the end, and only if the mount is gone for certain: until then the
+    /// kernel can write back.
+    pub fn mount_gone(&self) {
+        let Some(overlay) = self.states.overlay() else {
+            return;
+        };
+        self.uses.table().used.clear();
+        for ino in overlay.orphans() {
+            self.uses.queue(ino.into());
+        }
+        while !self.uses.table().queue.is_empty() {
+            self.retire_some();
+        }
+        self.delete_bytes();
+    }
+
+    /// Deletes the bytes of the removed files that are out of the store. Waits
+    /// for the disk, so call it without a guard.
+    fn delete_bytes(&self) {
+        let deleting = &self.uses.deleting;
+        let _alone = deleting.lock().unwrap_or_else(PoisonError::into_inner);
+        let files = std::mem::take(&mut self.uses.table().removed);
+        let Some(overlay) = self.states.overlay().filter(|_| !files.is_empty()) else {
+            return;
+        };
+        overlay.test_point("bytes:left");
+        // A restart must not find a record without its bytes.
+        if let Err(error) = overlay.classifier().sync_index_apart() {
+            tracing::warn!(
+                files = files.len(),
+                %error,
+                "cannot record that files were removed, so their bytes stay for now"
+            );
+            self.uses.table().removed.extend(files);
+            return;
+        }
+        overlay.test_point("bytes:recorded");
+        for (ino, file) in files {
+            if let Err(error) = file.delete_bytes() {
+                tracing::warn!(%ino, %error, "the bytes of a removed file stay");
+            }
+        }
     }
 
     /// Takes `ino` out of the store if it can go. The caller has the exclusive
@@ -368,8 +447,16 @@ impl Workspace {
         if self.uses.is_used(ino) {
             return Ok(());
         }
-        let (Some(node), Some(parent)) = (self.states.node(ino), self.closed_below(ino)) else {
+        let (Some(node), Some(names)) = (self.states.node(ino), self.closed(ino)) else {
             return Ok(());
+        };
+        let parent = match names[..] {
+            [] if node.is_unlinked()? => {
+                self.retire_removed_node(ino, node, gone);
+                return Ok(());
+            }
+            [parent] if parent != ino => parent,
+            _ => return Ok(()),
         };
         if let Node::Directory(state) = &node {
             self.retire_rules(ino, seen, gone)?;
@@ -385,9 +472,32 @@ impl Workspace {
         }
         let number = self.states.evict(ino, parent)?;
         above.put_back(&tree, number)?;
+        if let (Node::Directory(_), Some(overlay)) = (&node, self.states.overlay()) {
+            overlay.classifier().forget(ino.into());
+        }
         gone.states.push(node);
         gone.parents.insert(parent);
         Ok(())
+    }
+
+    /// Takes `ino`, which has lost its last name, out of the store.
+    fn retire_removed_node(&self, ino: InodeId, node: Node, gone: &mut Gone) {
+        // After a panic nobody knows what is half done.
+        let Some(overlay) = self
+            .states
+            .overlay()
+            .filter(|_| !self.states.changes_ended())
+        else {
+            return;
+        };
+        overlay.test_point("bytes:decided");
+        self.states.remove(ino);
+        overlay.drop_orphan(ino.into());
+        overlay.classifier().forget(ino.into());
+        if let Node::File(file) = &node {
+            self.uses.table().removed.push((ino, Arc::clone(file)));
+        }
+        gone.states.push(node);
     }
 
     /// The `.gitignore` of the directory `dir` got its inode with the listing.
@@ -402,9 +512,9 @@ impl Workspace {
         self.retire(file.into(), seen, gone)
     }
 
-    /// The parent of `ino`, if it is in the store with one name, no open file
-    /// and another inode above it.
-    fn closed_below(&self, ino: InodeId) -> Option<InodeId> {
+    /// The directory of each name of `ino`, if it is in the store and no open
+    /// file.
+    fn closed(&self, ino: InodeId) -> Option<Vec<InodeId>> {
         let inode = self.states.inode(ino)?;
         // Poisoned: the core fails on it, too.
         let inode = inode.lock().ok()?;
@@ -413,9 +523,6 @@ impl Workspace {
         {
             return None;
         }
-        match inode.parents[..] {
-            [parent] if parent != ino => Some(parent),
-            _ => None,
-        }
+        Some(inode.parents.to_vec())
     }
 }

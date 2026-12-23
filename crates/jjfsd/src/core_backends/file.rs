@@ -668,6 +668,16 @@ impl FileState {
         Ok(())
     }
 
+    pub(super) fn is_unlinked(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.unlinked)
+    }
+
+    /// Deletes the bytes of a removed file that nobody can get to.
+    pub(super) fn delete_bytes(&self) -> VfsResult<()> {
+        self.lock()?.file.discard_unreachable_staging();
+        Ok(())
+    }
+
     /// Makes this the file whose rules are in `cell`.
     pub(super) fn attach_rules(&self, cell: Arc<RuleCell>) -> VfsResult<()> {
         self.lock()?.file.attach_rules(cell);

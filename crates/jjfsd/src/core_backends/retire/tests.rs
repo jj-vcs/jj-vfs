@@ -857,3 +857,46 @@ fn no_lookup_fails_while_others_forget() {
     assert_eq!(f.states.taken(), 3);
     assert!(f.workspace.uses.table().used.is_empty());
 }
+
+/// A checkout and a snapshot take names away without a request for each.
+#[test]
+fn what_lost_its_name_without_the_kernel_goes_when_told() {
+    let f = changeable(|fake| vec![file(fake, "a")]);
+    let made = [create(&f, ROOT, "one"), create(&f, ROOT, "two")];
+    forget(&f, made);
+    assert!(made.iter().all(|ino| stays(&f, *ino)), "they are changed");
+    for name in ["one", "two"] {
+        wait(f.workspace.unlink(&f.op, ROOT, name.as_ref())).unwrap();
+    }
+    let used = create(&f, ROOT, "used");
+    wait(f.workspace.unlink(&f.op, ROOT, "used".as_ref())).unwrap();
+    f.workspace.retire_removed();
+    settle(&f);
+    assert!(!made.iter().any(|ino| stays(&f, *ino)));
+    assert!(stays(&f, used));
+    forget(&f, [used]);
+    assert!(!stays(&f, used));
+}
+
+/// The table of paths would grow with every directory ever visited.
+#[test]
+fn a_directory_that_leaves_memory_leaves_the_classifier_too() {
+    let f = changeable(|fake| {
+        let rules = sized(fake, ".gitignore", true);
+        let deep = tree(fake, "deep", vec![file(fake, "a")]);
+        vec![tree(fake, "dir", vec![rules, deep])]
+    });
+    let overlay = f.states.overlay().unwrap().clone();
+    let known = |ino: InodeId| overlay.classifier().dir_path(ino.into());
+    let (dir, deep) = (walk(&f, "dir"), walk(&f, "dir/deep"));
+    assert_eq!(known(deep).as_deref(), Some("dir/deep"));
+    f.workspace.forgotten(deep, 1);
+    f.workspace.forgotten(dir, 2);
+    settle(&f);
+    assert!(!stays(&f, dir) && !stays(&f, deep));
+    assert_eq!((known(dir), known(deep)), (None, None));
+    // It has a path again, and changes below it find it.
+    let deep = walk(&f, "dir/deep");
+    assert_eq!(known(deep).as_deref(), Some("dir/deep"));
+    create(&f, deep, "new");
+}

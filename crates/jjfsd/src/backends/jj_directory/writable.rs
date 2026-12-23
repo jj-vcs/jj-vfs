@@ -1262,7 +1262,7 @@ impl JjDirectory {
                 .into_iter()
                 .map(|(_, ino, _)| ino)
                 .collect();
-            overlay.lose_taken(&classifier.drop_gone_kids(ino, &present));
+            overlay.lose_taken(classifier.drop_gone_kids_first(ino, &present));
         }
         let (Some(hydrated), Some(kinds)) = (self.hydrated(), self.table.base_kinds()) else {
             return Vec::new();
@@ -1313,10 +1313,10 @@ impl JjDirectory {
             }
             gave_way.push((name.clone(), ino));
             let taken = match self.own_ino() {
-                Some(parent) => classifier.take_name(ino, parent, &name),
-                None => classifier.take_subtree(ino),
+                Some(parent) => classifier.take_name_first(ino, parent, &name),
+                None => classifier.take_subtree_first(ino),
             };
-            overlay.lose_taken(&taken);
+            overlay.lose_taken(taken);
             overlay.add_orphan(ino);
             if let Some(hydrated) = self.hydrated_mut() {
                 hydrated.forget_entry(&name);

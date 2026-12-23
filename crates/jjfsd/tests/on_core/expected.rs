@@ -101,10 +101,6 @@ const UNREADABLE: Why = Documented(
     "a directory in which an earlier jjfsd left something fails the snapshot while it cannot be \
      read. The default dispatcher leaves out what it holds",
 );
-const NO_PATH: Why = Fault(
-    "a symlink in the place of a tracked name goes to `lost-*` after a restart, but nothing there \
-     says its path",
-);
 const STORE_LOCK: Why =
     ByHand("holds the lock of the inode store to see whether a snapshot walks. See `by_hand`");
 const SYMLINK_SERVED: Why = Documented(
@@ -301,8 +297,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_snapshot::a_walk_that_finds_nothing_marks_the_workspace_clean", STORE_LOCK),
     ("write_snapshot::every_change_needs_a_walk_again", STORE_LOCK),
     ("write_snapshot::a_failed_walk_deletes_its_pins_and_announces_again", ByHand("breaks the backend of a file. See `snapshot/tests.rs`: `a_failed_upload_loses_nothing_and_leaves_no_pin`")),
-    ("write_symlink_restart::crash_a_retargeted_symlink_no_snapshot_saw_survives", NO_PATH),
-    ("write_symlink_restart::crash_a_symlink_replacing_a_file_no_snapshot_saw_survives", NO_PATH),
     ("write_symlink_restart::control_a_new_file_no_snapshot_saw_is_kept_after_a_crash", SYMLINK_SERVED),
     ("write_symlink_restart::crash_a_new_symlink_no_snapshot_saw_survives", SYMLINK_SERVED),
     ("write_symlink_restart::crash_a_symlink_changed_after_the_last_walk_is_recorded", SYMLINK_SERVED),

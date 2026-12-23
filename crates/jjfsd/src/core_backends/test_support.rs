@@ -109,6 +109,11 @@ impl Daemon {
         }
     }
 
+    /// Later calls are not held any more. Those that are stay so.
+    pub fn nothing_held(&self) {
+        *self.held.lock().unwrap() = None;
+    }
+
     async fn held(&self, rpc: Rpc, path: &str) {
         let mut opened = match &*self.held.lock().unwrap() {
             Some(held) if (held.which)(rpc, path) => {
@@ -350,6 +355,14 @@ pub fn changed_fixture(
     overlay: &Arc<Overlay>,
     entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>,
 ) -> Fixture {
+    changed_fixture_with(overlay, None, entries)
+}
+
+pub fn changed_fixture_with(
+    overlay: &Arc<Overlay>,
+    marker: Option<&MarkerConfig>,
+    entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>,
+) -> Fixture {
     let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
     let owner = UserContext::new(1000, 1000);
     let states = InodeStates::with_changes(store.clone(), overlay.clone(), owner);
@@ -358,7 +371,7 @@ pub fn changed_fixture(
         tree_id: f.daemon.fake.insert_tree(entries(&f.daemon.fake)),
         origin_path: String::new(),
     };
-    f.states.publish_root(root, None, &f.op.user).unwrap();
+    f.states.publish_root(root, marker, &f.op.user).unwrap();
     f
 }
 

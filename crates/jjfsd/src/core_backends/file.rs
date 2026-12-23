@@ -104,6 +104,7 @@ use crate::overlay::Overlay;
 use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;
 
+mod checkout;
 #[cfg(test)]
 mod tests;
 
@@ -482,10 +483,14 @@ impl FileState {
     /// content that was replaced meanwhile is dropped, a failure too: the
     /// caller asks the core again and finds what is missing then.
     pub(super) fn fetch_size(&self, source: &RequestSource<'_>) -> VfsResult<()> {
-        let (tree, version, replaced) = {
+        // Held to say that this waits, see `end_waits`.
+        let (tree, version, replaced, _waits) = {
             let inner = self.lock()?;
+            let waits = Arc::clone(&inner.fetching);
             match inner.tree() {
-                Some(tree) if tree.size.is_none() => (tree, inner.version, inner.replaced.clone()),
+                Some(tree) if tree.size.is_none() => {
+                    (tree, inner.version, inner.replaced.clone(), waits)
+                }
                 _ => return Ok(()),
             }
         };
@@ -510,6 +515,7 @@ impl FileState {
             return Ok(ReadPlan::Local(Vec::new()));
         };
         let Some(size) = tree.size else {
+            inner.standing()?;
             return Ok(ReadPlan::Size);
         };
         let (local, ranges) = inner.find(offset, len, size);
@@ -605,6 +611,7 @@ impl FileState {
             return Ok(ChangePlan::Ready(None));
         };
         let Some(size) = tree.size else {
+            inner.standing()?;
             return Ok(ChangePlan::Size);
         };
         let kept = Kept::of(keep, tree.size);

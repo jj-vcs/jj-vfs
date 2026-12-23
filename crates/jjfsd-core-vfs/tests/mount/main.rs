@@ -37,6 +37,7 @@ mod grpc_common;
 mod jjfsd_guard;
 
 mod changes_refused;
+mod checkouts;
 mod command_line;
 mod faults;
 mod kernel_cache;

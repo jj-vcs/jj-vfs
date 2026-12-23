@@ -52,6 +52,7 @@ use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
+use crate::checkout::TreeEntries;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
 use crate::name_rules::EntryChange;
@@ -172,14 +173,14 @@ pub trait MergeNodes: Nodes {
     /// See [`ChangeTable::capture_base`], unless that is done already.
     fn capture_base(&mut self, ino: INodeNo) -> VfsResult<()>;
 
-    /// Gives the merged directory `ino` its new base and its changes against
-    /// that. Returns the names of overlay entries that gave way to the tree's
-    /// entry, each with the inode it named.
+    /// Gives the merged directory `ino` its new base, a tree with `entries`,
+    /// and its changes against that. Returns the names of overlay entries that
+    /// gave way to the tree's entry, each with the inode it named.
     fn rebase(
         &mut self,
         ino: INodeNo,
         base: Option<JjNotHydrated>,
-        base_kinds: BTreeMap<OsString, FileType>,
+        entries: &TreeEntries,
         changes: BTreeMap<OsString, EntryChange>,
     ) -> VfsResult<Vec<(OsString, INodeNo)>>;
 

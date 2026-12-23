@@ -363,6 +363,14 @@ impl InodeStates {
         self.register(ino).or_else(|_taken| self.reserve(parent))
     }
 
+    /// The directory `.jj`, if the root shows one.
+    pub(super) fn marker(&self) -> Option<InodeId> {
+        match self.node(InodeId::ROOT) {
+            Some(Node::Directory(root)) => root.marker(),
+            _ => None,
+        }
+    }
+
     /// The same for a snapshot, which must not take a node for another that
     /// could not be read: `None` only if the store has no such inode.
     pub(super) fn whole_node(&self, ino: InodeId) -> VfsResult<Option<Node>> {

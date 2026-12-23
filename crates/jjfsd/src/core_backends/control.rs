@@ -14,15 +14,18 @@
 
 //! Answers jj-daemon for a [`Workspace`] with local changes.
 //!
-//! * **A checkout is refused**, as there is none yet. The changes stay changes,
-//!   so the next snapshot reports them again.
-//! * **`Internal`, not `Dirty`:** after `Dirty` jj-daemon asks again every
-//!   second, without end.
-//! * **The excludes of the settings are applied** before the first snapshot, so
-//!   that it reports nothing that they ignore.
+//! The excludes of the settings are applied before the first snapshot, so that
+//! it reports nothing that they ignore.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use super::checkout::KernelCaches;
+use super::checkout::READS_MAY_TAKE;
+use super::checkout::Waits;
+use super::checkout::tell;
 use super::workspace::Workspace;
 use crate::cas::TreeId;
 use crate::control::ControlFailure;
@@ -35,44 +38,69 @@ use crate::settings::Settings;
 pub struct WorkspaceControl {
     workspace: Arc<Workspace>,
     overlay: Arc<Overlay>,
+    kernel: Box<dyn KernelCaches>,
+    /// See [`READS_MAY_TAKE`].
+    reads_may_take: Duration,
+    /// Whether jj-daemon still waits for the answer to the running request.
+    is_awaited: AtomicBool,
 }
 
 impl WorkspaceControl {
-    /// `overlay` has the changes of `workspace`.
-    pub fn new(workspace: Arc<Workspace>, overlay: Arc<Overlay>) -> Self {
-        Self { workspace, overlay }
+    /// `overlay` has the changes of `workspace`, which `kernel` shows.
+    pub fn new(
+        workspace: Arc<Workspace>,
+        overlay: Arc<Overlay>,
+        kernel: Box<dyn KernelCaches>,
+    ) -> Self {
+        Self {
+            workspace,
+            overlay,
+            kernel,
+            reads_may_take: READS_MAY_TAKE,
+            is_awaited: AtomicBool::new(true),
+        }
     }
-}
 
-fn refuse_checkout() -> Result<(), ControlFailure> {
-    tracing::warn!("refused a checkout: --writable cannot do one yet");
-    Err(ControlFailure::Internal(
-        "this jjfsd runs with --writable, which cannot do a checkout yet, so running the command \
-         again does not help; the local changes are kept: stop this jjfsd and start the default \
-         `jjfsd` with the same state directory instead"
-            .to_owned(),
-    ))
+    /// Ends the reads that hold up a checkout after another time.
+    #[must_use]
+    pub fn with_reads_that_take(mut self, limit: Duration) -> Self {
+        self.reads_may_take = limit;
+        self
+    }
 }
 
 impl ControlHandler for WorkspaceControl {
     fn snapshot(&self) -> Result<SnapshotOutcome, ControlFailure> {
         let outcome = self.workspace.snapshot();
-        // The kernel caches nothing of this mount.
-        drop(self.overlay.take_invalidations());
+        // Names that it split off a file are inodes of their own now.
+        tell(&*self.kernel, &self.overlay.take_invalidations());
         outcome.map_err(|error| ControlFailure::Internal(error.to_string()))
     }
 
-    fn checkout(&self, _root: &TreeId, _keep_after: Option<u64>) -> Result<(), ControlFailure> {
-        refuse_checkout()
+    fn checkout(&self, root: &TreeId, keep_after: Option<u64>) -> Result<(), ControlFailure> {
+        self.checkout_keeping(root, keep_after, &[])
     }
 
     fn checkout_keeping(
         &self,
-        _root: &TreeId,
-        _keep_after: Option<u64>,
-        _keep_paths: &[String],
+        root: &TreeId,
+        keep_after: Option<u64>,
+        keep_paths: &[String],
     ) -> Result<(), ControlFailure> {
-        refuse_checkout()
+        let waits = Waits {
+            reads_may_take: self.reads_may_take,
+            is_awaited: &|| self.is_awaited.load(Ordering::SeqCst),
+        };
+        self.workspace
+            .checkout(root, keep_after, keep_paths, &*self.kernel, &waits)
+    }
+
+    fn answers_are_awaited(&self, awaited: bool) {
+        self.is_awaited.store(awaited, Ordering::SeqCst);
+    }
+
+    fn keeps_paths(&self) -> bool {
+        true
     }
 
     fn current_root(&self) -> TreeId {

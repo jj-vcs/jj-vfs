@@ -37,6 +37,8 @@ use jjfsd::backends::jj_symlink::JjSymlinkState;
 use jjfsd::cas::FileId;
 use jjfsd::cas::TreeEntryKind;
 use jjfsd::cas::TreeId;
+use jjfsd::checkout::TreeEntries;
+use jjfsd::checkout::kind_of;
 use jjfsd::control::DirtySignal;
 use jjfsd::local_file::LocalFile;
 use jjfsd::name_rules::ChangeTable;
@@ -358,12 +360,14 @@ impl MergeNodes for Memory {
         &mut self,
         ino: INodeNo,
         base: Option<JjNotHydrated>,
-        base_kinds: BTreeMap<OsString, FileType>,
+        entries: &TreeEntries,
         changes: BTreeMap<OsString, EntryChange>,
     ) -> VfsResult<Vec<(OsString, INodeNo)>> {
         let directory = self.dir_mut(ino);
         directory.base = base;
-        directory.table.rebase(base_kinds, changes);
+        let kinds = entries.iter();
+        let kinds = kinds.map(|(name, entry)| (name.into(), kind_of(entry)));
+        directory.table.rebase(kinds.collect(), changes);
         Ok(Vec::new())
     }
 

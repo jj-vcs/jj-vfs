@@ -1,0 +1,729 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Checkouts of a [`Workspace`]: another tree takes the place of the one that
+//! it shows.
+//!
+//! The merge is the one of the default jjfsd (see [`crate::checkout`]), so the
+//! rules are the same: a change that no snapshot has seen is never
+//! overwritten. This module says in which order it runs here.
+//!
+//! 1. What an earlier jjfsd left is listed. Until then it is only in the index,
+//!    where the merge does not see it. If a directory of it cannot be read, the
+//!    checkout fails.
+//! 2. **Under the exclusive guard** the merge is prepared with what is here. If
+//!    a tree or the content of an entry to keep is missing, nothing has
+//!    changed. The guard goes, that is fetched, and it begins again. So nothing
+//!    waits for jj-daemon under the guard, and a change that comes meanwhile is
+//!    seen by the next round.
+//! 3. Under the same guard as a preparation that lacked nothing, the merge is
+//!    published. From there on it needs only the disk.
+//! 4. **Without the guard** the kernel forgets what it had cached.
+//!
+//! * **A read that waits for replaced content** goes on with the new content.
+//!   The kernel keeps the page of such a read locked, and an invalidation of
+//!   the file waits for that. So these files come last, and if the kernel is
+//!   not done after [`READS_MAY_TAKE`], the reads in the way end with `EIO`. A
+//!   write that waits for the content of its file ends in the same way, before
+//!   anything of it was accepted.
+//! * **Once published it stays.** The tree is the new one then, whatever the
+//!   kernel does.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use core_vfs::core_vfs::clock::Clock as _;
+use core_vfs::core_vfs::clock::RealClock;
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsErrorKind;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::op_context::OpContext;
+use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::vfs_core::LookupResult;
+use core_vfs_reimpl::types::INodeNo;
+use futures::StreamExt as _;
+use tokio_util::sync::CancellationToken;
+
+use super::answers::Answers;
+use super::answers::Missed;
+use super::change::Prepared;
+use super::directory::DirectoryState;
+use super::directory::TreeDirectory;
+use super::file::ChangePlan;
+use super::file::FileState;
+use super::file::TreeFile;
+use super::inode_states::Node;
+use super::locked::LockedNodes;
+use super::snapshot::all_is_listed;
+use super::snapshot::settle;
+use super::workspace::RequestSource;
+use super::workspace::Workspace;
+use crate::backends::jj_directory::JjNotHydrated;
+use crate::cas::FileId;
+use crate::cas::TreeEntryKind;
+use crate::cas::TreeId;
+use crate::checkout::Invalidations;
+use crate::checkout::Merge;
+use crate::checkout::TreeEntries;
+use crate::checkout::TreeSource;
+use crate::checkout::Unfinished;
+use crate::checkout::paths_to_keep;
+use crate::control::ControlFailure;
+use crate::local_file::LocalFile;
+use crate::name_rules::EntryChange;
+use crate::nodes::MergeNodes;
+use crate::nodes::Reachable as _;
+use crate::overlay::Overlay;
+use crate::snapshot::any_change;
+use crate::tree_pages::read_whole_tree;
+
+#[cfg(test)]
+mod tests;
+
+/// How long reads of replaced content may hold up a checkout before they end.
+/// jj-daemon gives a checkout up after 120 s, and then nobody knows how it
+/// ended. This leaves most of that for the merge.
+pub const READS_MAY_TAKE: Duration = Duration::from_secs(30);
+
+/// How soon a checkout that waits for the kernel notices that nobody waits for
+/// its answer. Less than the 5 s that a new stream gives it.
+const STREAM_IS_ASKED_EVERY: Duration = Duration::from_secs(1);
+
+/// How long a checkout waits for the kernel.
+pub struct Waits<'a> {
+    /// See [`READS_MAY_TAKE`].
+    pub reads_may_take: Duration,
+    /// Whether the stream that asked is still there.
+    pub is_awaited: &'a dyn Fn() -> bool,
+}
+
+/// How many trees are fetched at a time.
+const TREES_AT_ONCE: usize = 8;
+
+/// What the kernel has cached of the mount. Nothing here waits, but for
+/// [`Self::flush`], which is called with no lock held.
+pub trait KernelCaches: Send + Sync {
+    /// `name` in `parent` appeared, went or is another inode.
+    fn entry(&self, parent: InodeId, name: &OsStr);
+
+    /// The attributes of `ino` changed, and its data did not.
+    fn attributes(&self, ino: InodeId);
+
+    /// The attributes and the data of `ino` changed.
+    fn inode(&self, ino: InodeId);
+
+    /// Waits until the kernel has taken all of the above, in that order. Fails
+    /// with the kind `DeadlineExceeded` after `limit`.
+    fn flush(&self, limit: Duration) -> VfsResult<()>;
+}
+
+/// The trees that were fetched for a merge.
+#[derive(Default)]
+struct Trees {
+    known: HashMap<TreeId, TreeEntries>,
+    /// Asked for and not here, with the path to ask with.
+    missed: HashMap<TreeId, String>,
+}
+
+impl TreeSource for Trees {
+    fn entries(&mut self, path: &str, tree_id: &TreeId) -> VfsResult<Option<TreeEntries>> {
+        let known = self.known.get(tree_id).cloned();
+        if known.is_none() {
+            self.missed.insert(tree_id.clone(), path.to_owned());
+        }
+        Ok(known)
+    }
+}
+
+impl Trees {
+    /// Called with no lock held.
+    fn fetch_missed(&mut self, source: &RequestSource<'_>) -> VfsResult<()> {
+        let missed = std::mem::take(&mut self.missed);
+        let reads = missed.into_iter().map(|(id, path)| async move {
+            let read = read_whole_tree(&*source.cas, &source.workspace, &path, &id).await;
+            (id, read)
+        });
+        let mut reads = futures::stream::iter(reads).buffer_unordered(TREES_AT_ONCE);
+        // Each read has its deadlines.
+        let read = source.wait(async {
+            let mut done = Vec::new();
+            while let Some((id, read)) = reads.next().await {
+                let entries = read?.into_iter().map(|entry| (entry.name, entry.kind));
+                done.push((id, entries.collect::<TreeEntries>()));
+            }
+            Ok::<_, VfsError>(done)
+        });
+        self.known.extend(read.flatten()?);
+        Ok(())
+    }
+}
+
+/// What a round has to have before the next one.
+#[derive(Default)]
+struct Lacks {
+    answers: Missed,
+    /// Files whose content is to be kept.
+    contents: Vec<InodeId>,
+}
+
+/// How far a round came.
+enum Round {
+    /// Nothing has changed yet. The trees that it lacks are in [`Trees`].
+    Lacks(Lacks),
+    Done(Published),
+}
+
+/// What the kernel has to hear.
+struct Published {
+    invalidations: Invalidations,
+    /// The files and directories that somebody waits for.
+    awaited: BTreeSet<INodeNo>,
+}
+
+/// What a checkout has looked up, as the kernel does. It stays in memory until
+/// this goes.
+struct LookedUp<'a> {
+    workspace: &'a Arc<Workspace>,
+    inodes: Vec<InodeId>,
+}
+
+impl<'a> LookedUp<'a> {
+    fn new(workspace: &'a Arc<Workspace>) -> Self {
+        Self {
+            workspace,
+            inodes: Vec::new(),
+        }
+    }
+}
+
+impl Drop for LookedUp<'_> {
+    fn drop(&mut self) {
+        for ino in &self.inodes {
+            self.workspace.forgotten(*ino, 1);
+        }
+    }
+}
+
+/// What a checkout is asked for.
+struct Asked<'a> {
+    root: &'a TreeId,
+    keep_after: Option<u64>,
+    keep_paths: &'a HashSet<String>,
+}
+
+fn internal(error: VfsError) -> ControlFailure {
+    ControlFailure::Internal(error.to_string())
+}
+
+impl Workspace {
+    /// Makes the workspace show `root`. Keeps the changes after the generation
+    /// `keep_after`; without one it fails with `Dirty` if there is any change.
+    /// The entries at `keep_paths` that `root` does not have stay as untracked
+    /// ones. Waits for jj-daemon and for the kernel, so not on a thread that
+    /// serves requests. After an error the tree is the old one, unless it says
+    /// otherwise.
+    pub fn checkout(
+        self: &Arc<Self>,
+        root: &TreeId,
+        keep_after: Option<u64>,
+        keep_paths: &[String],
+        kernel: &dyn KernelCaches,
+        waits: &Waits<'_>,
+    ) -> Result<(), ControlFailure> {
+        let overlay = self.changes_here().map_err(internal)?;
+        let keep_paths = &paths_to_keep(keep_paths);
+        overlay.start_checkout(root);
+        // Every way out but success, a panic included, ends the phase.
+        let mut unfinished = Unfinished::new(overlay);
+        self.list_what_was_left(overlay).map_err(internal)?;
+        let asked = Asked {
+            root,
+            keep_after,
+            keep_paths,
+        };
+        let cancelled = CancellationToken::new();
+        let source = self.source.for_request(&cancelled);
+        let (mut trees, mut answers) = (Trees::default(), Answers::default());
+        // Hold the entries to keep and their content until the end.
+        let (mut looked_up, mut contents) = (LookedUp::new(self), Vec::new());
+        for path in keep_paths {
+            let Some(ino) = self.look_at(path, &mut looked_up).map_err(internal)? else {
+                continue;
+            };
+            match self.fetch_kept(ino, overlay, &source) {
+                Ok(content) => contents.extend(content),
+                Err(error) if error.kind() == VfsErrorKind::Cancelled => {
+                    return Err(internal(error));
+                }
+                // If the merge does need it, it asks again.
+                Err(error) => tracing::debug!("cannot read {path} ahead: {error}"),
+            }
+        }
+        let published = loop {
+            let round = self.checkout_round(
+                overlay,
+                &asked,
+                (&mut trees, &answers),
+                &mut unfinished,
+                kernel,
+            );
+            // Also what a failed one has removed.
+            self.retire_removed();
+            let lacks = match round? {
+                Round::Done(published) => break published,
+                Round::Lacks(lacks) => lacks,
+            };
+            overlay.test_point("checkout:lacks");
+            trees.fetch_missed(&source).map_err(internal)?;
+            let fetched = answers.fetch_missed(lacks.answers, overlay, &source);
+            fetched.map_err(internal)?;
+            for ino in lacks.contents {
+                let content = self.fetch_kept(ino, overlay, &source);
+                contents.extend(content.map_err(internal)?);
+            }
+        };
+        unfinished.done();
+        overlay.test_point("checkout:published");
+        self.tell(kernel, published, waits);
+        Ok(())
+    }
+
+    /// Lists the directories on `path`, so that the merge sees the entry to
+    /// keep, and returns that. A missing one is fine. Also reads a directory
+    /// again whose read failed: that would refuse every `untrack` below it.
+    fn look_at(
+        self: &Arc<Self>,
+        path: &str,
+        looked_up: &mut LookedUp<'_>,
+    ) -> VfsResult<Option<InodeId>> {
+        let owner = self.states.owner();
+        let owner = owner.ok_or_else(|| VfsError::internal("a checkout without changes"))?;
+        let op = OpContext::new(owner);
+        let mut parent = InodeId::ROOT;
+        for part in path.split('/') {
+            let Some(Node::Directory(directory)) = self.states.node(parent) else {
+                return Ok(None);
+            };
+            directory.forget_failure()?;
+            match self.lookup(&op, parent, OsStr::new(part)).wait()? {
+                LookupResult::Found(entry) => {
+                    parent = entry.attr.ino;
+                    looked_up.inodes.push(parent);
+                }
+                LookupResult::NotFound { .. } => return Ok(None),
+            }
+        }
+        Ok(Some(parent))
+    }
+
+    /// Fetches the content of the file `ino`, which the merge finds
+    /// for as long as the result is held.
+    fn fetch_kept(
+        &self,
+        ino: InodeId,
+        overlay: &Overlay,
+        source: &RequestSource<'_>,
+    ) -> VfsResult<Option<Arc<Prepared>>> {
+        match self.states.node(ino) {
+            Some(Node::File(file)) => {
+                if let ChangePlan::Size = file.plan_change(None)? {
+                    file.fetch_size(source)?;
+                }
+                match file.plan_change(None)? {
+                    ChangePlan::Ready(prepared) => Ok(prepared),
+                    ChangePlan::Content(plan) => file.fetch_change(plan, source, overlay, || true),
+                    // Replaced meanwhile: the next round asks again.
+                    ChangePlan::Size => Ok(None),
+                }
+            }
+            // The lookup has fetched the target of a symlink.
+            Some(Node::Symlink(_) | Node::Directory(_)) | None => Ok(None),
+        }
+    }
+
+    /// Prepares the merge and publishes it if nothing is missing.
+    fn checkout_round(
+        &self,
+        overlay: &Overlay,
+        asked: &Asked<'_>,
+        (trees, answers): (&mut Trees, &Answers),
+        unfinished: &mut Unfinished<'_>,
+        kernel: &dyn KernelCaches,
+    ) -> Result<Round, ControlFailure> {
+        let _alone = self.guard.exclusive();
+        all_is_listed(overlay).map_err(internal)?;
+        let mut nodes = LockedNodes::new(&self.states, overlay, answers);
+        let keep = match asked.keep_after {
+            Some(keep) => keep,
+            None => {
+                settle(&mut nodes, overlay).map_err(internal)?;
+                let changed = any_change(&mut nodes, overlay);
+                // In doubt all is a change, so first what would tell.
+                if nodes.missed() {
+                    return Ok(Round::Lacks(Lacks {
+                        answers: nodes.into_missed(),
+                        ..Lacks::default()
+                    }));
+                }
+                if changed.map_err(|error| internal(nodes.blame(error)))? {
+                    return Err(ControlFailure::Dirty(
+                        "the workspace has changes that no snapshot has seen".to_owned(),
+                    ));
+                }
+                overlay.current_generation()
+            }
+        };
+        let mut merge = Merge::new(&mut nodes, trees, overlay, keep, asked.keep_paths);
+        let prepared = merge.prepare(asked.root);
+        if !matches!(prepared, Ok(true)) {
+            drop(merge);
+            if let Err(error) = prepared
+                && nodes.lacks.is_empty()
+            {
+                return Err(internal(nodes.blame(error)));
+            }
+            return Ok(Round::Lacks(Lacks {
+                contents: std::mem::take(&mut nodes.lacks),
+                answers: nodes.into_missed(),
+            }));
+        }
+        // A stop that no longer waits for the answer: nothing may be retired.
+        if !overlay.begin_checkout() {
+            return Err(ControlFailure::Internal(
+                "jjfsd is shutting down and no longer applies checkouts".to_owned(),
+            ));
+        }
+        // From here on a failure may leave some entries retired.
+        unfinished.applying();
+        overlay.test_point("checkout:applying");
+        let applied = merge.publish(asked.root, overlay.take_uploads());
+        let mut invalidations = merge.take_invalidations();
+        // Deletes unused kept copies.
+        drop(merge);
+        if let Err(error) = applied {
+            invalidations.merge(overlay.take_invalidations());
+            let awaited = std::mem::take(&mut nodes.awaited);
+            // What changed before the failure must reach the kernel, too. It
+            // hears of it from another thread, so not under the guard.
+            record(kernel, &invalidations, &awaited);
+            return Err(internal(nodes.blame(error)));
+        }
+        overlay.set_root_tree_id(asked.root.clone());
+        overlay.classifier().checkout_applied(keep);
+        overlay.end_checkout(keep);
+        overlay.settle_detached(&mut nodes);
+        invalidations.merge(overlay.take_invalidations());
+        Ok(Round::Done(Published {
+            invalidations,
+            awaited: std::mem::take(&mut nodes.awaited),
+        }))
+    }
+
+    /// Has the kernel forget what it cached, and waits for that. Called with no
+    /// lock held.
+    ///
+    /// Old content must not pass for new, so this does not return before the
+    /// kernel is done. What bounds the wait is jj-daemon: it gives the checkout
+    /// up after 120 s, reports the outcome as unknown and drops the stream, and
+    /// with that the wait ends. The new stream names the tree that is shown.
+    fn tell(&self, kernel: &dyn KernelCaches, published: Published, waits: &Waits<'_>) {
+        let limit = waits.reads_may_take;
+        let Published {
+            invalidations,
+            awaited,
+        } = published;
+        record(kernel, &invalidations, &awaited);
+        if !holds_up(kernel, waits, Some(limit)) {
+            return;
+        }
+        let ended = self.end_waits(&invalidations);
+        for path in &ended {
+            tracing::warn!(
+                "ended the requests that wait for the content of {path:?}: they held up a \
+                 checkout for {limit:?}"
+            );
+        }
+        if !holds_up(kernel, waits, Some(limit)) {
+            return;
+        }
+        tracing::error!(
+            "the workspace is at its new tree, but the kernel still has old content; the reads of \
+             these files had held it up: {ended:?}"
+        );
+        holds_up(kernel, waits, None);
+    }
+
+    /// Ends the requests that wait for content that a checkout replaced.
+    /// Returns the paths of the files and directories.
+    fn end_waits(&self, replaced: &Invalidations) -> Vec<String> {
+        let parents = replaced.entries.iter().map(|(parent, _)| *parent);
+        let inodes: BTreeSet<_> = replaced.inodes.iter().copied().chain(parents).collect();
+        let mut paths = Vec::new();
+        for ino in inodes {
+            let ended = match self.states.node(ino.into()) {
+                Some(Node::File(file)) => file.end_waits(),
+                Some(Node::Directory(directory)) => directory.end_waits(),
+                Some(Node::Symlink(_)) | None => Ok(None),
+            };
+            match ended {
+                Ok(path) => paths.extend(path),
+                Err(error) => tracing::warn!("cannot end the requests for inode {ino}: {error}"),
+            }
+        }
+        paths
+    }
+}
+
+/// Waits for the kernel, but not longer than `limit`, and not once nobody waits
+/// for the answer: jj-daemon's next stream attaches only after this checkout.
+/// Returns whether the kernel is late and the answer still awaited.
+fn holds_up(kernel: &dyn KernelCaches, waits: &Waits<'_>, limit: Option<Duration>) -> bool {
+    let start = Instant::now();
+    loop {
+        let left = limit.map(|limit| limit.saturating_sub(start.elapsed()));
+        let next = left.map_or(STREAM_IS_ASKED_EVERY, |left| {
+            left.min(STREAM_IS_ASKED_EVERY)
+        });
+        if !is_late(&kernel.flush(next)) || !(waits.is_awaited)() {
+            return false;
+        }
+        if limit.is_some_and(|limit| start.elapsed() >= limit) {
+            return true;
+        }
+    }
+}
+
+/// Whether the kernel is not done yet. An invalidation that it refused is in
+/// the log and counts as done, as in the default jjfsd.
+fn is_late(flushed: &VfsResult<()>) -> bool {
+    let error = flushed.as_ref().err();
+    error.is_some_and(|error| error.kind() == VfsErrorKind::DeadlineExceeded)
+}
+
+/// The same for changes that nobody can be waiting for.
+pub(super) fn tell(kernel: &dyn KernelCaches, what: &Invalidations) {
+    record(kernel, what, &BTreeSet::new());
+}
+
+/// Records all that the kernel has to forget. What waits for a running request
+/// comes last, so that it holds up nothing else.
+fn record(kernel: &dyn KernelCaches, what: &Invalidations, awaited: &BTreeSet<INodeNo>) {
+    for last in [false, true] {
+        for (parent, name) in &what.entries {
+            if awaited.contains(parent) == last {
+                kernel.entry(InodeId::from(*parent), name);
+            }
+        }
+        for ino in &what.inodes {
+            if awaited.contains(ino) == last {
+                kernel.inode(InodeId::from(*ino));
+            }
+        }
+        for ino in what.attributes.difference(&what.inodes) {
+            if awaited.contains(ino) == last {
+                kernel.attributes(InodeId::from(*ino));
+            }
+        }
+    }
+}
+
+/// For a changed file, which has all its bytes.
+fn nothing_to_fetch(_file: &mut LocalFile, _keep: Option<u64>) -> VfsResult<Vec<u8>> {
+    Err(VfsError::internal("a changed file has all its bytes"))
+}
+
+impl LockedNodes<'_> {
+    fn directory_state(&mut self, ino: INodeNo) -> VfsResult<Arc<DirectoryState>> {
+        match self.node(ino)? {
+            Some(Node::Directory(state)) => Ok(state),
+            _ => Err(VfsError::internal(format!("inode {ino} is no directory"))),
+        }
+    }
+
+    fn file_state(&mut self, ino: INodeNo) -> VfsResult<Arc<FileState>> {
+        match self.node(ino)? {
+            Some(Node::File(state)) => Ok(state),
+            _ => Err(VfsError::internal(format!("inode {ino} is no file"))),
+        }
+    }
+
+    /// Notes that the entry `name` of `dir`, the node `ino`, is not in the
+    /// workspace any more. If it is a directory, the merge has taken all out of
+    /// it before.
+    fn entry_gone(&mut self, dir: INodeNo, name: &OsString, ino: INodeNo) -> VfsResult<()> {
+        let classifier = self.overlay.classifier();
+        match self.node(ino)? {
+            Some(Node::Directory(state)) => {
+                state.unlink()?;
+                // It has no path now, so nothing can be made in it.
+                classifier.forget(ino);
+            }
+            Some(_) => {
+                // The snapshot that this checkout applies has its bytes. A
+                // record would bring it back after a kill.
+                classifier.name_replaced(dir, name, ino, false, false);
+                self.detached(ino)?;
+            }
+            None => return Ok(()),
+        }
+        self.overlay.add_orphan(ino);
+        Ok(())
+    }
+}
+
+impl MergeNodes for LockedNodes<'_> {
+    fn reset_to_tree(&mut self, ino: INodeNo, path: &str, tree_id: &TreeId) -> VfsResult<()> {
+        let now = RealClock.now();
+        let tree = TreeDirectory {
+            tree_id: tree_id.clone(),
+            origin_path: path.to_owned(),
+        };
+        let (moved, awaited) = self.directory_state(ino)?.reset_to_tree(tree, now)?;
+        if moved {
+            let times = self.overlay.clean_times();
+            times.put_directory(path, tree_id, now);
+        }
+        if awaited {
+            self.awaited.insert(ino);
+        }
+        Ok(())
+    }
+
+    fn forget_failure(&mut self, ino: INodeNo) -> VfsResult<()> {
+        match self.node(ino)? {
+            Some(Node::Directory(state)) => state.forget_failure(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Never: a directory that lacks some is an error here.
+    fn misses_entries(&mut self, _ino: INodeNo) -> VfsResult<bool> {
+        Ok(false)
+    }
+
+    fn capture_base(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let classifier = self.overlay.classifier();
+        self.directory_state(ino)?.note_base(classifier)
+    }
+
+    fn rebase(
+        &mut self,
+        ino: INodeNo,
+        base: Option<JjNotHydrated>,
+        entries: &TreeEntries,
+        changes: BTreeMap<OsString, EntryChange>,
+    ) -> VfsResult<Vec<(OsString, INodeNo)>> {
+        let tree = base.map(|base| TreeDirectory {
+            tree_id: base.tree_id,
+            origin_path: base.origin_path,
+        });
+        let directory = self.directory_state(ino)?;
+        directory.rebase(
+            self.states,
+            self.overlay,
+            ino.into(),
+            (tree, entries),
+            changes,
+        )
+    }
+
+    fn settle_times(
+        &mut self,
+        ino: INodeNo,
+        path: &str,
+        new_tree: Option<&TreeId>,
+        listing_changed: bool,
+    ) -> VfsResult<()> {
+        let directory = self.directory_state(ino)?;
+        let time = directory.settle_times(RealClock.now(), listing_changed)?;
+        let times = self.overlay.clean_times();
+        match (new_tree, time) {
+            (Some(tree_id), Some(time)) => times.put_directory(path, tree_id, time),
+            _ => times.forget(path),
+        }
+        Ok(())
+    }
+
+    fn remove_entry(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<()> {
+        self.directory_state(parent)?.take_entry(name)?;
+        self.states.remove_name(ino.into(), parent.into());
+        self.entry_gone(parent, &name.to_owned(), ino)
+    }
+
+    fn insert_entry(
+        &mut self,
+        parent: INodeNo,
+        name: &OsStr,
+        _path: &str,
+        entry: &TreeEntryKind,
+    ) -> VfsResult<()> {
+        let registration = self.states.reserve(parent.into())?;
+        let directory = self.directory_state(parent)?;
+        directory.insert_entry(name, entry.clone(), registration)
+    }
+
+    fn copy_for_overlay(&mut self, ino: INodeNo, dest: &Path) -> VfsResult<()> {
+        let file = self.file_state(ino)?;
+        match file.plan_change(None)? {
+            ChangePlan::Ready(Some(prepared)) => {
+                // Nobody writes to it: whoever else holds it asks again, as the
+                // file has other content once it is kept.
+                Ok(std::fs::hard_link(prepared.path(), dest)?)
+            }
+            ChangePlan::Ready(None) => file.locked()?.copy_for_overlay(dest, &mut nothing_to_fetch),
+            ChangePlan::Size | ChangePlan::Content(_) => {
+                self.lacks.push(ino.into());
+                Err(VfsError::unavailable("the content of a file is not here"))
+            }
+        }
+    }
+
+    fn become_overlay(&mut self, ino: INodeNo, data: PathBuf) -> VfsResult<u16> {
+        let file = self.file_state(ino)?;
+        file.become_overlay(&RealClock, self.overlay, data, ino)
+    }
+
+    fn retire(
+        &mut self,
+        ino: INodeNo,
+        file_id: FileId,
+        origin_path: String,
+        executable: bool,
+        size: Option<u64>,
+    ) -> VfsResult<()> {
+        let tree = TreeFile {
+            file_id,
+            origin_path,
+            executable,
+            size,
+        };
+        if self.file_state(ino)?.retire(tree)? {
+            self.awaited.insert(ino);
+        }
+        Ok(())
+    }
+
+    fn is_open(&self, ino: INodeNo) -> VfsResult<bool> {
+        Ok(self.reach_of(ino).is_some_and(|reach| reach.open))
+    }
+}

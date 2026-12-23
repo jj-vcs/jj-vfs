@@ -301,22 +301,10 @@ pub fn checkout_keeping(
 ) -> Result<(), ControlFailure> {
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
-    let keep_paths: HashSet<String> = keep_paths
-        .iter()
-        .filter(|path| {
-            !path.is_empty()
-                && path
-                    .split('/')
-                    .all(|part| !part.is_empty() && part != "." && part != "..")
-        })
-        .cloned()
-        .collect();
+    let keep_paths = paths_to_keep(keep_paths);
     overlay.start_checkout(root_tree_id);
     // Every way out but success, a panic included, ends the phase.
-    let mut unfinished = Unfinished {
-        overlay,
-        applying: false,
-    };
+    let mut unfinished = Unfinished::new(overlay);
     let invalidations = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
         let keep = match keep_entries_after_gen {
@@ -356,8 +344,7 @@ pub fn checkout_keeping(
         // Taken only once the reads succeeded, so a failed checkout keeps
         // them for the next one.
         let uploads = overlay.take_uploads();
-        // From here on a failure may leave some entries retired.
-        unfinished.applying = true;
+        unfinished.applying();
         let applied = merge.publish(root_tree_id, uploads);
         let invalidations = merge.take_invalidations();
         // Releases the borrow of `locked`, and deletes unused kept copies.
@@ -371,7 +358,7 @@ pub fn checkout_keeping(
         overlay.set_root_tree_id(root_tree_id.clone());
         overlay.classifier().checkout_applied(keep);
         overlay.end_checkout(keep);
-        std::mem::forget(unfinished);
+        unfinished.done();
         // Names the merge took out behind the store's back (a link's name
         // that the tree tracks now) go from the store too, so `nlink` counts
         // what is left.
@@ -385,6 +372,13 @@ pub fn checkout_keeping(
     invalidations.merge(overlay.take_invalidations());
     invalidations.send(fs);
     Ok(())
+}
+
+/// Those of `paths` that can name an entry.
+pub(crate) fn paths_to_keep(paths: &[String]) -> HashSet<String> {
+    let is_name = |part: &str| !part.is_empty() && part != "." && part != "..";
+    let paths = paths.iter().filter(|path| path.split('/').all(is_name));
+    paths.cloned().collect()
 }
 
 /// Loads every directory on `path`, and its last entry, into the store, so
@@ -443,9 +437,28 @@ enum Prepared {
 /// One that failed or panicked in its apply pass (`applying`) may have
 /// retired some entries: the instance id changes, so that jj-daemon no
 /// longer takes this jjfsd as the one holding every write it reported.
-struct Unfinished<'a> {
+pub(crate) struct Unfinished<'a> {
     overlay: &'a Overlay,
     applying: bool,
+}
+
+impl<'a> Unfinished<'a> {
+    pub(crate) fn new(overlay: &'a Overlay) -> Self {
+        Self {
+            overlay,
+            applying: false,
+        }
+    }
+
+    /// From here on a failure may leave some entries retired.
+    pub(crate) fn applying(&mut self) {
+        self.applying = true;
+    }
+
+    /// The checkout reached [`Overlay::end_checkout`].
+    pub(crate) fn done(self) {
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for Unfinished<'_> {
@@ -580,7 +593,7 @@ impl TreeSource for DaemonTrees<'_> {
     }
 }
 
-fn kind_of(entry: &TreeEntryKind) -> FileType {
+pub fn kind_of(entry: &TreeEntryKind) -> FileType {
     match entry {
         TreeEntryKind::File { .. } => FileType::RegularFile,
         TreeEntryKind::Symlink { .. } => FileType::Symlink,
@@ -911,11 +924,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 origin_path: path.to_owned(),
                 tree_id: tree_id.clone(),
             });
-            let base_kinds = new_entries
-                .iter()
-                .map(|(name, kind)| (OsString::from(name), kind_of(kind)))
-                .collect();
-            let taken = self.nodes.rebase(ino, base, base_kinds, new_changes)?;
+            let taken = self.nodes.rebase(ino, base, &new_entries, new_changes)?;
             // The kernel knows each such name as the overlay entry's inode,
             // which keeps its other names (fewer links now), or is gone.
             listing_changed |= !taken.is_empty();

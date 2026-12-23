@@ -506,8 +506,8 @@ impl Workspace {
         holds_up(kernel, waits, None, &record);
     }
 
-    /// For the log.
-    fn path_of(&self, ino: InodeId) -> String {
+    /// The path of `ino` for the log. Call it with no lock held.
+    pub fn path_of(&self, ino: InodeId) -> String {
         let directory = |ino: InodeId| {
             let classifier = self.states.overlay()?.classifier();
             classifier.dir_path(INodeNo::from(ino))

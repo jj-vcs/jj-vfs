@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What a checkout tells the kernel.
+//! What the kernel is told to forget.
 
 use std::ffi::OsStr;
 use std::time::Duration;
@@ -24,6 +24,18 @@ use jjfsd::core_backends::KernelCaches;
 
 /// The caches of the mount of this [`Invalidator`].
 pub struct Kernel(pub Invalidator);
+
+/// What a request has the kernel forget, too.
+pub trait KernelPages: KernelCaches {
+    /// `len` bytes of `ino` from `offset` on, and its attributes.
+    fn data(&self, ino: InodeId, offset: u64, len: u64);
+}
+
+impl KernelPages for Kernel {
+    fn data(&self, ino: InodeId, offset: u64, len: u64) {
+        self.0.data(ino, offset, len);
+    }
+}
 
 impl KernelCaches for Kernel {
     fn entry(&self, parent: InodeId, name: &OsStr) {

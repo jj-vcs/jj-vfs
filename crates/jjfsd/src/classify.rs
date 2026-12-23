@@ -93,6 +93,7 @@ use crate::overlay_index::Change;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
+use crate::overlay_index::Unsynced;
 use crate::overlay_index::aside_path;
 use crate::settings::IgnoreFile;
 use crate::settings::base_ignores;
@@ -1344,7 +1345,26 @@ impl Classifier {
             Some(journal) => journal.sync_later()?,
             None => return Ok(()),
         };
-        unsynced.sync()
+        self.wait_for_index(unsynced)
+    }
+
+    /// The same, but does nothing if no line is new. `names` runs before the
+    /// wait: it syncs what the new lines name.
+    pub fn sync_new_index_lines(&self, names: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let unsynced = match &mut self.state().journal {
+            Some(journal) if journal.has_unsynced() => journal.sync_later()?,
+            _ => return Ok(()),
+        };
+        names()?;
+        self.wait_for_index(unsynced)
+    }
+
+    fn wait_for_index(&self, unsynced: Unsynced) -> io::Result<()> {
+        let line = unsynced.sync()?;
+        if let Some(journal) = &mut self.state().journal {
+            journal.synced_up_to(line);
+        }
+        Ok(())
     }
 
     /// Runs `then` where the next [`Self::sync_index_apart`] would wait.

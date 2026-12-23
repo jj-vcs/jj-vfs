@@ -31,8 +31,6 @@
 
 // Every file declares its helpers itself, as it is a crate elsewhere.
 #![allow(clippy::duplicate_mod)]
-// Not every name of the default dispatcher is asked for yet.
-#![allow(dead_code, unused_imports)]
 
 #[macro_use]
 extern crate expected_failures;
@@ -47,6 +45,7 @@ mod by_hand;
 mod checkout;
 mod client;
 mod expected;
+mod kept_times;
 mod locking;
 mod records;
 mod snapshot;
@@ -132,3 +131,33 @@ fn killed_child() {
         }
     }
 }
+#[path = "shared/excludes_parity_with_jj_lib.rs"]
+mod excludes_parity_with_jj_lib;
+#[path = "shared/grpc_excludes.rs"]
+mod grpc_excludes;
+#[path = "shared/read_concurrent.rs"]
+mod read_concurrent;
+#[path = "shared/read_only_on_mismatch.rs"]
+mod read_only_on_mismatch;
+#[path = "shared/write_checkout.rs"]
+mod write_checkout;
+#[path = "shared/write_classify.rs"]
+mod write_classify;
+#[path = "shared/write_clean_times.rs"]
+mod write_clean_times;
+#[path = "shared/write_excludes.rs"]
+mod write_excludes;
+#[path = "shared/write_model.rs"]
+mod write_model;
+#[path = "shared/write_overlay_kinds.rs"]
+mod write_overlay_kinds;
+#[path = "shared/write_overlay_links.rs"]
+mod write_overlay_links;
+#[path = "shared/write_overlay_replaced_names.rs"]
+mod write_overlay_replaced_names;
+#[path = "shared/write_snapshot.rs"]
+mod write_snapshot;
+#[path = "shared/write_symlink_restart.rs"]
+mod write_symlink_restart;
+#[path = "shared/write_untrack_keep.rs"]
+mod write_untrack_keep;

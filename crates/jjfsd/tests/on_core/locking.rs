@@ -17,6 +17,7 @@
 //! and what its lock keeps out, is [`only_in_the_default_one`].
 
 use std::any::Any;
+use std::ffi::OsStr;
 use std::ops::DerefMut;
 
 use real_jjfsd::local_file::LocalFile;
@@ -25,6 +26,8 @@ use real_jjfsd::nodes::Reachable;
 
 use crate::backends::jj_directory::JjDirectory;
 use crate::error::VfsResult;
+use crate::fs_context::FsContext;
+use crate::types::FileType;
 use crate::types::INodeNo;
 use crate::vfs_core::VfsCore;
 use crate::vfs_core::only_in_the_default_one;
@@ -38,11 +41,18 @@ pub struct Locked<'a> {
 
 pub struct Inode {
     pub kind: InodeKind,
+    /// Not known here, and nothing fills it: see [`Locked::get`].
+    pub parents: Vec<INodeNo>,
 }
 
 pub enum InodeKind {
-    Directory { backend: Directory },
-    File { backend: File },
+    Directory {
+        backend: Directory,
+    },
+    #[expect(dead_code, reason = "a test looks for it, and fails before that")]
+    File {
+        backend: File,
+    },
 }
 
 pub struct Directory(JjDirectory);
@@ -63,7 +73,13 @@ impl Locked<'_> {
         let backend = Directory(JjDirectory::with_changes(changes));
         Ok(self.read.insert(Inode {
             kind: InodeKind::Directory { backend },
+            parents: Vec::new(),
         }))
+    }
+
+    /// Asked for the parents of an inode only, which the store alone has.
+    pub fn get(&self, _: INodeNo) -> VfsResult<&Inode> {
+        only_in_the_default_one("the parents of an inode")
     }
 }
 
@@ -89,6 +105,26 @@ impl Reachable for Locked<'_> {
 }
 
 impl Directory {
+    pub fn remove_child_to_replace(
+        &mut self,
+        _: &FsContext<'_>,
+        _: &OsStr,
+        _: INodeNo,
+        _: FileType,
+    ) -> VfsResult<INodeNo> {
+        only_in_the_default_one("a rename whose steps a test makes")
+    }
+
+    pub fn add_child(
+        &mut self,
+        _: &FsContext<'_>,
+        _: &OsStr,
+        _: INodeNo,
+        _: FileType,
+    ) -> VfsResult<()> {
+        only_in_the_default_one("a rename whose steps a test makes")
+    }
+
     pub fn as_any(&self) -> Option<&dyn Any> {
         Some(&self.0)
     }

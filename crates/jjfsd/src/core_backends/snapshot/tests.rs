@@ -44,6 +44,8 @@ use crate::marker_tree::MarkerConfig;
 use crate::nodes::DirectoryNode;
 use crate::settings::Settings;
 
+mod renamed;
+
 /// A workspace with the files `a` and `dir/b`, and its state directory.
 pub(in super::super) struct Files {
     pub f: Fixture,

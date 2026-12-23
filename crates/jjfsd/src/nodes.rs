@@ -111,6 +111,13 @@ pub trait Nodes {
     /// whether the store has the child now.
     fn reach(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<bool>;
 
+    /// Whether [`Self::demote_clean_file`] may be asked for `ino`. If not, the
+    /// caller leaves the file where it is. By default it may: the content is
+    /// read when it is needed.
+    fn has_content(&mut self, _ino: INodeNo) -> VfsResult<bool> {
+        Ok(true)
+    }
+
     /// See [`LocalFile::demote_clean_to_overlay`]; reads the content first.
     fn demote_clean_file(&mut self, ino: INodeNo, target: PathBuf) -> VfsResult<Option<Persist>>;
 

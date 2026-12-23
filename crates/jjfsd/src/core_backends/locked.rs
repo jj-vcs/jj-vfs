@@ -46,6 +46,7 @@ use core_vfs_reimpl::types::INodeNo;
 
 use super::answers::Answers;
 use super::answers::Missed;
+use super::file::ChangePlan;
 use super::file::FileState;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
@@ -57,6 +58,7 @@ use crate::classify::index_error;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
 use crate::nodes::DirectoryNode;
+use crate::nodes::MergeNodes as _;
 use crate::nodes::Nodes;
 use crate::nodes::Reach;
 use crate::nodes::Reachable;
@@ -279,9 +281,27 @@ impl Nodes for LockedNodes<'_> {
         Ok(self.is_known(ino))
     }
 
-    /// Fails: only a rename brings a file of the tree to an ignored name.
-    fn demote_clean_file(&mut self, _ino: INodeNo, _to: PathBuf) -> VfsResult<Option<Persist>> {
-        Err(super::read_only())
+    /// Notes it as missed if it is not here.
+    fn has_content(&mut self, ino: INodeNo) -> VfsResult<bool> {
+        let Some(Node::File(file)) = self.node(ino)? else {
+            return Ok(true);
+        };
+        let plan = file.now().and_then(|now| file.plan_change(None, now));
+        if let ChangePlan::Ready(_) = self.noted(ino, plan)? {
+            return Ok(true);
+        }
+        let ino = InodeId::from(ino);
+        if !self.answers.is_unread(ino) {
+            self.missed.borrow_mut().contents.insert(ino);
+        }
+        Ok(false)
+    }
+
+    fn demote_clean_file(&mut self, ino: INodeNo, target: PathBuf) -> VfsResult<Option<Persist>> {
+        self.copy_for_overlay(ino, &target)?;
+        self.become_overlay(ino, target.clone())?;
+        let file = self.file(ino)?;
+        Ok(file.map(|file| file.overlay_entry(&target)))
     }
 
     /// The record of the link gives way to that of the new node in one step, so

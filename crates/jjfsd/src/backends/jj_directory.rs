@@ -246,7 +246,7 @@ impl ChildFactory for JjChildFactory {
         perm: u16,
         _rdev: u32,
     ) -> VfsResult<Box<dyn FileBackend>> {
-        writable::utf8_name(name)?;
+        crate::name_rules::utf8_name(name)?;
         let class = take_next_class();
         if kind != FileType::RegularFile {
             return Err(VfsError::permission_denied(
@@ -280,7 +280,7 @@ impl ChildFactory for JjChildFactory {
         name: &OsStr,
         perm: u16,
     ) -> VfsResult<Box<dyn DirectoryBackend>> {
-        writable::utf8_name(name)?;
+        crate::name_rules::utf8_name(name)?;
         let now = context.clock.now();
         let attr = BackendAttr {
             atime: now,
@@ -300,8 +300,8 @@ impl ChildFactory for JjChildFactory {
         name: &OsStr,
         target: &OsStr,
     ) -> VfsResult<Box<dyn SymlinkBackend>> {
-        writable::utf8_name(name)?;
-        let target = writable::utf8_name(target)?.to_owned();
+        crate::name_rules::utf8_name(name)?;
+        let target = crate::name_rules::utf8_name(target)?.to_owned();
         if take_next_class() == NextClass::Ignored {
             return Ok(Box::new(JjSymlink::local(target, OVERLAY_GENERATION)));
         }

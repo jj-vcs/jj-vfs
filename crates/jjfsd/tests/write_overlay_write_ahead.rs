@@ -711,3 +711,52 @@ fn fsync_of_an_ignored_file_syncs_the_overlay_data_directory_and_the_index() {
     assert_eq!(fsync("x.o"), (1, 1), "an ignored file");
     assert_eq!(fsync("visible.txt"), (0, 0), "a visible file");
 }
+
+fn fsyncdir(m: &Mount) -> core_vfs_reimpl::error::VfsResult<()> {
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    let flags = OpenFlags::new(libc::O_RDONLY | libc::O_DIRECTORY);
+    let opened = m.fs.opendir(owner(), root, flags)?;
+    let result = m.fs.fsyncdir(owner(), root, opened.fh, false);
+    m.fs.releasedir(owner(), root, opened.fh)?;
+    result
+}
+
+/// The usual durable save writes a temporary file, syncs it, renames it over
+/// the old one and syncs the directory. For ignored files the rename is a line
+/// in the index, so that is what has to be on the disk then.
+#[test]
+fn fsyncdir_syncs_the_rename_of_an_ignored_file() {
+    let (m, _root) = mount();
+    m.write("x.o", b"old");
+    let (ino, fh) = m.open_write("new.o");
+    m.fs.write(owner(), ino, fh, 0, b"new").unwrap();
+    m.fs.fsync(owner(), ino, fh, false).unwrap();
+    m.fs.release(owner(), ino, fh).unwrap();
+    rename(&m, "new.o", "x.o").unwrap();
+    let before = m.env.overlay.overlay_syncs();
+    fsyncdir(&m).unwrap();
+    let after = m.env.overlay.overlay_syncs();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+}
+
+/// A sync that fails is the error of its `fsyncdir`, and the next one tries
+/// again. Once it is made, there is nothing left to wait for.
+#[test]
+fn a_failed_index_sync_at_fsyncdir_is_returned_and_retried() {
+    let (m, _root) = mount();
+    m.write("x.o", b"bytes");
+    let syncs = || m.env.overlay.overlay_syncs().1;
+    m.env.overlay.classifier().before_index_sync(Box::new(|| {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }));
+    let error = fsyncdir(&m).expect_err("the disk failed");
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    let before = syncs();
+    fsyncdir(&m).unwrap();
+    assert_eq!(syncs(), before + 1, "tried again");
+    fsyncdir(&m).unwrap();
+    assert_eq!(syncs(), before + 1, "nothing is left to sync");
+    m.write("y.o", b"bytes");
+    fsyncdir(&m).unwrap();
+    assert_eq!(syncs(), before + 2, "a new line");
+}

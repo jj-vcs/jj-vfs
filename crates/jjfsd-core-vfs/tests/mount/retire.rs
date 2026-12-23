@@ -263,3 +263,60 @@ exit 0
         assert!(!log.contains(wrong), "{log}");
     }
 }
+
+/// Build tools compare the time of a directory. It stays as long as nothing in
+/// the directory changes, for those that the tree has, new ones and ignored
+/// ones. A restart may give the last two another time, once.
+#[test]
+fn the_time_of_a_directory_does_not_depend_on_who_forgot_it() {
+    if !can_reclaim() {
+        return;
+    }
+    const FILES: usize = 200;
+    const MAKE: &str = r#"
+set -e
+cd "$1"
+mkdir -p target/debug/deps new/deep
+echo x > target/debug/x
+echo x > new/deep/x
+echo x > src/x
+"#;
+    const SHOW: &str = r#"
+cd "$1"
+stat -c '%n %y %z' . dir src src/deep target target/debug target/debug/deps new new/deep || exit 1
+ls -lR . > /dev/null
+echo 2G > "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.reclaim" 2> /dev/null
+exit 0
+"#;
+    let mut tree = Tree::new()
+        .file(".gitignore", "target\n")
+        .file("src/deep/file", "text");
+    for n in 0..FILES {
+        tree = tree.file(&format!("dir/{n}"), "text");
+    }
+    let server = Server::new(&tree);
+    let place = Place::new();
+    let mut command = writable::command(&place, &server);
+    command.env("RUST_LOG", "info,jjfsd=debug");
+    command.args(["--shutdown-wait", "1"]);
+    let run = |script: &str| {
+        let output = in_a_cgroup(script, &place.mount(), "");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    run(MAKE);
+    for start in 0..3 {
+        let before = retired(&place);
+        let first = run(SHOW);
+        eprintln!("MEASURED start {start}:\n{first}");
+        until_retired(&place, before + FILES * 9 / 10);
+        for look in 0..3 {
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(run(SHOW), first, "start {start}, look {look}");
+        }
+        crate::writing::kill(jjfsd);
+        jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    }
+    crate::writing::kill(jjfsd);
+}

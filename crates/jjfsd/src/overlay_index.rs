@@ -1229,7 +1229,8 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<(), N
         return Err(NotReplaced(error));
     }
     // The new index is in place: a failure to sync its directory costs only
-    // the rename on a power loss.
+    // the rename on a power loss, until the next `fsync` of an ignored file,
+    // which syncs the directory again (`Overlay::sync_overlay_files`).
     if let Some(directory) = path.parent()
         && let Err(error) = fs::File::open(directory).and_then(|directory| directory.sync_all())
     {

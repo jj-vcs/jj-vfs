@@ -15,5 +15,7 @@
 //! The tests of the default jjfsd against a fake jj-daemon, with this binary as
 //! a writable mount: outages, refusals, and above all the end.
 
+#[path = "../../jjfsd/tests/read_binary.rs"]
+mod read_binary;
 #[path = "../../jjfsd/tests/read_daemon.rs"]
 mod read_daemon;

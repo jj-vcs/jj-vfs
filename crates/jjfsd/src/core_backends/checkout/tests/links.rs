@@ -47,7 +47,7 @@ const FILES: [&str; 3] = ["x.o", "dir/x.user", "dir/y.o"];
 
 /// `x.o`, `dir/x.user` and `dir/y.o` are one file, `s.o` and `s.user` one
 /// symlink. The rules ignore all of them, until they are `*.o` alone.
-fn linked(state_dir: &Path) -> Arc<Files> {
+pub(super) fn linked(state_dir: &Path) -> Arc<Files> {
     let files = Arc::new(Files::start(state_dir));
     files.overlay.apply_settings(&excluding("*.o\n*.user\n"));
     files.create("", "x.o", b"built");
@@ -103,7 +103,7 @@ pub(super) fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-const SPLIT: [(&str, &str); 2] = [("dir/x.user", "built"), ("s.user", "-> built")];
+pub(super) const SPLIT: [(&str, &str); 2] = [("dir/x.user", "built"), ("s.user", "-> built")];
 
 #[test]
 fn a_link_that_is_not_ignored_any_more_is_there_after_a_restart() {

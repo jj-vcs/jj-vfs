@@ -158,6 +158,8 @@ struct Inner {
     unlinked: bool,
     /// Open handles. Without one, no content is kept.
     opens: usize,
+    /// Somebody has read or written it, so the kernel may have pages of it.
+    has_pages: bool,
     /// Every piece that somebody still holds: a running request, or `window`.
     pieces: Vec<Weak<Piece>>,
     /// Keeps the window for the next reads.
@@ -504,6 +506,7 @@ impl FileState {
                     place: (dir, name.to_owned()),
                     unlinked: false,
                     opens: 0,
+                    has_pages: false,
                     pieces: Vec::new(),
                     window: None,
                     content: Arc::new(Content::Unasked),
@@ -777,6 +780,30 @@ impl FileState {
             .part(|inner| &inner.file, |inner| &mut inner.file))
     }
 
+    /// Whether the kernel may have pages of it.
+    pub(super) fn has_pages(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.has_pages)
+    }
+
+    /// Fetches all of the content, for a change that may come. It is found for
+    /// as long as the result is held. `None` for a changed file, which has it,
+    /// and if other content replaced it meanwhile.
+    pub(super) fn fetch_all(
+        &self,
+        source: &RequestSource<'_>,
+        overlay: &Overlay,
+    ) -> VfsResult<Option<Arc<Prepared>>> {
+        let came = self.now()?;
+        if let ChangePlan::Size = self.plan_change(None, came)? {
+            self.fetch_size(source)?;
+        }
+        match self.plan_change(None, came)? {
+            ChangePlan::Ready(prepared) => Ok(prepared),
+            ChangePlan::Content(plan) => self.fetch_change(plan, source, overlay, || true),
+            ChangePlan::Size => Ok(None),
+        }
+    }
+
     pub(super) fn is_open(&self) -> VfsResult<bool> {
         Ok(self.lock()?.opens > 0)
     }
@@ -824,6 +851,8 @@ impl FileState {
             window: _,
             content: _,
             read_end: _,
+            // The kernel has none once it has forgotten the inode.
+            has_pages: _,
             // The next read finds out.
             failed: _,
             fetches: _,
@@ -973,6 +1002,7 @@ impl FileBackend for FileBinding {
             return Ok(0);
         }
         if inner.file.is_dirty() {
+            inner.has_pages = true;
             let offset = usize::try_from(offset)
                 .map_err(|_large| VfsError::invalid_argument("read offset too large"))?;
             return inner.file.read_dirty(offset, buffer);
@@ -1010,6 +1040,7 @@ impl FileBackend for FileBinding {
             }
         }
         inner.read_end = offset + len as u64;
+        inner.has_pages = true;
         Ok(len)
     }
 
@@ -1030,6 +1061,7 @@ impl FileBackend for FileBinding {
         if !inner.file.is_dirty() {
             self.begin(&mut inner, &overlay, None, None)?;
         }
+        inner.has_pages = true;
         let offset = if offset == AT_THE_END {
             inner.file.dirty_attr(context.clock)?.size
         } else {

@@ -17,6 +17,7 @@
 //! [`the_process`] alone. It asks for a snapshot or a checkout when its test
 //! does ([`RemoteDaemon::ask`], [`RemoteDaemon::ask_to_drop_big_0`]).
 
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt as _;
@@ -145,6 +146,40 @@ fn the_process() {
             };
             reply(&directory, &answer);
         }
+        if let Some(session) = &mut session
+            && fs::remove_file(directory.join("ask-to-replace")).is_ok()
+        {
+            let new = tree().file("big-0", big(8)).file("big-1", big(9));
+            let root = new.file("a.txt", "new").load(&server.daemon.fake);
+            // Since now, the ids of `big-1`: first the one that it has.
+            server.daemon.fake.files_read.lock().unwrap().clear();
+            let ids = || {
+                let read = server.daemon.fake.files_read.lock().unwrap();
+                let ids = read.iter().filter(|(path, _)| path == "big-1");
+                ids.map(|(_, id)| id.clone()).collect::<HashSet<_>>().len()
+            };
+            let over = AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for (n, marker) in ["sends-old", "sends-new"].iter().enumerate() {
+                        while ids() <= n && !over.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if !over.load(Ordering::SeqCst) {
+                            fs::write(directory.join(marker), "").unwrap();
+                        }
+                    }
+                });
+                let result = checkout(&server, session, &root, Some(0), &[]);
+                over.store(true, Ordering::SeqCst);
+                result
+            });
+            let answer = match result {
+                Ok(()) => "checked out".to_owned(),
+                Err(error) => format!("error: {}", error.message),
+            };
+            reply(&directory, &answer);
+        }
     }
 }
 
@@ -246,6 +281,28 @@ impl RemoteDaemon {
         while !self.dir.path().join("sends-big-0").exists() {
             assert_runs(&mut self.process.lock().unwrap(), &self.dir);
             assert!(Instant::now() < deadline, "nobody reads big-0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!self.dir.path().join("answer").exists(), "it was too fast");
+    }
+
+    /// Makes it ask for a checkout to a tree with other content in `big-0`,
+    /// `big-1` and `a.txt`. Every change is kept.
+    pub fn ask_to_replace(&self) {
+        for left in ["answer", "sends-old", "sends-new"] {
+            let _ = fs::remove_file(self.dir.path().join(left));
+        }
+        fs::write(self.dir.path().join("ask-to-replace"), "").unwrap();
+    }
+
+    /// Waits until jjfsd has asked for the content that `big-1` has before that
+    /// checkout, or for the `new` one.
+    pub fn wait_until_it_sends_big_1(&self, new: bool) {
+        let marker = if new { "sends-new" } else { "sends-old" };
+        let deadline = Instant::now() + PATIENCE;
+        while !self.dir.path().join(marker).exists() {
+            assert_runs(&mut self.process.lock().unwrap(), &self.dir);
+            assert!(Instant::now() < deadline, "nobody reads big-1: {marker}");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!self.dir.path().join("answer").exists(), "it was too fast");

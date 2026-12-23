@@ -2606,6 +2606,24 @@ impl Classifier {
         Ok(())
     }
 
+    /// Makes room on the disk for the records of changes to the files at
+    /// `paths`, two for each. Fails if there is none. Who else writes to the
+    /// index uses it up, too.
+    pub fn reserve_index_room<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        let mut state = self.state();
+        let Some(journal) = &mut state.journal else {
+            return Ok(());
+        };
+        // An escaped byte takes two, and the rest of a line far less than this.
+        let bytes = paths
+            .into_iter()
+            .map(|path| 2 * (2 * path.len() as u64 + 256));
+        journal.reserve(bytes.sum())
+    }
+
     /// Whether `ino` is an overlay directory with overlay entries below it:
     /// were it to become a normal directory, its record would stay, for them
     /// (see [`Self::unmark`]).

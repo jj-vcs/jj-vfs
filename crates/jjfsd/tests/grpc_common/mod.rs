@@ -305,7 +305,7 @@ pub struct Fake {
     sessions: Mutex<Option<mpsc::UnboundedSender<Session>>>,
 }
 
-fn id_of(bytes: &[u8]) -> Vec<u8> {
+pub fn id_of(bytes: &[u8]) -> Vec<u8> {
     use std::hash::Hash;
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

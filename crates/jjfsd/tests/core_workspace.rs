@@ -640,6 +640,9 @@ impl Both<'_> {
                 errno(core.symlink(op, new, name, target)),
                 &|| errno(fs.symlink(user(), old, name, target)),
             );
+            if path.is_empty() {
+                self.compare_making_the_marker(old, new);
+            }
         } else if core.getattr(op, new).unwrap().attr.kind == FileType::RegularFile {
             for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_RDONLY | libc::O_TRUNC] {
                 let flags = OpenFlags::new(flags);
@@ -647,6 +650,29 @@ impl Both<'_> {
                     errno(fs.open(user(), old, flags))
                 });
             }
+        }
+    }
+
+    /// Its name is in the root, which can be changed otherwise. For a symlink
+    /// the core looks first whether the name is there, and says `EEXIST`, as
+    /// the kernel does before it asks either of them.
+    fn compare_making_the_marker(&self, old: LegacyIno, new: InodeId) {
+        let (fs, core, op) = (self.old, &self.new.core, &self.new.op);
+        let name: &OsStr = ".jj".as_ref();
+        let pairs = [
+            (
+                "mknod",
+                errno(core.mknod(op, new, name, 0o100_644)),
+                errno(fs.mknod(user(), old, name, 0o100_644, 0, 0)),
+            ),
+            (
+                "mkdir",
+                errno(core.mkdir(op, new, name, 0o755)),
+                errno(fs.mkdir(user(), old, name, 0o755, 0)),
+            ),
+        ];
+        for (what, ours, theirs) in pairs {
+            assert_eq!((what, ours), (what, theirs));
         }
     }
 }

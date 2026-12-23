@@ -65,11 +65,11 @@ impl ControlHandler for ReadOnlyControl {
         }
         tracing::warn!(shown = %self.root, asked = %root, "refused a checkout: the mount is read-only");
         Err(ControlFailure::Internal(
-            "this build of jjfsd serves the workspace read-only and cannot do a checkout to \
-             another tree, so running the command again does not help; the same command with \
+            "this jjfsd serves the workspace read-only and cannot do a checkout to another tree, \
+             so running the command again does not help; the same command with \
              --ignore-working-copy does not need the mount, which shows the new `@` once this \
-             jjfsd is started again; to work here, stop this jjfsd and start the default `jjfsd` \
-             instead"
+             jjfsd is started again; to work here, stop this jjfsd and start it without \
+             `--read-only`"
                 .to_owned(),
         ))
     }

@@ -24,9 +24,11 @@
 //! * **Never a silent old version.** A read-only mount shows the committed tree
 //!   alone. With leftovers or ignored files that would look as if the user's
 //!   changes were gone, so [`ReadOnlyState::open`] refuses to start. It says of
-//!   each kind where the bytes are and what the default jjfsd does with them:
-//!   leftovers and ignored files without a path it moves to `lost-*`, the other
-//!   ignored files it shows again. Its own start code says which are which.
+//!   each kind where the bytes are and what a start for writing does with them.
+//!   Files that the index names are shown again, those without a path go to
+//!   `lost-*`. Its own start code says which are which. Leftovers are shown
+//!   again as far as possible by a jjfsd on core_vfs, and all go to `lost-*`
+//!   with the default jjfsd.
 //! * **`lost-*` is no reason to refuse:** no jjfsd shows what is in there, and
 //!   it stays until the user deletes it. A start warns of it.
 //! * **When in doubt, refuse:** an index that is damaged, unreadable or of a
@@ -231,14 +233,17 @@ fn leftovers(state_dir: &Path) -> io::Result<Option<String>> {
     }
     let state_dir = state_dir.display();
     Ok(Some(format!(
-        "unsaved changes ({}) of a jjfsd that ended before they were in a commit.{text} The \
-         default `jjfsd` does not show them again either: its next start moves all of this to \
-         {state_dir}/lost-<seconds>, to copy back by hand.",
+        "unsaved changes ({}) of a jjfsd that ended before they were in a commit.{text} \
+         `jjfsd-core-vfs` without `--read-only` shows new and edited files again, and moves what \
+         it cannot show to {state_dir}/lost-<seconds>, to copy back by hand. The default `jjfsd` \
+         moves all of it there.",
         names.join(", "),
     )))
 }
 
-/// What there is of ignored files, and what the default jjfsd does with it.
+/// What there is of files that the index names, or should name, and what a
+/// start for writing does with it. Most are ignored files, but a jjfsd on
+/// core_vfs keeps its changes there, too.
 fn ignored_files(state_dir: &Path, ignored: &Path) -> Vec<String> {
     let index = ignored.join("index");
     let data = ignored.join("data");
@@ -246,16 +251,15 @@ fn ignored_files(state_dir: &Path, ignored: &Path) -> Vec<String> {
         Ok(forecast) => forecast,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return vec![format!(
-                "{}: {error}. So this one cannot tell which ignored files there are, and the \
-                 default `jjfsd` of the same version does not start on them. Start the newer \
-                 `jjfsd` that made them.",
+                "{}: {error}. So this one cannot tell which files there are, and does not start \
+                 on them without `--read-only` either. Start the newer `jjfsd` that made them.",
                 index.display()
             )];
         }
         Err(error) => {
             return vec![format!(
-                "{}: cannot read which ignored files there are: {error}. The default `jjfsd` does \
-                 not start on them either until that works.",
+                "{}: cannot read which files there are: {error}. A jjfsd without `--read-only` \
+                 does not start on them either until that works.",
                 ignored.display()
             )];
         }
@@ -266,31 +270,33 @@ fn ignored_files(state_dir: &Path, ignored: &Path) -> Vec<String> {
     let mut found = Vec::new();
     if forecast.shown > 0 {
         found.push(format!(
-            "{} ignored files, links and directories ({index}). The default `jjfsd` shows them: \
-             start it with the same arguments.",
+            "{} ignored files, links and directories, or new and changed ones that no commit has \
+             ({index}). A jjfsd without `--read-only` shows them: start it with the same \
+             arguments otherwise.",
             forecast.shown
         ));
     }
     if forecast.moved > 0 {
         found.push(format!(
-            "{} ignored files of no index entry, or of one without a path ({data}). The default \
-             `jjfsd` cannot show them: its next start moves them to {lost}, to copy back by hand.",
+            "{} ignored files of no index entry, or of one without a path ({data}). They cannot \
+             be shown: the next start without `--read-only` moves them to {lost}, to copy back by \
+             hand.",
             forecast.moved
         ));
     }
     if forecast.dropped > 0 {
         found.push(format!(
             "{} index entries without their bytes ({index}). A file that was never finished \
-             leaves one, and the next start of the default `jjfsd` drops them. But if {data} is \
-             on a disk that is away, bring it back before that.",
+             leaves one, and the next start without `--read-only` drops them. But if {data} is on \
+             a disk that is away, bring it back before that.",
             forecast.dropped
         ));
     }
     if !forecast.intact {
         found.push(format!(
-            "a damaged index of the ignored files ({index}). The next start of the default \
-             `jjfsd` keeps the entries that can be read. It moves the bytes of files that have \
-             lost theirs to {lost}, to copy back by hand."
+            "a damaged index of the ignored files ({index}). The next start without `--read-only` \
+             keeps the entries that can be read. It moves the bytes of files that have lost \
+             theirs to {lost}, to copy back by hand."
         ));
     }
     found

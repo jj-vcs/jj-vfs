@@ -43,7 +43,7 @@ use crate::settling::NextStart;
 /// for the kernel to hear of it. Then it fails, and the next one waits again.
 const SPLITS_MAY_TAKE: Duration = Duration::from_secs(5);
 
-/// The [`ControlHandler`] of a mount with `--writable`.
+/// The [`ControlHandler`] of a mount that takes changes.
 pub struct WorkspaceControl {
     workspace: Arc<Workspace>,
     overlay: Arc<Overlay>,

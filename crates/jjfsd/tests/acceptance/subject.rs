@@ -1391,6 +1391,7 @@ fn spawn_jjfsd(
         // will take.
         .args(["--shutdown-wait", &shutdown_wait.to_string()])
         .args(["--fuse-threads", &fuse_threads.to_string()])
+        .args(binary.options)
         .env(jjfsd::cli::PASSTHROUGH_ENV, passthrough_setting())
         .stdin(Stdio::null())
         .stdout(Stdio::null())

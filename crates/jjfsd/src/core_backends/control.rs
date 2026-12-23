@@ -18,6 +18,9 @@
 //! it reports nothing that they ignore.
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -26,6 +29,7 @@ use super::checkout::KernelCaches;
 use super::checkout::READS_MAY_TAKE;
 use super::checkout::Waits;
 use super::checkout::tell;
+use super::start::LOOK_MAY_TAKE;
 use super::workspace::Workspace;
 use crate::cas::TreeId;
 use crate::control::ControlFailure;
@@ -44,6 +48,41 @@ pub struct WorkspaceControl {
     reads_may_take: Duration,
     /// Whether jj-daemon still waits for the answer to the running request.
     is_awaited: AtomicBool,
+    look: Arc<Mutex<Look>>,
+}
+
+/// How far it is known whether an earlier jjfsd left a change.
+#[derive(Default)]
+struct Look {
+    /// Whether there was a reason to look yet.
+    begun: bool,
+    running: usize,
+    /// The last look found none, when the classifier had asked for this many
+    /// examinations.
+    none_at: Option<u64>,
+}
+
+/// Counts a look as running, however it ends.
+struct Running(Arc<Mutex<Look>>);
+
+impl Running {
+    fn new(look: &Arc<Mutex<Look>>) -> Self {
+        let mut state = locked(look);
+        (state.begun, state.none_at) = (true, None);
+        state.running += 1;
+        Self(look.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        locked(&self.0).running -= 1;
+    }
+}
+
+/// A panic leaves nothing half done in it.
+fn locked(look: &Mutex<Look>) -> MutexGuard<'_, Look> {
+    look.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl WorkspaceControl {
@@ -59,7 +98,23 @@ impl WorkspaceControl {
             kernel,
             reads_may_take: READS_MAY_TAKE,
             is_awaited: AtomicBool::new(true),
+            look: Arc::default(),
         }
+    }
+
+    /// In the background, as it asks jj-daemon for rules and trees.
+    fn look_for_what_was_left(&self) {
+        let running = Running::new(&self.look);
+        let workspace = self.workspace.clone();
+        self.workspace.source.runtime.spawn_blocking(move || {
+            let none_at = workspace.announce_what_was_left(LOOK_MAY_TAKE);
+            locked(&running.0).none_at = none_at;
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn looks_at_the_start(&self) -> bool {
+        locked(&self.look).running > 0
     }
 
     /// Ends the reads that hold up a checkout after another time.
@@ -116,6 +171,20 @@ impl ControlHandler for WorkspaceControl {
         })
     }
 
+    /// A look that still runs announces itself what it finds. A write announces
+    /// itself, too, but perhaps on a stream that broke.
+    fn attaches_with_changes(&self) -> bool {
+        let asked = self.overlay.classifier().examinations_asked();
+        let is_left_to_the_look = {
+            let look = locked(&self.look);
+            !look.begun || look.running > 0 || look.none_at == Some(asked)
+        };
+        if is_left_to_the_look && self.overlay.classifier().examination_due() {
+            return !self.overlay.writes_retired();
+        }
+        self.has_dirty_entries()
+    }
+
     fn unsaved_changes(&self) -> Option<usize> {
         let left = self.workspace.changes_left();
         let left = left.inspect_err(|error| tracing::warn!("cannot count the changes: {error}"));
@@ -131,7 +200,10 @@ impl ControlHandler for WorkspaceControl {
     }
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), ControlFailure> {
-        self.overlay.apply_settings(settings);
+        let changed = self.overlay.apply_settings(settings);
+        if changed || !locked(&self.look).begun {
+            self.look_for_what_was_left();
+        }
         Ok(())
     }
 }

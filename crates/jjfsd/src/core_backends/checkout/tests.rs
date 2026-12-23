@@ -38,6 +38,7 @@ mod links;
 mod merge;
 mod read_only;
 mod reserved;
+mod start;
 
 /// The kernel, as far as a checkout sees it.
 #[derive(Default)]

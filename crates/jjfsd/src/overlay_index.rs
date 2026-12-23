@@ -625,6 +625,11 @@ impl Journal {
         self.entries.is_empty()
     }
 
+    /// Every record, by its path.
+    pub fn entries(&self) -> &BTreeMap<String, Persist> {
+        &self.entries
+    }
+
     /// Whether the index holds a record at `path` or below it.
     pub fn holds_at_or_below(&self, path: &str) -> bool {
         self.holds(path) || self.holds_below(path)

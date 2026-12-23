@@ -2057,6 +2057,21 @@ impl Overlay {
         self.signal.raise();
     }
 
+    /// Announces that something changed, unless that is announced already and
+    /// no snapshot has come since.
+    pub fn announce(&self) {
+        let mut state = self.state();
+        if !state.dirty_announced {
+            state.dirty_announced = true;
+            self.signal.raise();
+        }
+    }
+
+    /// The bytes of the file that the index describes with `entry`.
+    pub fn read_recorded(&self, entry: &Persist) -> io::Result<Vec<u8>> {
+        fs::read(self.data_dir.join(&entry.data))
+    }
+
     /// The generation of the last mutation, 0 before any.
     pub fn current_generation(&self) -> u64 {
         self.state().generation

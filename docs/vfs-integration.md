@@ -617,6 +617,10 @@ An exchange can put a directory at a name where the tree has a file. After a
 crash the file of the tree is back there, and what was in the directory is in
 `lost-*`, as with today's jjfsd.
 
+The candidate gives `EXDEV`, too, if something that is not ignored would be
+renamed to `.git` or `.jj`, or to a name below one. jj-daemon refuses a snapshot
+that reports it. The copy that `mv` makes is ignored.
+
 ### Expected differences
 
 The comparison of the two binaries has to show these differences, and no
@@ -626,6 +630,7 @@ others. A test shows each on both.
 | --- | --- | --- |
 | A new or edited file, or a new symlink, that no snapshot has taken, after a crash | Its bytes or its target go to `lost-*` | Served again. A symlink in the place of a tracked name still goes to `lost-*` |
 | An edited file that was renamed, after a crash | Its bytes go to `lost-*` | Served at the new name |
+| A new file, directory or symlink called `.git` or `.jj`, and all below it | A change, and jj-daemon refuses every snapshot with it | Ignored. If the default jjfsd uses the state directory later, it is a change again |
 | A file that was renamed to `.gitignore`, until the next snapshot | Its rules are not known, so no new file is ignored | Its rules count at once |
 
 ### Sync and durability

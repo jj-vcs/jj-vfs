@@ -88,6 +88,7 @@ use super::read_only;
 use super::workspace::ObjectSource;
 use super::workspace::RequestSource;
 use crate::cas::FileId;
+use crate::classify::RuleCell;
 use crate::classify::index_error;
 use crate::content::Content;
 use crate::content::FAILURE_HOLD;
@@ -707,6 +708,12 @@ impl FileState {
 
     pub(super) fn unlink(&self) -> VfsResult<()> {
         self.lock()?.unlinked = true;
+        Ok(())
+    }
+
+    /// Makes this the file whose rules are in `cell`.
+    pub(super) fn attach_rules(&self, cell: Arc<RuleCell>) -> VfsResult<()> {
+        self.lock()?.file.attach_rules(cell);
         Ok(())
     }
 

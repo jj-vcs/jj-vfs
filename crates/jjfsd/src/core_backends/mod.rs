@@ -29,8 +29,8 @@
 //!   again.
 //! * **Changes made here** are in an [`crate::overlay::Overlay`], in the format
 //!   that the default jjfsd has, so each can go on after the other. [`restore`]
-//!   brings back what is there. Files can change (see [`file`]) and be removed
-//!   (see [`names`]). No other name can change yet.
+//!   brings back what is there. Files can change (see [`file`]), be made and be
+//!   removed (see [`names`]). No other name can change yet.
 //! * **Lock order:** the workspace's guard (see [`guard`]), the turn of one
 //!   file, inodes by ascending number, the state of one node, then the locks of
 //!   the overlay (see [`order`], which checks it). The store's shard locks and
@@ -40,6 +40,7 @@
 //!   directory, its record in the index, and closing a file. There is no call
 //!   to jj-daemon and none into the core.
 
+mod answers;
 mod change;
 mod committed_tree;
 mod directory;
@@ -55,6 +56,8 @@ mod symlink;
 mod test_support;
 mod turns;
 mod workspace;
+
+use std::ffi::OsString;
 
 pub use committed_tree::CommittedTree;
 use core_vfs::core_vfs::error::VfsError;
@@ -77,13 +80,13 @@ pub use workspace::Reply;
 pub use workspace::Workspace;
 
 /// What a backend lacks: the source of the `Aborted` error it fails with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct NotLocal {
     ino: InodeId,
     missing: Missing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Missing {
     /// The size of a file whose tree entry does not say it.
     Size,
@@ -96,6 +99,8 @@ enum Missing {
     /// What the first change of a file keeps of its content: at most the first
     /// `keep` bytes, all for `None`.
     Kept { keep: Option<u64> },
+    /// What tells whether the new entry `name` of a directory is ignored.
+    Answers { name: OsString, is_dir: bool },
 }
 
 impl NotLocal {
@@ -112,7 +117,7 @@ impl NotLocal {
         if error.kind() != VfsErrorKind::Aborted {
             return None;
         }
-        error.source_arc()?.downcast_ref().copied()
+        error.source_arc()?.downcast_ref().cloned()
     }
 }
 

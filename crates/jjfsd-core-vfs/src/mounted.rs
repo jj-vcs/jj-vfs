@@ -37,9 +37,11 @@ use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::vfs_core::AttrResult;
+use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs_fuse::Answer;
 use core_vfs_fuse::AttrChanges;
+use core_vfs_fuse::Created;
 use core_vfs_fuse::DirectoryEntry;
 use core_vfs_fuse::ReadOperations;
 use core_vfs_fuse::Wait;
@@ -164,6 +166,31 @@ impl ReadOperations for MountedWorkspace {
 impl WriteOperations for MountedWorkspace {
     fn open_with(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
         Answer::Ready(self.open(op, ino, flags))
+    }
+
+    fn create(
+        &self,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        flags: OpenFlags,
+    ) -> Answer<Created> {
+        let created = self.workspace.create(op, parent, name, mode, flags);
+        answer(created, |(entry, fh)| Created { entry, fh })
+    }
+
+    fn mknod(
+        &self,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        _rdev: u32,
+    ) -> Answer<EntryResult> {
+        answer(self.workspace.mknod(op, parent, name, mode), identity)
     }
 
     fn unlink(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {

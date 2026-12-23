@@ -662,6 +662,7 @@ others. A test shows each on both.
 | An exchange (`RENAME_EXCHANGE`) of something as in the tree with something new or changed | Done | `EXDEV`: see [above](#failure-during-a-rename) |
 | A second signal while a stop waits for programs that use the unmounted files | No effect: the stop waits until they let go | The stop ends. What a program stored through a mapping, and the kernel has not written back by then, is lost |
 | A snapshot that needs content from jj-daemon after the stop gave up | Fails | Is answered. Its checkout is refused on both, so the change is still left behind |
+| A write at the largest offset that there is, or past it | Fails, but the file counts as changed | Fails with `EFBIG` at once, and the file is as before |
 
 ### Sync and durability
 

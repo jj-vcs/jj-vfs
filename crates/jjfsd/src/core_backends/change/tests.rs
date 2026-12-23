@@ -39,6 +39,8 @@ use crate::control::DirtyReceiver;
 use crate::control::DirtySignal;
 use crate::fake_cas::Rpc;
 
+mod content;
+
 const TOLD: &str = "told";
 const UNTOLD: &str = "untold";
 const LARGE: &str = "large";

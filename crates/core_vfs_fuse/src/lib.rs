@@ -79,6 +79,7 @@ pub use config::KernelOptions;
 pub use config::SessionConfig;
 pub use error::TransportError;
 pub use error::reply_errno;
+pub use error::without_enosys;
 pub use invalidate::Invalidator;
 pub use invalidate::KernelCache;
 pub use operations::AttrChanges;

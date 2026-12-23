@@ -89,6 +89,7 @@ use core_vfs_fuse::Statfs;
 use core_vfs_fuse::StatfsReply;
 use core_vfs_fuse::WriteReply;
 use core_vfs_fuse::Writer;
+use core_vfs_fuse::without_enosys;
 
 use crate::error::VfsResult;
 use crate::filesystem::FileAttr;
@@ -323,6 +324,12 @@ fn reply_empty(reply: EmptyReply, result: VfsResult<()>) {
     }
 }
 
+/// A sync, or a `close`: the kernel takes an `ENOSYS` for a success (see
+/// [`without_enosys`]).
+fn reply_synced(reply: EmptyReply, result: VfsResult<()>) {
+    reply_empty(reply, without_enosys(result, libc::EIO));
+}
+
 fn reply_attr(reply: AttrReply, result: VfsResult<FileAttr>) {
     match result {
         Ok(attr) => reply.attr(&AttrResult {
@@ -450,7 +457,7 @@ impl Operations for FilesystemOperations {
         let result = self
             .fs
             .mknod(caller.user, ino(parent), name, mode, umask, rdev);
-        reply_entry(reply, result);
+        reply_entry(reply, without_enosys(result, libc::EOPNOTSUPP));
     }
 
     fn mkdir(
@@ -504,7 +511,7 @@ impl Operations for FilesystemOperations {
             new_name,
             RenameFlags::new(flags.bits()),
         );
-        reply_empty(reply, result);
+        reply_empty(reply, without_enosys(result, libc::EOPNOTSUPP));
     }
 
     fn link(
@@ -518,11 +525,11 @@ impl Operations for FilesystemOperations {
         let result = self
             .fs
             .link(caller.user, ino(node), ino(new_parent), new_name);
-        reply_entry(reply, result);
+        reply_entry(reply, without_enosys(result, libc::EOPNOTSUPP));
     }
 
     fn open(&self, caller: &OpContext, node: core::InodeId, flags: OpenFlags, reply: OpenReply) {
-        match self.fs.open(caller.user, ino(node), flags) {
+        match without_enosys(self.fs.open(caller.user, ino(node), flags), libc::EIO) {
             Ok(opened) => reply.opened(core_fh(opened.fh), opened.can_cache),
             Err(error) => reply.error(&error),
         }
@@ -541,7 +548,7 @@ impl Operations for FilesystemOperations {
         let result = self
             .fs
             .create(caller.user, ino(parent), name, mode, umask, flags);
-        match result {
+        match without_enosys(result, libc::EOPNOTSUPP) {
             Ok((attr, opened)) => {
                 reply.created(&entry(&attr), core_fh(opened.fh), opened.can_cache);
             }
@@ -602,7 +609,7 @@ impl Operations for FilesystemOperations {
         let result = self
             .fs
             .fallocate(caller.user, ino(node), fh(handle), offset, length, mode);
-        reply_empty(reply, result);
+        reply_empty(reply, without_enosys(result, libc::EOPNOTSUPP));
     }
 
     fn flush(
@@ -612,7 +619,7 @@ impl Operations for FilesystemOperations {
         handle: core::FileHandle,
         reply: EmptyReply,
     ) {
-        reply_empty(reply, self.fs.flush(caller.user, ino(node), fh(handle)));
+        reply_synced(reply, self.fs.flush(caller.user, ino(node), fh(handle)));
     }
 
     fn fsync(
@@ -624,7 +631,7 @@ impl Operations for FilesystemOperations {
         reply: EmptyReply,
     ) {
         let result = self.fs.fsync(caller.user, ino(node), fh(handle), datasync);
-        reply_empty(reply, result);
+        reply_synced(reply, result);
     }
 
     fn release(
@@ -638,7 +645,7 @@ impl Operations for FilesystemOperations {
     }
 
     fn opendir(&self, caller: &OpContext, node: core::InodeId, flags: OpenFlags, reply: OpenReply) {
-        match self.fs.opendir(caller.user, ino(node), flags) {
+        match without_enosys(self.fs.opendir(caller.user, ino(node), flags), libc::EIO) {
             // Never cached for the demo (see `Filesystem::opendir`).
             Ok(opened) => reply.opened(core_fh(opened.fh), false),
             Err(error) => reply.error(&error),
@@ -717,7 +724,7 @@ impl Operations for FilesystemOperations {
         let result = self
             .fs
             .fsyncdir(caller.user, ino(node), fh(handle), datasync);
-        reply_empty(reply, result);
+        reply_synced(reply, result);
     }
 
     fn statfs(&self, caller: &OpContext, node: core::InodeId, reply: StatfsReply) {

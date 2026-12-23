@@ -20,7 +20,7 @@ use crate::settings::Settings;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
-fn excluding(rules: &str) -> Settings {
+pub(super) fn excluding(rules: &str) -> Settings {
     let excludes = IgnoreFile {
         origin: "excludes".to_owned(),
         content: rules.as_bytes().to_vec(),
@@ -37,7 +37,7 @@ fn rules(cas: &FakeCas) -> Vec<TreeEntry> {
 }
 
 /// Starts again after `change`, before anybody has looked at anything.
-fn after(state: &Path, change: impl FnOnce(&Files)) -> Files {
+pub(super) fn after(state: &Path, change: impl FnOnce(&Files)) -> Files {
     let start = || {
         let files = Files::start_with(state, rules);
         files.overlay.classifier().ignore_reserved_names();

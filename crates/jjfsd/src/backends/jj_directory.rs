@@ -54,7 +54,6 @@ use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 use crate::backends::jj_file::JjFile;
 use crate::backends::jj_symlink::JjSymlink;
 use crate::cas::CasClient;
-use crate::cas::NextPage;
 use crate::cas::PageTokens;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
@@ -121,6 +120,9 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                         0,
                     )
                     .await?;
+                let more = tokens.advance(&page).map_err(|bad| {
+                    VfsError::eio(format!("ReadTree of {} {bad}", state.origin_path))
+                })?;
                 for entry in page.entries {
                     if at_root && entry.name == MARKER_NAME {
                         // The name is reserved for the marker.
@@ -135,16 +137,8 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                         child,
                     )?;
                 }
-                match tokens.advance(page.next_page_token) {
-                    NextPage::Read => {}
-                    NextPage::End => break,
-                    NextPage::Repeated(token) => {
-                        return Err(VfsError::internal(format!(
-                            "ReadTree of {} repeated page token {token:?}",
-                            state.origin_path
-                        ))
-                        .with_errno(libc::EIO));
-                    }
+                if !more {
+                    break;
                 }
             }
             Ok(directory)

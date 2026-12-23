@@ -335,6 +335,27 @@ async fn read_tree_pages_and_converts_every_kind() {
     assert_eq!(page.next_page_token, None);
 }
 
+/// A page of them has to look different from an empty one, which is an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_counts_the_entries_of_unknown_kinds() {
+    let daemon = Daemon::start();
+    let unknown = |name: &str| TreeEntry {
+        name: name.to_owned(),
+        kind: None,
+    };
+    let entries = vec![unknown("a"), unknown("b"), file_entry("c", b"fc", None)];
+    let trees = &daemon.fake.trees;
+    trees.lock().unwrap().insert(b"t".to_vec(), entries);
+    let client = connect(&daemon).await;
+    let tree = TreeId::new(b"t".to_vec());
+
+    let first = client.read_tree(&ws(), "", &tree, "", 2).await.unwrap();
+    assert_eq!((first.entries.len(), first.skipped), (0, 2));
+    let next = first.next_page_token.unwrap();
+    let second = client.read_tree(&ws(), "", &tree, &next, 2).await.unwrap();
+    assert_eq!((second.entries.len(), second.skipped), (1, 0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_tree_accepts_a_response_above_the_default_limit() {
     let daemon = Daemon::start();

@@ -624,11 +624,13 @@ impl CasClient for GrpcCasClient {
             .call(self.objects().read_tree(request))
             .await?
             .into_inner();
-        let mut entries = Vec::with_capacity(response.entries.len());
+        let sent = response.entries.len();
+        let mut entries = Vec::with_capacity(sent);
         for entry in response.entries {
             entries.extend(entry_from_proto(repo_path, entry)?);
         }
         Ok(TreePage {
+            skipped: sent - entries.len(),
             entries,
             next_page_token: Some(response.next_page_token).filter(|token| !token.is_empty()),
         })

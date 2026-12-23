@@ -66,6 +66,7 @@ fn page(entries: Vec<TreeEntry>, next: &str) -> VfsResult<TreePage> {
     Ok(TreePage {
         entries,
         next_page_token: Some(next.to_owned()),
+        skipped: 0,
     })
 }
 

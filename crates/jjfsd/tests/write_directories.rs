@@ -342,17 +342,37 @@ fn a_repeated_page_token_fails_hydration_instead_of_looping() {
         extensions: &extensions,
         rt: rt.handle(),
     };
-    let mut directory = root_directory(root);
+    let mut directory = root_directory(root.clone());
     let error = directory.ensure_hydrated(&context).err().unwrap();
     assert_eq!(error.errno(), libc::EIO, "{error}");
-    // A broken server, not an unreachable one: the failure is cached, and
-    // later calls make no ReadTree.
-    assert_eq!(error.kind(), core_vfs_reimpl::error::VfsErrorKind::Internal);
+    // The failure stands for the retry pause (1 s): no ReadTree until then.
     let calls = cas.calls().read_tree;
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     directory.ensure_hydrated(&context).err().unwrap();
     directory.ensure_hydrated(&context).err().unwrap();
     assert_eq!(cas.calls().read_tree, calls);
+
+    // The server is fixed: the directory is read again, and whole.
+    let client: Arc<dyn jjfsd::cas::CasClient> = cas.clone();
+    let extensions = core_vfs_reimpl::extensions::ExtensionsBuilder::new()
+        .with(client)
+        .with(write_support::workspace())
+        .with(core_vfs_reimpl::inode_store::InodeAllocator::new())
+        .build();
+    let context = core_vfs_reimpl::fs_context::FsContext {
+        user_context: owner(),
+        clock: &clock,
+        extensions: &extensions,
+        rt: rt.handle(),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let names = |directory: &mut jjfsd::backends::jj_directory::JjDirectory| {
+        let entries = directory.ensure_hydrated(&context).map(|d| d.entries());
+        let names = entries.map(|entries| entries.into_iter().map(|(name, ..)| name));
+        names.map(|names| names.collect::<Vec<_>>())
+    };
+    let whole = names(&mut root_directory(root.clone())).unwrap();
+    assert!(whole.len() > 1, "{whole:?}");
+    assert_eq!(names(&mut directory).unwrap(), whole);
 }
 
 #[test]

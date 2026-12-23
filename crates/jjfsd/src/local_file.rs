@@ -374,6 +374,60 @@ impl LocalFile {
         }
     }
 
+    /// Whether a file made from the same tree entry, with the stored time,
+    /// would be the same as this one. A new field has to be named: what would
+    /// be lost with it, a change above all, must answer `false`.
+    pub(crate) fn is_as_from_tree(&self) -> bool {
+        let Self {
+            state,
+            executable: _,
+            size: _,
+            time,
+            recorded,
+            fresh_time,
+            moved,
+            local,
+            overlay_ino,
+            bytes_owner,
+            handed_over,
+            // The cell stays, and says the same without this file.
+            rules: _,
+            held,
+            lent,
+            digest,
+            removed_by_checkout,
+            floor,
+            // Says nothing of this file.
+            aside: _,
+        } = self;
+        let LocalAttrs {
+            perm,
+            atime,
+            mtime,
+            ctime,
+            pinned,
+            uploaded,
+            unwritten,
+            fsynced,
+            // Both say something of a changed file only.
+            kept: _,
+            seen: _,
+        } = local;
+        matches!(state, JjFileState::Clean { .. })
+            && time == recorded
+            && !(*fresh_time || *moved || *lent || *removed_by_checkout)
+            && !(*pinned || *unwritten || *fsynced)
+            && overlay_ino.is_none()
+            && bytes_owner.is_none()
+            && handed_over.is_none()
+            && held.is_none()
+            && digest.is_none()
+            && floor.is_none()
+            && perm.is_none()
+            && uploaded.is_none()
+            && [atime, mtime, ctime].into_iter().all(Option::is_none)
+    }
+
     pub fn state(&self) -> &JjFileState {
         &self.state
     }
@@ -1828,5 +1882,73 @@ impl LocalFile {
             self.digest = None;
         }
         self.local.pinned = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever a checkout or a change leaves in a file keeps it in memory.
+    #[test]
+    fn a_file_with_anything_of_its_own_is_not_as_from_its_tree() {
+        let now = SystemTime::now();
+        let as_from_tree = |change: &dyn Fn(&mut LocalFile)| {
+            let id = FileId::new(vec![1]);
+            let mut file = LocalFile::clean(id, "a".to_owned(), false, Some(1));
+            file.remember_time(now);
+            change(&mut file);
+            file.is_as_from_tree()
+        };
+        assert!(as_from_tree(&|_| {}));
+        assert!(as_from_tree(&|file| file.size = None));
+        type Change<'a> = &'a dyn Fn(&mut LocalFile);
+        let changes: [(&str, Change<'_>); 21] = [
+            ("content", &|file| {
+                let (staging, generation) = (PathBuf::from("1"), 1);
+                file.state = JjFileState::Dirty {
+                    staging,
+                    generation,
+                };
+            }),
+            ("time", &|file| file.time = None),
+            ("recorded", &|file| file.recorded = None),
+            ("fresh_time", &|file| file.fresh_time = true),
+            ("moved", &|file| file.moved = true),
+            ("perm", &|file| file.local.perm = Some(0o600)),
+            ("atime", &|file| file.local.atime = Some(now)),
+            ("mtime", &|file| file.local.mtime = Some(now)),
+            ("ctime", &|file| file.local.ctime = Some(now)),
+            ("pinned", &|file| file.local.pinned = true),
+            ("uploaded", &|file| {
+                file.local.uploaded = Some(FileId::new(vec![2]))
+            }),
+            ("unwritten", &|file| file.local.unwritten = true),
+            ("fsynced", &|file| file.local.fsynced = true),
+            ("overlay_ino", &|file| {
+                file.overlay_ino = Some(INodeNo::ROOT)
+            }),
+            ("bytes_owner", &|file| {
+                file.bytes_owner = Some(Arc::default())
+            }),
+            ("handed_over", &|file| {
+                file.handed_over = Some(PathBuf::from("1"))
+            }),
+            ("held", &|file| {
+                file.held = Some(tempfile::tempfile().unwrap())
+            }),
+            ("lent", &|file| file.lent = true),
+            ("removed_by_checkout", &|file| {
+                file.removed_by_checkout = true
+            }),
+            ("digest", &|file| {
+                file.digest = Some(Digest { len: 1, hash: 1 })
+            }),
+            ("floor", &|file| file.floor = Some((now, now, now))),
+        ];
+        let missed = changes
+            .into_iter()
+            .filter(|(_, change)| as_from_tree(change));
+        assert_eq!(missed.map(|(what, _)| what).collect::<Vec<_>>(), [""; 0]);
     }
 }

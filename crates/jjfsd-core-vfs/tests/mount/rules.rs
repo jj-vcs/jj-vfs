@@ -15,8 +15,11 @@
 //! of the tree and the excludes of the user, which jj-daemon sends.
 
 use std::fs;
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -222,6 +225,64 @@ fn rules_that_a_checkout_brings_count_as_with_the_default_jjfsd() {
     assert!(!of(0).contains("\"sub/y.log\": ("), "{}", of(0));
     assert!(of(1).contains("\"sub/y.log\": ("), "{}", of(1));
     assert!(of(1).contains("still ignored"), "{}", of(1));
+}
+
+/// A file whose rule goes is in the next snapshot, however the `.gitignore` of
+/// the tree is changed, and also if the change is only that it gets shorter.
+#[test]
+fn a_file_is_reported_however_its_rule_goes() {
+    // Python, so that the test needs no `mmap`.
+    const STORE: &str = "import mmap, sys
+f = open(sys.argv[1], 'r+b')
+m = mmap.mmap(f.fileno(), 0)
+m[:3] = b'#xx'
+m.flush()";
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 6] = [
+        ("opened with O_TRUNC", |path| {
+            fs::File::create(path).unwrap();
+        }),
+        ("emptied", |path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_len(0).unwrap();
+        }),
+        ("cut", |path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_len(2).unwrap();
+        }),
+        ("one byte", |path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.write_all_at(b"#", 0).unwrap();
+        }),
+        ("a mapping", |path| {
+            let mut program = Command::new("python3");
+            let mut program = program.args(["-c", STORE]).arg(path).spawn().unwrap();
+            assert!(program.wait().unwrap().success());
+        }),
+        ("removed", |path| fs::remove_file(path).unwrap()),
+    ];
+    if !can_mount() {
+        return;
+    }
+    let base = Tree::new().file(".gitignore", "*.o\n").file("a.txt", "a");
+    let mut hidden = Vec::new();
+    for (what, change) in changes {
+        let mut server = Server::new(&base);
+        let place = Place::new();
+        let jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let mut session = attached(&mut server);
+        let at = |name: &str| place.mount().join(name);
+        fs::write(at("x.o"), "object").unwrap();
+        let before = snapshot(&server, &mut session).unwrap();
+        assert!(before.entries.is_empty(), "{what}: {before:?}");
+        change(&at(".gitignore"));
+        let after = snapshot(&server, &mut session).unwrap();
+        if !after.entries.iter().any(|entry| entry.repo_path == "x.o") {
+            hidden.push(what);
+        }
+        end_with(Left::Changes, Which::CoreVfs, &place, &server, jjfsd);
+    }
+    assert!(hidden.is_empty(), "not reported: {hidden:?}");
 }
 
 /// Nobody wrote to a name that a snapshot gives a file of its own. The default

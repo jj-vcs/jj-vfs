@@ -571,8 +571,9 @@ impl LocalFile {
     /// Makes this clean file a changed one, and announces it. `bytes` has all
     /// that the change keeps of the content, and the index names it for this
     /// file (see [`crate::classify::Classifier::record_change`]), so that a
-    /// restart finds the same.
-    pub fn change_to(&mut self, overlay: &Overlay, bytes: PathBuf) {
+    /// restart finds the same. If it is only the copy for a change that follows
+    /// at once, `is_change` is false: that change is recorded by itself.
+    pub fn change_to(&mut self, overlay: &Overlay, bytes: PathBuf, is_change: bool) {
         // Here and not at the write, which finds the file changed already.
         self.local.seen = self.local.ctime.or(self.local.mtime).or(self.time);
         self.turn_dirty(overlay, bytes);
@@ -580,6 +581,23 @@ impl LocalFile {
         if let JjFileState::Dirty { generation, .. } = &mut self.state {
             *generation = next;
         }
+        if is_change {
+            self.content_changed(overlay);
+        }
+    }
+
+    /// What was derived from the old content does not hold any more.
+    fn content_changed(&mut self, overlay: &Overlay) {
+        if let Some(cell) = &self.rules {
+            cell.touch();
+            overlay.classifier().mark_rules_changed();
+        }
+        self.local.uploaded = None;
+        // jjfsd's own write: the digest of the last pin no longer says
+        // what the data file held when a snapshot looked, and a pin that
+        // compared it would take this write for one the kernel made
+        // behind jjfsd's back. The next pin digests the file again.
+        self.digest = None;
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless
@@ -644,20 +662,11 @@ impl LocalFile {
         } else {
             overlay.record_mutation()
         };
-        if let Some(cell) = &self.rules {
-            cell.touch();
-            overlay.classifier().mark_rules_changed();
-        }
         if let JjFileState::Dirty { generation, .. } = &mut self.state {
             *generation = next;
         }
         if content_changed {
-            self.local.uploaded = None;
-            // jjfsd's own write: the digest of the last pin no longer says
-            // what the data file held when a snapshot looked, and a pin that
-            // compared it would take this write for one the kernel made
-            // behind jjfsd's back. The next pin digests the file again.
-            self.digest = None;
+            self.content_changed(overlay);
         }
         if self.overlay_ino.is_some() {
             // A file made as an overlay file takes its times from its bytes

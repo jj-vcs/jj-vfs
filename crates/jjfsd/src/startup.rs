@@ -34,9 +34,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::user_context::UserContext;
-use core_vfs_reimpl::error::VfsError;
-use core_vfs_reimpl::error::VfsResult;
 use tokio::signal::unix::Signal;
 use tokio::signal::unix::SignalKind;
 

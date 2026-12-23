@@ -72,17 +72,17 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use core_vfs_reimpl::error::VfsError;
-use core_vfs_reimpl::error::VfsResult;
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::types::FileType;
+use core_vfs::core_vfs::user_context::UserContext;
 use core_vfs_reimpl::filesystem::Filesystem as _;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::inode::Inode;
 use core_vfs_reimpl::inode::InodeKind;
 use core_vfs_reimpl::locking::LockedInodes;
 use core_vfs_reimpl::locking::lock_all;
-use core_vfs_reimpl::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
-use core_vfs_reimpl::user_context::UserContext;
 use core_vfs_reimpl::vfs_core::VfsCore;
 
 use crate::backends::jj_directory::JjDirectory;

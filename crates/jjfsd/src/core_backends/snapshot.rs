@@ -55,8 +55,12 @@ use super::workspace::Workspace;
 use crate::control::SnapshotOutcome;
 use crate::overlay::Overlay;
 use crate::overlay::StoreWalk;
+use crate::settling::CountsChanges;
+use crate::settling::NextStart;
+use crate::snapshot::ChangesLeft;
 use crate::snapshot::Taken;
 use crate::snapshot::any_change;
+use crate::snapshot::count_and_record;
 use crate::snapshot::reclassify;
 use crate::snapshot::take;
 
@@ -194,6 +198,28 @@ impl Workspace {
         Ok(changed)
     }
 
+    /// What a stop leaves behind if no snapshot comes any more. `None` if that
+    /// may be more than is here: what an earlier jjfsd left in a directory that
+    /// nobody has listed since. An error if something here cannot be read.
+    pub fn changes_left(&self) -> VfsResult<Option<ChangesLeft>> {
+        let overlay = self.changes_here()?;
+        let _alone = self.guard.exclusive();
+        let all_is_here = !overlay.has_restored_pending();
+        if all_is_here && self.may_skip_the_walk() && overlay.is_known_clean() {
+            return Ok(Some(ChangesLeft::default()));
+        }
+        let answers = Answers::default();
+        let mut nodes = LockedNodes::new(&self.states, overlay, &answers);
+        let left = count_and_record(&mut nodes, overlay).map_err(|error| nodes.blame(error))?;
+        if !all_is_here {
+            return Ok(None);
+        }
+        if left.count == 0 {
+            overlay.mark_clean(left.generation);
+        }
+        Ok(Some(left))
+    }
+
     pub(super) fn changes_here(&self) -> VfsResult<&Arc<Overlay>> {
         let none = || VfsError::failed_precondition("this workspace takes no changes");
         self.states.overlay().ok_or_else(none)
@@ -223,6 +249,16 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+}
+
+impl CountsChanges for Workspace {
+    fn changes_left(&self) -> VfsResult<Option<ChangesLeft>> {
+        Workspace::changes_left(self)
+    }
+
+    fn at_the_next_start(&self) -> NextStart {
+        NextStart::ShowsThem
     }
 }
 

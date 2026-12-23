@@ -44,12 +44,14 @@ use crate::grpc_common::Session;
 use crate::grpc_common::SettingsReply;
 use crate::naming::change_names;
 use crate::remote::RemoteDaemon;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::end_default;
-use crate::subject::stop;
+use crate::subject::end_with;
+use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
 use crate::writable::start;
@@ -161,10 +163,7 @@ fn a_snapshot_reports_the_same_as_with_the_default_jjfsd() {
         let again = snapshot(&server, &mut session).unwrap();
         assert_eq!(again.entries, result.entries, "{which:?}");
         seen.push((reported(&server, &result), result.base_root_tree_id));
-        match which {
-            Which::Legacy => end_default(jjfsd),
-            Which::CoreVfs => stop(jjfsd),
-        }
+        end_with(Left::Changes, which, &place, &server, jjfsd);
     }
     let changed: Vec<_> = seen[1].0.keys().collect();
     assert_eq!(
@@ -206,10 +205,7 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
         let mut session = attached(&mut server);
         let after = snapshot(&server, &mut session).unwrap();
         let after = reported(&server, &after);
-        match which {
-            Which::Legacy => end_default(jjfsd),
-            Which::CoreVfs => stop(jjfsd),
-        }
+        end_with(Left::Changes, which, &place, &server, jjfsd);
         seen.push([first, second, after]);
     }
     let [first, second, after] = &seen[1];
@@ -279,10 +275,7 @@ fn what_the_excludes_ignore_is_not_reported_as_with_the_default_jjfsd() {
                 let expected = BTreeMap::from([("a.txt".to_owned(), ("new".to_owned(), false))]);
                 assert_eq!(reported(&server, &result), expected, "{which:?}");
             }
-            match which {
-                Which::Legacy => end_default(jjfsd),
-                Which::CoreVfs => stop(jjfsd),
-            }
+            end_with(Left::Changes, which, &place, &server, jjfsd);
         }
     }
 }
@@ -320,7 +313,7 @@ fn what_is_not_ignored_any_more_is_still_there_after_a_kill() {
     kill(ours);
     let ours = start(&place, &server);
     is_there("after the kill");
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// What two snapshots report, one with `my.secret` ignored by the excludes of
@@ -350,10 +343,7 @@ fn with_excludes(which: Which, tree: &Tree) -> [Reported; 2] {
     let second = snapshot(&server, &mut session).unwrap();
     assert_eq!(fs::read(place.mount().join("my.secret")).unwrap(), b"key");
     let both = [first, second].map(|result| reported(&server, &result));
-    match which {
-        Which::Legacy => end_default(jjfsd),
-        Which::CoreVfs => stop(jjfsd),
-    }
+    end_with(Left::Changes, which, &place, &server, jjfsd);
     both
 }
 
@@ -450,7 +440,7 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
     let mut session = attached(&mut server);
     let result = snapshot(&server, &mut session).unwrap();
     assert_eq!(counts(&server, &result), last);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// Killed and frozen while jj-daemon has the bytes and has not answered.
@@ -490,7 +480,7 @@ fn a_jjfsd_that_is_frozen_or_killed_during_a_snapshot_loses_nothing() {
     let mut session = attached(&mut server);
     let result = snapshot(&server, &mut session).unwrap();
     assert_eq!(reported(&server, &result), expected);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 #[test]
@@ -534,7 +524,7 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_snapshot_costs_nothing() {
         "MEASURED a write with jj-daemon frozen: {write:?}, a snapshot after it was killed: {:?}",
         asked.elapsed()
     );
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command, ours);
 }
 
 /// Runs in a mount namespace of its own, where the state directory is on a disk

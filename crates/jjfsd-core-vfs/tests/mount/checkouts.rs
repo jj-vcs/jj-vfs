@@ -50,12 +50,16 @@ use crate::snapshots::attached;
 use crate::snapshots::reported;
 use crate::snapshots::snapshot;
 use crate::state_directory::lost;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::end_default;
+use crate::subject::end_with;
 use crate::subject::stop;
+use crate::subject::stop_and_hear_of;
+use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
 use crate::writable::shown;
@@ -82,7 +86,7 @@ fn applied(server: &Server, root: &[u8]) {
     server.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root.to_vec();
 }
 
-fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&str]) {
+pub fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&str]) {
     session.send(ControlFromDaemon {
         msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
             request_id: 7,
@@ -95,7 +99,7 @@ fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&s
     });
 }
 
-fn answer(server: &Server, session: &mut Session) -> Result<(), ControlError> {
+pub fn answer(server: &Server, session: &mut Session) -> Result<(), ControlError> {
     server.runtime.block_on(async {
         loop {
             match session.next_within(PATIENCE).await.msg {
@@ -133,6 +137,7 @@ pub fn start_which(which: Which, place: &Place, server: &Server) -> crate::jjfsd
     }
 }
 
+#[track_caller]
 pub fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
     match which {
         Which::Legacy => end_default(jjfsd),
@@ -463,7 +468,7 @@ fn a_jjfsd_that_is_frozen_or_killed_during_a_checkout_loses_nothing() {
         assert_eq!(files["a.txt"].0, format!("change {n}"));
         assert_eq!(files.len(), 1, "{files:?}");
     }
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// A checkout that keeps an unread file needs its content.
@@ -506,7 +511,7 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     daemon.ask();
     let after = daemon.answer();
     assert!(after.contains(r#""a.txt": ("three", false)"#), "{after}");
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command, ours);
 }
 
 /// Reads and a write of replaced files wait for a jj-daemon that sends nothing.
@@ -601,7 +606,9 @@ fn requests_that_wait_for_replaced_content_hold_a_checkout_up_only_so_long() {
     file.write_all_at(b"KEPT", 0).unwrap();
     let after = snapshot(&server, &mut session).unwrap();
     assert_eq!(reported(&server, &after)["written"].0, "KEPTtext");
-    stop(ours);
+    // The end waits for whoever has a file open.
+    drop((zz, file));
+    stop_with(Left::Changes, &place, &mut command, ours);
 }
 
 /// Runs in a mount namespace of its own, where the state directory is on a disk
@@ -755,7 +762,7 @@ fn an_open_file_shows_the_new_content_and_a_removed_one_the_old() {
         "{}",
         names(&place.mount())
     );
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// With a stop only what somebody still needs is set aside. These files were
@@ -834,7 +841,7 @@ fn an_append_after_a_checkout_is_read_back_where_it_is() {
     );
     assert!(fs::read(&path).unwrap() == expected);
     drop(file);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// A read of `a.txt` that waits for jj-daemon, and a checkout that waits for
@@ -944,7 +951,12 @@ fn a_new_stream_does_not_wait_for_a_checkout_that_is_held_up() {
         assert!(Instant::now() < deadline, "the new content does not come");
         std::thread::sleep(Duration::from_millis(100));
     }
-    stop(held.ours);
+    stop_with(
+        Left::Changes,
+        &held.place,
+        &mut command(&held.place, &held.server),
+        held.ours,
+    );
 }
 
 #[test]
@@ -954,7 +966,7 @@ fn a_stop_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
     }
     let mut held = held_up();
     let asked = Instant::now();
-    stop(held.ours);
+    stop_and_hear_of(Left::Unfinished, &held.place, held.ours);
     eprintln!("MEASURED a stop in a checkout: {:?}", asked.elapsed());
     held.read.recv_timeout(PATIENCE).unwrap().unwrap_err();
     *held.server.daemon.fake.read_stall_after.lock().unwrap() = None;
@@ -968,7 +980,12 @@ fn a_stop_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
     let files = reported(&held.server, &result);
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(files["b.txt"].0, "meanwhile");
-    stop(ours);
+    stop_with(
+        Left::Changes,
+        &held.place,
+        &mut command(&held.place, &held.server),
+        ours,
+    );
 }
 
 /// The snapshot reports it as deleted alone, and the checkout of that commit
@@ -1017,6 +1034,6 @@ fn a_file_renamed_to_an_ignored_name_leaves_the_commit_and_stays_on_both() {
         kill(jjfsd);
         let jjfsd = start_which(which, &place, &server);
         all_there("after a kill");
-        end_which(which, jjfsd);
+        end_with(Left::Unchecked, which, &place, &server, jjfsd);
     }
 }

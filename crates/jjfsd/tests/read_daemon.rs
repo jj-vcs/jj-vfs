@@ -20,7 +20,6 @@
 mod grpc_common;
 #[path = "jjfsd_guard/mod.rs"]
 mod jjfsd_guard;
-mod read_support;
 
 use std::fs;
 use std::path::Path;
@@ -32,12 +31,28 @@ use std::time::Instant;
 
 use grpc_common::Daemon;
 use jjfsd_guard::Jjfsd;
+use jjfsd_guard::can_mount;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
-use read_support::can_mount;
+
+/// The binary under test. The crate of the other one runs this file, too, and
+/// then it is that one, as a writable mount.
+fn jjfsd() -> Command {
+    let ours = option_env!("CARGO_BIN_EXE_jjfsd");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    match (ours, other) {
+        (Some(ours), _) => Command::new(ours),
+        (None, Some(other)) => {
+            let mut command = Command::new(other);
+            command.arg("--writable");
+            command
+        }
+        (None, None) => panic!("cargo builds one of the two"),
+    }
+}
 
 fn start_daemon(runtime: &tokio::runtime::Runtime) -> Daemon {
     start_daemon_serving(runtime, true)
@@ -80,7 +95,7 @@ fn start_daemon_serving(runtime: &tokio::runtime::Runtime, serves_workspace: boo
 
 fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
     Jjfsd::spawn(
-        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+        jjfsd()
             .arg("--daemon-socket")
             .arg(socket)
             .args(["--workspace", "repo/ws", "--mount"])
@@ -241,7 +256,7 @@ fn spawn_jjfsd_for_outage(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
 /// [`spawn_jjfsd_for_outage`] with more arguments, such as `--shutdown-wait`.
 fn spawn_jjfsd_with(socket: &Path, mount: &Path, state: &Path, extra: &[&str]) -> Jjfsd {
     Jjfsd::spawn(
-        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+        jjfsd()
             .arg("--daemon-socket")
             .arg(socket)
             .args(["--workspace", "repo/ws", "--mount"])
@@ -435,7 +450,7 @@ fn bad_workspace_names_are_rejected_before_anything_is_created() {
     for workspace in [
         "/ws", "repo/", "/", "", "a/b/c", "./ws", "../ws", "repo/.", "repo/..", "./.", "../..",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+        let output = jjfsd()
             .arg("--daemon-socket")
             .arg(dir.path().join("no.sock"))
             .args(["--workspace", workspace, "--mount"])
@@ -611,6 +626,51 @@ fn names_in(dir: &Path) -> Vec<String> {
     }
 }
 
+/// Whether the next start of the binary under test shows new and edited files
+/// at their places again. The default jjfsd moves them to `lost-*`.
+const SHOWS_CHANGES: bool = option_env!("CARGO_BIN_EXE_jjfsd").is_none();
+
+/// Where the binary under test keeps the bytes of new and edited files.
+fn bytes_dir(state: &Path) -> std::path::PathBuf {
+    state.join(if SHOWS_CHANGES {
+        "overlay/data"
+    } else {
+        "staging"
+    })
+}
+
+/// What is in the files there, sorted.
+fn bytes_left(state: &Path) -> Vec<String> {
+    let dir = bytes_dir(state);
+    let read = |name: String| fs::read_to_string(dir.join(name)).unwrap();
+    let mut left: Vec<_> = names_in(&dir).into_iter().map(read).collect();
+    left.sort();
+    left
+}
+
+/// The message of a stop that left `left` behind names the directory that has
+/// the bytes, and no other.
+fn assert_names_the_bytes(stderr: &str, state: &Path, left: &[&str]) {
+    assert_eq!(bytes_left(state), left, "{stderr}");
+    for dir in ["staging", "overlay/data"].map(|dir| state.join(dir)) {
+        let named = stderr.contains(&dir.display().to_string());
+        assert_eq!(named, dir == bytes_dir(state), "{dir:?}: {stderr}");
+    }
+}
+
+/// The message says that the one file left behind stays in place: as an
+/// exception, or because all of them do. The caller looks for it after a
+/// restart.
+fn assert_says_that_it_stays(stderr: &str) {
+    let all = "shows new and edited files again";
+    assert_eq!(
+        stderr.contains("Except 1 of them"),
+        !SHOWS_CHANGES,
+        "{stderr}"
+    );
+    assert_eq!(stderr.contains(all), SHOWS_CHANGES, "{stderr}");
+}
+
 fn ws_ref() -> Option<WorkspaceRef> {
     Some(WorkspaceRef {
         repository_id: "repo".to_owned(),
@@ -745,6 +805,7 @@ fn a_signal_waits_for_jj_daemon_to_snapshot_a_fresh_write() {
     assert!(!stderr.contains("lost-"), "{stderr}");
     // What the next start would move to lost-*.
     assert_eq!(names_in(&state.join("staging")), Vec::<String>::new());
+    assert_eq!(bytes_left(&state), Vec::<String>::new());
     assert_eq!(names_in(&state.join("pins")), Vec::<String>::new());
 }
 
@@ -785,12 +846,8 @@ fn a_signal_without_jj_daemon_exits_at_once_and_warns() {
     let stderr = stderr.rest();
     assert!(stderr.contains("1 change"), "{stderr}");
     assert!(stderr.contains("lost-"), "{stderr}");
-    assert!(
-        stderr.contains(&state.join("staging").display().to_string()),
-        "{stderr}"
-    );
-    // The bytes are still there for the next start to move aside.
-    assert_eq!(names_in(&state.join("staging")).len(), 1);
+    // The bytes are still there for the next start.
+    assert_names_the_bytes(&stderr, &state, &["no jj-daemon to snapshot me\n"]);
 }
 
 /// A second signal while jjfsd waits for a snapshot unmounts at once.
@@ -846,7 +903,7 @@ fn a_second_signal_cuts_the_wait_short() {
 /// Runs jjfsd with stderr captured and its own info logs on.
 fn spawn_jjfsd_logging(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
     Jjfsd::spawn(
-        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+        jjfsd()
             .arg("--daemon-socket")
             .arg(socket)
             .args(["--workspace", "repo/ws", "--mount"])
@@ -1023,12 +1080,13 @@ fn a_write_after_the_wait_is_not_lost_silently() {
 
     let status = wait_for_exit(&mut child, Duration::from_secs(10));
     let stderr = stderr_of(&mut child);
-    let staged = names_in(&state.join("staging"));
+    let staged = bytes_left(&state);
     assert!(
         staged.is_empty() || stderr.contains("lost-"),
         "{} staged change(s) left without a warning; stderr: {stderr:?}",
         staged.len()
     );
+    assert!(staged.is_empty() || staged == ["late\n"], "{staged:?}");
     let expected = if staged.is_empty() {
         0
     } else {
@@ -1115,6 +1173,7 @@ fn a_running_checkout_outlasts_the_wait() {
     let stderr = stderr_of(&mut child);
     assert!(!stderr.contains("lost-"), "{stderr}");
     assert_eq!(names_in(&state.join("staging")), Vec::<String>::new());
+    assert_eq!(bytes_left(&state), Vec::<String>::new());
 }
 
 /// An unmount from outside (`fusermount -u`) is a stop like a signal: a
@@ -1144,12 +1203,13 @@ fn an_unmount_from_outside_does_not_drop_writes_silently() {
 
     let status = wait_for_exit(&mut child, Duration::from_secs(10));
     let stderr = stderr_of(&mut child);
-    let staged = names_in(&state.join("staging"));
+    let staged = bytes_left(&state);
     assert!(
         staged.is_empty() || stderr.contains("lost-"),
         "{} staged change(s) left without a warning; stderr: {stderr:?}",
         staged.len()
     );
+    assert!(staged.is_empty() || staged == ["fresh\n"], "{staged:?}");
     let expected = if staged.is_empty() {
         0
     } else {
@@ -1260,15 +1320,7 @@ fn a_checkout_cut_short_leaves_the_writes_in_staging() {
     assert_left_changes(status, &mut child);
     let stderr = stderr_of(&mut child);
     assert!(stderr.contains("lost-"), "{stderr}");
-    assert!(
-        stderr.contains(&state.join("staging").display().to_string()),
-        "{stderr}"
-    );
-    assert_eq!(
-        names_in(&state.join("staging")).len(),
-        1,
-        "the log says the bytes stay in staging; stderr: {stderr}"
-    );
+    assert_names_the_bytes(&stderr, &state, &["fresh\n"]);
 }
 
 /// A snapshot whose upload outlasts `--shutdown-wait`: its answer leaves
@@ -1352,6 +1404,7 @@ fn a_snapshot_answered_after_the_deadline_waits_for_its_checkout() {
     assert!(status.success(), "{status}; stderr: {stderr}");
     assert!(!stderr.contains("lost-"), "{stderr}");
     assert_eq!(names_in(&state.join("staging")), Vec::<String>::new());
+    assert_eq!(bytes_left(&state), Vec::<String>::new());
 }
 
 /// A checkout whose answer was lost with its stream, after jjfsd attached
@@ -2061,7 +2114,7 @@ fn a_stop_tells_of_an_ignored_file_the_new_tree_tracks() {
         // The checkout knows this one for a change.
         let stderr = an_ignored_file_made_a_change_is_told(b"tracks", track_build_log);
         assert!(stderr.contains("unmounting with 1 change "), "{stderr}");
-        assert!(stderr.contains("Except 1 of them"), "{stderr}");
+        assert_says_that_it_stays(&stderr);
     }
 }
 
@@ -2212,7 +2265,7 @@ fn a_stop_counts_a_file_no_longer_ignored_that_was_not_checked_out() {
     take_snapshot(&stop.runtime, &mut stop.session, 7, &["build.log"]);
     let stderr = stop.expect_changes_left(AT_ONCE).1;
     assert!(stderr.contains("unmounting with 1 change "), "{stderr}");
-    assert!(stderr.contains("Except 1 of them"), "{stderr}");
+    assert_says_that_it_stays(&stderr);
     assert!(!stderr.contains(UNCHECKED), "{stderr}");
     stop.expect_after_restart(b"norules", "build.log", b"precious\n");
 }
@@ -2924,6 +2977,13 @@ fn a_snapshot_refused_after_the_stop_gave_up_loses_nothing() {
     let asked = stop.rules_asked();
     stop.request_snapshot(500);
     match next_answer(&stop.runtime, &mut stop.session) {
+        // It holds nothing up while it reads, so it may. What follows is in
+        // the tests of that binary.
+        Msg::SnapshotResult(result) if SHOWS_CHANGES => {
+            let listed: Vec<_> = result.entries.iter().map(|e| &*e.repo_path).collect();
+            assert_eq!(listed, ["fresh.txt"]);
+            return;
+        }
         Msg::Error(error) => assert_eq!(error.request_id, 500, "{error:?}"),
         other => panic!("{other:?}"),
     }

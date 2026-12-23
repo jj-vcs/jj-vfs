@@ -61,6 +61,18 @@ pub fn lost(state: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What is there that was in a file. A stop that leaves changes behind writes
+/// two lists of them, which the next start puts there, too.
+pub fn lost_bytes(state: &Path) -> Vec<PathBuf> {
+    let files = lost(state).into_iter().flat_map(|dir| contents(&dir));
+    let files = files.filter(|(path, _)| !path.is_dir());
+    let list = |path: &PathBuf| path.ends_with("manifest") || path.ends_with("origins");
+    files
+        .map(|(path, _)| path)
+        .filter(|path| !list(path))
+        .collect()
+}
+
 #[test]
 fn after_a_clean_stop_of_jjfsd_it_starts_and_shows_the_same_times() {
     if !can_mount() {

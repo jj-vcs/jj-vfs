@@ -19,8 +19,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs;
-use std::process::Command;
 use std::sync::Arc;
 
 use core_vfs_reimpl::backends::DirectoryBackend;
@@ -350,29 +348,4 @@ pub fn walk(
             }
         }
     }
-}
-
-/// Whether the test may mount; panics instead of skipping when e2e is required.
-pub fn can_mount() -> bool {
-    let fuse = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fuse")
-        .is_ok();
-    let fusermount = ["fusermount3", "fusermount"].iter().any(|name| {
-        Command::new(name)
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    });
-    if fuse && fusermount {
-        return true;
-    }
-    assert!(
-        std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"),
-        "FUSE is unavailable (/dev/fuse: {fuse}, fusermount: {fusermount}) and \
-         JJ_VFS_REQUIRE_E2E=1"
-    );
-    eprintln!("skipping: FUSE is unavailable");
-    false
 }

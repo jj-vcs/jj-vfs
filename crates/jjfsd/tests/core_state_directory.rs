@@ -2046,6 +2046,121 @@ fn a_request_during_the_deletion_gets_the_content_or_hears_that_it_is_gone() {
     }
 }
 
+/// The process ends right after that, so it may leave nothing to the job that
+/// is deleting a file, wherever that one is.
+#[test]
+fn the_end_waits_for_a_deletion_that_has_begun() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in REMOVED {
+        for step in [
+            "bytes:decided",
+            "bytes:unlisted",
+            "bytes:left",
+            "bytes:recorded",
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let target = Target::start(&cas, &root, state.path());
+            let (arrived, arrives) = std::sync::mpsc::channel();
+            let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+            let goes_on = Mutex::new(goes_on);
+            target.overlay.set_test_hook(Some(Arc::new(move |point| {
+                if point == step {
+                    arrived.send(()).unwrap();
+                    let _ = goes_on.lock().unwrap().recv_timeout(SOON);
+                }
+            })));
+            target.make_and_remove(path, b"bytes");
+            arrives.recv_timeout(SOON).expect("nothing is deleted");
+            let left = std::thread::scope(|scope| {
+                let end = scope.spawn(|| {
+                    target.workspace.mount_gone();
+                    bytes_files(state.path())
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                let waits = !end.is_finished();
+                go_on.send(()).unwrap();
+                (waits, end.join().unwrap())
+            });
+            assert_eq!(left, (true, 0), "{path} {step}");
+        }
+    }
+}
+
+/// The end goes on until no turn of the job holds a removed file, also when
+/// there are more of them than one turn takes.
+#[test]
+fn the_end_waits_for_the_last_turn_of_the_job() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::SeqCst;
+    const FILES: usize = 300; // more than one turn, which takes 256
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let (ws, op) = (&target.workspace, &target.op);
+    let mut open = None;
+    for n in 0..FILES {
+        let path = format!("f{n}.o");
+        target.create(&path, b"bytes");
+        // Looked up, so each one stays after the unlink.
+        let ino = target.ino(&path);
+        if n == 0 {
+            open = Some((
+                ino,
+                ws.open(op, ino, OpenFlags::new(libc::O_RDWR)).unwrap().fh,
+            ));
+        }
+        target.unlink(&path).unwrap();
+    }
+    let (ino, fh) = open.unwrap();
+    a_while();
+    let (end_waits, end_arrives) = std::sync::mpsc::channel();
+    let (end_go, end_goes) = std::sync::mpsc::channel::<()>();
+    let (job_waits, job_arrives) = std::sync::mpsc::channel();
+    let (job_go, job_goes) = std::sync::mpsc::channel::<()>();
+    let (end_goes, job_goes) = (Mutex::new(end_goes), Mutex::new(job_goes));
+    let end_once = AtomicBool::new(false);
+    let unlisted = AtomicUsize::new(0);
+    target.overlay.set_test_hook(Some(Arc::new(move |point| {
+        let is_end = std::thread::current().name() == Some("end");
+        if is_end && point == "bytes:left" && !end_once.swap(true, SeqCst) {
+            end_waits.send(()).unwrap();
+            let _ = end_goes.lock().unwrap().recv_timeout(SOON);
+        } else if point == "bytes:unlisted"
+            // The last removed file, which empties the queue.
+            && unlisted.fetch_add(1, SeqCst) + 1 == FILES
+            && !is_end
+        {
+            job_waits.send(()).unwrap();
+            let _ = job_goes.lock().unwrap().recv_timeout(SOON);
+        }
+    })));
+    std::thread::scope(|scope| {
+        let end = std::thread::Builder::new()
+            .name("end".into())
+            .spawn_scoped(scope, || ws.mount_gone())
+            .unwrap();
+        end_arrives
+            .recv_timeout(SOON)
+            .expect("the end deletes nothing");
+        ws.release(op, ino, fh).unwrap();
+        job_arrives
+            .recv_timeout(SOON)
+            .expect("the job takes nothing");
+        end_go.send(()).unwrap();
+        // Its own deletion takes a while: give it time to return, if it does.
+        let start = Instant::now();
+        while !end.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let returned = end.is_finished();
+        let left = bytes_files(state.path());
+        job_go.send(()).unwrap();
+        end.join().unwrap();
+        assert!(!returned, "the end returned with {left} bytes files left");
+    });
+}
+
 /// What was half done when it came may be anything.
 #[test]
 fn no_bytes_are_deleted_after_a_panic_in_a_change() {

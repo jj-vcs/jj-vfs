@@ -278,7 +278,7 @@ impl Job {
                 }
                 return;
             }
-            count += workspace.retire_some();
+            count += workspace.retire_some().gone;
         }
     }
 }
@@ -293,6 +293,15 @@ impl Drop for Job {
             workspace.uses.table().running = false;
         }
     }
+}
+
+/// What a turn did.
+struct Turn {
+    /// How many inodes went.
+    gone: usize,
+    /// Nothing was queued at its end, while it still had the guard. So no other
+    /// turn had taken a number and not listed the bytes that go with it.
+    emptied: bool,
 }
 
 /// What a turn took out.
@@ -349,9 +358,10 @@ impl Workspace {
         }
     }
 
-    /// One turn of the job. Returns how many inodes went.
-    fn retire_some(&self) -> usize {
+    /// One turn of the job.
+    fn retire_some(&self) -> Turn {
         let mut gone = Gone::default();
+        let emptied;
         {
             let _alone = self.guard.exclusive();
             #[cfg(test)]
@@ -368,6 +378,7 @@ impl Workspace {
             }
             #[cfg(test)]
             self.turns.lock().unwrap().push(start.elapsed());
+            emptied = self.uses.table().queue.is_empty();
         }
         for parent in gone.parents {
             if !self.uses.is_used(parent) {
@@ -375,7 +386,10 @@ impl Workspace {
             }
         }
         self.delete_bytes();
-        gone.states.len()
+        Turn {
+            gone: gone.states.len(),
+            emptied,
+        }
     }
 
     /// Lets go of what lost its last name without a request of the kernel for
@@ -399,6 +413,12 @@ impl Workspace {
     /// Lets go of all that was removed, whatever references were counted. Only
     /// for the end, and only if the mount is gone for certain: until then the
     /// kernel can write back.
+    ///
+    /// Waits for a turn of the job, which is short and in memory, and for the
+    /// disk that the index and the deletions need. Nothing here asks jj-daemon.
+    /// There is no deadline, and nobody listens to signals any more, so on a
+    /// disk that stands still only `SIGKILL` ends the process. The next start
+    /// then moves the bytes that are left to `lost-*`.
     pub fn mount_gone(&self) {
         let Some(overlay) = self.states.overlay() else {
             return;
@@ -407,10 +427,11 @@ impl Workspace {
         for ino in overlay.orphans() {
             self.uses.queue(ino.into());
         }
-        while !self.uses.table().queue.is_empty() {
-            self.retire_some();
-        }
-        self.delete_bytes();
+        // An empty queue alone does not say that all is done: the job may have
+        // taken the last number, and be about to list its bytes. A turn that
+        // sees it empty under the guard has waited for that. After the guard it
+        // may queue the directories of what it took out, which go, too.
+        while !self.retire_some().emptied || !self.uses.table().queue.is_empty() {}
     }
 
     /// Logs who keeps the bytes of removed files, for an end that leaves them.
@@ -515,6 +536,7 @@ impl Workspace {
         overlay.test_point("bytes:decided");
         self.states.remove(ino);
         overlay.drop_orphan(ino.into());
+        overlay.test_point("bytes:unlisted");
         overlay.classifier().forget(ino.into());
         if let Node::File(file) = &node {
             self.uses.table().removed.push((ino, Arc::clone(file)));

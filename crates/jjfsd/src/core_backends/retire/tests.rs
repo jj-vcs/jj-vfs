@@ -900,3 +900,18 @@ fn a_directory_that_leaves_memory_leaves_the_classifier_too() {
     assert_eq!(known(deep).as_deref(), Some("dir/deep"));
     create(&f, deep, "new");
 }
+
+/// A turn queues the directory of what it took out, after it has looked at the
+/// queue for the last time. The end takes that one, too.
+#[test]
+fn the_end_takes_the_directory_of_the_last_file_too() {
+    let f = changeable(|fake| vec![tree(fake, "dir", vec![file(fake, "a")])]);
+    let dir = walk(&f, "dir");
+    let a = walk(&f, "dir/a");
+    // Not by a forget, which would start the job.
+    f.workspace.uses.queue(a);
+    f.workspace.mount_gone();
+    assert!(!stays(&f, a));
+    assert!(!stays(&f, dir), "the directory stays");
+    assert!(f.workspace.uses.is_quiet());
+}

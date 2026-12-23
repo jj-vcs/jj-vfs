@@ -21,6 +21,7 @@
 //! from jjfsd's README.
 
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::fixture::workspace_tree;
@@ -45,9 +46,14 @@ fn other_version() {
         let mut subject = Subject::start(implementation, &tree);
         fs::write(subject.join("a.txt"), "unretired").unwrap();
         *subject.fake().hello_major.lock().unwrap() = 2;
+        let hellos = subject.fake().hello_calls.load(Ordering::SeqCst);
         check!(
             subject.stays_detached(Duration::from_secs(5)),
             "jjfsd attached to a jj-daemon of another major version"
+        );
+        check!(
+            subject.fake().hello_calls.load(Ordering::SeqCst) > hellos,
+            "jjfsd did not try to attach again, so it refused nothing"
         );
         check!(subject.is_running(), "jjfsd left with an unretired write");
         check_eq!(

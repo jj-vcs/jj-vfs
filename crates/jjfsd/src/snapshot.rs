@@ -546,6 +546,9 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
     }
 
     fn report_file(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
+        if self.leaves_out(&path) {
+            return Ok(());
+        }
         let overlay = self.pinning();
         let Some(mut file) = self.nodes.file(ino)? else {
             return Ok(());
@@ -605,6 +608,9 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
     }
 
     fn report_symlink(&mut self, ino: INodeNo, path: String) -> VfsResult<()> {
+        if self.leaves_out(&path) {
+            return Ok(());
+        }
         let overlay = self.pinning();
         let shared = self.overlay;
         let Some(mut symlink) = self.nodes.symlink(ino)? else {
@@ -636,7 +642,18 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         Ok(())
     }
 
+    /// jj-daemon refuses a whole snapshot with a path at a name that jj
+    /// reserves. A tree can have one all the same, so it can have a change,
+    /// which stays here: see `checkout::Merge::keep_at`.
+    fn leaves_out(&self, path: &str) -> bool {
+        self.classifier()
+            .is_some_and(|classifier| classifier.is_reserved(path))
+    }
+
     fn push(&mut self, repo_path: String, kind: ChangedEntryKind) {
+        if self.leaves_out(&repo_path) {
+            return;
+        }
         self.entries.push(ChangedEntry { repo_path, kind });
     }
 }

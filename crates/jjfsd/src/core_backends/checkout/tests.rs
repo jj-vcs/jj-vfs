@@ -35,6 +35,7 @@ use crate::fake_cas::Rpc;
 mod join;
 mod limit;
 mod merge;
+mod reserved;
 
 /// The kernel, as far as a checkout sees it.
 #[derive(Default)]

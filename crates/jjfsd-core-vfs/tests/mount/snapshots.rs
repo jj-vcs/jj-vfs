@@ -221,8 +221,17 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
     assert!(first.keys().all(|name| !name.starts_with("target/")));
     assert!(!second.contains_key("short"));
     assert_eq!(second["new.txt"].0, "newer");
-    assert_eq!(first, &seen[0][0]);
-    assert_eq!(second, &seen[0][1]);
+    // The default one reports `.jj` below the root, too, which jj-daemon
+    // refuses: the one made in `src`, and the copy of it.
+    let accepted = |report: &Reported| {
+        let mut report = report.clone();
+        for refused in ["copy/.jj", "src/.jj"] {
+            assert!(report.remove(refused).is_some(), "{refused}");
+        }
+        report
+    };
+    assert_eq!(first, &accepted(&seen[0][0]));
+    assert_eq!(second, &accepted(&seen[0][1]));
     // After a kill the default one has set aside what no checkout applied.
     // Here all is back but the removals, which have no record.
     let mut kept = second.clone();

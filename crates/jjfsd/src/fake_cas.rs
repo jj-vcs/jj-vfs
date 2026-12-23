@@ -168,6 +168,11 @@ struct State {
     errors: HashMap<Rpc, VfsError>,
     /// Errors injected for calls at one repo path only.
     path_errors: HashMap<(Rpc, String), VfsError>,
+    /// The repo path whose tree is cut off by a repeated page token.
+    repeat_page_token: Option<String>,
+    /// The repo path whose page tokens go round in a circle, and how many
+    /// pages of it were asked for.
+    page_cycle: Option<(String, usize)>,
     /// The most bytes one `ReadFile` returns, to fake a short reply.
     read_file_cap: Option<u64>,
     /// Bytes added to every `ReadFile` reply, past what was asked for, to
@@ -266,6 +271,8 @@ impl FakeCas {
                 log: Vec::new(),
                 errors: HashMap::new(),
                 path_errors: HashMap::new(),
+                repeat_page_token: None,
+                page_cycle: None,
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
                 read_ranges: Vec::new(),
@@ -376,6 +383,23 @@ impl FakeCas {
         gate
     }
 
+    /// Fakes a broken server: every later `ReadTree` at `repo_path` answers
+    /// one entry a page and, for the second page, hands back the token it was
+    /// given, so the rest of the tree can't be had. `None` ends it.
+    pub fn repeat_page_token_at(&self, repo_path: Option<&str>) {
+        self.state().repeat_page_token = repo_path.map(str::to_owned);
+    }
+
+    /// Fakes a broken server: the next-page tokens of every later `ReadTree`
+    /// at `repo_path` go 1, 2, 1, 2 and so on, one entry a page. After 100
+    /// pages the call fails, so a test of a reader that goes round ends.
+    /// `None` ends it. Returns how many pages were read since the last call.
+    pub fn cycle_page_tokens_at(&self, repo_path: Option<&str>) -> usize {
+        let cycle = repo_path.map(|path| (path.to_owned(), 0));
+        let old = std::mem::replace(&mut self.state().page_cycle, cycle);
+        old.map_or(0, |(_, pages)| pages)
+    }
+
     /// Makes every later call to `rpc` fail with `error` (still counted and
     /// logged) until [`Self::clear_error`].
     pub fn inject_error(&self, rpc: Rpc, error: VfsError) {
@@ -453,7 +477,17 @@ impl CasClient for FakeCas {
         page_token: &str,
         page_size: u32,
     ) -> VfsResult<TreePage> {
-        let state = self.begin(Rpc::ReadTree, Some(workspace), Some(repo_path))?;
+        let mut state = self.begin(Rpc::ReadTree, Some(workspace), Some(repo_path))?;
+        let mut cycles = false;
+        if let Some((path, pages)) = &mut state.page_cycle
+            && path == repo_path
+        {
+            *pages += 1;
+            if *pages > 100 {
+                return Err(VfsError::eio("the reader goes round in the page tokens"));
+            }
+            cycles = true;
+        }
         let entries = state.trees.get(tree_id.as_bytes(), "tree")?;
         // The token is the index of the first entry of the page.
         let start = if page_token.is_empty() {
@@ -468,6 +502,18 @@ impl CasClient for FakeCas {
                 }
             }
         };
+        if cycles {
+            return Ok(TreePage {
+                entries: entries.iter().skip(start).take(1).cloned().collect(),
+                next_page_token: Some(if start == 1 { "2" } else { "1" }.to_owned()),
+            });
+        }
+        if state.repeat_page_token.as_deref() == Some(repo_path) {
+            return Ok(TreePage {
+                entries: entries.iter().skip(start).take(1).cloned().collect(),
+                next_page_token: Some("1".to_owned()),
+            });
+        }
         let end = if page_size == 0 {
             entries.len()
         } else {

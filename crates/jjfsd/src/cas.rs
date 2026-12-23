@@ -49,6 +49,7 @@
 //! [`FakeCas`]: crate::fake_cas::FakeCas
 //! [`VfsError`]: core_vfs_reimpl::error::VfsError
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -202,6 +203,45 @@ pub struct TreePage {
     pub entries: Vec<TreeEntry>,
     /// `None` on the last page.
     pub next_page_token: Option<String>,
+}
+
+/// The page tokens of one tree listing. A server that hands one out twice
+/// would keep the reader going round for ever.
+#[derive(Debug, Default)]
+pub(crate) struct PageTokens {
+    current: String,
+    seen: HashSet<String>,
+}
+
+/// What [`PageTokens::advance`] makes of a page's next token.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum NextPage {
+    /// [`PageTokens::current`] names another page.
+    Read,
+    /// That was the last page.
+    End,
+    /// The server handed out this token before, so the rest of the listing
+    /// can't be had.
+    Repeated(String),
+}
+
+impl PageTokens {
+    /// The token of the page to read, empty for the first one.
+    pub(crate) fn current(&self) -> &str {
+        &self.current
+    }
+
+    /// Goes on to the page `next`, the `next_page_token` of the page just read.
+    pub(crate) fn advance(&mut self, next: Option<String>) -> NextPage {
+        let Some(next) = next.filter(|next| !next.is_empty()) else {
+            return NextPage::End;
+        };
+        if !self.seen.insert(next.clone()) {
+            return NextPage::Repeated(next);
+        }
+        self.current = next;
+        NextPage::Read
+    }
 }
 
 /// jj-daemon's object store as jjfsd sees it. One method per `VfsObjects`

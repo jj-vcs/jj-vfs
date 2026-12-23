@@ -109,6 +109,8 @@ use super::JjNotHydrated;
 use crate::backends::jj_file::JjFile;
 use crate::backends::jj_file::JjFileState;
 use crate::backends::jj_symlink::JjSymlink;
+use crate::cas::NextPage;
+use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::classify::Classifier;
 use crate::classify::GITIGNORE_NAME;
@@ -877,13 +879,13 @@ impl JjDirectory {
             .extensions
             .require::<core_vfs_reimpl::inode_store::InodeAllocator>()?;
         let mut found = Vec::new();
-        let mut page_token = String::new();
+        let mut tokens = PageTokens::default();
         loop {
             let page = context.block_on(cas.read_tree(
                 workspace,
                 &base.origin_path,
                 &base.tree_id,
-                &page_token,
+                tokens.current(),
                 0,
             ))?;
             found.extend(
@@ -891,15 +893,15 @@ impl JjDirectory {
                     .into_iter()
                     .filter(|entry| self.missing.contains(OsStr::new(&entry.name))),
             );
-            match page.next_page_token {
-                Some(token) if !token.is_empty() && token == page_token => {
+            match tokens.advance(page.next_page_token) {
+                NextPage::Read => {}
+                NextPage::End => break,
+                NextPage::Repeated(token) => {
                     return Err(VfsError::eio(format!(
                         "ReadTree of {} repeated page token {token:?}",
                         base.origin_path
                     )));
                 }
-                Some(token) if !token.is_empty() => page_token = token,
-                _ => break,
             }
         }
         // The checkout saw every one of them in this very tree.

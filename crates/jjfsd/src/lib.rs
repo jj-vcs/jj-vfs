@@ -74,6 +74,7 @@ pub mod read_only;
 pub mod read_only_control;
 pub mod read_only_state;
 pub mod settings;
+pub mod settling;
 pub mod snapshot;
 pub mod startup;
 pub mod telemetry;

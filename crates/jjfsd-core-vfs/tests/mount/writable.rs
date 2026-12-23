@@ -210,7 +210,7 @@ fn each_start_attaches_with_another_instance_id() {
 }
 
 /// The attach of `session`, and whether a change is announced after it.
-async fn attach_announces(session: &mut Session) -> bool {
+pub async fn attach_announces(session: &mut Session) -> bool {
     let attach = session.next().await.msg;
     assert!(matches!(attach, Some(FromJjfsd::Attach(_))), "{attach:?}");
     let Ok(message) = tokio::time::timeout(Duration::from_secs(2), session.next()).await else {

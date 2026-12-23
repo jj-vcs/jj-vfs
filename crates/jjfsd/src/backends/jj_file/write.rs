@@ -68,6 +68,8 @@ use crate::cas::FileId;
 use crate::classify::OVERLAY_GENERATION;
 use crate::classify::RuleBytes;
 use crate::classify::RuleCell;
+use crate::mode_store::FileMode;
+use crate::mode_store::default_mode;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
@@ -632,6 +634,51 @@ impl JjFile {
             .map_err(|error| crate::mode_store::vfs_error(&error))
     }
 
+    /// The mode [`Self::retire`] keeps for `file_id` with `executable`: only
+    /// a clean file whose content stays, or a dirty one committed as
+    /// uploaded (`uploaded`), keeps one, and only with the same executable
+    /// bit, so a kept mode never hides the bit the new tree gives. The
+    /// default mode is kept too, so the file takes no record left by a file
+    /// it replaced with the same content.
+    fn kept_perm(
+        &self,
+        file_id: &FileId,
+        executable: bool,
+        uploaded: Option<&FileId>,
+    ) -> Option<u16> {
+        let same_clean =
+            matches!(&self.state, JjFileState::Clean { file_id: old, .. } if old == file_id);
+        let as_uploaded = self.is_dirty() && uploaded == Some(file_id);
+        ((same_clean || as_uploaded) && self.executable == executable)
+            .then(|| self.local.perm.unwrap_or(default_mode(executable)))
+    }
+
+    /// The mode the mode store must hold before a checkout retires this file
+    /// as `file_id` at `path` (see [`Self::retire`]), or `None` when it keeps
+    /// no mode (it then takes the one on record, [`Self::adopt_mode`]).
+    /// `upload` is what the last snapshot uploaded for it (generation, id).
+    pub fn mode_change(
+        &self,
+        file_id: &FileId,
+        path: &str,
+        executable: bool,
+        upload: Option<&(u64, FileId)>,
+    ) -> Option<FileMode> {
+        let uploaded = match upload {
+            Some((generation, uploaded)) if self.generation() == Some(*generation) => {
+                Some(uploaded)
+            }
+            _ => self.local.uploaded.as_ref(),
+        };
+        let perm = self.kept_perm(file_id, executable, uploaded)?;
+        Some(FileMode {
+            path: path.to_owned(),
+            file_id: file_id.clone(),
+            executable,
+            perm,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn setattr_apply(
         &mut self,
@@ -921,10 +968,10 @@ impl JjFile {
         }
         // Only a clean file whose content stays (a rename or a change of the
         // executable bit) keeps the times set on it, and the mode only if
-        // the executable bit stays too: a kept mode must not hide the bit
-        // the new tree gives.
+        // the executable bit stays too (`kept_perm`).
         let same_clean =
             matches!(&self.state, JjFileState::Clean { file_id: old, .. } if *old == file_id);
+        let perm = self.kept_perm(&file_id, executable, self.local.uploaded.as_ref());
         self.discard_staging();
         self.state = JjFileState::Clean {
             file_id,
@@ -933,11 +980,10 @@ impl JjFile {
         self.publish_rules();
         self.size = size;
         self.drop_window();
-        let same_bit = self.executable == executable;
         self.executable = executable;
         self.local = if same_clean {
             LocalAttrs {
-                perm: self.local.perm.filter(|_| same_bit),
+                perm,
                 atime: self.local.atime,
                 mtime: self.local.mtime,
                 ctime: self.local.ctime,
@@ -949,7 +995,7 @@ impl JjFile {
             // mode stays too, as on a disk where jj records only the
             // executable bit (a `chmod 600` key must stay 600).
             LocalAttrs {
-                perm: self.local.perm.filter(|_| same_bit),
+                perm,
                 atime: self.local.atime,
                 mtime: self.local.mtime,
                 ctime: self.local.ctime.max(self.local.mtime),

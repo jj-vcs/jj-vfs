@@ -16,8 +16,11 @@
 //! `Filesystem` trait of the default dispatcher, which the tests call.
 //!
 //! It does what `jjfsd-core-vfs` does between the kernel and the workspace,
-//! and at its start and its stop.
+//! and at its start and its stop. It also does what the kernel does with a file
+//! that lost its last name: once nobody has it open, it forgets it. Only then
+//! may its bytes go. See [`References`].
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -147,8 +150,17 @@ impl KernelCaches for Caches {
     }
 }
 
+/// What the kernel would hold: each answer with an entry gave it a reference.
+#[derive(Default)]
+struct References {
+    given: HashMap<InodeId, u64>,
+    /// How often each file or directory is open.
+    open: HashMap<InodeId, u32>,
+}
+
 pub struct VfsCore {
     workspace: Arc<Workspace>,
+    references: Mutex<References>,
     control: WorkspaceControl,
     kernel: Arc<Kernel>,
     pub(crate) client: Arc<Client>,
@@ -175,6 +187,7 @@ impl VfsCore {
         Self {
             control: WorkspaceControl::new(workspace.clone(), overlay.clone(), caches),
             workspace,
+            references: Mutex::default(),
             kernel,
             client,
             runtime,
@@ -198,6 +211,76 @@ impl VfsCore {
         self.kernel.send();
     }
 
+    /// The entry of an answer, which gives a reference.
+    fn entry(&self, reply: Reply<EntryResult>) -> VfsResult<FileAttr> {
+        let entry = wait(reply)?;
+        self.given(entry.attr.ino);
+        Ok(attr_of(entry.attr))
+    }
+
+    fn given(&self, ino: InodeId) {
+        let mut references = self.references.lock().unwrap();
+        *references.given.entry(ino).or_default() += 1;
+    }
+
+    fn is_open(&self, ino: InodeId) {
+        let mut references = self.references.lock().unwrap();
+        *references.open.entry(ino).or_default() += 1;
+    }
+
+    fn is_closed(&self, user: UserContext, ino: InodeId) {
+        let mut references = self.references.lock().unwrap();
+        if let Some(open) = references.open.get_mut(&ino) {
+            *open -= 1;
+            if *open == 0 {
+                references.open.remove(&ino);
+            }
+        }
+        drop(references);
+        self.forget_if_gone(user, ino);
+    }
+
+    /// What `name` is before a call that may take it away. The kernel always
+    /// looks it up first.
+    fn before(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> Option<InodeId> {
+        let found = self.lookup(user, parent, name).ok()?;
+        Some(found.ino.into())
+    }
+
+    /// Forgets `ino` if it has no name any more and nobody has it open, and
+    /// waits until the workspace has let go of it.
+    fn forget_if_gone(&self, user: UserContext, ino: InodeId) {
+        let found = wait(self.workspace.getattr(&op(user), ino));
+        if found.map_or(true, |found| found.attr.nlink > 0) {
+            return;
+        }
+        let mut references = self.references.lock().unwrap();
+        if references.open.contains_key(&ino) {
+            return;
+        }
+        let Some(given) = references.given.remove(&ino) else {
+            return;
+        };
+        drop(references);
+        self.workspace.forgotten(ino, given);
+        let start = Instant::now();
+        let is_there = || wait(self.workspace.getattr(&op(user), ino)).is_ok();
+        while is_there() || self.has_a_job() {
+            if start.elapsed() > Duration::from_secs(1) {
+                // Something else holds it, as a test may want.
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether anything else holds the workspace, and so the state directory. A
+    /// job lets go of it between its turns, so ask first whether one runs.
+    fn has_a_job(&self) -> bool {
+        // This one and that of the handler.
+        !self.workspace.is_quiet() || Arc::strong_count(&self.workspace) > 2
+    }
+
     pub fn store(&self) -> Store<'_> {
         Store(self)
     }
@@ -211,9 +294,8 @@ impl Drop for VfsCore {
             return;
         }
         self.workspace.mount_gone();
-        // This one and that of the handler. Any other is of a job that ends.
         let start = Instant::now();
-        while Arc::strong_count(&self.workspace) > 2 {
+        while self.has_a_job() {
             assert!(start.elapsed() < Duration::from_secs(10), "a job goes on");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -242,10 +324,6 @@ fn attr_of(attr: core_types::FileAttr) -> FileAttr {
     }
 }
 
-fn entry(reply: Reply<EntryResult>) -> VfsResult<FileAttr> {
-    wait(reply).map(|entry| attr_of(entry.attr))
-}
-
 fn opened(fh: FileHandle) -> Opened {
     Opened {
         fh,
@@ -260,12 +338,13 @@ impl Filesystem for VfsCore {
 
     fn lookup(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<FileAttr> {
         match wait(self.workspace.lookup(&op(user), parent.into(), name))? {
-            LookupResult::Found(entry) => Ok(attr_of(entry.attr)),
+            LookupResult::Found(entry) => self.entry(Reply::Ready(Ok(entry))),
             LookupResult::NotFound { .. } => Err(VfsError::not_found()),
         }
     }
 
     fn forget(&self, ino: INodeNo, references: u64) {
+        self.references.lock().unwrap().given.remove(&ino.into());
         self.workspace.forgotten(ino.into(), references);
     }
 
@@ -315,7 +394,7 @@ impl Filesystem for VfsCore {
         // The kernel takes the umask off, as the session does not ask it to
         // leave that to us.
         let mode = mode & !umask;
-        entry(self.workspace.mknod(&op(user), parent.into(), name, mode))
+        self.entry(self.workspace.mknod(&op(user), parent.into(), name, mode))
     }
 
     fn mkdir(
@@ -327,7 +406,7 @@ impl Filesystem for VfsCore {
         umask: u32,
     ) -> VfsResult<FileAttr> {
         let mode = mode & !umask;
-        entry(self.workspace.mkdir(&op(user), parent.into(), name, mode))
+        self.entry(self.workspace.mkdir(&op(user), parent.into(), name, mode))
     }
 
     fn symlink(
@@ -338,15 +417,25 @@ impl Filesystem for VfsCore {
         target: &OsStr,
     ) -> VfsResult<FileAttr> {
         let workspace = &self.workspace;
-        entry(workspace.symlink(&op(user), parent.into(), name, target))
+        self.entry(workspace.symlink(&op(user), parent.into(), name, target))
     }
 
     fn unlink(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<()> {
-        wait(self.workspace.unlink(&op(user), parent.into(), name))
+        let removed = self.before(user, parent, name);
+        wait(self.workspace.unlink(&op(user), parent.into(), name))?;
+        if let Some(removed) = removed {
+            self.forget_if_gone(user, removed);
+        }
+        Ok(())
     }
 
     fn rmdir(&self, user: UserContext, parent: INodeNo, name: &OsStr) -> VfsResult<()> {
-        wait(self.workspace.rmdir(&op(user), parent.into(), name))
+        let removed = self.before(user, parent, name);
+        wait(self.workspace.rmdir(&op(user), parent.into(), name))?;
+        if let Some(removed) = removed {
+            self.forget_if_gone(user, removed);
+        }
+        Ok(())
     }
 
     fn rename(
@@ -358,6 +447,8 @@ impl Filesystem for VfsCore {
         new_name: &OsStr,
         flags: RenameFlags,
     ) -> VfsResult<()> {
+        self.before(user, parent, name);
+        let replaced = self.before(user, new_parent, new_name);
         wait(self.workspace.rename(
             &op(user),
             parent.into(),
@@ -365,7 +456,11 @@ impl Filesystem for VfsCore {
             new_parent.into(),
             new_name,
             flags.into(),
-        ))
+        ))?;
+        if let Some(replaced) = replaced {
+            self.forget_if_gone(user, replaced);
+        }
+        Ok(())
     }
 
     fn link(
@@ -376,11 +471,12 @@ impl Filesystem for VfsCore {
         name: &OsStr,
     ) -> VfsResult<FileAttr> {
         let workspace = &self.workspace;
-        entry(workspace.link(&op(user), ino.into(), parent.into(), name))
+        self.entry(workspace.link(&op(user), ino.into(), parent.into(), name))
     }
 
     fn open(&self, user: UserContext, ino: INodeNo, flags: OpenFlags) -> VfsResult<Opened> {
         let open = self.workspace.open(&op(user), ino.into(), flags)?;
+        self.is_open(ino.into());
         Ok(opened(open.fh))
     }
 
@@ -396,7 +492,8 @@ impl Filesystem for VfsCore {
         let (workspace, mode) = (&self.workspace, mode & !umask);
         let created = workspace.create(&op(user), parent.into(), name, mode, flags);
         let (entry, fh) = wait(created)?;
-        Ok((attr_of(entry.attr), opened(fh)))
+        self.is_open(entry.attr.ino);
+        Ok((self.entry(Reply::Ready(Ok(entry)))?, opened(fh)))
     }
 
     fn read(
@@ -437,7 +534,9 @@ impl Filesystem for VfsCore {
     }
 
     fn release(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()> {
-        self.workspace.release(&op(user), ino.into(), fh)
+        self.workspace.release(&op(user), ino.into(), fh)?;
+        self.is_closed(user, ino.into());
+        Ok(())
     }
 
     fn fsync(
@@ -452,6 +551,7 @@ impl Filesystem for VfsCore {
 
     fn opendir(&self, user: UserContext, ino: INodeNo, flags: OpenFlags) -> VfsResult<Opened> {
         let open = wait(self.workspace.opendir(&op(user), ino.into(), flags))?;
+        self.is_open(ino.into());
         Ok(opened(open.directory_handle))
     }
 
@@ -480,7 +580,9 @@ impl Filesystem for VfsCore {
     }
 
     fn releasedir(&self, user: UserContext, ino: INodeNo, fh: FileHandle) -> VfsResult<()> {
-        self.workspace.releasedir(&op(user), ino.into(), fh)
+        self.workspace.releasedir(&op(user), ino.into(), fh)?;
+        self.is_closed(user, ino.into());
+        Ok(())
     }
 
     fn readlink(&self, user: UserContext, ino: INodeNo) -> VfsResult<OsString> {

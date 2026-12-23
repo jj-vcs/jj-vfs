@@ -43,6 +43,7 @@ extern crate core_vfs_reimpl as default_dispatcher;
 extern crate jjfsd as real_jjfsd;
 
 mod backends;
+mod by_hand;
 mod checkout;
 mod client;
 mod expected;
@@ -93,5 +94,41 @@ mod write_support_dirs;
 mod write_directories;
 #[path = "shared/write_manifest.rs"]
 mod write_manifest;
+#[path = "shared/write_overlay_exchange_crash.rs"]
+mod write_overlay_exchange_crash;
+#[path = "shared/write_overlay_kept.rs"]
+mod write_overlay_kept;
 #[path = "shared/write_overlay_recovery.rs"]
 mod write_overlay_recovery;
+#[path = "shared/write_overlay_replace_crash.rs"]
+mod write_overlay_replace_crash;
+#[path = "shared/write_overlay_restart.rs"]
+mod write_overlay_restart;
+#[path = "shared/write_overlay_write_ahead.rs"]
+mod write_overlay_write_ahead;
+
+/// Two of the files start this binary again to kill it, and ask it for the test
+/// `killed_child`. Here that is in the module of the file.
+#[test]
+fn killed_child() {
+    use std::os::unix::process::CommandExt as _;
+
+    for (asked_by, module) in [
+        (
+            "JJFSD_TEST_EXCHANGE_CHILD_DIR",
+            "write_overlay_exchange_crash",
+        ),
+        (
+            "JJFSD_TEST_REPLACE_CHILD_DIR",
+            "write_overlay_replace_crash",
+        ),
+    ] {
+        if std::env::var_os(asked_by).is_some() {
+            // The same process, so that the kill meets the right one.
+            let error = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::killed_child"), "--nocapture"])
+                .exec();
+            panic!("{error}");
+        }
+    }
+}

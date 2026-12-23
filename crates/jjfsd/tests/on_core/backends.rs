@@ -120,19 +120,28 @@ pub mod jj_directory {
         }
     }
 
-    pub fn fail_add_child(_: bool) {
-        only_in_the_default_one("fail_add_child")
+    /// Ends a failure that never began.
+    pub fn fail_add_child(fail: bool) {
+        if fail {
+            only_in_the_default_one("fail_add_child")
+        }
     }
 
-    pub fn fail_nth_add_child(_: i64) {
-        only_in_the_default_one("fail_nth_add_child")
+    pub fn fail_nth_add_child(nth: i64) {
+        if nth >= 0 {
+            only_in_the_default_one("fail_nth_add_child")
+        }
     }
 
-    pub fn fail_nth_move_removal(_: i64) {
-        only_in_the_default_one("fail_nth_move_removal")
+    pub fn fail_nth_move_removal(nth: i64) {
+        if nth >= 0 {
+            only_in_the_default_one("fail_nth_move_removal")
+        }
     }
 
-    pub fn fail_symlink_backend(_: bool) {
-        only_in_the_default_one("fail_symlink_backend")
+    pub fn fail_symlink_backend(fail: bool) {
+        if fail {
+            only_in_the_default_one("fail_symlink_backend")
+        }
     }
 }

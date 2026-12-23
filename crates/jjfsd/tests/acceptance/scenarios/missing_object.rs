@@ -49,7 +49,7 @@ const BOUND: Duration = Duration::from_secs(30);
 
 #[test]
 fn missing_object() {
-    harness::run("missing_object", harness::MOUNT, |implementation| {
+    harness::run_reading("missing_object", harness::MOUNT, |implementation| {
         let tree = workspace_tree();
         let mut subject = Subject::start(implementation, &tree);
 
@@ -144,6 +144,9 @@ fn missing_object() {
                 Some(libc::EIO),
                 "a not-found tree stays failed after it is back"
             );
+        }
+        if !harness::takes_changes("a snapshot") {
+            return;
         }
         check!(
             subject.snapshot().expect("snapshot").is_empty(),

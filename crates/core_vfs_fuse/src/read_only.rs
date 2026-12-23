@@ -315,6 +315,11 @@ impl<F: ReadOperations> ReadOnly<F> {
         }
     }
 
+    /// Whether the kernel may keep what it got.
+    pub(crate) fn keep(&self) -> bool {
+        self.keep
+    }
+
     pub(crate) fn fs(&self) -> &F {
         &self.fs
     }

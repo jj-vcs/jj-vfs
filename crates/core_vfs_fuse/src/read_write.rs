@@ -14,8 +14,13 @@
 
 //! Serves a file system for reading and writing.
 //!
-//! * **Reads** are those of [`ReadOnly`], with its waits and handles. The
-//!   kernel caches nothing here either, so it needs no invalidation.
+//! * **Reads** are those of [`ReadOnly`], with its waits and handles.
+//! * **The kernel caches nothing** by default ([`ReadWrite::new`]) that the
+//!   next open shows. A descriptor that stays open keeps the pages it has read,
+//!   so a change that the kernel did not make needs an invalidation of the
+//!   inode to be seen there. **Or it keeps every answer**
+//!   ([`ReadWrite::invalidated`]), but never an error, and the file system says
+//!   what else changed.
 //! * **What is not implemented is refused** with `EROFS`, one operation at a
 //!   time, and never half done. The mount itself is writable, so `access` does
 //!   not tell.
@@ -249,6 +254,7 @@ pub struct ReadWrite<F> {
 }
 
 impl<F: WriteOperations> ReadWrite<F> {
+    /// The kernel asks every time.
     pub fn new(fs: F, limits: WaitLimits) -> Self {
         Self {
             reads: ReadOnly::new(fs, limits),
@@ -261,13 +267,27 @@ impl<F: WriteOperations> ReadWrite<F> {
         self.reads.end_waits_of_killed_programs();
     }
 
+    /// The same for a file system that tells an [`Invalidator`] of each change
+    /// that the kernel did not ask for. The kernel keeps what it got, for the
+    /// timeouts of the session (see [`SessionConfig::invalidated`]) and pages
+    /// for as long as it has room. The `can_cache` of an answer does not count.
+    ///
+    /// [`Invalidator`]: crate::Invalidator
+    /// [`SessionConfig::invalidated`]: crate::SessionConfig::invalidated
+    pub fn invalidated(fs: F, limits: WaitLimits) -> Self {
+        Self {
+            reads: ReadOnly::unchanging(fs, limits),
+        }
+    }
+
     fn fs(&self) -> &F {
         self.reads.fs()
     }
 
     fn send_entry(&self, answer: Answer<EntryResult>, reply: EntryReply) {
-        self.send(answer, reply, |reply, result| match result {
-            Ok(made) => reply.entry(&uncached(made)),
+        let keep = self.reads.keep();
+        self.send(answer, reply, move |reply, result| match result {
+            Ok(made) => reply.entry(&kept(made, keep)),
             Err(error) => reply.error(&error),
         });
     }
@@ -298,12 +318,13 @@ impl<F: WriteOperations> ReadWrite<F> {
     }
 }
 
-/// Nothing tells the kernel of a later change, so it must ask again.
-fn uncached(entry: EntryResult) -> EntryResult {
+/// Without `keep` nothing tells the kernel of a later change, so it must ask
+/// again.
+fn kept(entry: EntryResult, keep: bool) -> EntryResult {
     EntryResult {
         attr: entry.attr,
-        can_cache_attr: false,
-        can_cache_name: false,
+        can_cache_attr: keep,
+        can_cache_name: keep,
     }
 }
 
@@ -390,6 +411,7 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
     ) {
         let answer = self.fs().create(caller, parent, name, mode, umask, flags);
         let (handles, caller) = (self.reads.handles(), *caller);
+        let keep = self.reads.keep();
         self.send(answer, reply, move |reply, result| match result {
             Ok(Created { entry, fh }) => {
                 let opened = Opened {
@@ -398,7 +420,7 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
                     fh,
                 };
                 handles.add(opened, caller);
-                reply.created(&uncached(entry), fh, false);
+                reply.created(&kept(entry, keep), fh, keep);
             }
             Err(error) => reply.error(&error),
         });
@@ -430,10 +452,11 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         reply: AttrReply,
     ) {
         let answer = self.fs().setattr(caller, ino, fh, changes);
-        self.send(answer, reply, |reply, result| match result {
+        let keep = self.reads.keep();
+        self.send(answer, reply, move |reply, result| match result {
             Ok(changed) => reply.attr(&AttrResult {
                 attr: changed.attr,
-                can_cache: false,
+                can_cache: keep,
             }),
             Err(error) => reply.error(&error),
         });

@@ -43,8 +43,8 @@
 //!   removed, renamed and linked. A snapshot reports that, and a checkout
 //!   brings another tree (see [`WorkspaceControl`]). The end gives jj-daemon
 //!   time to take the changes, waits for the programs without a limit, and says
-//!   what is left (see [`WritableStop`]). Unfinished are the caches, and the
-//!   mount goes on taking changes when jj-daemon has another version of jj-lib.
+//!   what is left (see [`WritableStop`]). While jj-daemon has another version
+//!   of jj-lib, it takes no changes. Unfinished are the caches.
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod kernel;
@@ -95,6 +95,7 @@ use jjfsd::settling::Settle;
 use jjfsd::settling::Stopped;
 use jjfsd::settling::close_for_good;
 use jjfsd::settling::is_settled;
+use jjfsd::settling::refuse_changes;
 use jjfsd::settling::settle_before_unmount;
 use jjfsd::settling::stop_before_the_mount;
 use jjfsd::settling::stopped;
@@ -413,8 +414,7 @@ fn serve(
     if writable.is_some() {
         tracing::warn!(
             "--writable is unfinished: the kernel caches nothing, so files cannot be read while \
-             jj-daemon is away, and the mount goes on taking changes when jj-daemon has another \
-             version of jj-lib"
+             jj-daemon is away"
         );
     }
 
@@ -541,6 +541,13 @@ impl WritableStop<'_> {
                 let settled = self.settle(&counter, CONTROL_ENDED, signals).await;
                 (ended, Err(error), settled)
             }
+        };
+        let settled = if matches!(ended, Ok(Ended::MountGone)) {
+            settled
+        } else {
+            // Programs can still write, and nobody looks after the count below.
+            let workspace = Arc::clone(&self.workspace);
+            refuse_changes(move || workspace.refuse_changes_for_good()).await && settled
         };
         let settled = close_for_good(
             &counter,

@@ -400,3 +400,37 @@ fn bytes_that_a_snapshot_holds_are_copied_before_the_write_back() {
     assert_eq!(links.load(Ordering::SeqCst), 1);
     assert_eq!(std::fs::read(&held).unwrap(), b"ONE b");
 }
+
+/// The copy that the kernel can write to is no change yet. What it writes to a
+/// rule file is one, and the rules are asked again.
+#[test]
+fn a_rule_file_counts_as_changed_only_once_something_is_stored() {
+    for store in [None, Some("*.p")] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Arc::new(Files::start_with_rules(dir.path(), "*.o\n"));
+        files.create("", "x.o", b"x");
+        let generation = files.snapshot().unwrap().snapshot_gen;
+        let overlay = files.overlay.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let noted = seen.clone();
+        files.overlay.set_test_hook(Some(Arc::new(move |point| {
+            if ["checkout:write-back", "checkout:written-back"].contains(&point) {
+                let rules = overlay.classifier().reclassify_pending();
+                let changed = overlay.current_generation() > generation;
+                noted.lock().unwrap().push((rules, changed));
+            }
+        })));
+        let kernel = Mapped::new(&files, ".gitignore", &[store]);
+        let root = files.tree(&[(".gitignore", "*.q\n*.o\n"), ("a", "old a")], &[]);
+        kernel.checkout(&root, Some(generation)).unwrap();
+        files.overlay.set_test_hook(None);
+        let stored = store.is_some();
+        assert_eq!(*seen.lock().unwrap(), [(false, false), (stored, stored)]);
+        let after = files.snapshot().unwrap();
+        let expected = match store {
+            None => map([]),
+            Some(_) => map([(".gitignore", "*.p\n"), ("x.o", "x")]),
+        };
+        assert_eq!(files.reported(&after), expected, "{store:?}");
+    }
+}

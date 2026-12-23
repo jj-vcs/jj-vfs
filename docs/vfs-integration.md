@@ -108,8 +108,8 @@ read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
 directory. Files can change on it, and files, directories and symlinks can be
-made, removed, renamed and linked. It refuses every snapshot and checkout. The
-target is a library that depends on neither fuser nor the legacy crate. Today it
+made, removed, renamed and linked, and a snapshot reports that. It refuses every
+checkout. The target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
 
@@ -398,7 +398,10 @@ A panic in a read ends no writes. The directory backend catches a panic in a
 change of a name before it gets to the core. So the directory can still be read,
 which for the root is the whole mount.
 
-**To do:** a snapshot must fail on a file that it can't read, never skip it.
+A [snapshot](../crates/jjfsd/src/core_backends/snapshot.rs) still works then, so
+that the changes can be saved, but only if it can read everything that is here.
+It fails on an entry whose state or inode lock is poisoned and names it. It never
+skips one: a file that a snapshot leaves out looks deleted.
 
 ### A stalled object read
 

@@ -395,10 +395,6 @@ impl Workspace {
     /// Lets go of what lost its last name without a request of the kernel for
     /// it, as in a checkout or a snapshot. All else is queued by the end of its
     /// last use, and so is what somebody still uses.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no snapshot and no checkout yet")
-    )]
     pub(super) fn retire_removed(self: &Arc<Self>) {
         let Some(overlay) = self.states.overlay() else {
             return;

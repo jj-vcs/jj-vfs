@@ -1,0 +1,43 @@
+# An ignored file and its second name, which the kernel wrote to by itself (passthrough). That takes privileges, so the marker is put there by hand, as the default jjfsd does before it offers the first file. Then a kill.
+# Made by tests/mount/left_behind.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a7472656520726f6f74\tf\t1700000000\t0
+|\t747265653a7472656520726f6f74\tf\t1700000001\t0
+|target\t-\t/
+f 644 1 - lent
+f 644 1 - lock
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 1600000001 overlay/data/1700000000000000001-1
++built
+f 644 1 - overlay/index
+|version\t2
+|set\ttarget\td\t\t755
+|set\ttarget/out\tf\t1700000000000000001-1\t644
+|link\ttarget/again\tf\t1700000000000000001-1\t644
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+f 644 1 - .gitignore
+|target/
+|*.o
+f 644 1 - a.txt
++alpha
+l 777 1 - link
++a.txt
+f 755 1 - run.sh
+|#!/bin/sh
+d 755 1 - src
+f 644 1 - src/lib.rs
++lib
+f 644 1 - src/old.rs
++old
+d 755 1 - target
+f 644 2 1600000001 target/again
++built
+f 644 2 1600000001 target/out
++built
+== set aside

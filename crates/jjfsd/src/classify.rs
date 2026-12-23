@@ -1763,6 +1763,13 @@ impl Classifier {
         Self::journal_set(&mut state, Some(path.to_owned()), entry);
     }
 
+    /// Whether the record at `path` is `entry`.
+    pub fn has_record(&self, path: &str, entry: &Persist) -> bool {
+        let state = self.state();
+        let journal = state.journal.as_ref();
+        journal.is_some_and(|journal| journal.record_at(path) == Some(entry))
+    }
+
     /// Whether the record at `path` is `entry` and the only one that names
     /// its bytes file.
     pub fn is_last_record(&self, path: &str, entry: &Persist) -> bool {

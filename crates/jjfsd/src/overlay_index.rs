@@ -59,6 +59,8 @@ use std::fs;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::classify::ASIDE_PREFIX;
 use crate::classify::is_aside;
@@ -291,6 +293,13 @@ pub struct Journal {
     /// The file starts with the `version` line, which every `link` line needs
     /// before it (an older jjfsd drops a line it does not know).
     versioned: bool,
+    /// How many lines the file got, and up to which of them a sync has made
+    /// them durable. What an earlier jjfsd left counts as one line.
+    written: u64,
+    synced: u64,
+    /// Which file `file` is; see [`next_file`]. The lines count on when a
+    /// rewrite replaces it.
+    which: u64,
     /// How many appends fail, for tests, and whether each writes half its
     /// line first (a short write).
     #[cfg(feature = "test-hooks")]
@@ -323,18 +332,31 @@ pub struct Journal {
     before_sync: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
+/// A number for a file that becomes an index, which no other one has: a
+/// compaction makes a new [`Journal`], and a sync of the file before must not
+/// pass for one of the new file.
+fn next_file() -> u64 {
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    FILES.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The index with lines that may not be on the disk yet.
 pub struct Unsynced {
     file: fs::File,
+    /// The last line that the file has, and which file it is; see
+    /// [`Journal::sync_ended`].
+    line: u64,
+    which: u64,
     #[cfg(feature = "test-hooks")]
     before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
 impl Unsynced {
-    /// Waits for the disk.
-    pub fn sync(self) -> io::Result<()> {
+    /// Waits for the disk. The journal has to hear of the result, see
+    /// [`Journal::sync_ended`].
+    pub fn sync(&mut self) -> io::Result<()> {
         #[cfg(feature = "test-hooks")]
-        if let Some(then) = self.before {
+        if let Some(then) = self.before.take() {
             then()?;
         }
         self.file.sync_all()
@@ -370,6 +392,9 @@ impl Journal {
             entries,
             queued: std::collections::VecDeque::new(),
             broken: false,
+            written: 1,
+            synced: 0,
+            which: next_file(),
             #[cfg(feature = "test-hooks")]
             fail_appends: (0, false),
             #[cfg(feature = "test-hooks")]
@@ -435,20 +460,29 @@ impl Journal {
         self.syncs_made
     }
 
-    /// Writes the lines still queued and syncs the file, so that every line
-    /// so far is there after a crash of the machine.
-    pub fn sync(&mut self) -> io::Result<()> {
-        self.repair()?;
-        #[cfg(feature = "test-hooks")]
-        {
-            self.syncs_made += 1;
-        }
-        self.file.sync_all()
+    /// Whether a line may not be on the disk yet.
+    pub fn has_unsynced(&self) -> bool {
+        self.has_unwritten() || self.synced < self.written
     }
 
-    /// The same, but leaves the wait for the disk to the caller, who does not
-    /// need the journal for it: a rewrite that replaces the file meanwhile
-    /// syncs the new one itself.
+    /// Notes how the [`Unsynced::sync`] of `unsynced` ended. If it `failed`,
+    /// the next use rewrites the index: the kernel reports a failed write-back
+    /// once and takes the pages for clean, so another sync of this file would
+    /// succeed without them.
+    pub fn sync_ended(&mut self, unsynced: &Unsynced, failed: bool) {
+        if unsynced.which != self.which {
+            // That says nothing of the file that is the index now.
+        } else if failed {
+            self.broken = true;
+        } else {
+            self.synced = self.synced.max(unsynced.line);
+        }
+    }
+
+    /// Writes the lines still queued. Once the result is synced, every line so
+    /// far is there after a crash of the machine. The caller waits for that,
+    /// and does not need the journal meanwhile: a rewrite that replaces the
+    /// file syncs the new one itself.
     pub fn sync_later(&mut self) -> io::Result<Unsynced> {
         self.repair()?;
         let file = self.file.try_clone()?;
@@ -458,6 +492,8 @@ impl Journal {
         }
         Ok(Unsynced {
             file,
+            line: self.written,
+            which: self.which,
             #[cfg(feature = "test-hooks")]
             before: self.before_sync.take(),
         })
@@ -557,6 +593,7 @@ impl Journal {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         self.file.write_all(line.as_bytes())?;
+        self.written += 1;
         #[cfg(feature = "test-hooks")]
         if let Some((left, then)) = self.after_appends.take() {
             if left > 1 {
@@ -581,6 +618,7 @@ impl Journal {
     /// and appends to the new file from now on.
     fn rewrite_from_memory(&mut self) -> io::Result<()> {
         rewrite(&self.path, &self.entries)?;
+        self.which = next_file();
         // The handle names the replaced file now: nothing may be appended to
         // it, should the new one not open.
         self.broken = true;
@@ -588,6 +626,9 @@ impl Journal {
         self.queued.clear();
         self.broken = false;
         self.versioned = true;
+        // Its bytes are on the disk, but its name may not be: `rewrite` only
+        // logs that.
+        self.written += 1;
         Ok(())
     }
 
@@ -1718,6 +1759,31 @@ mod tests {
             load(&path).unwrap().keys().collect::<Vec<_>>(),
             ["a", "c", "queued"]
         );
+    }
+
+    /// A rewrite can replace the file while a sync of it waits for the disk.
+    #[test]
+    fn a_sync_of_a_replaced_index_says_nothing_about_the_new_one() {
+        for failed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut journal = Journal::open(&dir.path().join("index"), BTreeMap::new()).unwrap();
+            for name in ["a", "b", "c"] {
+                journal.set(name, &file(name)).unwrap();
+            }
+            let mut old = journal.sync_later().unwrap();
+            journal.mark_broken();
+            journal.repair().unwrap();
+            // Its lines are on the disk, but maybe not its name.
+            assert!(journal.has_unsynced());
+            old.sync().unwrap();
+            journal.sync_ended(&old, failed);
+            assert!(journal.has_unsynced(), "failed: {failed}");
+            assert!(!journal.has_unwritten(), "failed: {failed}");
+            let mut new = journal.sync_later().unwrap();
+            new.sync().unwrap();
+            journal.sync_ended(&new, false);
+            assert!(!journal.has_unsynced(), "failed: {failed}");
+        }
     }
 
     /// The entries after a start on `index`, and what no path could take.

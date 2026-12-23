@@ -100,6 +100,9 @@ pub struct RegisteredFile {
     pub pull_urgency: PullUrgency,
 }
 
+/// The wait for the disk of an `fsyncdir`.
+pub type DirectorySync = Box<dyn FnOnce() -> VfsResult<()> + Send>;
+
 /// Operations on one directory node (README, "DirectoryBackend").
 pub trait DirectoryBackend: Send {
     /// Returns whether the directory has no entries besides `.` and `..`.
@@ -229,15 +232,17 @@ pub trait DirectoryBackend: Send {
         Ok(())
     }
 
-    /// Makes the directory's changes durable (`fsyncdir`). Default: nothing
-    /// to do. The handle is the one `opendir` returned.
+    /// Returns what makes the directory's changes durable (`fsyncdir`), `None`
+    /// if there is nothing to do. It runs with no lock held: a disk can take
+    /// long, and the directory stays in use meanwhile. The handle is the one
+    /// `opendir` returned.
     fn fsyncdir(
         &mut self,
         _context: &FsContext<'_>,
         _directory_handle: FileHandle,
         _datasync: bool,
-    ) -> VfsResult<()> {
-        Ok(())
+    ) -> VfsResult<Option<DirectorySync>> {
+        Ok(None)
     }
 
     /// Creates a regular file (or another non-directory node of `kind`) and

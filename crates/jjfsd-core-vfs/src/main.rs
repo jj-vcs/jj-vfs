@@ -37,10 +37,15 @@
 //!   Their files fail after it, and nothing can be lost.
 //! * **Exit status:** 0 after a stop, 1 after an error, 2 for a bad command
 //!   line. Never `jjfsd`'s 3 (changes left behind).
+//! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
+//!   jjfsd left in the state directory, too, and the kernel caches nothing.
+//!   Every new change is refused, and so are snapshots and checkouts (see
+//!   [`RefusingControl`]).
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod mounted;
 
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
@@ -55,6 +60,7 @@ use core_vfs::core_vfs::vfs_core::VfsCore;
 use core_vfs_fuse::Detached;
 use core_vfs_fuse::Invalidator;
 use core_vfs_fuse::ReadOnly;
+use core_vfs_fuse::ReadWrite;
 use core_vfs_fuse::Session;
 use core_vfs_fuse::SessionConfig;
 use core_vfs_fuse::TransportError;
@@ -62,13 +68,16 @@ use core_vfs_fuse::WaitLimits;
 use jjfsd::clean_times::CleanTimes;
 use jjfsd::cli::Args;
 use jjfsd::cli::version_report;
+use jjfsd::control::ControlHandler;
 use jjfsd::control::ControlOptions;
 use jjfsd::control::DirtySignal;
 use jjfsd::control::run_control_with;
 use jjfsd::core_backends::CommittedTree;
 use jjfsd::marker::MarkerConfig;
+use jjfsd::overlay::Overlay;
 use jjfsd::read_only_control::ReadOnlyControl;
 use jjfsd::read_only_state::ReadOnlyState;
+use jjfsd::refusing_control::RefusingControl;
 use jjfsd::settings::SettingsHandle;
 use jjfsd::startup::Connected;
 use jjfsd::startup::Exit;
@@ -102,16 +111,19 @@ const WAIT_LIMITS: WaitLimits = WaitLimits {
     large_content: NonZeroUsize::new(128).expect("not zero"),
 };
 
+/// The name of the hidden option that serves local changes, too.
+const WRITABLE: &str = "writable";
+
 fn main() -> ExitCode {
-    let args = match parse_args() {
-        Ok(args) => args,
+    let (args, writable) = match parse_args() {
+        Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{NAME}: {error}");
             return ExitCode::from(2);
         }
     };
     let _spans = init_tracing();
-    match run(args) {
+    match run(args, writable) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{NAME}: {error}");
@@ -166,31 +178,45 @@ fn command() -> clap::Command {
                  only 1 is possible. Requests that wait for jj-daemon take none of them.",
             )
         })
+        .arg(
+            clap::Arg::new(WRITABLE)
+                .long(WRITABLE)
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
 }
 
-/// The arguments, checked for what this binary cannot do. Exits by itself on
-/// `--help`, `--version` and arguments that clap refuses.
-fn parse_args() -> Result<Args, String> {
+/// The arguments, checked for what this binary cannot do, and whether to serve
+/// local changes. Exits by itself on `--help`, `--version` and arguments that
+/// clap refuses.
+fn parse_args() -> Result<(Args, bool), String> {
     let matches = command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Passthrough is never used, but a bad value is as wrong here as there.
     args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
-    Ok(args)
+    Ok((args, matches.get_flag(WRITABLE)))
 }
 
-fn run(args: Args) -> VfsResult<()> {
+fn run(args: Args, writable: bool) -> VfsResult<()> {
     validate_workspace(&args.workspace)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| VfsError::internal("cannot start the runtime").with_source(error))?;
-    let result = serve(&args, runtime.handle());
+    let result = serve(&args, writable, runtime.handle());
     // Whatever still runs has nobody to answer to.
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
 }
 
-fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
+/// The state directory, locked, as the mount uses it.
+enum State {
+    /// Holds no changes.
+    ReadOnly(#[expect(dead_code, reason = "holds the lock")] ReadOnlyState),
+    Writable(Arc<Overlay>),
+}
+
+fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
     let Places {
         socket,
         mount,
@@ -202,7 +228,17 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
         root_tree_id,
     } = runtime.block_on(connect(&socket, &args.workspace))?;
     create_private_dir(&state_dir)?;
-    let state = ReadOnlyState::open(&state_dir).map_err(|error| {
+    // Before anything computes how many files it may hold open.
+    jjfsd::overlay::raise_open_file_limit();
+    let (dirty_signal, dirty_receiver) = DirtySignal::new();
+    let state = if writable {
+        Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal)
+            .map(|overlay| State::Writable(Arc::new(overlay)))
+    } else {
+        // Nothing raises the signal: there are no changes to announce.
+        ReadOnlyState::open(&state_dir).map(State::ReadOnly)
+    };
+    let state = state.map_err(|error| {
         VfsError::failed_precondition(format!(
             "cannot use --state-dir {}: {error}",
             state_dir.display()
@@ -211,10 +247,8 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
     // Never dropped: the lock goes with the process. A stop that is cut short
     // returns from here while the session still answers and notes file times,
     // and the next jjfsd must not open them before that has ended.
-    std::mem::forget(state);
+    let state = ManuallyDrop::new(state);
 
-    // Before the tree computes how many files it may hold open.
-    jjfsd::overlay::raise_open_file_limit();
     let tree = CommittedTree {
         cas,
         workspace: args.workspace.clone(),
@@ -223,10 +257,23 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
             daemon_socket: socket,
             workspace: args.workspace.clone(),
         }),
-        times: Some(Arc::new(CleanTimes::open(&state_dir))),
+        times: match *state {
+            State::ReadOnly(_) => Some(Arc::new(CleanTimes::open(&state_dir))),
+            State::Writable(_) => None,
+        },
         owner: mount_owner(),
     };
-    let workspace = tree.open(runtime)?;
+    let (workspace, handler): (_, Arc<dyn ControlHandler>) = match &*state {
+        State::ReadOnly(_) => (
+            tree.open(runtime)?,
+            Arc::new(ReadOnlyControl::new(root_tree_id)),
+        ),
+        State::Writable(overlay) => {
+            let workspace = tree.open_with_changes(overlay.clone(), runtime)?;
+            workspace.restore_links();
+            (workspace, Arc::new(RefusingControl::new(root_tree_id)))
+        }
+    };
 
     // Before mounting, so a failure leaves nothing to unmount.
     let mut signals = {
@@ -235,13 +282,11 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
             VfsError::internal("cannot install signal handlers").with_source(error)
         })?
     };
-    // Nothing raises it: there are no changes to announce.
-    let (_dirty_signal, dirty_receiver) = DirtySignal::new();
     let settings = SettingsHandle::new();
     let mut control = runtime.spawn(run_control_with(
         channel,
         args.workspace.clone(),
-        Arc::new(ReadOnlyControl::new(root_tree_id)),
+        handler,
         dirty_receiver,
         ControlOptions {
             settings: settings.clone(),
@@ -268,12 +313,20 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
 
     let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
     let (mounted, session_over) = MountedWorkspace::new(workspace);
-    let session = Session::mount(
-        Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),
-        &mount,
-        &SessionConfig::unchanging(NAME, workers),
-        &Invalidator::new(),
-    );
+    let session = match *state {
+        State::ReadOnly(_) => Session::mount(
+            Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),
+            &mount,
+            &SessionConfig::unchanging(NAME, workers),
+            &Invalidator::new(),
+        ),
+        State::Writable(_) => Session::mount(
+            Arc::new(ReadWrite::new(mounted, WAIT_LIMITS)),
+            &mount,
+            &SessionConfig::with_long_waits(NAME, workers),
+            &Invalidator::new(),
+        ),
+    };
     let session = match session {
         Ok(session) => session,
         Err(error) => {
@@ -284,10 +337,17 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
     tracing::info!(
         workspace = %args.workspace,
         mount = %mount.display(),
-        "mounted read-only by {NAME}"
+        "mounted {} by {NAME}",
+        if writable { "read-write" } else { "read-only" }
     );
+    if writable {
+        tracing::warn!(
+            "--writable is unfinished: this mount shows the local changes in the state directory, \
+             and refuses every new change, every snapshot and every checkout"
+        );
+    }
 
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let (exit, gone) = tokio::select! {
             // It says so once nothing is mounted at our path.
             exit = wait_for_exit(&mount, &mut control, &mut signals) => {
@@ -322,7 +382,13 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
         )
         .await
         .and(result)
-    })
+    });
+    // What the end of the overlay would do, which never comes, see above.
+    if let State::Writable(overlay) = &*state {
+        overlay.repair_index_at_shutdown();
+        overlay.clean_times().sync();
+    }
+    result
 }
 
 /// How long to wait for the mount to leave the tree, which is quick, when the

@@ -32,6 +32,7 @@ use crate::content::FAILURE_HOLD;
 use crate::content::WINDOW_BYTES;
 use crate::fake_cas::Rpc;
 
+mod descriptor;
 mod ranges;
 
 const WINDOW: usize = WINDOW_BYTES as usize;

@@ -300,6 +300,9 @@ pub struct Journal {
     /// The last append failed by `fail_appends`.
     #[cfg(feature = "test-hooks")]
     injected: bool,
+    /// The next open of a rewritten index fails.
+    #[cfg(feature = "test-hooks")]
+    fail_reopen: bool,
 }
 
 impl Journal {
@@ -343,6 +346,8 @@ impl Journal {
             full_until_reserve_released: false,
             #[cfg(feature = "test-hooks")]
             injected: false,
+            #[cfg(feature = "test-hooks")]
+            fail_reopen: false,
         })
     }
 
@@ -360,6 +365,13 @@ impl Journal {
     pub fn fail_appends_after(&mut self, pass: usize, count: usize) {
         self.fail_appends = (count, false);
         self.pass_appends = pass;
+    }
+
+    /// Makes the next open of a rewritten index fail, as with too many open
+    /// files: the index is replaced, but not opened.
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_next_reopen(&mut self) {
+        self.fail_reopen = true;
     }
 
     /// How many times the file was synced so far.
@@ -474,11 +486,30 @@ impl Journal {
         if !self.broken {
             return self.write_queued();
         }
+        self.rewrite_from_memory()
+    }
+
+    /// Replaces the index with what memory holds, the queued lines included,
+    /// and appends to the new file from now on.
+    fn rewrite_from_memory(&mut self) -> io::Result<()> {
         rewrite(&self.path, &self.entries)?;
-        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        // The handle names the replaced file now: nothing may be appended to
+        // it, should the new one not open.
+        self.broken = true;
+        self.reopen()?;
         self.queued.clear();
         self.broken = false;
         self.versioned = true;
+        Ok(())
+    }
+
+    /// Opens the index that [`rewrite`] put in place.
+    fn reopen(&mut self) -> io::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if std::mem::take(&mut self.fail_reopen) {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
         Ok(())
     }
 
@@ -492,12 +523,7 @@ impl Journal {
             return Ok(());
         }
         // Lines queued earlier are in memory too: the rewrite holds them.
-        rewrite(&self.path, &self.entries)?;
-        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
-        self.queued.clear();
-        self.broken = false;
-        self.versioned = true;
-        Ok(())
+        self.rewrite_from_memory()
     }
 
     /// Whether some change is not on disk yet: lines queued, or a rewrite
@@ -585,8 +611,12 @@ impl Journal {
     }
 
     /// Records `changes` before they are made, as one append: a refusal
-    /// leaves none of them, a crash cannot keep part of them; see
-    /// [`Self::append_ahead`].
+    /// leaves none of them. The append is not atomic across a crash: each line
+    /// replays on its own, so a crash that cuts the append between two lines
+    /// keeps the earlier changes without the later ones (and a line cut in
+    /// the middle is dropped). A record left set aside that way is dropped by
+    /// the next start: a file's bytes go to `lost-`, a symlink's target is
+    /// gone. See [`Self::append_ahead`].
     pub fn changes_ahead(&mut self, changes: &[Change]) -> io::Result<()> {
         let line = self.lines_of(changes);
         self.append_ahead(&line, |journal| {
@@ -1203,6 +1233,32 @@ mod tests {
         journal.repair().unwrap();
         assert!(journal.queued.is_empty());
         assert_eq!(load(&path).unwrap(), journal.entries);
+    }
+
+    /// The rewrite that adds the `version` header replaces the file; when the
+    /// new one cannot be opened, the handle names the old one, and a line
+    /// appended to it would be gone after a restart.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_reopen_for_the_header_never_appends_to_the_replaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+        journal.set("a", &file("1")).unwrap();
+        journal.fail_appends(1, false);
+        journal.set("queued", &file("2")).unwrap_err();
+        journal.fail_next_reopen();
+        // A further name of `a`: a `link` line, which needs the header.
+        let error = journal.set_ahead("b", &file("1")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{error}");
+        assert!(!journal.holds("b"));
+        assert!(journal.has_unwritten(), "the file is to be opened again");
+        journal.set("c", &file("3")).unwrap();
+        assert!(!journal.has_unwritten());
+        assert_eq!(
+            load(&path).unwrap().keys().collect::<Vec<_>>(),
+            ["a", "c", "queued"]
+        );
     }
 
     #[test]

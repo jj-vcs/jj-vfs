@@ -12,41 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Entry point of `jjfsd-core-vfs`: serves the committed tree of a jj workspace
-//! as a FUSE mount, through the `core_vfs` dispatcher and for reading only.
-//! Neither it nor the default `jjfsd` falls back to the other.
+//! Entry point of `jjfsd-core-vfs`: serves a jj workspace as a FUSE mount,
+//! through the `core_vfs` dispatcher. Neither it nor the default `jjfsd` falls
+//! back to the other.
 //!
 //! * **The options and the start of `jjfsd`**, with a help that says what
 //!   differs ([`command`]). Nothing is mounted before jj-daemon's `Settings`
 //!   have arrived and passed.
 //! * **Which one runs:** `--version` says `dispatcher: core_vfs`, and [`NAME`]
 //!   is the source of the mount and stands in the log.
-//! * **Local changes are never hidden:** it does not start on a state directory
-//!   that holds any (see [`ReadOnlyState`]). It keeps only file times there.
-//! * **A snapshot finds no changes**, so `jj` commands work as long as they
-//!   leave the tree of `@` alone. A checkout to another tree is refused (see
-//!   [`ReadOnlyControl`]).
+//! * **Changes:** the mount shows what an earlier jjfsd left in the state
+//!   directory, too. Files can change, and files, directories and symlinks can
+//!   be made, removed, renamed and linked. A snapshot reports that, and a
+//!   checkout brings another tree (see [`WorkspaceControl`]). While jj-daemon
+//!   has another version of jj-lib, the mount takes no changes.
 //! * **The kernel keeps what it read:** names, attributes, symlink targets and
-//!   pages, so reading again costs no request. A mount for reading only shows
-//!   one tree from its start to its end, so nothing has to be invalidated. With
-//!   `--writable` whatever changes something that the kernel did not ask for
-//!   says so (see [`kernel`] and [`mounted`]). Errors are never kept.
+//!   pages, so reading again costs no request. Whatever changes something that
+//!   the kernel did not ask for says so (see [`kernel`] and [`mounted`]).
+//!   Errors are never kept.
 //! * **The end:** a signal, an unmount from outside, an abort of the FUSE
-//!   connection, or the end of the `Control` stream. The mount leaves the tree
-//!   at once. Programs that still use it are served until the last one lets go,
-//!   with a limit after a signal and the end of the stream (see [`finish`]).
-//!   Their files fail after it, and nothing can be lost. What a killed program
-//!   waits for is given up (see [`KilledPrograms`]).
+//!   connection, or the end of the `Control` stream. jj-daemon gets time to
+//!   take the changes, programs that still use the mount are waited for without
+//!   a limit, and the log says what is left (see [`WritableStop`]). What a
+//!   killed program waits for is given up (see [`KilledPrograms`]).
 //! * **Exit status:** 0 after a stop, 1 after an error, 2 for a bad command
-//!   line. With `--writable` also `jjfsd`'s 3: changes are left behind.
-//! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
-//!   jjfsd left in the state directory, too. Files can change, and files,
-//!   directories and symlinks can be made, removed, renamed and linked. A
-//!   snapshot reports that, and a checkout brings another tree (see
-//!   [`WorkspaceControl`]). The end gives jj-daemon time to take the changes,
-//!   waits for the programs without a limit, and says what is left (see
-//!   [`WritableStop`]). While jj-daemon has another version of jj-lib, the
-//!   mount takes no changes. Unfinished: not every acceptance test passes yet.
+//!   line, 3 if changes are left behind.
+//! * **`--read-only`** serves the committed tree alone.
+//!   * Local changes are never hidden: it does not start on a state directory
+//!     that holds any (see [`ReadOnlyState`]). It keeps only file times there.
+//!   * A snapshot finds no changes, so `jj` commands work as long as they leave
+//!     the tree of `@` alone. A checkout to another tree is refused (see
+//!     [`ReadOnlyControl`]). So the mount shows one tree from its start to its
+//!     end, and nothing has to be invalidated.
+//!   * At the end the mount leaves the tree at once. After a signal and the end
+//!     of the stream, programs that still use it are served for a limited time
+//!     (see [`finish`]). Their files fail after it, and nothing can be lost.
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod kernel;
@@ -132,8 +132,8 @@ const WAIT_LIMITS: WaitLimits = WaitLimits {
     large_content: NonZeroUsize::new(128).expect("not zero"),
 };
 
-/// The name of the hidden option that serves local changes, too.
-const WRITABLE: &str = "writable";
+/// The name of the option that serves the committed tree alone.
+const READ_ONLY: &str = "read-only";
 
 /// The name of the hidden option with the seconds that reads may hold up a
 /// checkout, for tests: see [`READS_MAY_TAKE`].
@@ -161,33 +161,31 @@ fn main() -> ExitCode {
 /// The command line of `jjfsd`, so that one that works there works here, as far
 /// as it can. The help says what the options do here.
 fn command() -> clap::Command {
-    let about = "Serves the committed files of one jj workspace from jj-daemon as a FUSE mount, \
-                 for reading only";
     // clap keeps a `&'static str`; this runs once per process.
     let version: &'static str = version_report::<VfsCore>().leak();
     let help = |arg: clap::Arg, text: &'static str| arg.help(text).long_help(text);
     Args::command()
         .name(NAME)
-        .about(about)
-        .long_about(about)
         .long_version(version)
         .mut_arg("state_dir", |arg| {
             help(
                 arg,
-                "The state directory of `jjfsd` for this workspace, for the file times it showed. \
-                 This binary keeps those up to date, adds a `lock` file, and makes the directory \
-                 private (mode 0700). It changes nothing else there, and does not start if there \
-                 are local changes or ignored files in it. Default: the same as for `jjfsd`, \
-                 under `$XDG_STATE_HOME`.",
+                "Where the changes are kept until they are in a commit, with the ignored files \
+                 and the file times. Made private (mode 0700). `jjfsd` can use the same one, but \
+                 not at the same time. Default: the same as for `jjfsd`, under `$XDG_STATE_HOME`.",
             )
         })
         .mut_arg("shutdown_wait", |arg| {
             help(
                 arg,
-                "After SIGINT, SIGTERM, SIGHUP or SIGQUIT, or when jj-daemon does not serve the \
-                 workspace any more, how long to go on serving programs that still use the mount, \
-                 in seconds. The mount leaves the tree at once. A second signal ends the wait. \
-                 After an unmount from outside there is no limit.",
+                "On SIGINT, SIGTERM, SIGHUP or SIGQUIT, or an unmount from outside, with changes \
+                 that no checkout has retired, how long to wait for jj-daemon to snapshot and \
+                 check them out, in seconds. A snapshot or checkout that still runs, or is still \
+                 to come, extends the wait, up to three times this long. A second signal ends it. \
+                 If changes are left behind, or ignored files that no snapshot could check, the \
+                 exit status is 3, and the next start shows new and edited files again. With \
+                 --read-only: how long to go on serving programs that still use the mount after a \
+                 signal, or when jj-daemon does not serve the workspace any more.",
             )
         })
         .mut_arg("no_passthrough", |arg| {
@@ -204,17 +202,19 @@ fn command() -> clap::Command {
                  only 1 is possible. Requests that wait for jj-daemon take none of them.",
             )
         })
-        .arg(
-            clap::Arg::new(WRITABLE)
-                .long(WRITABLE)
-                .hide(true)
+        .arg(help(
+            clap::Arg::new(READ_ONLY)
+                .long(READ_ONLY)
                 .action(clap::ArgAction::SetTrue),
-        )
+            "Serve the committed files alone, for reading only: every change is refused, and so \
+             is a checkout to another tree. Does not start if the state directory holds changes \
+             or ignored files, and changes nothing there but the file times.",
+        ))
         .arg(
             clap::Arg::new(READS_MAY_HOLD)
                 .long(READS_MAY_HOLD)
                 .hide(true)
-                .requires(WRITABLE)
+                .conflicts_with(READ_ONLY)
                 .value_parser(clap::value_parser!(u64).range(1..=60)),
         )
 }
@@ -234,7 +234,7 @@ fn parse_args() -> Result<(Args, Option<Writable>), String> {
     // Passthrough is never used, but a bad value is as wrong here as there.
     args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
     let limit = matches.get_one(READS_MAY_HOLD).copied();
-    let writable = matches.get_flag(WRITABLE).then(|| Writable {
+    let writable = (!matches.get_flag(READ_ONLY)).then(|| Writable {
         reads_may_take: limit.map_or(READS_MAY_TAKE, Duration::from_secs),
     });
     Ok((args, writable))
@@ -403,9 +403,6 @@ fn serve(
         "mounted {} by {NAME}",
         if writable.is_some() { "read-write" } else { "read-only" }
     );
-    if writable.is_some() {
-        tracing::warn!("--writable is unfinished: not every acceptance test passes with it yet");
-    }
 
     let (exit, gone) = runtime.block_on(async {
         tokio::select! {

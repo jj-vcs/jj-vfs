@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Checkouts on a `--writable` mount: what they show, that no write is lost
+//! Checkouts on a writable mount: what they show, that no write is lost
 //! when something goes wrong while one runs, and what happens to who uses a
 //! file that is replaced.
 
@@ -492,8 +492,8 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     }
     let mut daemon = RemoteDaemon::start(Some(Duration::from_millis(20)));
     let place = Place::new();
-    let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
-    let ours = place.start_command(Which::CoreVfs, command.arg("--writable"));
+    let mut command = place.writable_command_to(&daemon.socket(), &place.state());
+    let ours = place.start_command(Which::CoreVfs, &mut command);
     let (path, big) = (place.mount().join("a.txt"), place.mount().join("big-0"));
     fs::write(&path, "one").unwrap();
 

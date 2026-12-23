@@ -361,8 +361,8 @@ fn a_request_waits_until_jjfsd_has_attached() {
     let daemon = RemoteDaemon::slow_to_attach(Duration::from_millis(500));
     daemon.ask();
     let place = Place::new();
-    let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
-    let ours = place.start_command(Which::CoreVfs, command.arg("--writable"));
+    let mut command = place.writable_command_to(&daemon.socket(), &place.state());
+    let ours = place.start_command(Which::CoreVfs, &mut command);
     assert_eq!(daemon.answer(), "{}");
     stop(ours);
 }

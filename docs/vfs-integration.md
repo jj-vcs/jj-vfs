@@ -34,8 +34,8 @@ core could offer.
 The legacy binary uses core_vfs_reimpl and stays the default.
 The candidate binary uses core_vfs for the entire mount. Keep writable
 mounts on the default until every required operation passes. The
-candidate, [jjfsd-core-vfs](../crates/jjfsd-core-vfs/src/main.rs), mounts
-read-only to test reads. Extracting the adapter alone leaves
+candidate, [jjfsd-core-vfs](../crates/jjfsd-core-vfs/src/main.rs), takes
+changes too, and mounts read-only with `--read-only`. Extracting the adapter alone leaves
 the legacy store lock in place. Asking for core hooks first would commit
 maintainers to an API before a consumer demonstrates the need.
 
@@ -104,12 +104,12 @@ flowchart TD
 
 Cargo features do not select the dispatcher. Each binary crate depends on
 exactly one, so a build cannot select both or neither by mistake. The
-read-only candidate refuses a checkout to another tree, and does not start on
-a state directory with unsaved changes or ignored files. Its hidden
-`--writable` is unfinished: it does start there and serves what is in the
-directory. Files can change on it, and files, directories and symlinks can be
-made, removed, renamed and linked. A snapshot reports that, and a checkout brings
-another tree. A stop [settles](../crates/jjfsd/src/settling.rs) as in the default
+candidate serves what an earlier jjfsd left in the state directory. Files can
+change on it, and files, directories and symlinks can be made, removed, renamed
+and linked. A snapshot reports that, and a checkout brings another tree. With
+`--read-only` it serves the committed tree alone: it refuses a checkout to
+another tree, and does not start on a state directory with unsaved changes or
+ignored files. A stop [settles](../crates/jjfsd/src/settling.rs) as in the default
 jjfsd. The kernel keeps names, attributes and pages as with the default jjfsd,
 and is told of each change that it did not ask for. When jjfsd cannot take what a
 program stored through a mapping, on a full disk, say, others may see that data

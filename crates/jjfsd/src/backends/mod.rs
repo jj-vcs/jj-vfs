@@ -17,6 +17,7 @@
 //!
 //! [`CasClient`]: crate::cas::CasClient
 
+pub(crate) mod checkout;
 pub mod jj_directory;
 pub mod jj_file;
 pub mod jj_symlink;

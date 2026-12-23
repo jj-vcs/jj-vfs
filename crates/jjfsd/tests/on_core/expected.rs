@@ -101,10 +101,6 @@ const UNREADABLE: Why = Documented(
     "a directory in which an earlier jjfsd left something fails the snapshot while it cannot be \
      read. The default dispatcher leaves out what it holds",
 );
-const NO_PATH: Why = Fault(
-    "a symlink in the place of a tracked name goes to `lost-*` after a restart, but nothing there \
-     says its path",
-);
 const STORE_LOCK: Why =
     ByHand("holds the lock of the inode store to see whether a snapshot walks. See `by_hand`");
 const SYMLINK_SERVED: Why = Documented(
@@ -277,6 +273,14 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_links::a_checkout_that_tracks_a_live_name_never_shares_bytes_with_a_waiting_one", UNREADABLE),
     ("write_overlay_links::a_compaction_while_a_name_waits_keeps_its_record_and_bytes", UNREADABLE),
     ("write_overlay_links::a_file_is_not_made_visible_while_a_name_of_it_waits_to_be_linked", UNREADABLE),
+    ("write_overlay_links::a_claimed_name_keeps_the_bytes_that_another_name_leaves", NO_WAITING),
+    ("write_overlay_links::a_claimed_name_keeps_the_bytes_that_a_checkout_takes_from_another_name", NO_WAITING),
+    ("write_overlay_links::a_claimed_name_keeps_the_bytes_that_another_claimed_name_leaves", NO_WAITING),
+    ("write_overlay_links::a_name_that_is_claimed_during_a_checkout_does_not_lose_the_bytes", NO_WAITING),
+    ("write_overlay_links::a_waiting_name_whose_place_was_taken_does_not_come_back_at_a_start", NO_WAITING),
+    ("write_overlay_links::a_waiting_name_comes_back_after_a_failure_on_a_full_disk", NO_WAITING),
+    ("write_overlay_links::a_waiting_name_that_gave_way_is_in_origins_with_the_last_one", NO_WAITING),
+    ("write_overlay_links::a_waiting_name_whose_place_is_taken_keeps_its_path_on_a_full_disk", NO_WAITING),
     ("write_overlay_links::a_checkout_after_a_waiting_last_name_came_back_shows_its_bytes_as_a_change", NO_WAITING),
     ("write_overlay_links::a_checkout_that_tracks_a_waiting_name_keeps_the_other_name", NO_WAITING),
     ("write_overlay_links::a_checkout_that_tracks_the_last_waiting_name_shows_the_tree_and_sets_the_bytes_aside", NO_WAITING),
@@ -306,8 +310,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_snapshot::a_walk_that_finds_nothing_marks_the_workspace_clean", STORE_LOCK),
     ("write_snapshot::every_change_needs_a_walk_again", STORE_LOCK),
     ("write_snapshot::a_failed_walk_deletes_its_pins_and_announces_again", ByHand("breaks the backend of a file. See `snapshot/tests.rs`: `a_failed_upload_loses_nothing_and_leaves_no_pin`")),
-    ("write_symlink_restart::crash_a_retargeted_symlink_no_snapshot_saw_survives", NO_PATH),
-    ("write_symlink_restart::crash_a_symlink_replacing_a_file_no_snapshot_saw_survives", NO_PATH),
     ("write_symlink_restart::control_a_new_file_no_snapshot_saw_is_kept_after_a_crash", SYMLINK_SERVED),
     ("write_symlink_restart::crash_a_new_symlink_no_snapshot_saw_survives", SYMLINK_SERVED),
     ("write_symlink_restart::crash_a_symlink_changed_after_the_last_walk_is_recorded", SYMLINK_SERVED),

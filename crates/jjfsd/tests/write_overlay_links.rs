@@ -1800,3 +1800,254 @@ fn a_rename_refused_on_a_full_disk_gives_the_waiting_name_back() {
     let m = m.restart(root);
     assert_eq!(m.read("src/x.o"), b"object", "lost: {:?}", lost_files(&m));
 }
+
+/// The paths that `origins` in the `lost-*` directories name.
+fn origins(m: &Mount) -> Vec<String> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(m.env.state_dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("lost-") {
+            let text = std::fs::read_to_string(entry.path().join("origins"));
+            let text = text.unwrap_or_default();
+            let path = |line: &str| line.rsplit('\t').next().unwrap_or_default().to_owned();
+            paths.extend(text.lines().map(path));
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// The place of a waiting name, the last record of its bytes, is taken. If
+/// `lost-*` cannot be written, the index still says which path the bytes had.
+#[test]
+fn a_waiting_name_whose_place_is_taken_keeps_its_path_on_a_full_disk() {
+    for full in [false, true] {
+        let (m, root) = restart_with_a_waiting_name();
+        m.unlink("target/a.o");
+        jjfsd::overlay::fail_lost_dirs(full);
+        m.write("src/x.o", b"NEW");
+        snap(&m);
+        // Nothing but the index knows the path then.
+        m.env.overlay.classifier().set_compaction_slack(0);
+        m.env.overlay.compact_index();
+        jjfsd::overlay::fail_lost_dirs(false);
+        let m = m.restart(root);
+        snap(&m);
+        assert_eq!(m.read("src/x.o"), b"NEW", "full: {full}");
+        assert_eq!(origins(&m), ["src/x.o"], "full: {full}, {}", index(&m));
+        assert_eq!(bytes_set_aside(&m), [b"object".to_vec()], "full: {full}");
+    }
+}
+
+/// The same, but what takes the place then fails: the name waits again.
+#[test]
+fn a_waiting_name_comes_back_after_a_failure_on_a_full_disk() {
+    let (m, root) = restart_with_a_waiting_name();
+    m.write("target/other.o", b"other");
+    m.unlink("target/a.o");
+    let before = records(&m);
+    jjfsd::overlay::fail_lost_dirs(true);
+    jjfsd::backends::jj_directory::fail_add_child(true);
+    assert!(m.link("target/other.o", "src/x.o").is_err());
+    jjfsd::backends::jj_directory::fail_add_child(false);
+    jjfsd::overlay::fail_lost_dirs(false);
+    assert_eq!(records(&m), before);
+    snap(&m);
+    assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+    let m = m.restart(root);
+    assert_eq!(m.read("src/x.o"), b"object", "lost: {:?}", lost_files(&m));
+}
+
+/// The bytes that were set aside, without `origins`.
+fn bytes_set_aside(m: &Mount) -> Vec<Vec<u8>> {
+    let mut files = lost_files(m);
+    files.retain(|bytes| !bytes.starts_with(b"overlay/"));
+    files
+}
+
+/// The tree takes the names of a file one at a time. Only the last one moves
+/// the bytes, but `origins` names both.
+#[test]
+fn names_that_give_way_one_at_a_time_are_all_in_origins() {
+    let (m, _root) = mount();
+    m.mkdir("one");
+    m.mkdir("two");
+    m.write("one/x.o", b"object");
+    m.link("one/x.o", "two/x.o").unwrap();
+    let mut extra: Vec<(&str, &[u8])> = Vec::new();
+    for name in ["one", "two"] {
+        extra.push((name, b"committed"));
+        let root = root_with(&m, "*.o\n", &extra);
+        let generation = snap(&m).1;
+        m.handler().checkout(&root, Some(generation)).unwrap();
+        assert_eq!(m.read(name), b"committed");
+    }
+    assert_eq!(bytes_set_aside(&m), [b"object".to_vec()]);
+    assert_eq!(origins(&m), ["one/x.o", "two/x.o"]);
+}
+
+/// The same for a waiting name that gives way first.
+#[test]
+fn a_waiting_name_that_gave_way_is_in_origins_with_the_last_one() {
+    let (m, _root) = restart_with_a_waiting_name();
+    m.write("src/x.o", b"NEW");
+    let root = root_with(&m, "*.o\n", &[("target", b"a file")]);
+    let generation = snap(&m).1;
+    m.handler().checkout(&root, Some(generation)).unwrap();
+    assert_eq!(bytes_set_aside(&m), [b"object".to_vec()]);
+    assert_eq!(origins(&m), ["src/x.o", "target/a.o"]);
+}
+
+/// A new entry takes the place of a waiting name and then fails. Meanwhile the
+/// other name of the file is removed, and its bytes with it unless something
+/// says that they may be needed again.
+#[test]
+fn a_claimed_name_keeps_the_bytes_that_another_name_leaves() {
+    for fails in [true, false] {
+        let (m, root) = restart_with_a_waiting_name();
+        let overlay = &m.env.overlay;
+        let claimed = overlay.claim_waiting("src", "x.o");
+        assert_eq!(claimed.len(), 1);
+        // Another thread, whose directory the claim does not lock.
+        m.unlink("target/a.o");
+        if fails {
+            overlay.restore_waiting(claimed);
+            snap(&m);
+            assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+            let m = m.restart(root);
+            assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+        } else {
+            drop(claimed);
+            assert!(data_files(&m).is_empty(), "nobody names them any more");
+        }
+    }
+}
+
+/// While a new entry takes the place of a waiting name, a checkout replaces the
+/// directory with the file's other name. The bytes are the waiting name's, too,
+/// if the new entry fails after all.
+#[test]
+fn a_claimed_name_keeps_the_bytes_that_a_checkout_takes_from_another_name() {
+    for fails in [true, false] {
+        let (m, _root) = restart_with_a_waiting_name();
+        let overlay = &m.env.overlay;
+        let claimed = overlay.claim_waiting("src", "x.o");
+        assert_eq!(claimed.len(), 1);
+        let root = root_with(&m, "*.o\n", &[("target", b"a file")]);
+        let generation = snap(&m).1;
+        m.handler().checkout(&root, Some(generation)).unwrap();
+        assert_eq!(m.read("target"), b"a file");
+        if fails {
+            overlay.restore_waiting(claimed);
+            snap(&m);
+            assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+        } else {
+            drop(claimed);
+        }
+        let m = m.restart(root);
+        snap(&m);
+        assert_eq!(m.read("target"), b"a file");
+        assert_eq!(bytes_set_aside(&m), [b"object".to_vec()], "fails: {fails}");
+        assert_eq!(origins(&m), ["target/a.o"], "fails: {fails}");
+        if fails {
+            assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+        } else {
+            assert!(m.try_ino("src/x.o").is_err(), "{}", index(&m));
+        }
+    }
+}
+
+/// The place of a waiting name is taken just when a checkout has seen that the
+/// file has that name left, and before the record of the other name is gone.
+/// Neither may leave the bytes to the other.
+#[test]
+fn a_name_that_is_claimed_during_a_checkout_does_not_lose_the_bytes() {
+    let (m, _root) = restart_with_a_waiting_name();
+    // It has something to set aside, so that the checkout stops in between.
+    m.write("target/other.o", b"other");
+    let root = root_with(&m, "*.o\n", &[("target", b"a file")]);
+    let overlay = m.env.overlay.clone();
+    // Not that of a snapshot, which would link the waiting name again.
+    let generation = overlay.current_generation();
+    let claims = std::sync::Mutex::new(None);
+    let claims = std::sync::Arc::new(claims);
+    let claim = claims.clone();
+    m.env
+        .overlay
+        .set_test_hook(Some(std::sync::Arc::new(move |point| {
+            let mut claim = claim.lock().unwrap();
+            if point != "lose:planned" || claim.is_some() {
+                return;
+            }
+            let overlay = overlay.clone();
+            let (done, ends) = std::sync::mpsc::channel();
+            *claim = Some(std::thread::spawn(move || {
+                let claimed = overlay.claim_waiting("src", "x.o");
+                // The hook may have stopped waiting.
+                let _ = done.send(());
+                claimed.len()
+            }));
+            // It may have to wait for the checkout.
+            let _ = ends.recv_timeout(std::time::Duration::from_secs(1));
+        })));
+    m.handler().checkout(&root, Some(generation)).unwrap();
+    m.env.overlay.set_test_hook(None);
+    let claim = claims.lock().unwrap().take().expect("the hook did not run");
+    assert_eq!(claim.join().unwrap(), 1);
+    assert_eq!(m.read("target"), b"a file");
+    let mut kept = bytes_set_aside(&m);
+    kept.sort();
+    assert_eq!(kept, [b"object".to_vec(), b"other".to_vec()]);
+    let mut origins = origins(&m);
+    origins.sort();
+    assert_eq!(origins, ["src/x.o", "target/a.o", "target/other.o"]);
+}
+
+/// Two new entries take the places of two waiting names, the last ones of their
+/// file. The second one stays and the first one fails.
+#[test]
+fn a_claimed_name_keeps_the_bytes_that_another_claimed_name_leaves() {
+    let (m, root) = mount();
+    m.mkdir("target");
+    m.write("target/a.o", b"object");
+    m.link("target/a.o", "src/x.o").unwrap();
+    m.link("target/a.o", "src/y.o").unwrap();
+    m.env.cas.inject_error(
+        jjfsd::fake_cas::Rpc::ReadTree,
+        core_vfs_reimpl::error::VfsError::unavailable("jj-daemon is down"),
+    );
+    let m = m.restart(root.clone());
+    m.env.cas.clear_error(jjfsd::fake_cas::Rpc::ReadTree);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(m.list("src").contains(&"lib.rs".to_owned()));
+    let overlay = &m.env.overlay;
+    let first = overlay.claim_waiting("src", "x.o");
+    m.unlink("target/a.o");
+    let second = overlay.claim_waiting("src", "y.o");
+    assert_eq!((first.len(), second.len()), (1, 1));
+    drop(second);
+    overlay.restore_waiting(first);
+    snap(&m);
+    assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+    let m = m.restart(root);
+    assert_eq!(m.read("src/x.o"), b"object", "{}", index(&m));
+    assert_eq!(origins(&m), ["src/y.o"]);
+}
+
+/// The place of a waiting name is taken on a full disk, and what took it is
+/// removed. The old content does not come back in its place.
+#[test]
+fn a_waiting_name_whose_place_was_taken_does_not_come_back_at_a_start() {
+    let (m, root) = restart_with_a_waiting_name();
+    m.unlink("target/a.o");
+    jjfsd::overlay::fail_lost_dirs(true);
+    m.write("src/x.o", b"NEW");
+    snap(&m);
+    jjfsd::overlay::fail_lost_dirs(false);
+    m.unlink("src/x.o");
+    let m = m.restart(root);
+    snap(&m);
+    assert!(m.try_ino("src/x.o").is_err(), "{}", index(&m));
+    assert_eq!(origins(&m), ["src/x.o"]);
+    assert_eq!(bytes_set_aside(&m), [b"object".to_vec()]);
+}

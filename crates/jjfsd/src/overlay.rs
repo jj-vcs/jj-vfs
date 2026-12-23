@@ -72,11 +72,14 @@
 //!   are queued as orphans and their staging files deleted by the next snapshot
 //!   or checkout that finds them closed.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -103,8 +106,10 @@ use crate::cas::FileId;
 use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::classify::ClaimedBytes;
 use crate::classify::Classifier;
 use crate::classify::RenamedEntry;
+use crate::classify::Taken;
 use crate::content::HoldSlots;
 use crate::control::DirtySignal;
 use crate::manifest;
@@ -275,6 +280,17 @@ pub struct Overlay {
     /// Overlay entries the index holds that no hydration has made yet, by
     /// the path of their parent directory.
     restored: Mutex<HashMap<String, Vec<(String, Persist)>>>,
+    /// Entries without a place in the mount that could not be moved to `lost-`:
+    /// their records stay for the next start.
+    unplaced: Mutex<Vec<(String, Persist)>>,
+    /// The paths that a file with hard links had where the tree has something
+    /// else now, by its bytes file, while another name of it is left.
+    gone_names: Mutex<HashMap<String, Vec<String>>>,
+    /// Held from the look at who else has the bytes of a file until the record
+    /// of a name of it is gone. Of two names that go at the same time, each
+    /// would else leave the bytes to the other, and nothing keeps them. Taken
+    /// before `lost`, `gone_names` and all locks of the classifier.
+    giving_up: Mutex<()>,
     /// The `lost-` directory of this run, once something needed it. Shared
     /// with the files that set their data file aside (`LostDir`).
     lost: Arc<Mutex<Option<PathBuf>>>,
@@ -531,8 +547,20 @@ pub struct ClaimedWaiting {
     name: String,
     path: String,
     entry: Persist,
-    /// Where its bytes were set aside to, and where they were.
-    aside: Option<(PathBuf, PathBuf)>,
+    /// `None` if the record of another name of the file still had its bytes.
+    aside: Option<GaveUp>,
+    /// That other name may go before the operation ends.
+    _bytes: ClaimedBytes,
+}
+
+/// What became of the bytes of a waiting name, the last one of its file, that
+/// gave its place away.
+enum GaveUp {
+    /// Where they were set aside to, and where they were.
+    Moved(PathBuf, PathBuf),
+    /// They stay, as their path cannot be noted elsewhere or another claimed
+    /// name may need them, with their record at this index path.
+    Recorded(String),
 }
 
 /// A test's callback for [`Overlay::test_point`].
@@ -620,23 +648,7 @@ fn move_to_lost(
     file: &Path,
     why: &str,
 ) -> Option<PathBuf> {
-    let result = (|| -> io::Result<PathBuf> {
-        let dir = match lost {
-            Some(dir) => dir.clone(),
-            None => {
-                let dir = new_lost_dir(state_dir)?;
-                *lost = Some(dir.clone());
-                dir
-            }
-        };
-        let target = dir
-            .join("overlay")
-            .join(file.file_name().unwrap_or_default());
-        fs::create_dir_all(target.parent().unwrap_or(&dir))?;
-        fs::rename(file, &target)?;
-        Ok(target)
-    })();
-    match result {
+    match move_aside(state_dir, lost, file) {
         Ok(target) => {
             tracing::warn!("{why}: its bytes are kept in {}", target.display());
             Some(target)
@@ -646,6 +658,59 @@ fn move_to_lost(
             None
         }
     }
+}
+
+/// [`move_to_lost`] without a word in the log.
+fn move_aside(state_dir: &Path, lost: &mut Option<PathBuf>, file: &Path) -> io::Result<PathBuf> {
+    let kept = overlay_in_lost(state_dir, lost)?;
+    let target = kept.join(file.file_name().unwrap_or_default());
+    fs::rename(file, &target)?;
+    Ok(target)
+}
+
+/// The directory for overlay data files in the run's `lost-` directory. Makes
+/// both on first use.
+fn overlay_in_lost(state_dir: &Path, lost: &mut Option<PathBuf>) -> io::Result<PathBuf> {
+    let dir = match lost {
+        Some(dir) => dir,
+        None => lost.insert(new_lost_dir(state_dir)?),
+    };
+    let kept = dir.join("overlay");
+    fs::create_dir_all(&kept)?;
+    Ok(kept)
+}
+
+/// Adds `lines` to `origins` in the run's `lost-` directory: all of them, or
+/// none. They are on disk then, so that the records can leave the index.
+fn note_in_lost(state_dir: &Path, lost: &mut Option<PathBuf>, lines: &str) -> io::Result<()> {
+    let kept = overlay_in_lost(state_dir, lost)?;
+    let dir = kept.parent().unwrap_or(state_dir);
+    let mut origins = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join(manifest::ORIGINS))?;
+    let before = origins.metadata()?.len();
+    let written = origins
+        .write_all(lines.as_bytes())
+        .and_then(|()| origins.sync_data())
+        .and_then(|()| sync_dir(dir))
+        .and_then(|()| sync_dir(state_dir));
+    if written.is_err() {
+        // Half a line would spoil the next one.
+        origins.set_len(before)?;
+    }
+    written
+}
+
+/// What [`Overlay::set_aside`] moves.
+#[derive(Default)]
+struct Aside<'a> {
+    /// The data files, each with all the paths that it had.
+    files: Vec<(&'a str, Vec<String>)>,
+    /// The symlinks: path and target.
+    symlinks: Vec<(&'a str, &'a str)>,
+    /// For `origins`.
+    lines: String,
 }
 
 /// Keeps the set-aside record `homeless`, which no mount path can take, in
@@ -699,6 +764,14 @@ fn keep_in_lost(
             .chain((1..).map(|n| kept.join(format!("{name}-{n}"))))
             .find(|target| target.symlink_metadata().is_err())
             .expect("fewer files than numbers");
+        if matches!(entry.kind, PersistKind::File { .. })
+            && !homeless.origin.is_empty()
+            && let Some(name) = target.file_name().and_then(OsStr::to_str)
+        {
+            // The record goes, and nothing else has the path.
+            let line = manifest::aside_line(name, &homeless.origin);
+            note_in_lost(state_dir, lost, &line)?;
+        }
         let mut linked = false;
         match entry.kind {
             PersistKind::File { .. } if shared => {
@@ -1444,13 +1517,16 @@ impl Overlay {
                 tracing::warn!(
                     "{path} was made anew while it waited to be linked again; the new entry stays"
                 );
-                let aside = self.give_up_waiting(&path, &entry);
+                // First, so that they do not go between a look and the claim.
+                let bytes = ClaimedBytes::new(self.classifier_handle(), &entry.data);
+                let aside = self.give_up_waiting(&path, &entry, 1);
                 ClaimedWaiting {
                     dir,
                     name,
                     path,
                     entry,
                     aside,
+                    _bytes: bytes,
                 }
             })
             .collect()
@@ -1462,7 +1538,7 @@ impl Overlay {
     pub fn restore_waiting(&self, claimed: Vec<ClaimedWaiting>) {
         for waiting in claimed {
             let kept = self.classifier.hold_deletions();
-            if let Some((aside, file)) = &waiting.aside {
+            if let Some(GaveUp::Moved(aside, file)) = &waiting.aside {
                 // Until the record is back, any change would delete it.
                 self.classifier.cancel_discard(file);
                 if let Err(error) = fs::rename(aside, file) {
@@ -1476,6 +1552,12 @@ impl Overlay {
             self.test_point("waiting:bytes-back");
             self.classifier
                 .restore_record(&waiting.path, &waiting.entry);
+            if let Some(GaveUp::Recorded(aside)) = &waiting.aside {
+                self.classifier.forget_record(aside, &waiting.entry);
+            }
+            if let Some(paths) = self.gone_names().get_mut(&waiting.entry.data) {
+                paths.retain(|path| *path != waiting.path);
+            }
             // The record keeps the bytes now.
             drop(kept);
             self.deferred_links
@@ -1489,22 +1571,51 @@ impl Overlay {
     /// was the last name of its file, its bytes are set aside in `lost-`
     /// first, before the record goes: a bytes file is deleted only once no
     /// record names it, so it must leave the data directory while one does.
-    /// Returns where the bytes went and where they were, if they were set
-    /// aside.
-    fn give_up_waiting(&self, path: &str, entry: &Persist) -> Option<(PathBuf, PathBuf)> {
+    /// If `lost-` cannot take the path of the bytes, as on a full disk, they
+    /// stay, and so does the record, but not at `path`. The same if another
+    /// operation has claimed a name of the file: that one may fail. The caller
+    /// has `own_claims` of them.
+    fn give_up_waiting(&self, path: &str, entry: &Persist, own_claims: usize) -> Option<GaveUp> {
+        let _alone = self.giving_up();
         let mut aside = None;
-        if matches!(entry.kind, PersistKind::File { .. })
-            && self.classifier.is_last_record(path, entry)
-        {
+        if matches!(entry.kind, PersistKind::File { .. }) {
             let file = self.data_dir.join(&entry.data);
-            if file.exists() {
+            let mut paths = {
+                let mut gone_names = self.gone_names();
+                let paths = gone_names.entry(entry.data.clone()).or_default();
+                paths.push(path.to_owned());
+                paths.clone()
+            };
+            // The claims first: one that ends in between has given its record
+            // back, and then this one is not the last.
+            let (_, claims) = self.classifier.users_of_bytes_file(&entry.data);
+            if self.classifier.is_last_record(path, entry) && file.exists() {
+                if claims > own_claims {
+                    let recorded = self.classifier.set_record_aside(path, entry);
+                    return recorded.map(GaveUp::Recorded);
+                }
+                paths.sort();
+                paths.dedup();
                 let mut lost = self
                     .lost
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let why = format!("{path} waited to be linked again and its place was taken");
+                let lines = paths
+                    .iter()
+                    .map(|path| manifest::aside_line(&entry.data, path));
+                let lines: String = lines.collect();
+                if let Err(error) = note_in_lost(&self.state_dir, &mut lost, &lines) {
+                    tracing::error!(
+                        "cannot note in lost-* that a file was at {path}, so its bytes stay in \
+                         {}: {error}",
+                        file.display()
+                    );
+                    let recorded = self.classifier.set_record_aside(path, entry);
+                    return recorded.map(GaveUp::Recorded);
+                }
                 match move_to_lost(&self.state_dir, &mut lost, &file, &why) {
-                    Some(target) => aside = Some((target, file)),
+                    Some(target) => aside = Some(GaveUp::Moved(target, file)),
                     // Kept where it is: nothing may delete it.
                     None => self.classifier.keep_bytes(file),
                 }
@@ -1518,7 +1629,7 @@ impl Overlay {
     /// leaves the index, and its bytes go to `lost-` unless another record
     /// names them.
     pub fn lose_waiting(&self, path: &str, entry: &Persist) {
-        let _ = self.give_up_waiting(path, entry);
+        let _ = self.give_up_waiting(path, entry, 0);
     }
 
     /// Takes the deferred names.
@@ -1565,79 +1676,264 @@ impl Overlay {
     }
 
     /// An entry the index holds cannot be restored (the tree has an entry
-    /// there now): its record is removed and its bytes are moved to `lost-`,
-    /// with everything below a directory.
+    /// there now): its bytes are moved to `lost-` and then its record is
+    /// removed, with everything below a directory. If that fails, as on a full
+    /// disk, the record stays for the next start.
     pub fn lose_restored(&self, path: &str, entry: &Persist) {
-        self.classifier.forget_path(path);
-        self.lose_bytes(path, entry);
+        let mut entries = Vec::new();
+        self.take_restored_below(path.to_owned(), entry.clone(), &mut entries);
+        let _alone = self.giving_up();
+        let unplaced = self.set_aside(&entries);
+        self.forget_but(&entries, unplaced);
+    }
+
+    /// Adds the entry at `path` to `taken`, and all that waits below it.
+    fn take_restored_below(
+        &self,
+        path: String,
+        entry: Persist,
+        taken: &mut Vec<(String, Persist)>,
+    ) {
         if entry.kind == PersistKind::Dir {
-            for (name, child) in self.take_restored_children(path) {
-                self.lose_restored(&format!("{path}/{name}"), &child);
+            for (name, child) in self.take_restored_children(&path) {
+                self.take_restored_below(format!("{path}/{name}"), child, taken);
             }
+        }
+        taken.push((path, entry));
+    }
+
+    /// Moves what a checkout has taken out of the overlay to `lost-`, and then
+    /// removes the records. If that fails, as on a full disk, they stay for the
+    /// next start.
+    pub fn lose_taken(&self, taken: Taken) {
+        let _alone = self.giving_up();
+        for (data, path) in taken.left {
+            self.gone_names().entry(data).or_default().push(path);
+        }
+        let records = self.classifier.records_below(&taken.gone);
+        let is_file = |entry: &Persist| matches!(entry.kind, PersistKind::File { .. });
+        let files = taken.entries.iter().filter(|(_, entry)| is_file(entry));
+        let files: BTreeSet<&str> = files.map(|(_, entry)| entry.data.as_str()).collect();
+        // Each file with all its names. Another record can be the one of a file
+        // that is still there.
+        let named = records.iter();
+        let named = named.filter(|(_, entry)| is_file(entry) && files.contains(&*entry.data));
+        let mut entries: Vec<(String, Persist)> = named
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        let named: BTreeSet<String> = entries.iter().map(|(_, e)| e.data.clone()).collect();
+        let others = taken.entries.iter();
+        let others = others.filter(|(_, entry)| !is_file(entry) || !named.contains(&entry.data));
+        entries.extend(others.cloned());
+        let unplaced = self.set_aside(&entries);
+        if unplaced.is_empty() {
+            for path in &taken.gone {
+                self.classifier.forget_path(path);
+            }
+            self.test_point("lose:forgotten");
+        } else {
+            let records: Vec<_> = records.into_iter().collect();
+            self.forget_but(&records, unplaced);
         }
     }
 
-    /// Moves the bytes of the live overlay entries `taken` (see
-    /// `Classifier::take_subtree`) to `lost-`.
-    pub fn lose_taken(&self, taken: &[(String, Persist)]) {
-        for (path, entry) in taken {
-            self.lose_bytes(path, entry);
+    /// Removes the records `entries` from the index, but not the `unplaced`.
+    fn forget_but(&self, entries: &[(String, Persist)], mut unplaced: Vec<(String, Persist)>) {
+        let stay: BTreeSet<&str> = unplaced.iter().map(|(path, _)| path.as_str()).collect();
+        for (path, entry) in entries {
+            if !stay.contains(path.as_str()) {
+                self.classifier.forget_record(path, entry);
+            }
         }
+        self.unplaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&mut unplaced);
+        self.test_point("lose:forgotten");
     }
 
-    fn lose_bytes(&self, path: &str, entry: &Persist) {
-        let why = format!("the tree has an entry at {path} now, so the ignored one is set aside");
-        match entry.kind {
-            // Another record names the bytes file (a hard link): the bytes
-            // are that name's too, and stay.
-            PersistKind::File { .. } if self.classifier.bytes_file_refs(&entry.data) > 0 => {
-                tracing::warn!("{why}; the bytes stay with another name of the file");
+    /// Moves what `entries` hold to `lost-`, where `origins` gets their paths.
+    /// The caller removes the records from the index afterwards, but not those
+    /// of what this returns, which could not be moved. So whenever jjfsd is
+    /// killed, one of the two places has it.
+    fn set_aside(&self, entries: &[(String, Persist)]) -> Vec<(String, Persist)> {
+        let Aside {
+            files,
+            symlinks,
+            lines,
+        } = self.plan_aside(entries);
+        let mut kept = BTreeSet::new();
+        if !lines.is_empty() {
+            let mut lost = self
+                .lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.test_point("lose:planned");
+            let noted = note_in_lost(&self.state_dir, &mut lost, &lines);
+            if let Err(error) = &noted {
+                tracing::error!("cannot write to lost-*, so nothing is moved there: {error}");
             }
-            PersistKind::File { .. } => {
-                let file = self.data_dir.join(&entry.data);
-                if file.exists() {
-                    let mut lost = self
-                        .lost
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if move_to_lost(&self.state_dir, &mut lost, &file, &why).is_none() {
-                        // Its node may still be cleaned up later: the bytes
-                        // must stay where they are, not be deleted with it.
-                        self.classifier.keep_bytes(file);
+            self.test_point("lose:noted");
+            for (data, paths) in files {
+                let file = self.data_dir.join(data);
+                let paths = paths.join(", ");
+                let moved = match &noted {
+                    Ok(()) => move_aside(&self.state_dir, &mut lost, &file),
+                    Err(error) => Err(io::Error::from(error.kind())),
+                };
+                match moved {
+                    Ok(target) => tracing::error!(
+                        "the tree has an entry at {paths} now, or above it, so what was there is \
+                         set aside: its bytes are kept in {}",
+                        target.display()
+                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            "the tree has an entry at {paths} now, or above it, but what was \
+                             there cannot be moved to lost-*. It stays in {}: {error}",
+                            file.display()
+                        );
+                        kept.insert(data);
                     }
                 }
             }
-            PersistKind::Dir => tracing::warn!("{why} (an ignored directory)"),
-            PersistKind::Symlink => {
+            for (path, target) in symlinks {
                 // A symlink has no bytes file: its target is kept in a file
                 // of its own, so it is not only in the log.
-                let mut lost = self
-                    .lost
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let file = self.data_dir.join(format!(
                     "{}-symlink-{}",
                     self.run_id,
                     self.next_file_name()
                 ));
-                match fs::write(&file, entry.data.as_bytes()) {
-                    Ok(()) => {
-                        // Left in the data directory if it cannot move: the
-                        // next start sets it aside as bytes without a record.
-                        move_to_lost(
-                            &self.state_dir,
-                            &mut lost,
-                            &file,
-                            &format!("{why} (an ignored symlink, whose target is the file's text)"),
+                let written = match &noted {
+                    Err(error) => Err(io::Error::from(error.kind())),
+                    Ok(()) => fs::write(&file, target.as_bytes()).inspect_err(|_| {
+                        // At most a part of it, and the record has it all.
+                        let _ = fs::remove_file(&file);
+                    }),
+                };
+                if written.is_err() {
+                    kept.insert(path);
+                }
+                // Left in the data directory if it cannot move: the next start
+                // sets it aside as bytes without a record.
+                let moved = written.and_then(|()| move_aside(&self.state_dir, &mut lost, &file));
+                match moved {
+                    Ok(file) => tracing::error!(
+                        "the tree has an entry at {path} now, or above it, so the symlink that \
+                         was there is set aside: its target is the text of {}",
+                        file.display()
+                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            "the tree has an entry at {path} now, or above it, but the symlink to \
+                             {target} that was there cannot be kept in lost-*: {error}"
                         );
                     }
-                    Err(error) => tracing::error!(
-                        "{why}; cannot keep the ignored symlink to {}: {error}",
-                        entry.data
-                    ),
+                }
+            }
+            if let Some(dir) = &*lost
+                && let Err(error) = sync_dir(&dir.join("overlay"))
+            {
+                tracing::warn!("cannot sync {}: {error}", dir.display());
+            }
+            self.test_point("lose:moved");
+        }
+        for data in &kept {
+            let file = self.data_dir.join(data);
+            if file.exists() {
+                // Its node may still be cleaned up later: the bytes must stay
+                // where they are, not be deleted with it.
+                self.classifier.keep_bytes(file);
+            }
+        }
+        let stays = |entry: &&(String, Persist)| match entry.1.kind {
+            PersistKind::File { .. } => kept.contains(entry.1.data.as_str()),
+            PersistKind::Symlink => kept.contains(entry.0.as_str()),
+            PersistKind::Dir => !kept.is_empty(),
+        };
+        entries.iter().filter(stays).cloned().collect()
+    }
+
+    fn giving_up(&self) -> MutexGuard<'_, ()> {
+        self.giving_up
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn gone_names(&self) -> MutexGuard<'_, HashMap<String, Vec<String>>> {
+        self.gone_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What of `entries` has to move.
+    fn plan_aside<'a>(&self, entries: &'a [(String, Persist)]) -> Aside<'a> {
+        let mut aside = Aside::default();
+        let mut names: BTreeMap<&str, Vec<(&str, &Persist)>> = BTreeMap::new();
+        for (path, entry) in entries {
+            match entry.kind {
+                PersistKind::File { .. } => {
+                    let names = names.entry(&entry.data).or_default();
+                    names.push((path, entry));
+                }
+                PersistKind::Dir => tracing::warn!(
+                    "the tree has an entry at {path} now, or above it, so the ignored directory \
+                     that was there is gone"
+                ),
+                PersistKind::Symlink => {
+                    // It is from before the first generation of this run.
+                    let line = manifest::symlink_line(path, true, &entry.data, 0);
+                    aside.lines.push_str(&line);
+                    aside.symlinks.push((path, &entry.data));
                 }
             }
         }
+        let mut gone_names = self.gone_names();
+        for (data, given_up) in names {
+            let paths: Vec<&str> = given_up.iter().map(|(path, _)| *path).collect();
+            let (records, claims) = self.classifier.users_of_bytes_file(data);
+            // The operation that has claimed another name of the file may fail,
+            // and then needs the bytes. The records say until the next start
+            // that these names have lost them.
+            if claims > 0 && records <= paths.len() {
+                tracing::warn!(
+                    "the tree has an entry at {} now, or above it; the bytes of what was there go \
+                     to lost-* at the next start, as another name of the file may need them",
+                    paths.join(", ")
+                );
+                let mut recorded = false;
+                for (path, entry) in given_up {
+                    recorded |= self.classifier.set_record_aside(path, entry).is_some();
+                }
+                if !recorded {
+                    self.classifier.keep_bytes(self.data_dir.join(data));
+                }
+                continue;
+            }
+            let known = gone_names.entry(data.to_owned()).or_default();
+            known.extend(paths.iter().map(|path| (*path).to_owned()));
+            // Another record names the bytes file (a hard link): the bytes are
+            // that name's too, and stay.
+            if records > paths.len() {
+                tracing::warn!(
+                    "the tree has an entry at {} now, or above it; the bytes of what was there \
+                     stay with another name of the file",
+                    paths.join(", ")
+                );
+                continue;
+            }
+            let mut paths = gone_names.remove(data).unwrap_or_default();
+            paths.sort();
+            paths.dedup();
+            if may_be_there(&self.data_dir.join(data)) {
+                for path in &paths {
+                    aside.lines.push_str(&manifest::aside_line(data, path));
+                }
+                aside.files.push((data, paths));
+            }
+        }
+        aside
     }
 
     /// The names of the directories below `dir_path` that the index holds
@@ -1677,17 +1973,15 @@ impl Overlay {
             .filter(|key| key.as_str() == path || key.starts_with(&below))
             .cloned()
             .collect();
+        let mut taken = Vec::new();
         for key in keys {
-            let entries = self
-                .restored
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key)
-                .unwrap_or_default();
-            for (name, entry) in entries {
-                self.lose_restored(&format!("{key}/{name}"), &entry);
+            for (name, entry) in self.take_restored_children(&key) {
+                self.take_restored_below(format!("{key}/{name}"), entry, &mut taken);
             }
         }
+        let _alone = self.giving_up();
+        let unplaced = self.set_aside(&taken);
+        self.forget_but(&taken, unplaced);
     }
 
     /// The directory at `old` moved: entries the index holds below it, that no
@@ -1839,6 +2133,17 @@ impl Overlay {
             };
             pending.insert(path, entry.clone());
         }
+        for (path, entry) in self
+            .unplaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            // Something may have been made there since.
+            if self.classifier.has_record(path, entry) {
+                pending.insert(path.clone(), entry.clone());
+            }
+        }
         self.classifier.compact_index(pending);
     }
 
@@ -1972,6 +2277,9 @@ impl Overlay {
             origin_syncs: AtomicU64::new(0),
             state_dir: state_dir.to_owned(),
             restored: Mutex::new(restored),
+            unplaced: Mutex::default(),
+            gone_names: Mutex::default(),
+            giving_up: Mutex::default(),
             lost: Arc::new(Mutex::new(lost)),
             lent_before_start: state_dir.join(LENT_MARKER).exists(),
             lent_marker: Mutex::new(LentMarker::default()),

@@ -310,6 +310,14 @@ fn a_rule_file_of_the_tree_counts_if_a_symlink_was_left_there() {
     rules_of_the_tree_count(|files| files.symlink(".gitignore", "a"));
 }
 
+#[test]
+fn a_rule_file_of_the_tree_counts_if_a_directory_was_left_there() {
+    rules_of_the_tree_count(|files| {
+        mkdir(files, "", ".gitignore");
+        files.create(".gitignore", "x.o", b"x");
+    });
+}
+
 /// The other name of the file keeps the bytes, and the tree has its own file at
 /// this one.
 #[test]

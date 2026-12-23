@@ -155,6 +155,8 @@ mod write_overlay_kinds;
 mod write_overlay_links;
 #[path = "shared/write_overlay_replaced_names.rs"]
 mod write_overlay_replaced_names;
+#[path = "shared/write_replaced_parents.rs"]
+mod write_replaced_parents;
 #[path = "shared/write_snapshot.rs"]
 mod write_snapshot;
 #[path = "shared/write_symlink_restart.rs"]

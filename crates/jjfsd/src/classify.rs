@@ -425,6 +425,8 @@ struct State {
     /// The same, but the file system has refused to delete them: see
     /// [`Classifier::delete_again`].
     undeleted: Vec<PathBuf>,
+    /// Bytes files that a claim keeps, by name (see [`ClaimedBytes`]).
+    claimed: HashMap<String, usize>,
     #[cfg(feature = "test-hooks")]
     before_delete: Option<Box<dyn FnOnce() + Send>>,
     /// How many live inodes use each bytes file (see
@@ -568,6 +570,52 @@ pub(crate) struct RenamedEntry {
     pub(crate) replaced: Option<INodeNo>,
 }
 
+/// What left the overlay because the tree has something else in its place. The
+/// index still has its records, so that it can be kept elsewhere first.
+#[derive(Default)]
+#[must_use = "the records have to go"]
+pub struct Taken {
+    /// Each entry once, with one path.
+    pub entries: Vec<(String, Persist)>,
+    /// The records at these paths and below are to go.
+    pub gone: Vec<String>,
+    /// The names that files with others have lost: their bytes file and the
+    /// path.
+    pub left: Vec<(String, String)>,
+}
+
+/// While this lives, nothing deletes the bytes file: an operation has taken the
+/// record of a name of it away, and may give it back. If a deletion was asked
+/// for meanwhile and no record names the file by the end, it happens then.
+pub(crate) struct ClaimedBytes {
+    classifier: Arc<Classifier>,
+    data: String,
+}
+
+impl ClaimedBytes {
+    pub(crate) fn new(classifier: Arc<Classifier>, data: &str) -> Self {
+        let claimed = data.to_owned();
+        *classifier.state().claimed.entry(claimed).or_insert(0) += 1;
+        Self {
+            classifier,
+            data: data.to_owned(),
+        }
+    }
+}
+
+impl Drop for ClaimedBytes {
+    fn drop(&mut self) {
+        let mut state = self.classifier.state();
+        if let Some(claims) = state.claimed.get_mut(&self.data) {
+            *claims -= 1;
+            if *claims == 0 {
+                state.claimed.remove(&self.data);
+            }
+        }
+        Classifier::settle_discards(&mut state);
+    }
+}
+
 impl Classifier {
     pub fn new() -> Self {
         Self {
@@ -595,6 +643,7 @@ impl Classifier {
                 reported: BTreeMap::new(),
                 discards: Vec::new(),
                 undeleted: Vec::new(),
+                claimed: HashMap::new(),
                 #[cfg(feature = "test-hooks")]
                 before_delete: None,
                 bytes_users: HashMap::new(),
@@ -1025,10 +1074,11 @@ impl Classifier {
         };
         // The file is retired: its own record, kept until now, goes first.
         Self::release_retained(&mut state, name, None);
-        state
-            .journal
-            .as_ref()
-            .is_some_and(|journal| journal.names_bytes_file(name))
+        state.claimed.contains_key(name)
+            || state
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.names_bytes_file(name))
     }
 
     /// The set-aside of the bytes file `path` into `lost-` failed: it stays
@@ -1044,12 +1094,18 @@ impl Classifier {
     }
 
     /// Takes out the waiting bytes files to delete now: none while the index
-    /// on disk is not up to date.
+    /// on disk is not up to date, and none that is claimed.
     fn take_discards(state: &mut State) -> Vec<PathBuf> {
         if state.discards.is_empty() || state.journal.as_ref().is_some_and(Journal::has_unwritten) {
             return Vec::new();
         }
-        let mut discards = std::mem::take(&mut state.discards);
+        let is_claimed = |path: &PathBuf| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.is_some_and(|name| state.claimed.contains_key(name))
+        };
+        let discards = std::mem::take(&mut state.discards);
+        let (claimed, mut discards): (Vec<_>, Vec<_>) = discards.into_iter().partition(is_claimed);
+        state.discards = claimed;
         discards.retain(|path| {
             // A record still names it (a further name of the file restored
             // after a restart, not linked yet): its bytes are that name's.
@@ -1868,6 +1924,52 @@ impl Classifier {
         Self::journal_set(&mut state, Some(path.to_owned()), entry);
     }
 
+    /// Moves the record `entry` at `path`, which gives the path away, to a path
+    /// that is none in the mount, and returns that. The next start keeps the
+    /// entry in `lost-`. `None` if the record is not there.
+    pub fn set_record_aside(&self, path: &str, entry: &Persist) -> Option<String> {
+        let mut state = self.state();
+        let aside = {
+            let journal = state.journal.as_ref()?;
+            if journal.record_at(path) != Some(entry) {
+                return None;
+            }
+            (0..)
+                .map(|number| crate::overlay_index::aside_path(number, path, Some(path)))
+                .find(|aside| !journal.holds_at_or_below(aside))?
+        };
+        Self::journal_mv(&mut state, path, &aside);
+        Some(aside)
+    }
+
+    /// The records at `paths` and below them.
+    pub fn records_below(&self, paths: &[String]) -> BTreeMap<String, Persist> {
+        let state = self.state();
+        let journal = state.journal.iter();
+        journal
+            .flat_map(|journal| paths.iter().flat_map(|path| journal.records_below(path)))
+            .collect()
+    }
+
+    /// Whether the record at `path` is `entry`.
+    pub fn has_record(&self, path: &str, entry: &Persist) -> bool {
+        let state = self.state();
+        let journal = state.journal.as_ref();
+        journal.is_some_and(|journal| journal.record_at(path) == Some(entry))
+    }
+
+    /// How many records name the bytes file `name`, and how many claims keep it
+    /// (see [`ClaimedBytes`]). Both at once: a claim that ends may give a
+    /// record back first, and one that begins takes one away.
+    pub fn users_of_bytes_file(&self, name: &str) -> (usize, usize) {
+        let state = self.state();
+        let journal = state.journal.as_ref();
+        (
+            journal.map_or(0, |journal| journal.bytes_file_refs(name)),
+            state.claimed.get(name).copied().unwrap_or(0),
+        )
+    }
+
     /// Whether the record at `path` is `entry` and the only one that names
     /// its bytes file.
     pub fn is_last_record(&self, path: &str, entry: &Persist) -> bool {
@@ -2253,6 +2355,12 @@ impl Classifier {
     /// goes, the bytes stay with the others) and nothing is returned;
     /// otherwise as [`Self::take_subtree`].
     pub fn take_name(&self, ino: INodeNo, dir: INodeNo, name: &OsStr) -> Vec<(String, Persist)> {
+        self.without_records(self.take_name_first(ino, dir, name))
+    }
+
+    /// [`Self::take_name`], but the records of what is taken stay: see
+    /// [`Taken`].
+    pub fn take_name_first(&self, ino: INodeNo, dir: INodeNo, name: &OsStr) -> Taken {
         {
             let mut state = self.state();
             if let Some(node) = state.ignored.get_mut(&ino)
@@ -2260,22 +2368,43 @@ impl Classifier {
                 && let Some(index) = node.names.iter().position(|(p, n)| *p == dir && n == name)
             {
                 let (parent, name) = node.names.remove(index);
+                let data = match node.entry.kind {
+                    PersistKind::File { .. } => Some(node.entry.data.clone()),
+                    _ => None,
+                };
                 let still_there = node.has_name_in(parent);
                 if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
                     kids.remove(&ino);
                 }
                 let path = Self::child_path(&state, parent, &name);
+                let left = data.zip(path.clone()).into_iter().collect();
                 Self::journal_del(&mut state, path);
-                return Vec::new();
+                return Taken {
+                    left,
+                    ..Taken::default()
+                };
             }
         }
-        self.take_subtree(ino)
+        self.take_subtree_first(ino)
     }
 
     /// Takes `ino` and everything below it out of the overlay for good, with
     /// their paths and index entries, and removes them from the index: the
     /// tree has an entry of another kind there, so the tree wins.
     pub fn take_subtree(&self, ino: INodeNo) -> Vec<(String, Persist)> {
+        self.without_records(self.take_subtree_first(ino))
+    }
+
+    fn without_records(&self, taken: Taken) -> Vec<(String, Persist)> {
+        for path in &taken.gone {
+            self.forget_path(path);
+        }
+        taken.entries
+    }
+
+    /// [`Self::take_subtree`], but the records of what is taken stay: see
+    /// [`Taken`].
+    pub fn take_subtree_first(&self, ino: INodeNo) -> Taken {
         let mut state = self.state();
         let top = state
             .ignored
@@ -2324,11 +2453,8 @@ impl Classifier {
                     .collect()
             })
             .unwrap_or_default();
-        Self::journal_del(&mut state, top);
-        for path in others {
-            Self::journal_del(&mut state, path);
-        }
-        let mut taken = Vec::new();
+        let gone = std::iter::once(top).chain(others).flatten().collect();
+        let (mut taken, mut left) = (Vec::new(), Vec::new());
         for (at, path, entry) in found {
             // A file with a hard link outside the subtree stays there: only
             // its names inside go (their records went with the subtree's).
@@ -2338,6 +2464,13 @@ impl Classifier {
                     .get(&at)
                     .is_some_and(|node| node.names.iter().any(|(p, _)| !dirs.contains(p)));
             if outside {
+                if matches!(entry.kind, PersistKind::File { .. })
+                    && let Some(node) = state.ignored.get(&at)
+                {
+                    let names = node.names.iter().filter(|(p, _)| dirs.contains(p));
+                    let paths = names.filter_map(|(p, name)| Self::child_path(&state, *p, name));
+                    left.extend(paths.map(|path| (entry.data.clone(), path)));
+                }
                 if let Some(node) = state.ignored.get_mut(&at) {
                     let inside: Vec<INodeNo> = node
                         .names
@@ -2356,7 +2489,11 @@ impl Classifier {
             state.kids.remove(&at);
             taken.push((path.unwrap_or_default(), entry));
         }
-        taken
+        Taken {
+            entries: taken,
+            gone,
+            left,
+        }
     }
 
     /// A checkout removed entries from the directory `dir` behind the
@@ -2368,6 +2505,12 @@ impl Classifier {
         dir: INodeNo,
         present: &HashSet<INodeNo>,
     ) -> Vec<(String, Persist)> {
+        self.without_records(self.drop_gone_kids_first(dir, present))
+    }
+
+    /// [`Self::drop_gone_kids`], but the records of what is taken stay: see
+    /// [`Taken`].
+    pub fn drop_gone_kids_first(&self, dir: INodeNo, present: &HashSet<INodeNo>) -> Taken {
         let gone: Vec<INodeNo> = self
             .state()
             .kids
@@ -2377,7 +2520,7 @@ impl Classifier {
             .filter(|kid| !present.contains(kid))
             .copied()
             .collect();
-        let mut taken = Vec::new();
+        let mut taken = Taken::default();
         for kid in gone {
             // A file with hard links elsewhere only loses its names here.
             let mut state = self.state();
@@ -2390,19 +2533,27 @@ impl Classifier {
                     .filter(|(parent, _)| *parent == dir)
                     .map(|(_, name)| name.clone())
                     .collect();
+                let data = match node.entry.kind {
+                    PersistKind::File { .. } => Some(node.entry.data.clone()),
+                    _ => None,
+                };
                 node.names.retain(|(parent, _)| *parent != dir);
                 if let Some(kids) = state.kids.get_mut(&dir) {
                     kids.remove(&kid);
                 }
                 for name in here {
                     let path = Self::child_path(&state, dir, &name);
+                    taken.left.extend(data.clone().zip(path.clone()));
                     Self::journal_del(&mut state, path);
                     state.detached.push((kid, dir));
                 }
                 continue;
             }
             drop(state);
-            taken.extend(self.take_subtree(kid));
+            let below = self.take_subtree_first(kid);
+            taken.entries.extend(below.entries);
+            taken.gone.extend(below.gone);
+            taken.left.extend(below.left);
         }
         taken
     }

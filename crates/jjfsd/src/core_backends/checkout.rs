@@ -30,7 +30,8 @@
 //! 3. Under the same guard as a preparation that lacked nothing, the merge is
 //!    published. From there on it needs only the disk.
 //! 4. **Without the guard** the kernel forgets what it had cached. The checkout
-//!    is done once the kernel has taken that. What it refuses, it is told again.
+//!    is done once the kernel has taken that. What it refuses, it is told
+//!    again.
 //!
 //! * **A read that waits for replaced content** goes on with the new content.
 //!   The kernel keeps the page of such a read locked, and an invalidation of

@@ -34,7 +34,11 @@
 //!   ignored file (that syncs the index and the `overlay/data` directory, so
 //!   the file keeps its name and its record): a crash of jjfsd loses nothing,
 //!   and a power loss can cost the tail, whose bytes files then lack a record
-//!   and are moved to a `lost-` directory at the next start, never deleted.
+//!   and are moved to a `lost-` directory at the next start, never deleted. One
+//!   case does lose bytes: a rename over an ignored file deletes the replaced
+//!   bytes file right after its line, without a sync in between. If the disk
+//!   keeps the deletion but not the line, the old record names a file that is
+//!   gone and is dropped at the next start.
 //! * [`load`] replays the lines in order. A line that does not parse is
 //!   dropped, so is a last line without its newline (a short write). A `set`
 //!   whose bytes file is missing is kept by [`load`], and dropped by the

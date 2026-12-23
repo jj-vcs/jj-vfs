@@ -31,7 +31,10 @@
 //!   mount that answers is not ours, and a dead one is removed. That could be a
 //!   dead mount of someone else, which is of no use to them either.
 //! * **When in doubt it stays**, and the error says so: if a mount on an older
-//!   kernel gives no answer, and if ours is not on top at its path.
+//!   kernel gives no answer, and if ours is not on top at its path. A mount
+//!   with our numbers at a place that we cannot look at is ours while our
+//!   connection lives. After it, nobody can tell, and it stays without an
+//!   error.
 //! * **Asking who it is does not reach the file system.** Only that question to
 //!   an older kernel's mount does, on a thread of its own with a deadline.
 //! * **Taking the mount out of the tree has a deadline**, also while another
@@ -259,6 +262,34 @@ impl Connection {
     }
 }
 
+/// What a look says about our mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Whereabouts {
+    /// An unmount by path meets it.
+    OnTop,
+    /// Still in the tree, but not on top at its path.
+    Hidden,
+    Gone,
+    /// Our connection is dead, and a mount that cannot be looked at has the
+    /// numbers ours had. It may be someone else's by now.
+    Unknown,
+}
+
+impl Whereabouts {
+    /// Whether an unmount by path meets our mount.
+    fn is_on_top(self) -> io::Result<bool> {
+        match self {
+            Self::OnTop => Ok(true),
+            Self::Hidden => Err(hidden()),
+            Self::Gone | Self::Unknown => Ok(false),
+        }
+    }
+}
+
+pub(crate) fn hidden() -> io::Error {
+    io::Error::other("another mount covers it, or a directory above it was renamed")
+}
+
 /// The mount of a session.
 #[derive(Clone, Debug)]
 pub(crate) struct OwnMount {
@@ -304,7 +335,7 @@ impl OwnMount {
         tracing::warn!(path = %self.path.display(), "removing the mount of a dead connection");
         let refused = self.take_out().err();
         // Someone else may have been faster.
-        if self.is_still_on_top(refused.is_none())? {
+        if self.whereabouts(refused.is_none())?.is_on_top()? {
             return Err(refused.unwrap_or_else(|| io::Error::other("it is still there")));
         }
         Ok(())
@@ -323,15 +354,16 @@ impl OwnMount {
         &self.connection
     }
 
-    /// Whether an unmount by path meets our mount. False if it is gone.
+    /// Whether an unmount by path meets our mount. False if it is gone, or if
+    /// nobody can tell.
     pub(crate) fn is_on_top(&self) -> io::Result<bool> {
-        self.is_still_on_top(false)
+        self.whereabouts(false)?.is_on_top()
     }
 
-    /// The same after [`Self::take_out`]. If that `succeeded` and ours is not
-    /// at its path any more, it is gone, also if there is no `/proc` to show
-    /// it.
-    pub(crate) fn is_still_on_top(&self, succeeded: bool) -> io::Result<bool> {
+    /// Where our mount is. `unmounted` says that [`Self::take_out`] succeeded.
+    /// If ours is not at its path any more then, it is gone, also if there is
+    /// no `/proc` to show it.
+    pub(crate) fn whereabouts(&self, unmounted: bool) -> io::Result<Whereabouts> {
         let top = match MountId::at(&self.path) {
             Ok(top) => Some(top),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -340,19 +372,14 @@ impl OwnMount {
         if let Some(top) = &top
             && self.is_ours(&self.path, top)?
         {
-            return Ok(true);
+            return Ok(Whereabouts::OnTop);
         }
         let mounts = match fs::read(MOUNTS) {
-            Err(_) if succeeded => return Ok(false),
+            Err(_) if unmounted => return Ok(Whereabouts::Gone),
             mounts => mounts?,
         };
         let ask = |path: &Path| self.is_ours(path, &MountId::at(path)?);
-        if self.is_hidden(&mounts, top, ask) {
-            return Err(io::Error::other(
-                "another mount covers it, or a directory above it was renamed",
-            ));
-        }
-        Ok(false)
+        Ok(self.elsewhere(&mounts, top, ask))
     }
 
     /// Whether `found`, the mount on top at `path`, is ours.
@@ -365,30 +392,41 @@ impl OwnMount {
         }
     }
 
-    /// Whether `mounts` has our mount, although `top` is at its path and is not
-    /// ours. `ask` says whether the one on top at another path is.
-    fn is_hidden(
+    /// Where `mounts` has our mount, if `top` is at its path and is not ours.
+    /// `ask` says whether the one on top at another path is.
+    fn elsewhere(
         &self,
         mounts: &[u8],
         top: Option<MountId>,
         ask: impl Fn(&Path) -> io::Result<bool>,
-    ) -> bool {
+    ) -> Whereabouts {
         if top.is_some_and(|top| top.id == self.id.id) {
             // It got our number, so ours is gone.
-            return false;
+            return Whereabouts::Gone;
         }
-        places(mounts, &self.id).iter().any(|path| {
+        let mut found = Whereabouts::Gone;
+        for path in places(mounts, &self.id) {
             // `top` covers one here, so it cannot be asked and counts as ours.
-            *path == self.path
-                || ask(path).unwrap_or_else(|error| {
-                    // Another user's, or gone by now. Ours could be asked.
-                    tracing::warn!(
-                        path = %path.display(), %error,
-                        "cannot look at a mount that has the numbers of an earlier one",
-                    );
-                    false
-                })
-        })
+            let ours = path == self.path
+                || match ask(&path) {
+                    Ok(ours) => ours,
+                    // It is in the way of a look, or in another user's
+                    // directory. Nobody else has our numbers while we live.
+                    Err(_) if self.connection.is_alive() => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %path.display(), %error,
+                            "cannot look at a mount that has the numbers of an earlier one",
+                        );
+                        found = Whereabouts::Unknown;
+                        false
+                    }
+                };
+            if ours {
+                return Whereabouts::Hidden;
+            }
+        }
+        found
     }
 }
 

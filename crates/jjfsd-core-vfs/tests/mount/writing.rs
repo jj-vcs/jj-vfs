@@ -85,6 +85,9 @@ fn change_files(mount: &Path) {
     assert_eq!((read.len(), &read[..5]), (5003, &b"alPHa"[..]));
     file.set_len(6).unwrap();
     file.write_all(b"end").unwrap();
+    file.sync_data().unwrap();
+    file.sync_all().unwrap();
+    File::open(mount).unwrap().sync_all().unwrap();
 
     // Two handles see each other's bytes.
     let mut one = File::options().append(true).open(at("src/lib.rs")).unwrap();

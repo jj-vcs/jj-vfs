@@ -2067,6 +2067,12 @@ impl Overlay {
         }
     }
 
+    /// Has the next change announced again. For a new stream: a jj-daemon that
+    /// went may have been the only one to hear of the last announcement.
+    pub fn forget_announcement(&self) {
+        self.state().dirty_announced = false;
+    }
+
     /// The bytes of the file that the index describes with `entry`.
     pub fn read_recorded(&self, entry: &Persist) -> io::Result<Vec<u8>> {
         fs::read(self.data_dir.join(&entry.data))

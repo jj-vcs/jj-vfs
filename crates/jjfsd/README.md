@@ -290,7 +290,7 @@ JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon JJ_VFS_REQUIRE_DAEMON=1 \
 
 `JJ_BIN` names the fork's `jj`; by default, the `jj` next to `JJ_DAEMON_BIN`.
 Without `JJ_DAEMON_BIN`, the test passes without checking anything. The same
-tests run with a writable `jjfsd-core-vfs` mount as `cargo test -p
+tests run with `jjfsd-core-vfs` as `cargo test -p
 jjfsd-core-vfs --test conformance_as_jjfsd`.
 
 ## Acceptance Scenarios
@@ -352,9 +352,9 @@ nothing is missing and that a snapshot finds no change.
 
 ### A jjfsd That Only Reads
 
-`jjfsd-core-vfs` serves the committed tree. It refuses every change and every
-checkout to another tree, and a snapshot finds no changes. To run what only
-reads:
+`jjfsd-core-vfs --read-only` serves the committed tree. It refuses every change
+and every checkout to another tree, and a snapshot finds no changes. The tests
+pass the option by themselves. To run what only reads:
 
 ```sh
 JJ_VFS_REQUIRE_E2E=1 \

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Snapshots of a `--writable` mount: what they report, and that no write is
+//! Snapshots of a writable mount: what they report, and that no write is
 //! lost when something goes wrong while one runs.
 
 use std::collections::BTreeMap;
@@ -568,8 +568,8 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_snapshot_costs_nothing() {
     }
     let mut daemon = RemoteDaemon::slow_to_store(Duration::from_secs(2));
     let place = Place::new();
-    let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
-    let ours = place.start_command(Which::CoreVfs, command.arg("--writable"));
+    let mut command = place.writable_command_to(&daemon.socket(), &place.state());
+    let ours = place.start_command(Which::CoreVfs, &mut command);
     let path = place.mount().join("a.txt");
     fs::write(&path, "one").unwrap();
 

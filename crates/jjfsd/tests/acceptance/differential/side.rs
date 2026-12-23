@@ -539,6 +539,8 @@ pub struct Side {
     /// The inodes in sight, by number, with their names.
     identities: HashMap<u64, String>,
     nodes: BTreeMap<String, Node>,
+    /// The step `edit-again` makes them.
+    pub edits_to_make_again: BTreeMap<String, Change>,
 }
 
 impl Side {
@@ -557,7 +559,17 @@ impl Side {
             dirty: false,
             identities: HashMap::new(),
             nodes: BTreeMap::new(),
+            edits_to_make_again: BTreeMap::new(),
         }
+    }
+
+    /// The changes that a snapshot reports now, by path. The next step sees
+    /// nothing of this.
+    pub fn edits(&mut self) -> Result<BTreeMap<String, Change>, CouldNotAct> {
+        let snapshot = self.subject.snapshot_full();
+        snapshot
+            .map(|snapshot| snapshot.changes)
+            .map_err(|refused| CouldNotAct::Failed(format!("snapshot: {refused:?}")))
     }
 
     pub fn view(&self) -> View<'_> {
@@ -587,6 +599,16 @@ impl Side {
                 self.generation = 0;
                 self.identities.clear();
                 format!("ok {exit:?}")
+            }
+            // Not a step of a sequence: see `Meant::EditsKept`.
+            ["edit-again"] => {
+                for (path, change) in std::mem::take(&mut self.edits_to_make_again) {
+                    let Change::File { bytes, .. } = change else {
+                        return Err(CouldNotAct::Failed(format!("{path} is no edit")));
+                    };
+                    fs::write(self.subject.join(&path), bytes)?;
+                }
+                "ok".to_owned()
             }
             ["snapshot"] => {
                 self.snapshot("taken: ", &mut facts)?;

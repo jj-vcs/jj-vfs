@@ -161,6 +161,11 @@ fn graceful_stop() {
         );
         subject.start_again(&committed);
         let served = subject.check_restarted_edit("src/main.rs", "main", "unsaved");
+        // What is served again is still a change that no checkout has retired,
+        // so the next stop leaves it behind, too.
+        if implementation == Implementation::CoreVfs {
+            subject.leaves_unretired_changes("the write that jjfsd serves again");
+        }
         harness::expect_red_for(
             &[Implementation::Legacy],
             "legacy drops a tracked write nobody snapshotted during the wait (visibly, in lost-*)",

@@ -31,6 +31,7 @@ use crate::subject::can_mount;
 use crate::subject::check_fresh;
 use crate::subject::output_of;
 use crate::subject::stop;
+use crate::writing::kill;
 
 fn run(which: Which, args: &[&str]) -> Output {
     output_of(Command::new(which.binary()).args(args))
@@ -64,6 +65,7 @@ fn help(which: Which) -> String {
 
 #[test]
 fn both_binaries_take_the_same_options() {
+    const READ_ONLY: &str = "--read-only";
     let options = |which| -> Vec<String> {
         help(which)
             .lines()
@@ -72,7 +74,10 @@ fn both_binaries_take_the_same_options() {
             .map(str::to_owned)
             .collect()
     };
-    let ours = options(Which::CoreVfs);
+    let mut ours = options(Which::CoreVfs);
+    // Only this one has a mode that takes no changes.
+    assert!(ours.iter().any(|option| option == READ_ONLY), "{ours:?}");
+    ours.retain(|option| option != READ_ONLY);
     // Seven, and those for the help and the version.
     assert_eq!(ours.len(), 9, "{ours:?}");
     let text = |options: Vec<String>| options.join("\n") + "\n";
@@ -84,18 +89,61 @@ fn both_binaries_take_the_same_options() {
 fn the_help_is_about_this_binary() {
     let text = help(Which::CoreVfs);
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for wrong in [
-        "staging",
-        "snapshot",
-        "status 3",
-        "lost-",
-        "by default on Linux",
-    ] {
+    for wrong in ["staging", "lost-", "by default on Linux"] {
         assert!(!words.contains(wrong), "{wrong}: {text}");
     }
-    for right in ["for reading only", "take none of them", "Changes nothing"] {
+    for right in [
+        "status is 3",
+        "shows new and edited files again",
+        "for reading only",
+        "take none of them",
+        "Changes nothing",
+    ] {
         assert!(words.contains(right), "{right}: {text}");
     }
+}
+
+/// Whoever starts it without options works on the mount.
+#[test]
+fn a_mount_takes_changes_unless_it_is_told_only_to_read() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("file", "content"));
+    let place = Place::new();
+    let file = place.mount().join("file");
+    let mut command = place.writable_command_to(&server.daemon.socket, &place.state());
+    let jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    fs::write(&file, "changed").unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"changed");
+    let log = place.log();
+    assert!(log.contains("mounted read-write"), "{log}");
+    assert!(!log.contains("unfinished"), "{log}");
+    kill(jjfsd);
+
+    let place = Place::new();
+    let file = place.mount().join("file");
+    let mut command = place.writable_command_to(&server.daemon.socket, &place.state());
+    let jjfsd = place.start_command(Which::CoreVfs, command.arg("--read-only"));
+    let refused = fs::write(&file, "changed").unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
+    assert!(place.log().contains("mounted read-only"));
+    stop(jjfsd);
+}
+
+#[test]
+fn the_help_shows_how_to_only_read_and_the_old_option_is_an_error() {
+    let text = help(Which::CoreVfs);
+    let mut options = text.lines().map(str::trim_start);
+    assert!(
+        options.any(|line| line.starts_with("--read-only")),
+        "{text}"
+    );
+    assert!(!text.contains("--writable"), "{text}");
+    let output = run(Which::CoreVfs, &[&WORKSPACE[..], &["--writable"]].concat());
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("'--writable'"), "{text}");
 }
 
 /// The threads of fuser that read requests. It names them `fuser-<number>`.

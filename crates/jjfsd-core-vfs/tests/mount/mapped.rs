@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! What a program stores through a mapping, without a sync, in a file that a
-//! checkout replaces or removes on a `--writable` mount. It is there
+//! checkout replaces or removes on a writable mount. It is there
 //! afterwards, or the program hears of the error.
 
 use std::fs;
@@ -343,9 +343,7 @@ impl Slow {
 
     fn command(&self) -> Command {
         let (socket, state) = (self.daemon.socket(), self.place.state());
-        let mut command = self.place.command_to(Which::CoreVfs, &socket, &state);
-        command.arg("--writable");
-        command
+        self.place.writable_command_to(&socket, &state)
     }
 
     fn start_jjfsd(&mut self) {

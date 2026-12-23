@@ -17,6 +17,7 @@
 //! Each dispatcher has its own backends for it. For the files and why they
 //! are there see [`crate::marker`].
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::cas::WorkspaceRef;
@@ -36,7 +37,8 @@ pub struct MarkerConfig {
 pub enum MarkerNode {
     Directory(Vec<(String, MarkerNode)>),
     File(Vec<u8>),
-    Symlink(String),
+    /// The target, as the bytes it has.
+    Symlink(OsString),
 }
 
 /// The contents of `.jj/working_copy/workspace`.
@@ -82,7 +84,7 @@ pub fn marker_tree(config: &MarkerConfig) -> Vec<(String, MarkerNode)> {
         ),
         (
             "daemon.sock".to_owned(),
-            MarkerNode::Symlink(config.daemon_socket.to_string_lossy().into_owned()),
+            MarkerNode::Symlink(config.daemon_socket.clone().into_os_string()),
         ),
         (
             "repo".to_owned(),

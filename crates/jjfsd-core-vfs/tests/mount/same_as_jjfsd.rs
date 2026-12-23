@@ -16,8 +16,10 @@
 //! the same through both mounts.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -27,6 +29,7 @@ use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
+use crate::subject::end;
 use crate::subject::end_default;
 use crate::subject::output_of;
 use crate::subject::stop;
@@ -186,4 +189,31 @@ fn a_program_sees_the_same_through_both_mounts() {
     }
     stop(core);
     end_default(legacy);
+}
+
+/// `jj` finds jj-daemon through the link in the marker, so it has to lead there
+/// whatever the path of the socket is.
+#[test]
+fn the_marker_names_a_socket_whose_path_is_not_utf8() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let dir = tempfile::tempdir().unwrap();
+    let odd = dir.path().join(OsStr::from_bytes(b"run-\xff"));
+    fs::create_dir(&odd).unwrap();
+    let socket = odd.join("daemon.sock");
+    std::os::unix::fs::symlink(&server.daemon.socket, &socket).unwrap();
+    for which in [Which::Legacy, Which::CoreVfs] {
+        let place = Place::new();
+        let mut command = place.command_to(which, &socket, &place.state());
+        let jjfsd = place.start_command(which, &mut command);
+        let link = place.mount().join(".jj/daemon.sock");
+        let (target, size) = (fs::read_link(&link), fs::symlink_metadata(&link));
+        let connected = std::os::unix::net::UnixStream::connect(&link);
+        end(which, jjfsd);
+        assert_eq!(target.unwrap(), socket, "{which:?}");
+        assert_eq!(size.unwrap().len(), socket.as_os_str().len() as u64);
+        connected.unwrap();
+    }
 }

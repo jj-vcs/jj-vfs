@@ -43,8 +43,8 @@
 //!   removed, renamed and linked. A snapshot reports that, and a checkout
 //!   brings another tree (see [`WorkspaceControl`]). The end gives jj-daemon
 //!   time to take the changes, waits for the programs without a limit, and says
-//!   what is left (see [`WritableStop`]). Unfinished are the caches, and the
-//!   mount goes on taking changes when jj-daemon has another version of jj-lib.
+//!   what is left (see [`WritableStop`]). While jj-daemon has another version
+//!   of jj-lib, it takes no changes. Unfinished are the caches.
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod kernel;
@@ -401,8 +401,7 @@ fn serve(
     if writable.is_some() {
         tracing::warn!(
             "--writable is unfinished: the kernel caches nothing, so files cannot be read while \
-             jj-daemon is away, and the mount goes on taking changes when jj-daemon has another \
-             version of jj-lib"
+             jj-daemon is away"
         );
     }
 
@@ -520,6 +519,10 @@ impl WritableStop<'_> {
                 (ended, Err(error), settled)
             }
         };
+        if !matches!(ended, Ok(Ended::MountGone)) {
+            // Programs can still write, and nobody looks after the count below.
+            self.take_no_more_changes().await;
+        }
         let settled = close_for_good(
             &counter,
             self.overlay,
@@ -539,6 +542,17 @@ impl WritableStop<'_> {
         self.overlay.repair_index_at_shutdown();
         self.overlay.clean_times().sync();
         stopped(ended.and(why), settled)
+    }
+
+    /// Waits for the changes that have begun. They need nothing but the disk.
+    /// If that stands still, a write that it lets go later may not be told of.
+    async fn take_no_more_changes(&self) {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let workspace = Arc::clone(&self.workspace);
+        let switch = tokio::task::spawn_blocking(move || workspace.set_read_only(true));
+        if !matches!(tokio::time::timeout(LIMIT, switch).await, Ok(Ok(()))) {
+            tracing::error!("cannot make the mount refuse changes before the last look");
+        }
     }
 
     async fn settle(

@@ -37,6 +37,7 @@ mod limit;
 mod links;
 mod merge;
 mod moved_times;
+mod read_only;
 mod reserved;
 
 /// The kernel, as far as a checkout sees it.

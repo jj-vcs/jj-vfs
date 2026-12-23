@@ -33,6 +33,7 @@ use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::overlay::Overlay;
 use crate::settings::Settings;
+use crate::settling::NextStart;
 
 /// The [`ControlHandler`] of a mount with `--writable`.
 pub struct WorkspaceControl {
@@ -113,6 +114,20 @@ impl ControlHandler for WorkspaceControl {
             // Announcing too often is harmless; missing a change is not.
             true
         })
+    }
+
+    fn unsaved_changes(&self) -> Option<usize> {
+        let left = self.workspace.changes_left();
+        let left = left.inspect_err(|error| tracing::warn!("cannot count the changes: {error}"));
+        left.ok().flatten().map(|left| left.count)
+    }
+
+    fn set_read_only(&self, read_only: bool) {
+        self.workspace.set_read_only(read_only);
+    }
+
+    fn at_the_next_start(&self) -> NextStart {
+        NextStart::ShowsThem
     }
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), ControlFailure> {

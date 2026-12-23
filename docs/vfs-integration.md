@@ -110,8 +110,8 @@ a state directory with unsaved changes or ignored files. Its hidden
 directory. Files can change on it, and files, directories and symlinks can be
 made, removed, renamed and linked. A snapshot reports that, and a checkout brings
 another tree. A stop [settles](../crates/jjfsd/src/settling.rs) as in the default
-jjfsd. The kernel caches nothing yet, and the mount goes on taking changes when
-jj-daemon has another version of jj-lib. The target is a library that depends on neither fuser nor the legacy crate. Today it
+jjfsd, and the mount is read-only while jj-daemon has another version of jj-lib.
+The kernel caches nothing yet. The target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
 

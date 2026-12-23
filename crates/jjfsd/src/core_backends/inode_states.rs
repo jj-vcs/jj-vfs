@@ -30,9 +30,10 @@
 //!   evicting needs no call here, and the table is as large as the set of nodes
 //!   that exist. A number is free again only when its entry is gone.
 //! * **What evicting needs:** exclusive access to the workspace, and an inode
-//!   with no open handle and no kernel reference. Nothing here checks that. A
-//!   read or a release through a handle that was still open fails with
-//!   `ENOENT`, and a lookup that runs at the same time can fail with `EIO`.
+//!   with no open handle and no kernel reference, that is as in the tree: the
+//!   store has the only state of any other. Nothing here checks that. A read or
+//!   a release through a handle that was still open fails with `ENOENT`, and a
+//!   lookup that runs at the same time can fail with `EIO`.
 //! * **Two steps.** A staged node has a number and an entry and is in no store:
 //!   no lookup finds it, and dropping it undoes everything. Publishing cannot
 //!   fail. Give the inode a name only after that.
@@ -69,6 +70,7 @@ use super::symlink::SymlinkState;
 use super::symlink::TreeSymlink;
 use crate::clean_times::CleanTimes;
 use crate::marker_tree::MarkerConfig;
+use crate::overlay::Overlay;
 
 #[cfg(test)]
 mod tests;
@@ -78,7 +80,15 @@ pub struct InodeStates {
     store: Arc<InodeStore>,
     /// The times that nodes showed before a restart.
     times: Option<Arc<CleanTimes>>,
+    changes: Option<Changes>,
     entries: Mutex<HashMap<InodeId, Entry>>,
+}
+
+/// Where the changes made here are.
+struct Changes {
+    overlay: Arc<Overlay>,
+    /// Who owns the nodes that come from there.
+    owner: UserContext,
 }
 
 enum Entry {
@@ -138,8 +148,41 @@ impl InodeStates {
         Arc::new(Self {
             store,
             times,
+            changes: None,
             entries: Mutex::default(),
         })
+    }
+
+    /// The same for a workspace with the changes that `overlay` has, which has
+    /// the times too. What comes from there belongs to `owner`.
+    pub fn with_changes(
+        store: Arc<InodeStore>,
+        overlay: Arc<Overlay>,
+        owner: UserContext,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            times: None,
+            changes: Some(Changes { overlay, owner }),
+            entries: Mutex::default(),
+        })
+    }
+
+    /// Where the changes made here are; `None` if there can be none.
+    pub(super) fn overlay(&self) -> Option<&Arc<Overlay>> {
+        self.changes.as_ref().map(|changes| &changes.overlay)
+    }
+
+    /// Who owns the changes made here.
+    pub(super) fn owner(&self) -> Option<UserContext> {
+        self.changes.as_ref().map(|changes| changes.owner)
+    }
+
+    fn times(&self) -> Option<&CleanTimes> {
+        match &self.changes {
+            Some(changes) => Some(changes.overlay.clean_times()),
+            None => self.times.as_deref(),
+        }
     }
 
     /// The state of the file inode `ino`; `None` if the store has no such
@@ -229,7 +272,7 @@ impl InodeStates {
         registration: Registration,
         tree: TreeNode,
     ) -> StagedNode<'_> {
-        let times = self.times.as_ref();
+        let times = self.times();
         let node = match tree {
             TreeNode::File(file) => {
                 let time =
@@ -254,12 +297,42 @@ impl InodeStates {
         }
     }
 
+    /// Puts a node that is not as in the tree into the store, under a number
+    /// that is reserved. The caller adds its name to `parent`.
+    pub(super) fn publish_local(
+        &self,
+        parent: InodeId,
+        registration: Registration,
+        node: Node,
+    ) -> VfsResult<InodeId> {
+        let owner = self
+            .owner()
+            .ok_or_else(|| VfsError::internal("a change without a state directory"))?;
+        let staged = StagedNode {
+            states: self,
+            parent,
+            node,
+            registration,
+        };
+        Ok(staged.publish(&owner))
+    }
+
+    /// Notes that the inode `ino` has a further name, in `parent`. Takes the
+    /// lock of the inode.
+    pub(super) fn add_name(&self, ino: InodeId, parent: InodeId) -> VfsResult<()> {
+        let gone = || VfsError::internal(format!("inode {ino} with several names is gone"));
+        let inode = self.store.get_inode(ino).ok_or_else(gone)?;
+        let mut inode = inode.lock().map_err(|_poisoned| gone())?;
+        inode.add_remove_parent(Some(parent), None);
+        Ok(())
+    }
+
     /// Stores the time that `ino` shows, if it is a new one, so that it shows
     /// the same after a restart. When this returns, it is stored, whoever did
     /// it: two requests may both store it. Appends to a file, so call it with
     /// no lock held. A time that is lost costs a rebuild, never a write.
     pub(super) fn record_time(&self, ino: InodeId) -> VfsResult<()> {
-        let Some(times) = &self.times else {
+        let Some(times) = self.times() else {
             return Ok(());
         };
         match self.node(ino) {
@@ -295,7 +368,7 @@ impl InodeStates {
         path: &str,
         names: impl Iterator<Item = &'a String>,
     ) {
-        if let Some(times) = &self.times {
+        if let Some(times) = self.times() {
             times.retain_children(path, &names.cloned().collect());
         }
     }

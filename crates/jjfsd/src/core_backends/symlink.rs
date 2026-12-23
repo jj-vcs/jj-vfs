@@ -36,6 +36,7 @@ use super::order::NodeGuard;
 use super::order::NodeState;
 use super::read_only;
 use super::workspace::ObjectSource;
+use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::SymlinkId;
 
 /// A symlink as its tree entry describes it.
@@ -54,21 +55,60 @@ pub struct SymlinkState {
 }
 
 struct Inner {
-    tree: TreeSymlink,
+    /// Clean for as long as it is the tree's.
+    symlink: JjSymlinkState,
     /// Every time field: the clock at the first `getattr`, then fixed.
     time: Option<SystemTime>,
     /// The time that is stored for after a restart.
     recorded: Option<SystemTime>,
 }
 
+impl Inner {
+    /// The entry of the tree that this is; `None` for one that no tree has.
+    fn tree(&self) -> Option<TreeSymlink> {
+        match &self.symlink {
+            JjSymlinkState::Clean {
+                symlink_id,
+                origin_path,
+                target,
+            } => Some(TreeSymlink {
+                symlink_id: symlink_id.clone(),
+                origin_path: origin_path.clone(),
+                target: target.clone(),
+            }),
+            JjSymlinkState::Local { .. } => None,
+        }
+    }
+}
+
 impl SymlinkState {
     /// `time` is the one that the symlink showed before a restart, if any.
     pub(super) fn new(tree: TreeSymlink, time: Option<SystemTime>) -> Self {
+        let TreeSymlink {
+            symlink_id,
+            origin_path,
+            target,
+        } = tree;
+        let symlink = JjSymlinkState::Clean {
+            symlink_id,
+            origin_path,
+            target,
+        };
+        Self::with(symlink, time)
+    }
+
+    /// A symlink that no tree has, made by the change `generation`. It shows
+    /// the clock, as one that was just made.
+    pub(super) fn local(target: String, generation: u64) -> Self {
+        Self::with(JjSymlinkState::Local { target, generation }, None)
+    }
+
+    fn with(symlink: JjSymlinkState, time: Option<SystemTime>) -> Self {
         Self {
             inner: NodeState::new(
                 "symlink",
                 Inner {
-                    tree,
+                    symlink,
                     time,
                     recorded: time,
                 },
@@ -78,7 +118,9 @@ impl SymlinkState {
 
     /// Asks jj-daemon for the target, unless it is known by now.
     pub(super) fn fetch_target(&self, source: &ObjectSource) -> VfsResult<()> {
-        let tree = self.lock()?.tree.clone();
+        let Some(tree) = self.lock()?.tree() else {
+            return Ok(());
+        };
         if tree.target.is_some() {
             return Ok(());
         }
@@ -88,8 +130,10 @@ impl SymlinkState {
             &tree.symlink_id,
         ))?;
         let mut inner = self.lock()?;
-        if inner.tree.target.is_none() {
-            inner.tree.target = Some(target?);
+        if let JjSymlinkState::Clean { target: known, .. } = &mut inner.symlink
+            && known.is_none()
+        {
+            *known = Some(target?);
         }
         Ok(())
     }
@@ -101,7 +145,7 @@ impl SymlinkState {
         let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
-        Ok(Some((inner.tree.clone(), time)))
+        Ok(inner.tree().map(|tree| (tree, time)))
     }
 
     /// `time` is stored now.
@@ -131,13 +175,22 @@ impl SymlinkBinding {
     }
 
     fn target<'a>(&self, inner: &'a Inner) -> VfsResult<&'a str> {
-        inner.tree.target.as_deref().ok_or_else(|| {
-            NotLocal::error(
+        match &inner.symlink {
+            JjSymlinkState::Clean {
+                target: None,
+                origin_path,
+                ..
+            } => Err(NotLocal::error(
                 self.registration.ino(),
                 Missing::Target,
-                &inner.tree.origin_path,
-            )
-        })
+                origin_path,
+            )),
+            JjSymlinkState::Clean {
+                target: Some(target),
+                ..
+            }
+            | JjSymlinkState::Local { target, .. } => Ok(target),
+        }
     }
 }
 

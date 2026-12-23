@@ -40,8 +40,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -65,6 +63,8 @@ use super::file::TreeFile;
 use super::inode_states::InodeStates;
 use super::inode_states::Registration;
 use super::inode_states::TreeNode;
+use super::order::NodeGuard;
+use super::order::NodeState;
 use super::read_only;
 use super::symlink::TreeSymlink;
 use super::workspace::ObjectSource;
@@ -128,7 +128,7 @@ impl TreeDirectory {
 
 /// The state of one directory inode.
 pub struct DirectoryState {
-    inner: Mutex<Inner>,
+    inner: NodeState<Inner>,
 }
 
 struct Inner {
@@ -230,15 +230,18 @@ impl DirectoryState {
     /// `time` is the one that the directory showed before a restart, if any.
     pub(super) fn new(tree: TreeDirectory, time: Option<SystemTime>) -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                tree,
-                version: 0,
-                marker: None,
-                listing: Listing::Cold,
-                fetching: Arc::default(),
-                time,
-                recorded: time,
-            }),
+            inner: NodeState::new(
+                "directory",
+                Inner {
+                    tree,
+                    version: 0,
+                    marker: None,
+                    listing: Listing::Cold,
+                    fetching: Arc::default(),
+                    time,
+                    recorded: time,
+                },
+            ),
         }
     }
 
@@ -354,11 +357,8 @@ impl DirectoryState {
         (inner.time, inner.recorded) = (None, None);
     }
 
-    /// As for a file: a panic under the lock fails the directory from then on.
-    fn lock(&self) -> VfsResult<MutexGuard<'_, Inner>> {
-        self.inner
-            .lock()
-            .map_err(|_poisoned| VfsError::internal("a directory's state was left half-changed"))
+    fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
+        self.inner.lock()
     }
 }
 

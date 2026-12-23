@@ -21,12 +21,9 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::SymlinkBackend;
-use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::fs_context::FsContext;
 use core_vfs::core_vfs::types::BackendAttr;
@@ -35,6 +32,8 @@ use core_vfs::core_vfs::types::FileType;
 use super::Missing;
 use super::NotLocal;
 use super::inode_states::Registration;
+use super::order::NodeGuard;
+use super::order::NodeState;
 use super::read_only;
 use super::workspace::ObjectSource;
 use crate::cas::SymlinkId;
@@ -51,7 +50,7 @@ pub struct TreeSymlink {
 
 /// The state of one symlink inode.
 pub struct SymlinkState {
-    inner: Mutex<Inner>,
+    inner: NodeState<Inner>,
 }
 
 struct Inner {
@@ -66,11 +65,14 @@ impl SymlinkState {
     /// `time` is the one that the symlink showed before a restart, if any.
     pub(super) fn new(tree: TreeSymlink, time: Option<SystemTime>) -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                tree,
-                time,
-                recorded: time,
-            }),
+            inner: NodeState::new(
+                "symlink",
+                Inner {
+                    tree,
+                    time,
+                    recorded: time,
+                },
+            ),
         }
     }
 
@@ -108,11 +110,8 @@ impl SymlinkState {
         Ok(())
     }
 
-    /// As for a file: a panic under the lock fails the symlink from then on.
-    fn lock(&self) -> VfsResult<MutexGuard<'_, Inner>> {
-        self.inner
-            .lock()
-            .map_err(|_poisoned| VfsError::internal("a symlink's state was left half-changed"))
+    fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
+        self.inner.lock()
     }
 }
 

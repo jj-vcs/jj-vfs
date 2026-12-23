@@ -84,7 +84,7 @@ impl SymlinkState {
             &source.workspace,
             &tree.origin_path,
             &tree.symlink_id,
-        ));
+        ))?;
         let mut inner = self.lock()?;
         if inner.tree.target.is_none() {
             inner.tree.target = Some(target?);

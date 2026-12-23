@@ -102,6 +102,9 @@ A fetch is a call to jj-daemon for the content, size or tree of an object.
 fails after 10 s without progress, and at the latest after 2 min plus 1 s
 per 64 KiB of the file, or after 1 h when the size is unknown.
 
+The backends for core_vfs end the listing of a whole directory after 1 h or
+10,000 pages. The default jjfsd has no such limit.
+
 | Request during a slow fetch | Guarantee with a free worker |
 | --- | --- |
 | On another file or directory | It completes. A download may wait for its turn |
@@ -175,10 +178,13 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [RealClock in clock.rs](../crates/core_vfs/src/core_vfs/clock.rs)
 * [DirectoryBackend](../crates/core_vfs/src/core_vfs/backends/directory_backend.rs)
   * [InMemoryDirectoryBackend in in_memory_directory_backend.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_directory_backend.rs)
+  * [DirectoryBinding in directory.rs](../crates/jjfsd/src/core_backends/directory.rs)
+  * [MarkerDirectory in marker.rs](../crates/jjfsd/src/core_backends/marker.rs)
 * [FileBackend](../crates/core_vfs/src/core_vfs/backends/file_backend.rs)
   * [InMemoryFile in in_memory_file.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_file.rs)
   * [StaticFile in static_file.rs](../crates/core_vfs/src/core_vfs/backends/static_file.rs)
   * [FileBinding in file.rs](../crates/jjfsd/src/core_backends/file.rs)
+  * [MarkerFile in marker.rs](../crates/jjfsd/src/core_backends/marker.rs)
 * [FsObserver](../crates/core_vfs/src/core_vfs/fs_observer.rs)
   * No production implementor yet.
 * [InodeIdAllocator](../crates/core_vfs/src/core_vfs/inode_id_allocator.rs)
@@ -187,6 +193,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [SymlinkBackend](../crates/core_vfs/src/core_vfs/backends/symlink_backend.rs)
   * [InMemorySymlink in in_memory_symlink.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_symlink.rs)
   * [SymlinkBinding in symlink.rs](../crates/jjfsd/src/core_backends/symlink.rs)
+  * [MarkerSymlink in marker.rs](../crates/jjfsd/src/core_backends/marker.rs)
 * [VfsResultExt](../crates/core_vfs/src/core_vfs/error.rs)
   * [Result in error.rs](../crates/core_vfs/src/core_vfs/error.rs)
   * Blanket implementation for Result with an error convertible to VfsError.
@@ -325,7 +332,7 @@ can be a short outage. It must never cause a permanent failure.
 | File content | Every read that needs a fetch fails for 1 s with the same error, then the next one fetches again | The same |
 | Size, symlink target, or content of the wrong length | Not remembered. The next call asks again | The same |
 | Tree, `Unavailable` or `DeadlineExceeded` | Fails for 1 s, then the next call fetches again | The same |
-| Tree, any other kind | Fails until a checkout updates the directory or jjfsd restarts | Fails for 1 s, then the next call fetches again |
+| Tree, any other kind | Legacy: fails until a checkout updates the directory or jjfsd restarts. The backends for core_vfs meet the target | Fails for 1 s, then the next call fetches again |
 
 The 1 s matters because Linux repeats a failed page read at once. Without it,
 one failed `read` waits for two fetches.

@@ -65,7 +65,7 @@ impl From<TransportError> for VfsError {
 /// `result`, but with `errno` in place of an `ENOSYS`. The kernel takes that
 /// for "not implemented" and sends the operation never again, for the whole
 /// mount. An `open`, a `flush`, an `fsync` and an `fsyncdir` then even succeed.
-pub(crate) fn without_enosys<T>(result: VfsResult<T>, errno: i32) -> VfsResult<T> {
+pub fn without_enosys<T>(result: VfsResult<T>, errno: i32) -> VfsResult<T> {
     result.map_err(|error| match error.errno() {
         libc::ENOSYS => error.with_errno(errno),
         _ => error,

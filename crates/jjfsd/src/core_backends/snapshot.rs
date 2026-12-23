@@ -283,6 +283,10 @@ impl Workspace {
         for path in overlay.restored_dirs() {
             match self.list(op, &path) {
                 Ok(()) => {}
+                // The tree has a file there or above. What was below it went to
+                // `lost-*` when that file was listed. If it still waits,
+                // `all_is_listed` says so.
+                Err(error) if error.errno() == libc::ENOTDIR => {}
                 Err(error) if error.kind() == VfsErrorKind::DataLoss => {
                     lost.0.insert(path);
                 }

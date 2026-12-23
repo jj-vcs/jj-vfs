@@ -19,6 +19,9 @@
 //! in the initial user namespace. The ignored tests need that; run them as
 //! root with `--ignored`. The others see the fallback.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::collections::BTreeMap;

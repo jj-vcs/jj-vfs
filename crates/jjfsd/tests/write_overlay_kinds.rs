@@ -1634,9 +1634,16 @@ fn an_unreadable_displaced_entry_fails_only_the_calls_that_need_it() {
         "a listing"
     );
     assert_eq!(
-        m.fs.mknod(owner(), root, "x.lnk".as_ref(), libc::S_IFREG | 0o644, 0, 0)
-            .map_err(errno)
-            .err(),
+        m.fs.mknod(
+            owner(),
+            root,
+            "x.lnk".as_ref(),
+            core_vfs_reimpl::types::FileType::RegularFile.to_mode(0o644),
+            0,
+            0
+        )
+        .map_err(errno)
+        .err(),
         Some(libc::EIO),
         "a create"
     );

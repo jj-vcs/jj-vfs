@@ -19,11 +19,17 @@ use core_vfs::core_vfs::types::OpenFlags;
 
 use super::changes;
 
+#[cfg(target_os = "linux")]
+const DIRECT: i32 = libc::O_DIRECT;
+/// Not a flag of `open` elsewhere.
+#[cfg(not(target_os = "linux"))]
+const DIRECT: i32 = 0;
+
 #[test]
 fn an_open_that_can_change_the_file_is_told_from_one_that_only_reads() {
     for flags in [
         libc::O_RDONLY,
-        libc::O_RDONLY | libc::O_DIRECT | libc::O_APPEND | libc::O_NONBLOCK,
+        libc::O_RDONLY | DIRECT | libc::O_APPEND | libc::O_NONBLOCK,
     ] {
         assert!(!changes(OpenFlags::new(flags)), "{flags:#o}");
     }

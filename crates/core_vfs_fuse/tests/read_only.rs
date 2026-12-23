@@ -14,6 +14,9 @@
 
 //! The read-only adapter on a mount, over a `VfsCore` in memory.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 #[path = "common/tree.rs"]
 mod tree;

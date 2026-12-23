@@ -286,6 +286,7 @@ impl Drop for Session {
     }
 }
 
-#[cfg(test)]
+// It mounts with what the tests of `own_mount` share, which is for Linux.
+#[cfg(all(test, target_os = "linux"))]
 #[path = "tests/session_test.rs"]
 mod session_test;

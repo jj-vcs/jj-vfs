@@ -64,9 +64,11 @@ fn failed_writes() {
 
         subject.limit_open_files(true);
         let mut refused = Vec::new();
+        let mut errnos = Vec::new();
         let mut note = |what: &'static str, errno: Option<i32>| {
-            if errno.is_some() {
+            if let Some(errno) = errno {
                 refused.push(what);
+                errnos.push(errno);
             }
             errno.is_none()
         };
@@ -101,6 +103,7 @@ fn failed_writes() {
                 ],
                 "the calls that fail (legacy)"
             );
+            check_eq!(errnos, [libc::EMFILE; 6], "how they fail (legacy)");
         }
 
         // What each file holds now, and later too: after the calls that work

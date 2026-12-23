@@ -141,6 +141,9 @@ struct Inner {
     /// The mode of the last `chmod`, with the bits that the core drops. Each
     /// one hands its own before it asks the core.
     asked_mode: Option<u16>,
+    /// It has lost its last name. Nothing is recorded for its path any more,
+    /// which may be another file's.
+    unlinked: bool,
     /// Open handles. Without one, no content is kept.
     opens: usize,
     /// Every piece that somebody still holds: a running request, or `window`.
@@ -428,6 +431,7 @@ impl FileState {
                     replaced: CancellationToken::new(),
                     prepared: Weak::new(),
                     asked_mode: None,
+                    unlinked: false,
                     opens: 0,
                     pieces: Vec::new(),
                     window: None,
@@ -649,6 +653,11 @@ impl FileState {
         })
     }
 
+    pub(super) fn unlink(&self) -> VfsResult<()> {
+        self.lock()?.unlinked = true;
+        Ok(())
+    }
+
     /// What an fsync has to flush; `None` for a file of the tree.
     pub(super) fn start_sync(&self) -> VfsResult<Option<std::fs::File>> {
         self.lock()?.file.start_sync()
@@ -667,7 +676,8 @@ impl FileState {
     /// [`Self::time_recorded`] once it is.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeFile, SystemTime)>> {
         let inner = self.lock()?;
-        let Some(time) = inner.file.time_to_store() else {
+        let time = inner.file.time_to_store();
+        let Some(time) = time.filter(|_| !inner.unlinked) else {
             return Ok(None);
         };
         Ok(inner.tree().map(|tree| (tree, time)))
@@ -677,9 +687,10 @@ impl FileState {
     /// still is. Otherwise the stored time must go again.
     pub(super) fn time_recorded(&self, stored: &TreeFile, time: SystemTime) -> VfsResult<bool> {
         let mut inner = self.lock()?;
-        let same = inner.tree().is_some_and(|tree| {
-            tree.file_id == stored.file_id && tree.origin_path == stored.origin_path
-        });
+        let same = !inner.unlinked
+            && inner.tree().is_some_and(|tree| {
+                tree.file_id == stored.file_id && tree.origin_path == stored.origin_path
+            });
         if same {
             inner.file.time_stored(time);
         }
@@ -754,9 +765,11 @@ impl FileBinding {
             };
         }
         overlay.test_point("change:kept");
-        let ino = INodeNo::from(self.registration.ino());
-        let recorded = overlay.classifier().record_change(&path, &entry, ino);
-        recorded.map_err(|error| index_error(&error))?;
+        if !inner.unlinked {
+            let ino = INodeNo::from(self.registration.ino());
+            let recorded = overlay.classifier().record_change(&path, &entry, ino);
+            recorded.map_err(|error| index_error(&error))?;
+        }
         overlay.test_point("change:recorded");
         inner.file.change_to(overlay, prepared.use_up());
         inner.file.own_bytes_by(overlay.classifier_handle());
@@ -768,8 +781,10 @@ impl FileBinding {
     /// one. Returns the mode there was.
     fn record_mode(&self, inner: &Inner, overlay: &Overlay, perm: u16) -> VfsResult<u16> {
         let entry = inner.file.overlay_entry(inner.file.staging_path()?);
-        let recorded = overlay.classifier().record_change_perm(&entry.data, perm);
-        recorded.map_err(|error| index_error(&error))?;
+        if !inner.unlinked {
+            let recorded = overlay.classifier().record_change_perm(&entry.data, perm);
+            recorded.map_err(|error| index_error(&error))?;
+        }
         // An entry of a file always has one.
         Ok(entry.perm.unwrap_or(perm))
     }

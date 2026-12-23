@@ -88,12 +88,14 @@ use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::OpenOutcome;
 use core_vfs::core_vfs::vfs_core::VfsCore;
+use core_vfs_reimpl::types::INodeNo;
 use tokio_util::sync::CancellationToken;
 
 use super::Missing;
@@ -397,7 +399,12 @@ enum Fetch {
     Content(Arc<FileState>, ContentFetch),
     Change(Arc<FileState>, ChangeFetch),
     Listing(InodeId, Arc<DirectoryState>),
-    Answers(InodeId, Arc<DirectoryState>, OsString, bool),
+    Answers(
+        InodeId,
+        Arc<DirectoryState>,
+        OsString,
+        (bool, Option<INodeNo>),
+    ),
 }
 
 /// What an operation has fetched and the core has not used yet.
@@ -629,6 +636,28 @@ impl Workspace {
     pub fn unlink(self: &Arc<Self>, op: &OpContext, parent: InodeId, name: &OsStr) -> Reply<()> {
         let (op, name) = (*op, OsString::from(name));
         self.serve(move |workspace| workspace.change(|core| core.unlink(&op, parent, &name)))
+    }
+
+    /// Renames `name` in `parent` to `new_name` in `new_parent`, over what is
+    /// there. An exchange is refused with `EINVAL` until the step that makes
+    /// it.
+    pub fn rename(
+        self: &Arc<Self>,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        new_parent: InodeId,
+        new_name: &OsStr,
+        flags: RenameFlags,
+    ) -> Reply<()> {
+        let (op, name, new_name) = (*op, OsString::from(name), OsString::from(new_name));
+        self.serve(move |workspace| {
+            workspace.change_alone(|core| {
+                let (from, to) = ((parent, &*name), (new_parent, &*new_name));
+                let _scope = workspace.states.begin_rename(from, to, flags)?;
+                core.rename(&op, parent, &name, new_parent, &new_name, flags)
+            })
+        })
     }
 
     /// All the bytes from `offset` on, up to `size` of them: fewer only at the
@@ -959,6 +988,16 @@ impl Workspace {
         })
     }
 
+    /// The same while nobody else calls the core.
+    fn change_alone<T>(&self, call: impl FnOnce(&VfsCore) -> VfsResult<T>) -> VfsResult<T> {
+        let guard = self.guard.exclusive();
+        if self.states.changes_ended() {
+            return Err(super::read_only());
+        }
+        let _watch = EndsChanges(&self.states);
+        call(self.core.under(&guard))
+    }
+
     /// Calls the core together with others. `call` may not come back here.
     fn shared<T>(&self, call: impl FnOnce(&VfsCore) -> T) -> T {
         let guard = self.guard.shared();
@@ -1058,10 +1097,10 @@ impl Workspace {
                 Fetch::Content(state, plan) => {
                     held = Held::pieces(state.fetch_content(plan, &source, wanted)?);
                 }
-                Fetch::Answers(ino, state, name, is_dir) => {
+                Fetch::Answers(ino, state, name, (is_dir, moved)) => {
                     let overlay = self.states.overlay().ok_or_else(super::read_only)?;
                     let known = held.answers.as_deref().cloned().unwrap_or_default();
-                    let new = (ino, name.as_os_str(), is_dir);
+                    let new = (ino, name.as_os_str(), is_dir, moved);
                     let answers = state.fetch_answers(new, known, overlay, &source)?;
                     held = Held::answers(self.states.offer(answers));
                 }
@@ -1106,9 +1145,14 @@ impl Workspace {
                     Ok(false) => continue,
                     Err(error) => Step::Done(Err(error)),
                 },
-                (Missing::Answers { name, is_dir }, Some(Node::Directory(state))) => {
-                    Step::Fetch(Fetch::Answers(ino, state, name, is_dir))
-                }
+                (
+                    Missing::Answers {
+                        name,
+                        is_dir,
+                        moved,
+                    },
+                    Some(Node::Directory(state)),
+                ) => Step::Fetch(Fetch::Answers(ino, state, name, (is_dir, moved))),
                 (Missing::Content { offset, len }, Some(Node::File(state))) => {
                     match state.plan_read(offset, len) {
                         Ok(ReadPlan::Local(pieces)) => {

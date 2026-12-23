@@ -219,6 +219,9 @@ pub struct Merge<'c, N, T> {
     recording: bool,
     /// The entries that pass made overlay entries.
     kept: HashSet<INodeNo>,
+    /// The modes of the files the apply pass will retire with a kept mode,
+    /// collected by the recording pass and written before the apply pass.
+    mode_changes: Vec<crate::mode_store::FileMode>,
     /// The directories that a pass found to be as in the new tree, with no
     /// change at or below them. No later pass looks again: nobody else changes
     /// the workspace for as long as there is a merge, and the merge itself
@@ -273,6 +276,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             apply: false,
             recording: false,
             kept: HashSet::new(),
+            mode_changes: Vec::new(),
             clean: HashSet::new(),
             kept_at: HashSet::new(),
             trees: HashMap::new(),
@@ -313,6 +317,11 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         // files still know them (a later deletion is then reported).
         self.recording = true;
         let recorded = self.merge_root(root_tree_id);
+        if recorded.is_ok() {
+            // The modes of the files about to be retired, on disk before any
+            // is (a write that fails stays in memory; see `mode_store`).
+            overlay.modes().checkout(&self.mode_changes);
+        }
         self.recording = false;
         self.apply = true;
         overlay.clean_times().begin_batch();
@@ -744,6 +753,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             (FileType::RegularFile, new) => {
                 let keep = self.keep_at(path);
                 let apply = self.apply;
+                let recording = self.recording;
                 let upload = self.uploads.get(&ino).cloned();
                 let overlay = self.overlay;
                 let Some(mut file) = self.nodes.file(ino)? else {
@@ -788,6 +798,9 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                     self.nodes.will_replace(ino, path, new)?;
                     return Ok(Outcome::Merged { kept: false });
                 }
+                let mode_change = (!unchanged && recording)
+                    .then(|| file.mode_change(file_id, path, *executable, upload.as_ref()))
+                    .flatten();
                 if !unchanged && apply {
                     // The executable bit shows in the mode the kernel caches.
                     let attr_changed = !same_content || file.executable() != *executable;
@@ -803,12 +816,18 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                         .retire(ino, file_id.clone(), path.to_owned(), *executable, *size)?;
                     if let Some(mut file) = self.nodes.file(ino)? {
                         file.persist_time(overlay.clean_times());
+                        // One that keeps no mode takes the one on record for
+                        // its new content.
+                        file.adopt_mode(overlay.modes());
                     }
                     if as_uploaded {
                         self.invalidations.attributes.insert(ino);
                     } else if attr_changed {
                         self.invalidations.inodes.insert(ino);
                     }
+                }
+                if let Some(change) = mode_change {
+                    self.mode_changes.push(change);
                 }
                 Ok(Outcome::Merged { kept: false })
             }

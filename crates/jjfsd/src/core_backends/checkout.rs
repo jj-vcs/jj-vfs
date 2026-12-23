@@ -63,6 +63,7 @@ use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
+use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs_reimpl::types::INodeNo;
@@ -82,6 +83,7 @@ use super::file::FileState;
 use super::file::TreeFile;
 use super::inode_states::Node;
 use super::locked::LockedNodes;
+use super::snapshot::LostTrees;
 use super::snapshot::all_is_listed;
 use super::snapshot::settle;
 use super::workspace::RequestSource;
@@ -254,6 +256,7 @@ struct Asked<'a> {
     root: &'a TreeId,
     keep_after: Option<u64>,
     keep_paths: &'a HashSet<String>,
+    lost: &'a LostTrees,
 }
 
 fn internal(error: VfsError) -> ControlFailure {
@@ -280,11 +283,12 @@ impl Workspace {
         overlay.start_checkout(root);
         // Every way out but success, a panic included, ends the phase.
         let mut unfinished = Unfinished::new(overlay);
-        self.list_what_was_left(overlay).map_err(internal)?;
+        let lost = &self.list_what_was_left(overlay).map_err(internal)?;
         let asked = Asked {
             root,
             keep_after,
             keep_paths,
+            lost,
         };
         let cancelled = CancellationToken::new();
         let source = self.source.for_request(&cancelled);
@@ -389,7 +393,7 @@ impl Workspace {
     /// Prepares the merge and publishes it if nothing is missing.
     fn checkout_round(
         &self,
-        overlay: &Overlay,
+        overlay: &Arc<Overlay>,
         asked: &Asked<'_>,
         (trees, answers, write_back): (&mut Trees, &Answers, &mut WriteBack<'_>),
         unfinished: &mut Unfinished<'_>,
@@ -397,7 +401,7 @@ impl Workspace {
     ) -> Result<Round, ControlFailure> {
         let _alone = self.guard.exclusive();
         write_back.check()?;
-        all_is_listed(overlay).map_err(internal)?;
+        all_is_listed(overlay, asked.lost).map_err(internal)?;
         write_back.look_who_maps();
         let mut nodes = LockedNodes::new(&self.states, overlay, answers);
         nodes.write_back = Some(write_back);
@@ -450,6 +454,7 @@ impl Workspace {
         let mut invalidations = merge.take_invalidations();
         // Deletes unused kept copies.
         drop(merge);
+        let applied = applied.and_then(|()| self.bring_back(overlay, &mut invalidations));
         if let Err(error) = applied {
             invalidations.merge(overlay.take_invalidations());
             let awaited = std::mem::take(&mut nodes.awaited);
@@ -459,6 +464,7 @@ impl Workspace {
             return Err(internal(nodes.blame(error)));
         }
         overlay.set_root_tree_id(asked.root.clone());
+        *self.known_lost() = LostTrees::default();
         overlay.classifier().checkout_applied(keep);
         overlay.end_checkout(keep);
         overlay.settle_detached(&mut nodes);
@@ -467,6 +473,33 @@ impl Workspace {
             invalidations,
             awaited: std::mem::take(&mut nodes.awaited),
         }))
+    }
+
+    /// Brings back what waits in a directory whose tree is lost and that the
+    /// new tree does not have: nobody will list it. Below a directory that is
+    /// not listed yet, that is done by its listing. Called under the guard.
+    fn bring_back(&self, overlay: &Arc<Overlay>, told: &mut Invalidations) -> VfsResult<()> {
+        for path in overlay.restored_dirs() {
+            let (mut ino, mut above) = (InodeId::ROOT, String::new());
+            for name in path.split('/') {
+                let Some(Node::Directory(directory)) = self.states.node(ino) else {
+                    break;
+                };
+                if !directory.is_listed()? {
+                    break;
+                }
+                if let Some((child, FileType::Directory)) = directory.find(ino, OsStr::new(name))? {
+                    ino = child;
+                    above = join_path(&above, name);
+                    continue;
+                }
+                directory.restore_more(&self.states, overlay, ino, above)?;
+                told.entries.push((ino.into(), OsString::from(name)));
+                told.inodes.insert(ino.into());
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Has the kernel forget what it cached, and waits for that. Called with no

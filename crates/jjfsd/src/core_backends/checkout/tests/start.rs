@@ -56,7 +56,7 @@ fn announced(files: &Files, excludes: &str) -> usize {
     files.announced()
 }
 
-fn mkdir(files: &Files, dir: &str, name: &str) {
+pub(super) fn mkdir(files: &Files, dir: &str, name: &str) {
     let parent = match dir {
         "" => InodeId::ROOT,
         dir => files.find(dir),

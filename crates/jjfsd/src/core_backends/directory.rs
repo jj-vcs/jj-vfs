@@ -659,6 +659,40 @@ impl DirectoryState {
         Ok(())
     }
 
+    /// Brings back what waits below this directory, which is listed, in ones
+    /// that it does not have. Called under the exclusive guard.
+    pub(super) fn restore_more(
+        &self,
+        states: &Arc<InodeStates>,
+        overlay: &Arc<Overlay>,
+        ino: InodeId,
+        path: String,
+    ) -> VfsResult<()> {
+        // Broken until all is here, as in `show`.
+        let mut children = {
+            let mut inner = self.lock()?;
+            match std::mem::replace(&mut inner.listing, Listing::Broken) {
+                Listing::Loaded(children) => children,
+                other => {
+                    inner.listing = other;
+                    return Err(VfsError::internal("a directory is not listed"));
+                }
+            }
+        };
+        let index = ManuallyDrop::new(overlay.index_busy());
+        if let Err(error) = restore(states, overlay, ino, path, &mut children) {
+            tracing::error!("cannot bring back what the state directory has: {error}");
+            return Err(error);
+        }
+        drop(ManuallyDrop::into_inner(index));
+        self.lock()?.listing = Listing::Loaded(children);
+        Ok(())
+    }
+
+    pub(super) fn is_listed(&self) -> VfsResult<bool> {
+        Ok(matches!(self.lock()?.listing, Listing::Loaded(_)))
+    }
+
     /// Fails if a panic has left it half changed. To be asked before anything
     /// is made of its names that lasts, like a snapshot. Reads don't need it.
     pub fn check_whole(&self) -> VfsResult<()> {

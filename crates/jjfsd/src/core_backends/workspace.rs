@@ -122,6 +122,7 @@ use super::names::NAME_MAX;
 use super::order::Held as HeldLock;
 use super::retire::Search;
 use super::retire::Uses;
+use super::snapshot::LostTrees;
 use super::symlink::SymlinkState;
 use super::turns::ContentTurns;
 use crate::cas::CasClient;
@@ -374,6 +375,8 @@ pub struct Workspace {
     mappable: Mutex<HashMap<FileHandle, InodeId>>,
     /// The files that a checkout watches, and whether a write to them failed.
     pub(super) watched: Mutex<HashMap<InodeId, bool>>,
+    /// What the last look at the directories with something left has found.
+    pub(super) known_lost: Mutex<LostTrees>,
     /// Between a backend that lacks something and the look for its node.
     #[cfg(test)]
     pub(super) seam: super::test_support::Seam,
@@ -466,6 +469,7 @@ impl Workspace {
             handles: Mutex::default(),
             mappable: Mutex::default(),
             watched: Mutex::default(),
+            known_lost: Mutex::default(),
             #[cfg(test)]
             seam: Default::default(),
             #[cfg(test)]

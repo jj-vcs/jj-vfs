@@ -283,7 +283,9 @@ JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon JJ_VFS_REQUIRE_DAEMON=1 \
 ```
 
 `JJ_BIN` names the fork's `jj`; by default, the `jj` next to `JJ_DAEMON_BIN`.
-Without `JJ_DAEMON_BIN`, the test passes without checking anything.
+Without `JJ_DAEMON_BIN`, the test passes without checking anything. The same
+tests run with a writable `jjfsd-core-vfs` mount as `cargo test -p
+jjfsd-core-vfs --test conformance_as_jjfsd`.
 
 ## Acceptance Scenarios
 

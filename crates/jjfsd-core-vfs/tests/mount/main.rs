@@ -43,6 +43,7 @@ mod faults;
 mod kernel_cache;
 mod linking;
 mod naming;
+mod read_mount;
 mod reconnecting;
 mod remote;
 mod renaming;

@@ -963,3 +963,21 @@ fn a_reply_longer_than_asked_for_fails_for_a_file_of_unknown_size() {
     env.cas.extend_read_file(b"");
     assert_eq!(read_all(&env, &mut file), b"hello");
 }
+
+/// A chmod of a clean file whose size is not known yet answers with a stat:
+/// if that fails, the chmod is refused and neither shows nor stores the mode.
+#[test]
+fn a_chmod_with_a_failed_stat_keeps_the_old_mode() {
+    let env = env();
+    let id = env.cas.insert_file(b"secret");
+    let mut file = JjFile::clean(id.clone(), "dir/a.txt".to_owned(), false, None);
+    env.cas
+        .inject_error(Rpc::StatFile, VfsError::eio("stat failed"));
+    let error = file
+        .setattr(&env.context(), None, None, None, None, None, Some(0o600))
+        .unwrap_err();
+    assert_eq!(error.errno(), libc::EIO);
+    env.cas.clear_error(Rpc::StatFile);
+    assert_eq!(file.getattr(&env.context()).unwrap().perm, 0o644);
+    assert_eq!(env.overlay.modes().get("dir/a.txt", &id, false), None);
+}

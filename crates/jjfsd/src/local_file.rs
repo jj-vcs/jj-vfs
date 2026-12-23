@@ -96,7 +96,9 @@ pub enum JjFileState {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalAttrs {
     /// Permission bits from the last chmod, or the mode the file was created
-    /// with. Held in memory only: a jjfsd restart forgets them.
+    /// with. A clean file's are also in the overlay's `ModeStore` (an ignored
+    /// file's in the index), so a restart shows them again; a dirty file's
+    /// are stored once a checkout commits it.
     perm: Option<u16>,
     pub(crate) atime: Option<SystemTime>,
     pub(crate) mtime: Option<SystemTime>,
@@ -361,6 +363,27 @@ impl LocalFile {
             }
             None => times.forget(origin_path),
         }
+    }
+
+    /// Takes the mode recorded for this clean file's path and content (see
+    /// `mode_store`), unless a mode is set already. Called when the node is
+    /// made, and when a checkout gives it other content, so that every later
+    /// use (a stat, a checkout that keeps it as an ignored file) sees it.
+    pub fn adopt_mode(&mut self, modes: &crate::mode_store::ModeStore) {
+        if let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+            && self.local.perm.is_none()
+        {
+            self.local.perm = modes.get(origin_path, file_id, self.executable);
+        }
+    }
+
+    /// The permission bits set on the file, if any (else it shows 644 or
+    /// 755).
+    pub fn mode(&self) -> Option<u16> {
+        self.local.perm
     }
 
     /// Shows `time`, which is stored for this file, instead of the clock.
@@ -983,6 +1006,54 @@ impl LocalFile {
     /// [`Self::setattr`], once a new mode of an overlay file is in the index
     /// (see [`Self::record_overlay_perm`]).
     pub(crate) fn setattr_recorded(
+        &mut self,
+        clock: &dyn Clock,
+        overlay: Option<&Overlay>,
+        changes: LocalChanges,
+        fetch: Fetch<'_>,
+    ) -> VfsResult<Option<BackendAttr>> {
+        let perm = changes.perm;
+        let shown = self.local.perm;
+        let result = self
+            .setattr_apply(clock, overlay, changes, fetch)
+            .and_then(|attr| {
+                // A file still clean (a plain chmod, or one with a truncate to
+                // its size) has its mode stored before the chmod answers; one
+                // that cannot be stored is refused.
+                if let (Some(perm), Some(overlay)) = (perm, overlay) {
+                    self.store_clean_mode(overlay, perm & 0o7777)?;
+                }
+                Ok(attr)
+            });
+        if result.is_err() {
+            // A refused chmod shows the mode from before, as a restart does.
+            self.local.perm = shown;
+        }
+        result
+    }
+
+    /// Records `perm` for a clean file at its path in the mounted tree (a
+    /// restart undoes an uncommitted rename). Nothing to record for a dirty
+    /// file (a checkout stores its mode when it commits it) or one a checkout
+    /// removed.
+    fn store_clean_mode(&self, overlay: &Overlay, perm: u16) -> VfsResult<()> {
+        let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+        else {
+            return Ok(());
+        };
+        if self.removed_by_checkout {
+            return Ok(());
+        }
+        overlay
+            .modes()
+            .set(origin_path, file_id, self.executable, perm)
+            .map_err(|error| crate::mode_store::vfs_error(&error))
+    }
+
+    fn setattr_apply(
         &mut self,
         clock: &dyn Clock,
         overlay: Option<&Overlay>,

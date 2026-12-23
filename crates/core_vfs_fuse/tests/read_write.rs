@@ -97,6 +97,8 @@ struct Watch {
     holds_creates: bool,
     waiting: usize,
     cancelled: usize,
+    /// The operation that fails, and its errno.
+    fails: Option<(&'static str, i32)>,
     /// The errno of every `fsync`.
     sync_fails: Option<i32>,
     forgotten: HashMap<InodeId, u64>,
@@ -160,6 +162,9 @@ impl Changing {
         let changing = self.clone();
         if panics.is_some() {
             return Answer::pending(Wait::Short, || panic!("expected by the test"));
+        }
+        if let Some((_, errno)) = self.watch().fails.filter(|(name, _)| *name == op) {
+            return Answer::Ready(Err(VfsError::from_errno(errno)));
         }
         if self.watch().late == Some(op) {
             let result = run(&self.fs.tree().core);
@@ -254,6 +259,9 @@ impl WriteOperations for Changing {
             watch.openers.insert(op.user.pid);
             watch.seen.push(format!("open {mode:#o}"));
         });
+        if let Some(("open", errno)) = self.watch().fails {
+            return Answer::Ready(Err(VfsError::from_errno(errno)));
+        }
         Answer::Ready(self.fs.open(op, ino, flags))
     }
     fn create(
@@ -759,6 +767,96 @@ fn a_sync_that_fails_reaches_the_program() {
         .open(at.path.join("f"))
         .unwrap();
     assert_eq!(errno(file.sync_all()), libc::ENOSPC);
+    drop(file);
+    session.unmount().unwrap();
+}
+
+/// The kernel takes an `ENOSYS` of `fsync` for "nothing to do": that fsync and
+/// every later one report success to the program.
+#[test]
+fn a_sync_that_fails_with_enosys_reaches_the_program() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let (session, fs, _) = mount(&at, |tree| {
+        tree.file(ROOT, "f", b"text");
+    });
+    let file = OpenOptions::new()
+        .write(true)
+        .open(at.path.join("f"))
+        .unwrap();
+    fs.update(|watch| watch.sync_fails = Some(libc::ENOSYS));
+    let first = file.sync_all();
+    fs.update(|watch| watch.sync_fails = Some(libc::ENOSPC));
+    let second = file.sync_all();
+    assert!(first.is_err(), "an fsync that failed with ENOSYS succeeded");
+    assert_eq!(errno(second), libc::ENOSPC);
+    drop(file);
+    session.unmount().unwrap();
+}
+
+/// An `ENOSYS` can come from below the file system, say from a call that a
+/// seccomp filter refuses. The kernel would remember it for the whole mount and
+/// not send the operation again: `fsync` would then succeed for everybody, and
+/// `link` fail.
+#[test]
+fn an_enosys_fails_one_request_and_the_next_one_arrives() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let (session, fs, _) = mount(&at, |tree| {
+        tree.file(ROOT, "f", b"text");
+    });
+    let path = |name: &str| at.path.join(name);
+    let file = OpenOptions::new().write(true).open(path("f")).unwrap();
+    let run = |op: &str| -> io::Result<()> {
+        match op {
+            "fsync" => file.sync_all(),
+            "fsyncdir" => File::open(&at.path)?.sync_all(),
+            "open" => File::open(path("f")).map(drop),
+            "create" => File::create_new(path("new")).map(drop),
+            "link" => fs::hard_link(path("f"), path("linked")),
+            "rename" => Ok(rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                path("f"),
+                rustix::fs::CWD,
+                path("moved"),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?),
+            "fallocate" => {
+                let keep_size = rustix::fs::FallocateFlags::KEEP_SIZE;
+                Ok(rustix::fs::fallocate(&file, keep_size, 0, 1)?)
+            }
+            // `close` has no result here, but the next one shows it.
+            _ => file.try_clone().map(drop),
+        }
+    };
+    let mut wrong = Vec::new();
+    for (op, expected) in [
+        ("fsync", Some(libc::EIO)),
+        ("fsyncdir", Some(libc::EIO)),
+        ("flush", None),
+        ("open", Some(libc::EIO)),
+        ("create", Some(libc::EOPNOTSUPP)),
+        ("fallocate", Some(libc::EOPNOTSUPP)),
+        ("link", Some(libc::EOPNOTSUPP)),
+        ("rename", Some(libc::EOPNOTSUPP)),
+    ] {
+        fs.update(|watch| watch.fails = Some((op, libc::ENOSYS)));
+        let failed = run(op).err().and_then(|error| error.raw_os_error());
+        fs.update(|watch| watch.fails = None);
+        fs.seen();
+        let again = run(op).map_err(|error| error.raw_os_error());
+        let arrived = fs.seen().iter().any(|seen| seen.starts_with(op));
+        if (failed, again, arrived) != (expected, Ok(()), true) {
+            wrong.push(format!(
+                "{op}: {failed:?}, then {again:?}, arrived: {arrived}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     drop(file);
     session.unmount().unwrap();
 }

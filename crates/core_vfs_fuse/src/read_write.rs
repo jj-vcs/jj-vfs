@@ -26,6 +26,9 @@
 //!   [`WriteOperations::fsync`] and [`WriteOperations::fsyncdir`] have no
 //!   default: a success from here would promise what the file system never
 //!   heard of.
+//! * **An `ENOSYS` of the file system never reaches the kernel**, which would
+//!   not send that operation again. The program gets `EIO` for an `open` or a
+//!   sync, and `EOPNOTSUPP` for any other change.
 //! * **A change without an answer is open.** If the connection ends first, the
 //!   program gets an error, whether the change was made or not. One that had
 //!   not started is never made.
@@ -46,6 +49,7 @@ use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::EntryResult;
 
+use crate::error::without_enosys;
 use crate::handles::Opened;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
@@ -281,15 +285,35 @@ impl<F: WriteOperations> ReadWrite<F> {
 
     fn send_entry(&self, answer: Answer<EntryResult>, reply: EntryReply) {
         let keep = self.reads.keep();
-        self.reads
-            .send(answer, reply, move |reply, result| match result {
-                Ok(made) => reply.entry(&kept(made, keep)),
-                Err(error) => reply.error(&error),
-            });
+        self.send(answer, reply, move |reply, result| match result {
+            Ok(made) => reply.entry(&kept(made, keep)),
+            Err(error) => reply.error(&error),
+        });
+    }
+
+    /// Sends `answer`, but no `ENOSYS`, which the kernel would remember (see
+    /// [`without_enosys`]). For `create` it would go on with a `mknod`, and
+    /// `link` would fail from then on.
+    fn send<T: 'static, R: Send + 'static>(
+        &self,
+        answer: Answer<T>,
+        reply: R,
+        send: impl FnOnce(R, VfsResult<T>) + Send + 'static,
+    ) {
+        self.reads.send(answer, reply, |reply, result| {
+            send(reply, without_enosys(result, libc::EOPNOTSUPP));
+        });
+    }
+
+    /// The same where an `ENOSYS` would even be a success for the program.
+    fn send_synced(&self, answer: Answer<()>, reply: EmptyReply) {
+        self.reads.send(answer, reply, |reply, result| {
+            send_empty(reply, without_enosys(result, libc::EIO));
+        });
     }
 
     fn send_done(&self, answer: Answer<()>, reply: EmptyReply) {
-        self.reads.send(answer, reply, send_empty);
+        self.send(answer, reply, send_empty);
     }
 }
 
@@ -387,19 +411,18 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         let answer = self.fs().create(caller, parent, name, mode, umask, flags);
         let (handles, caller) = (self.reads.handles(), *caller);
         let keep = self.reads.keep();
-        self.reads
-            .send(answer, reply, move |reply, result| match result {
-                Ok(Created { entry, fh }) => {
-                    let opened = Opened {
-                        directory: false,
-                        ino: entry.attr.ino,
-                        fh,
-                    };
-                    handles.add(opened, caller);
-                    reply.created(&kept(entry, keep), fh, keep);
-                }
-                Err(error) => reply.error(&error),
-            });
+        self.send(answer, reply, move |reply, result| match result {
+            Ok(Created { entry, fh }) => {
+                let opened = Opened {
+                    directory: false,
+                    ino: entry.attr.ino,
+                    fh,
+                };
+                handles.add(opened, caller);
+                reply.created(&kept(entry, keep), fh, keep);
+            }
+            Err(error) => reply.error(&error),
+        });
     }
 
     fn write(
@@ -413,11 +436,10 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         reply: WriteReply,
     ) {
         let answer = self.fs().write(caller, ino, fh, offset, data, writer);
-        self.reads
-            .send(answer, reply, |reply, result| match result {
-                Ok(written) => reply.written(written),
-                Err(error) => reply.error(&error),
-            });
+        self.send(answer, reply, |reply, result| match result {
+            Ok(written) => reply.written(written),
+            Err(error) => reply.error(&error),
+        });
     }
 
     fn setattr(
@@ -430,14 +452,13 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
     ) {
         let answer = self.fs().setattr(caller, ino, fh, changes);
         let keep = self.reads.keep();
-        self.reads
-            .send(answer, reply, move |reply, result| match result {
-                Ok(changed) => reply.attr(&AttrResult {
-                    attr: changed.attr,
-                    can_cache: keep,
-                }),
-                Err(error) => reply.error(&error),
-            });
+        self.send(answer, reply, move |reply, result| match result {
+            Ok(changed) => reply.attr(&AttrResult {
+                attr: changed.attr,
+                can_cache: keep,
+            }),
+            Err(error) => reply.error(&error),
+        });
     }
 
     fn fallocate(
@@ -527,7 +548,7 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
     }
 
     fn flush(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, reply: EmptyReply) {
-        self.send_done(self.fs().flush(caller, ino, fh), reply);
+        self.send_synced(self.fs().flush(caller, ino, fh), reply);
     }
 
     fn fsync(
@@ -538,7 +559,7 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         datasync: bool,
         reply: EmptyReply,
     ) {
-        self.send_done(self.fs().fsync(caller, ino, fh, datasync), reply);
+        self.send_synced(self.fs().fsync(caller, ino, fh, datasync), reply);
     }
 
     fn fsyncdir(
@@ -549,15 +570,14 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         datasync: bool,
         reply: EmptyReply,
     ) {
-        self.send_done(self.fs().fsyncdir(caller, ino, fh, datasync), reply);
+        self.send_synced(self.fs().fsyncdir(caller, ino, fh, datasync), reply);
     }
 
     fn statfs(&self, caller: &OpContext, ino: InodeId, reply: StatfsReply) {
         let answer = self.fs().statfs(caller, ino);
-        self.reads
-            .send(answer, reply, |reply, result| match result {
-                Ok(totals) => reply.statfs(&totals),
-                Err(error) => reply.error(&error),
-            });
+        self.send(answer, reply, |reply, result| match result {
+            Ok(totals) => reply.statfs(&totals),
+            Err(error) => reply.error(&error),
+        });
     }
 }

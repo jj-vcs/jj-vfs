@@ -85,7 +85,13 @@ pub struct Session {
 impl Session {
     /// The next message from the client, failing the test after 5 s.
     pub async fn next(&mut self) -> ControlFromJjfsd {
-        tokio::time::timeout(Duration::from_secs(5), self.from_client.recv())
+        self.next_within(Duration::from_secs(5)).await
+    }
+
+    /// Like [`Session::next`], failing after `limit`: for callers that run
+    /// under load and need more than 5 s.
+    pub async fn next_within(&mut self, limit: Duration) -> ControlFromJjfsd {
+        tokio::time::timeout(limit, self.from_client.recv())
             .await
             .expect("timed out waiting for a client message")
             .expect("client stream ended")
@@ -194,6 +200,8 @@ pub struct Fake {
     pub symlinks: Mutex<HashMap<Vec<u8>, String>>,
     /// Makes `StatFile` fail with this status.
     pub stat_status: Mutex<Option<Code>>,
+    /// Makes every `WriteFile` fail with this status, right after its header.
+    pub write_status: Mutex<Option<Code>>,
     /// Makes `ReadSymlink` never answer.
     pub hang_read_symlink: Mutex<bool>,
     /// The sizes of the data messages of every completed `WriteFile`.
@@ -473,6 +481,9 @@ impl VfsObjects for Objects {
         self.0
             .note("write_file", &header.workspace, &header.repo_path);
         self.0.write_lengths.lock().unwrap().push(header.length);
+        if let Some(code) = *self.0.write_status.lock().unwrap() {
+            return Err(Status::new(code, "injected"));
+        }
         if *self.0.write_answers_early.lock().unwrap() {
             return Ok(Response::new(WriteFileResponse {
                 file_id: b"early".to_vec(),
@@ -725,7 +736,12 @@ impl Daemon {
 
     /// The next `Control` stream a client opens, failing the test after 5 s.
     pub async fn next_session(&mut self) -> Session {
-        tokio::time::timeout(Duration::from_secs(5), self.sessions.recv())
+        self.next_session_within(Duration::from_secs(5)).await
+    }
+
+    /// Like [`Daemon::next_session`], failing after `limit`.
+    pub async fn next_session_within(&mut self, limit: Duration) -> Session {
+        tokio::time::timeout(limit, self.sessions.recv())
             .await
             .expect("timed out waiting for a Control stream")
             .expect("fake daemon stopped")

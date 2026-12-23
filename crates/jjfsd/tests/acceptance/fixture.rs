@@ -225,3 +225,8 @@ pub fn workspace_tree() -> Tree {
         .file("src/local.env", "SECRET")
         .symlink("link", "a.txt")
 }
+
+/// The id the fake serves a file with `bytes` under.
+pub fn file_id(bytes: &[u8]) -> Vec<u8> {
+    id("file", bytes)
+}

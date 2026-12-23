@@ -156,6 +156,29 @@ pub fn handle_identity(file: &fs::File) -> io::Result<Identity> {
     })
 }
 
+/// Runs `work` on another thread and waits up to `bound` for its result.
+/// A call that does not finish is a hang and fails the scenario with a
+/// `RED:` message naming `what`; a panic inside `work` is resumed here as
+/// that panic, not reported as a hang. The thread of a hang is left behind;
+/// the subject's teardown unmounts.
+#[track_caller]
+pub fn within<T: Send + 'static>(
+    bound: std::time::Duration,
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(bound) {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => crate::harness::red(format_args!("{what} hung: no answer within {bound:?}")),
+    }
+}
+
 /// The umask of this process, read from `/proc/self/status` so that it is
 /// not changed to look at it (libtest runs scenarios on parallel threads and
 /// the umask is process-wide).

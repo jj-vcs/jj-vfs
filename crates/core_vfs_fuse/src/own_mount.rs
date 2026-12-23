@@ -73,8 +73,12 @@ use rustix::event::Timespec;
 use rustix::event::poll;
 use rustix::fs::AtFlags;
 use rustix::fs::CWD;
+use rustix::fs::Mode;
+use rustix::fs::OFlags;
 use rustix::fs::StatxFlags;
+use rustix::fs::open;
 use rustix::fs::statx;
+use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
 use rustix::mount::unmount;
 
@@ -119,10 +123,26 @@ const LOOKS: usize = 10;
 
 impl MountId {
     fn at(path: &Path) -> io::Result<Self> {
+        // This asks the file system nothing. While it is open, the mount is in
+        // use, so an unmount that is not lazy fails for that moment.
+        let pinned = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
+        Self::of_pinned(path, pinned)
+    }
+
+    /// The mount that `pinned` is on, which was just opened at `path`. Without
+    /// a free descriptor it is the one at the path: a stop must work then, too.
+    fn of_pinned(path: &Path, pinned: rustix::io::Result<OwnedFd>) -> io::Result<Self> {
+        let pinned = match pinned {
+            Err(Errno::MFILE | Errno::NFILE) => None,
+            pinned => Some(pinned?),
+        };
         let found = Self::from_looks(|kind| {
             // Answered from the kernel's memory, also if the mount is dead.
             let how = AtFlags::STATX_DONT_SYNC | AtFlags::NO_AUTOMOUNT;
-            let found = statx(CWD, path, how, kind)?;
+            let found = match &pinned {
+                Some(mount) => statx(mount, "", how | AtFlags::EMPTY_PATH, kind)?,
+                None => statx(CWD, path, how, kind)?,
+            };
             let has_it = StatxFlags::from_bits_retain(found.stx_mask).contains(kind);
             Ok(Look {
                 id: has_it.then_some(found.stx_mnt_id),
@@ -135,14 +155,16 @@ impl MountId {
         })
     }
 
-    /// The kernel gives one ID or the other, so it takes two looks, and another
-    /// mount can come to the path in between. So the unique ID is asked for
-    /// before and after: if it is the same, all three saw one mount.
+    /// The kernel gives one ID or the other, so it takes two looks. By path,
+    /// another mount can come in between, and go again. So the unique ID is
+    /// asked for before and after, and all three have to see one device number,
+    /// which two mounts share only if they are of one file system.
     fn from_looks(mut look: impl FnMut(StatxFlags) -> io::Result<Look>) -> io::Result<Self> {
         for _ in 0..LOOKS {
             let before = look(UNIQUE_ID)?;
             let reused = look(StatxFlags::MNT_ID)?;
-            if before.id.is_some() && look(UNIQUE_ID)? != before {
+            if before.id.is_some() && (reused.device != before.device || look(UNIQUE_ID)? != before)
+            {
                 continue;
             }
             return Ok(Self {

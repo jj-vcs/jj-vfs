@@ -709,3 +709,32 @@ fn a_cancel_ends_a_listing_and_leaves_the_directory_cold() {
     assert!(f.state(ROOT).needs_listing().unwrap());
     assert_eq!(f.states.taken(), 1);
 }
+
+/// A name that was missing for a while is a new file for `make`.
+#[test]
+fn a_name_that_comes_back_does_not_show_its_old_time() {
+    struct Fixed(u64);
+    impl Clock for Fixed {
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(self.0)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = |now, names: &[&str]| {
+        let times = Arc::new(CleanTimes::open(dir.path()));
+        let f = tree_fixture_with(Arc::new(Fixed(now)), Some(times), None, |fake| {
+            let below = names.iter().map(|name| file(fake, name)).collect();
+            vec![tree(fake, "d", below)]
+        });
+        let d = f.ino(ROOT, "d");
+        let shown = names.iter().map(|name| {
+            let mtime = f.find(d, name).unwrap().unwrap().mtime;
+            mtime.duration_since(SystemTime::UNIX_EPOCH).unwrap()
+        });
+        shown.map(|time| time.as_secs()).collect::<Vec<_>>()
+    };
+    assert_eq!(run(100, &["a", "b"]), [100, 100]);
+    assert_eq!(run(200, &["a"]), [100]);
+    assert_eq!(run(300, &["a", "b"]), [100, 300]);
+}

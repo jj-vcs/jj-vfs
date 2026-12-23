@@ -294,6 +294,9 @@ impl DirectoryState {
                 &tree.tree_id,
             ))?
             .and_then(|entries| Children::new(states, ino, marker, entries));
+        if let Ok(children) = &loaded {
+            states.forget_other_times(&tree.origin_path, children.places.keys());
+        }
         let mut inner = self.lock()?;
         if inner.version != version {
             return Ok(());
@@ -307,6 +310,17 @@ impl DirectoryState {
                 }
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Shows `time` instead of the clock at the first `getattr`, unless a time
+    /// was stored or shown before. It is the same after a restart without being
+    /// stored.
+    pub(super) fn show_at_first(&self, time: SystemTime) -> VfsResult<()> {
+        let mut inner = self.lock()?;
+        if inner.time.is_none() {
+            (inner.time, inner.recorded) = (Some(time), Some(time));
         }
         Ok(())
     }

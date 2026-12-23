@@ -43,7 +43,7 @@ use crate::writable;
 use crate::writing::kill;
 
 /// Expects that ours refuses to start, says `why`, and touches nothing.
-fn expect_refused(place: &Place, server: &Server, why: &str) {
+pub fn expect_refused(place: &Place, server: &Server, why: &str) {
     let before = contents(&place.state());
     let mut command = place.command(Which::CoreVfs, server);
     let mut jjfsd = Jjfsd::spawn(&mut command, &place.mount());

@@ -72,10 +72,6 @@ pub(super) struct Shared<'a> {
 }
 
 /// Nobody else has a guard.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no request changes anything yet")
-)]
 pub(super) struct Exclusive<'a> {
     guard: &'a WorkspaceGuard,
     _held: Held,
@@ -109,10 +105,6 @@ impl WorkspaceGuard {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no request changes anything yet")
-    )]
     pub(super) fn exclusive(&self) -> Exclusive<'_> {
         let held = Held::take(Rank::Workspace);
         let mut queue = self.queue();

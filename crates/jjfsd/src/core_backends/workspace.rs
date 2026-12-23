@@ -70,6 +70,7 @@ use std::sync::PoisonError;
 
 use core_vfs::core_vfs::backends::OpendirResult;
 use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
@@ -225,6 +226,16 @@ pub enum PendingKind {
     /// The content of a larger file, which can take hours. Also of a file whose
     /// size is not known yet; a lookup or a `getattr` finds it out.
     LargeContent,
+}
+
+impl<T> Reply<T> {
+    /// The answer, after as long as it takes (see [`Pending::run`]).
+    pub(super) fn wait(self) -> VfsResult<T> {
+        match self {
+            Self::Ready(result) => result,
+            Self::Pending(pending) => pending.run(),
+        }
+    }
 }
 
 impl<T> Pending<T> {
@@ -417,6 +428,47 @@ impl Workspace {
         self.shared(|core| core.releasedir(op, ino, fh))
     }
 
+    /// Lists the directories of the ignored files that have several names, so
+    /// that each shows all of them in its link count from the first look on.
+    /// To be called before the workspace is served. Waits for jj-daemon, but
+    /// ends when that does not answer. A name that is still missing then comes
+    /// with the listing of its directory.
+    pub fn restore_links(self: &Arc<Self>) {
+        let (Some(overlay), Some(owner)) = (self.states.overlay(), self.states.owner()) else {
+            return;
+        };
+        let op = OpContext::new(owner);
+        for path in overlay.take_link_dirs() {
+            let Err(error) = self.list(&op, &path) else {
+                continue;
+            };
+            tracing::warn!(
+                "cannot read the directory {path:?} yet, so files in it can show fewer hard links \
+                 than they have: {error}"
+            );
+            if matches!(
+                error.kind(),
+                VfsErrorKind::Unavailable | VfsErrorKind::DeadlineExceeded
+            ) {
+                return;
+            }
+        }
+    }
+
+    /// Lists the directory `path`, if there is one.
+    fn list(self: &Arc<Self>, op: &OpContext, path: &str) -> VfsResult<()> {
+        let mut ino = InodeId::ROOT;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            match self.lookup(op, ino, OsStr::new(name)).wait()? {
+                LookupResult::Found(entry) => ino = entry.attr.ino,
+                LookupResult::NotFound { .. } => return Ok(()),
+            }
+        }
+        let opened = self.opendir(op, ino, OpenFlags::new(libc::O_RDONLY));
+        let handle = opened.wait()?.directory_handle;
+        self.releasedir(op, ino, handle)
+    }
+
     /// Calls the core together with others. `call` may not come back here.
     fn shared<T>(&self, call: impl FnOnce(&VfsCore) -> T) -> T {
         let guard = self.guard.shared();
@@ -489,7 +541,9 @@ impl Workspace {
             match fetch {
                 Fetch::Size(state) => state.fetch_size(&self.source)?,
                 Fetch::Target(state) => state.fetch_target(&self.source)?,
-                Fetch::Listing(ino, state) => state.load(ino, &self.states, &self.source)?,
+                Fetch::Listing(ino, state) => {
+                    state.load(ino, &self.states, &self.source, &self.guard)?;
+                }
                 Fetch::Content(state, plan) => {
                     held = state.fetch_content(plan, &self.source, wanted)?
                 }

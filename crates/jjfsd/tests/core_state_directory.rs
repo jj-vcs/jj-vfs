@@ -675,6 +675,12 @@ impl Target {
         wait(self.workspace.rmdir(&self.op, dir, name))
     }
 
+    fn symlink(&self, path: &str, target: impl AsRef<OsStr>) -> VfsResult<InodeId> {
+        let (dir, name) = self.split(path);
+        let made = self.workspace.symlink(&self.op, dir, name, target.as_ref());
+        Ok(wait(made)?.attr.ino)
+    }
+
     fn is_ignored(&self, path: &str) -> bool {
         let ino = self.ino(path).into();
         self.overlay.classifier().is_ignored_node(ino)
@@ -894,6 +900,7 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
         "create:listed",
     ];
     const MKDIR: [&str; 3] = ["mkdir:recorded", "create:published", "create:listed"];
+    const SYMLINK: [&str; 3] = ["symlink:recorded", "create:published", "create:listed"];
     const REMOVE: [&str; 3] = ["remove:begin", "remove:listed", "remove:recorded"];
     let (cas, root) = fixture_with_rules("*.o\n");
     let create = |target: &Target, path: &str| target.create_with(path, 0o644, NEW).map(drop);
@@ -905,10 +912,16 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
         "src/new-dir",
         "src/new-dir.o",
         "src/old-dir.o",
+        "src/new-link",
+        "src/new-link.o",
+        "src/old-link",
+        "src/old-link.o",
     ] {
         let is_new = path.contains("new");
         let is_dir = path.contains("dir");
+        let is_link = path.contains("link");
         let (steps, here_from, kept_from) = match (is_new, is_dir) {
+            (true, false) if is_link => (&SYMLINK[..], 2, 0),
             (true, false) => (&CREATE[..], 3, 1),
             // Without a record it lives as long as this jjfsd.
             (true, true) if path == "src/new-dir" => (&MKDIR[..], 2, usize::MAX),
@@ -921,6 +934,8 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
             target.create("src/old.txt", b"old");
             target.create("src/old.o", b"old");
             target.mkdir("src/old-dir.o", 0o755).unwrap();
+            target.symlink("src/old-link", "old").unwrap();
+            target.symlink("src/old-link.o", "old").unwrap();
             target.write("src/lib.rs", 0, b"L");
             let before = target.show();
             let killed = Arc::new(Mutex::new(None));
@@ -934,6 +949,7 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
                 }
             })));
             let failed = match (is_new, is_dir) {
+                (true, false) if is_link => target.symlink(path, "new").map(drop),
                 (true, false) => create(&target, path),
                 (true, true) => target.mkdir(path, 0o755).map(drop),
                 (false, false) => target.unlink(path),
@@ -954,12 +970,13 @@ fn a_change_of_a_name_that_ends_early_happens_or_not() {
             assert_eq!(shown, others, "{path} {step}");
             assert_eq!(
                 target.list("src").unwrap().len(),
-                6 + usize::from(is_new && listed) - usize::from(!is_new && !listed)
+                8 + usize::from(is_new && listed) - usize::from(!is_new && !listed)
             );
             // No further change, there or elsewhere.
             assert_eq!(errno(create(&target, "src/more")), libc::EROFS);
             assert_eq!(errno(create(&target, "more")), libc::EROFS);
             assert_eq!(errno(target.mkdir("more", 0o755)), libc::EROFS);
+            assert_eq!(errno(target.symlink("more", "x")), libc::EROFS);
             assert_eq!(errno(target.rmdir("src/old-dir.o")), libc::EROFS);
             assert_eq!(errno(target.unlink("src/lib.rs")), libc::EROFS);
             drop(target);
@@ -1040,8 +1057,11 @@ fn what_jj_has_to_know_is_announced() {
     let mut target = Target::start(&cas, &root, state.path());
     target.create("new.o", b"");
     target.unlink("new.o").unwrap();
+    target.symlink("new.o", "x").unwrap();
     assert_eq!((target.generation(), target.signals()), (0, 0));
-    let changes: [fn(&Target); 5] = [
+    let changes: [fn(&Target); 7] = [
+        |target| assert!(target.symlink("soft", "x").is_ok()),
+        |target| target.unlink("soft").unwrap(),
         |target| assert!(target.mkdir("dir", 0o755).is_ok()),
         |target| target.rmdir("dir").unwrap(),
         |target| target.create("new.txt", b""),
@@ -1410,4 +1430,163 @@ fn the_mode_of_a_directory_changes_and_an_ignored_one_keeps_it() {
     assert_eq!(errno(chmod("target/debug")), libc::EROFS);
     let shown = same_in_both(&cas, &root, state.path());
     assert_eq!(shown["target"].1, 0o711);
+}
+
+#[test]
+fn a_new_symlink_is_there_after_a_crash_in_both() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let odd = "no/such\ttarget\nof \\ a \u{fc}ser";
+    for (path, to, ignored) in [
+        ("target/debug/new", "../top.o", true),
+        ("src/deep/link.env", odd, true),
+        ("soft", "a.txt", false),
+        ("src/deep/odd\tname", odd, false),
+    ] {
+        target.symlink(path, to).unwrap();
+        assert_eq!(target.is_ignored(path), ignored, "{path}");
+    }
+    let now = target.show();
+    assert_eq!(now["soft"], ("Symlink".into(), 0o777, 1, b"a.txt".to_vec()));
+    assert_eq!(now["src/deep/odd\tname"].3, odd.as_bytes());
+    let killed = copy(state.path());
+    assert_eq!(same_in_both(&cas, &root, killed.path()), now);
+    assert!(lost(killed.path()).is_empty());
+
+    // Gone for good, and what has the name next is there.
+    target.unlink("soft").unwrap();
+    target.unlink("src/deep/link.env").unwrap();
+    target.symlink("src/deep/link.env", "second").unwrap();
+    target.unlink("src/deep/odd\tname").unwrap();
+    target.create("src/deep/odd\tname", b"a file");
+    let now = target.show();
+    let killed = copy(state.path());
+    assert_eq!(same_in_both(&cas, &root, killed.path()), now);
+}
+
+/// After a crash the tree has the name, and only the target is kept.
+#[test]
+fn a_symlink_in_place_of_a_tracked_name_is_set_aside_after_a_crash() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    for path in ["a.txt", "link"] {
+        target.unlink(path).unwrap();
+        target.symlink(path, format!("instead of {path}")).unwrap();
+    }
+    assert_eq!(target.show()["a.txt"].3, b"instead of a.txt");
+    let killed = copy(state.path());
+    let shown = same_in_both(&cas, &root, killed.path());
+    assert_eq!(shown["a.txt"].3, b"alpha");
+    assert_eq!(shown["link"].3, b"a.txt");
+    drop(Target::start(&cas, &root, killed.path()).show());
+    let lost = lost(killed.path());
+    for path in ["a.txt", "link"] {
+        let kept = format!("instead of {path}").into_bytes();
+        let found = lost
+            .iter()
+            .any(|bytes| bytes.windows(kept.len()).any(|part| part == kept));
+        assert!(found, "{path}");
+    }
+}
+
+#[test]
+fn a_symlink_that_cannot_be_kept_is_refused() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let before = (target.show(), target.generation());
+    for path in ["a.txt", "src", "link"] {
+        assert_eq!(errno(target.symlink(path, "x")), libc::EEXIST, "{path}");
+    }
+    assert_eq!(errno(target.symlink(".jj", "x")), libc::EPERM);
+    let longer = target.symlink(&"n".repeat(256), "x");
+    assert_eq!(errno(longer), libc::ENAMETOOLONG);
+    let odd = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9");
+    assert_eq!(errno(target.symlink("odd", odd)), libc::EINVAL);
+    for path in ["soft", "soft.o"] {
+        target.overlay.short_index_appends(1);
+        assert_eq!(errno(target.symlink(path, "x")), libc::ENOSPC, "{path}");
+        target.overlay.short_index_appends(0);
+    }
+    assert_eq!((target.show(), target.generation()), before);
+    let left = copy(state.path());
+    assert_eq!(same_in_both(&cas, &root, left.path()), before.0);
+}
+
+/// `cp -a` and `tar` set them.
+#[test]
+fn the_times_of_a_symlink_change_and_one_of_the_tree_keeps_its_own() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let attr = |target: &Target, path: &str| {
+        let attr = wait(target.workspace.getattr(&target.op, target.ino(path)));
+        attr.unwrap().attr
+    };
+    target.symlink("soft", "a.txt").unwrap();
+    let generation = target.generation();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    let older = std::time::UNIX_EPOCH;
+    let changes = AttrChanges {
+        atime: Some(TimeOrNow::SpecificTime(older)),
+        mtime: Some(TimeOrNow::SpecificTime(old)),
+        ..Default::default()
+    };
+    for path in ["soft", "link"] {
+        let before = attr(&target, path);
+        std::thread::sleep(Duration::from_millis(5));
+        target.set(path, changes);
+        let now = attr(&target, path);
+        assert_eq!((now.atime, now.mtime), (older, old), "{path}");
+        assert!(now.ctime > before.ctime, "{path}");
+        assert_eq!(now.perm, 0o777);
+    }
+    assert_eq!(target.generation(), generation);
+    let left = copy(state.path());
+    let next = Target::start(&cas, &root, left.path());
+    assert_eq!(attr(&next, "link").mtime, old);
+}
+
+/// As with git, which follows none there.
+#[test]
+fn a_symlink_has_no_rules() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.create("rules", b"*.tmp\n");
+    target.symlink("src/.gitignore", "../rules").unwrap();
+    target.create("src/a.tmp", b"");
+    target.create("src/a.o", b"");
+    assert!(!target.is_ignored("src/a.tmp"));
+    assert!(target.is_ignored("src/a.o"));
+    // Nor does it leave those of the file before it.
+    target.unlink("src/.gitignore").unwrap();
+    target.create("src/.gitignore", b"*.tmp\n");
+    target.create("src/b.tmp", b"");
+    assert!(target.is_ignored("src/b.tmp"));
+    target.unlink("src/.gitignore").unwrap();
+    target.symlink("src/.gitignore", "../rules").unwrap();
+    target.create("src/c.tmp", b"");
+    assert!(!target.is_ignored("src/c.tmp"));
+}
+
+/// As for a file: the line that ends its record may come later than the next
+/// entry of the name.
+#[test]
+fn a_deletion_that_was_not_recorded_does_not_take_a_later_symlink() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in ["new", "new.o"] {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        target.symlink(path, "old").unwrap();
+        target.overlay.short_index_appends(1);
+        target.unlink(path).unwrap();
+        target.overlay.short_index_appends(0);
+        target.symlink(path, "later").unwrap();
+        target.create("other.o", b"");
+        target.overlay.repair_index_at_shutdown();
+        let shown = same_in_both(&cas, &root, state.path());
+        assert_eq!(shown[path].3, b"later", "{path}");
+    }
 }

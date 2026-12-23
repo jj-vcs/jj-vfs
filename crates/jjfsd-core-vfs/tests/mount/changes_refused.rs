@@ -63,7 +63,6 @@ pub fn attempts(mount: &Path) -> Vec<(&'static str, io::Result<()>)> {
             fs::set_permissions(at("a.txt"), fs::Permissions::from_mode(0o755)),
         ),
         ("hard link", fs::hard_link(at("a.txt"), at("hard"))),
-        ("symlink", std::os::unix::fs::symlink("a.txt", at("soft"))),
         (
             "set times",
             File::open(at("a.txt")).and_then(|file| file.set_modified(std::time::UNIX_EPOCH)),
@@ -84,6 +83,7 @@ fn attempts_with_new_and_old_names(mount: &Path) -> Vec<(&'static str, io::Resul
         ("create below", File::create_new(at("src/new")).map(drop)),
         ("unlink", fs::remove_file(at("a.txt"))),
         ("unlink a symlink", fs::remove_file(at("link"))),
+        ("symlink", std::os::unix::fs::symlink("a.txt", at("soft"))),
         ("mkdir", fs::create_dir(at("dir"))),
         ("rmdir", fs::remove_dir(at("src/deep"))),
     ]

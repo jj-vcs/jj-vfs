@@ -190,11 +190,13 @@ impl Workspace {
 }
 
 /// Looks at the ignored files again if the rules may have changed. What is not
-/// ignored any more is a change from then on.
+/// ignored any more is a change from then on. Fails if one can't become that,
+/// as nothing would report it.
 pub(super) fn settle(nodes: &mut LockedNodes<'_>, overlay: &Overlay) -> VfsResult<()> {
     overlay.settle_detached(nodes);
     if overlay.classifier().reclassify_pending() {
         reclassify(nodes, overlay)?;
+        nodes.check_splits()?;
     }
     Ok(())
 }

@@ -295,7 +295,7 @@ impl Nodes for Memory {
         name: &OsStr,
         copy: SplitCopy,
         generation: u64,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<bool> {
         let new = self.new_number();
         let node = match copy {
             SplitCopy::File(file) => Node::File(file),
@@ -311,7 +311,7 @@ impl Nodes for Memory {
             base_kind: None,
         };
         directory.table.record(name.to_owned(), change);
-        Ok(())
+        Ok(false)
     }
 
     fn listing(&self, _path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>> {

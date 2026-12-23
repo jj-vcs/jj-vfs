@@ -34,6 +34,7 @@ use crate::fake_cas::Rpc;
 
 mod join;
 mod limit;
+mod links;
 mod merge;
 mod reserved;
 

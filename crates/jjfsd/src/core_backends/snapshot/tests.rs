@@ -160,6 +160,17 @@ impl Files {
         renamed.wait().unwrap();
     }
 
+    pub fn link(&self, from: &str, to: &str) {
+        let (dir, name) = to.rsplit_once('/').unwrap_or(("", to));
+        let parent = match dir {
+            "" => InodeId::ROOT,
+            dir => self.find(dir),
+        };
+        let (ws, op) = (&self.f.workspace, &self.f.op);
+        let linked = ws.link(op, self.find(from), parent, OsStr::new(name));
+        linked.wait().unwrap();
+    }
+
     /// The kernel forgets the inode `ino`.
     pub fn forget(&self, ino: InodeId) {
         self.f.workspace.forgotten(ino, u64::MAX);

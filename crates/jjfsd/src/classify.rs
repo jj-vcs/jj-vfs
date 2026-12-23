@@ -1912,8 +1912,9 @@ impl Classifier {
 
     /// A split of `name` in `parent` off the overlay file `ino` is done: the
     /// directory names a file of its own there now. The name leaves the entry
-    /// and the index; the bytes stay with the other names.
-    pub fn finish_split(&self, ino: INodeNo, parent: INodeNo, name: &OsString) {
+    /// and the index; the bytes stay with the other names. If the new file is
+    /// `recorded`, its record has replaced the one of the link.
+    pub fn finish_split(&self, ino: INodeNo, parent: INodeNo, name: &OsString, recorded: bool) {
         let mut state = self.state();
         let Some(node) = state.ignored.get_mut(&ino) else {
             return;
@@ -1930,8 +1931,10 @@ impl Classifier {
         if !still_there && let Some(kids) = state.kids.get_mut(&parent) {
             kids.remove(&ino);
         }
-        let path = Self::child_path(&state, parent, name);
-        Self::journal_del(&mut state, path);
+        if !recorded {
+            let path = Self::child_path(&state, parent, name);
+            Self::journal_del(&mut state, path);
+        }
     }
 
     /// Marks `ino`, made from the index by a hydration of `parent`, as the

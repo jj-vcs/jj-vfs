@@ -655,6 +655,18 @@ impl Workspace {
         })
     }
 
+    /// Gives `ino` the further name `new_name` in `new_parent`.
+    pub fn link(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        new_parent: InodeId,
+        new_name: &OsStr,
+    ) -> Reply<EntryResult> {
+        let (op, name) = (*op, OsString::from(new_name));
+        self.make(move |core| core.link(&op, ino, new_parent, &name))
+    }
+
     /// All the bytes from `offset` on, up to `size` of them: fewer only at the
     /// end of the file.
     pub fn read(

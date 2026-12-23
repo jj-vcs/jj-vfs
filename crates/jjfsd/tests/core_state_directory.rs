@@ -17,6 +17,8 @@
 
 #[path = "core_state_directory/exchange.rs"]
 mod exchange;
+#[path = "core_state_directory/link.rs"]
+mod link;
 #[path = "core_state_directory/rename.rs"]
 mod rename;
 mod write_support;
@@ -248,8 +250,9 @@ fn copy(from: &Path) -> TempDir {
             if entry.file_type().unwrap().is_dir() {
                 fs::create_dir(&target).unwrap();
                 walk(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), &target).unwrap();
+            } else if let Err(error) = fs::copy(entry.path(), &target) {
+                // The bytes of a removed file may go at any time.
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{entry:?}");
             }
         }
     }

@@ -149,6 +149,14 @@ impl Files {
     }
 
     pub fn rename(&self, from: &str, to: &str) {
+        self.rename_with(from, to, RenameFlags::empty());
+    }
+
+    pub fn exchange(&self, one: &str, other: &str) {
+        self.rename_with(one, other, RenameFlags::EXCHANGE);
+    }
+
+    fn rename_with(&self, from: &str, to: &str, flags: RenameFlags) {
         let place = |path: &str| match path.rsplit_once('/') {
             Some((dir, name)) => (self.find(dir), name.to_owned()),
             None => (InodeId::ROOT, path.to_owned()),
@@ -156,7 +164,7 @@ impl Files {
         let ((from, name), (to, new_name)) = (place(from), place(to));
         let (ws, op) = (&self.f.workspace, &self.f.op);
         let (name, new_name) = (OsStr::new(&name), OsStr::new(&new_name));
-        let renamed = ws.rename(op, from, name, to, new_name, RenameFlags::empty());
+        let renamed = ws.rename(op, from, name, to, new_name, flags);
         renamed.wait().unwrap();
     }
 

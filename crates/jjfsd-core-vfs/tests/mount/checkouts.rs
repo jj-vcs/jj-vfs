@@ -109,7 +109,7 @@ fn answer(server: &Server, session: &mut Session) -> Result<(), ControlError> {
 }
 
 /// `tree` with what a snapshot reported: the commit that jj-daemon makes of it.
-fn with_changes(server: &Server, tree: &Tree, result: &SnapshotResult) -> Tree {
+pub fn with_changes(server: &Server, tree: &Tree, result: &SnapshotResult) -> Tree {
     let mut tree = tree.clone();
     for (path, (bytes, executable)) in reported(server, result) {
         tree = tree.without(&path);
@@ -126,14 +126,14 @@ fn with_changes(server: &Server, tree: &Tree, result: &SnapshotResult) -> Tree {
     tree
 }
 
-fn start_which(which: Which, place: &Place, server: &Server) -> crate::jjfsd_guard::Jjfsd {
+pub fn start_which(which: Which, place: &Place, server: &Server) -> crate::jjfsd_guard::Jjfsd {
     match which {
         Which::Legacy => place.start(which, server),
         Which::CoreVfs => start(place, server),
     }
 }
 
-fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
+pub fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
     match which {
         Which::Legacy => end_default(jjfsd),
         Which::CoreVfs => stop(jjfsd),
@@ -141,7 +141,7 @@ fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
 }
 
 /// All that is on the mount, and what the next snapshot reports.
-fn seen(server: &Server, session: &mut Session, place: &Place) -> String {
+pub fn seen(server: &Server, session: &mut Session, place: &Place) -> String {
     let result = snapshot(server, session).unwrap();
     let reported = reported(server, &result);
     let names = shown(place).into_iter();

@@ -456,7 +456,7 @@ fn a_checkout_brings_and_takes_ignore_rules() {
     assert_eq!(files.reported(&taken), map([("one.o", "o")]));
 }
 
-fn lost(files: &Files) -> Vec<String> {
+pub(super) fn lost(files: &Files) -> Vec<String> {
     let mut found = Vec::new();
     let mut open = vec![files.overlay.state_dir().to_owned()];
     while let Some(dir) = open.pop() {
@@ -464,7 +464,12 @@ fn lost(files: &Files) -> Vec<String> {
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
                 open.push(path);
-            } else if path.to_string_lossy().contains("/lost-") {
+            } else if !path.to_string_lossy().contains("/lost-") {
+                // In use.
+            } else if path.to_string_lossy().contains("-symlink-") {
+                let target = std::fs::read_to_string(path).unwrap();
+                found.push(format!("-> {target}"));
+            } else {
                 found.push(std::fs::read_to_string(path).unwrap_or_default());
             }
         }

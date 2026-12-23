@@ -117,6 +117,10 @@ use crate::mounted::MountedWorkspace;
 /// The name of the binary, also the source of its mounts in the mount table.
 const NAME: &str = "jjfsd-core-vfs";
 
+/// What an error that ends the program starts with. It is `jjfsd`'s own, so
+/// that whoever reads these errors reads them the same way from both.
+const ERRORS_SAY: &str = "jjfsd";
+
 /// How many answers of each kind may wait at a time. Each takes a thread, which
 /// starts when it is needed. The library itself lets few reads fetch at once,
 /// so the threads mostly bound how many programs may wait. The requests after
@@ -141,7 +145,7 @@ fn main() -> ExitCode {
     let (args, writable) = match parse_args() {
         Ok(parsed) => parsed,
         Err(error) => {
-            eprintln!("{NAME}: {error}");
+            eprintln!("{ERRORS_SAY}: {error}");
             return ExitCode::from(2);
         }
     };
@@ -150,7 +154,7 @@ fn main() -> ExitCode {
         Ok(Stopped::Clean) => ExitCode::SUCCESS,
         Ok(Stopped::ChangesLeft) => ExitCode::from(EXIT_CHANGES_LEFT),
         Err(error) => {
-            eprintln!("{NAME}: {error}");
+            eprintln!("{ERRORS_SAY}: {error}");
             ExitCode::FAILURE
         }
     }

@@ -48,4 +48,5 @@ ustr = "1.1.0"
 core_vfs = { path = "crates/core_vfs" }
 core_vfs_fuse = { path = "crates/core_vfs_fuse" }
 core_vfs_reimpl = { path = "crates/core_vfs_reimpl" }
+expected-failures = { path = "crates/expected-failures" }
 jjfsd-proto = { path = "crates/jjfsd-proto" }

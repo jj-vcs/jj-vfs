@@ -588,6 +588,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "expected-failures"
+version = "0.1.0"
+
+[[package]]
 name = "faster-hex"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2293,6 +2297,7 @@ dependencies = [
  "clap",
  "core_vfs",
  "core_vfs_reimpl",
+ "expected-failures",
  "fuser",
  "futures",
  "getrandom 0.4.3",

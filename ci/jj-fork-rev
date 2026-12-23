@@ -6,9 +6,9 @@
 # The pin must stay reachable in the fork, or the job's checkout fails for
 # every jj-vfs PR once GitHub collects the commit (for example a PR head that
 # was force-pushed away). Normally it is a commit on the fork's main, which
-# keeps it reachable. Today it is a commit on the fork's main with jj-daemon's
-# content cache (pashadia/jj#110 and #111), the minimum jj-daemon for jjfsd's
-# ranged reads.
+# keeps it reachable. Today it is the head of pashadia/jj#112, which hands
+# jjfsd a descriptor of the cached file, so CI tests that handoff and not only
+# the fallback. pashadia/jj-vfs-ci-pin keeps it reachable until #112 merges.
 #
 # A jjfsd-proto change in jj-vfs and the fork's jj-daemon adaptation to it must
 # be tested together before the fork PR merges. So such a jj-vfs PR pins the
@@ -38,4 +38,4 @@
 #
 # The pin moves the cache key too, so the first run after a bump builds the
 # fork from scratch.
-90a37a95bada76b697d8eddf469608e9a01bdcc2
+d2df4f48e6b8686bf262be8b4ac3c07473715aa5

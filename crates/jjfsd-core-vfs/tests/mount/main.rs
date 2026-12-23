@@ -47,6 +47,7 @@ mod remote;
 mod renaming;
 mod reserved;
 mod retire;
+mod rules;
 mod same_as_jjfsd;
 mod snapshots;
 mod state_directory;

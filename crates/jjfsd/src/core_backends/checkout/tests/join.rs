@@ -20,6 +20,7 @@ use std::path::Path;
 use core_vfs::core_vfs::types::FileType;
 
 use super::super::super::directory::DIRECTORY_HANDLE;
+use super::merge::lost;
 use super::*;
 use crate::settings::Settings;
 
@@ -255,6 +256,116 @@ fn a_rename_that_no_snapshot_has_seen_survives_the_checkout() {
                 assert!(whole || reported == Some(content), "{what}: {after:?}");
             }
         }
+    }
+}
+
+/// Two names that a snapshot has seen change places before its checkout ends.
+/// What is under each was never uploaded for that name, so both are changes.
+#[test]
+fn an_exchange_that_the_snapshot_has_not_seen_survives_the_checkout() {
+    let changed = [
+        ("a", "NEW a"),
+        ("dir/b", "NEW b"),
+        ("link", "-> a"),
+        ("made", "made"),
+        ("sub/c", "NEW c"),
+    ];
+    let cases = [
+        ("a", "dir/b", [("a", "NEW b"), ("dir/b", "NEW a")]),
+        ("a", "made", [("a", "made"), ("made", "NEW a")]),
+        ("link", "dir/b", [("link", "NEW b"), ("dir/b", "-> a")]),
+        ("dir", "sub", [("dir/c", "NEW c"), ("sub/b", "NEW b")]),
+    ];
+    for at in ["snapshot:walked", "", "checkout:lacks"] {
+        for (one, other, moved) in cases {
+            let what = format!("{one} and {other} at {at:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let directory = |cas: &FakeCas, name: &str, entries| TreeEntry {
+                name: name.to_owned(),
+                kind: TreeEntryKind::Tree {
+                    tree_id: cas.insert_tree(entries),
+                },
+            };
+            let more = |cas: &FakeCas| vec![directory(cas, "sub", vec![file(cas, "c", b"old c")])];
+            let files = Arc::new(Files::start_with(dir.path(), more));
+            files.overlay.apply_settings(&Settings::default());
+            files.write("a", 0, b"NEW");
+            files.write("dir/b", 0, b"NEW");
+            files.write("sub/c", 0, b"NEW");
+            files.create("", "made", b"made");
+            files.symlink("link", "a");
+            let exchange = move |files: &Files| files.exchange(one, other);
+            if at == "snapshot:walked" {
+                files.once_at(at, exchange);
+            }
+            let taken = files.snapshot().unwrap();
+            assert_eq!(files.reported(&taken), map(changed), "{what}");
+            match at {
+                "" => exchange(&files),
+                "checkout:lacks" => files.once_at(at, exchange),
+                _ => {}
+            }
+            let cas = files.cas();
+            let link = TreeEntry {
+                name: "link".to_owned(),
+                kind: TreeEntryKind::Symlink {
+                    symlink_id: cas.insert_symlink("a"),
+                    target: None,
+                },
+            };
+            let root = cas.insert_tree(vec![
+                file(cas, "a", b"NEW a"),
+                directory(cas, "dir", vec![file(cas, "b", b"NEW b")]),
+                link,
+                file(cas, "made", b"made"),
+                directory(cas, "sub", vec![file(cas, "c", b"NEW c")]),
+            ]);
+            files.checkout(&root, Some(taken.snapshot_gen)).unwrap();
+
+            let mut expected = map(changed);
+            let below = |path: &str, at: &str| path == at || path.starts_with(&format!("{at}/"));
+            expected.retain(|path, _| !below(path, one) && !below(path, other));
+            let moved = map(moved);
+            expected.extend(moved.clone());
+            assert_eq!(files.all(""), expected, "{what}");
+            let after = files.snapshot().unwrap();
+            let after = files.reported(&after);
+            for (path, content) in &moved {
+                let whole = [one, other].iter().any(|name| {
+                    path != name && after.get(*name).is_some_and(|what| what == "(tree)")
+                });
+                let reported = after.get(path) == Some(content);
+                assert!(whole || reported, "{what}: {path} in {after:?}");
+            }
+            // The tree that comes back is the one from the start, but what no
+            // snapshot has seen at its place is there. A symlink where the tree
+            // has a file is set aside, wherever it comes from.
+            let files = files.started_again(dir.path());
+            let mut after: Vec<_> = files.all("").into_values().collect();
+            after.extend(lost(&files).into_iter().filter(|kept| kept == "-> a"));
+            for bytes in moved.values() {
+                let there = after.contains(bytes);
+                assert!(there, "{what}: {bytes} in {after:?}");
+            }
+        }
+    }
+}
+
+/// Without a generation a checkout keeps nothing, so it must not begin.
+#[test]
+fn an_exchange_while_a_strict_checkout_fetches_refuses_it() {
+    for (one, other) in [("a", "dir/b"), ("a", "dir")] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Arc::new(Files::start(dir.path()));
+        files.overlay.apply_settings(&Settings::default());
+        files.find("a");
+        files.once_at("checkout:lacks", move |files| files.exchange(one, other));
+        let root = files.tree(&[("a", "other")], &[("b", "other b")]);
+        let refused = files.checkout(&root, None).unwrap_err();
+        assert!(matches!(refused, ControlFailure::Dirty(_)), "{refused:?}");
+        let contents: Vec<_> = files.all("").into_values().collect();
+        assert_eq!(contents, ["old b", "old a"]);
+        assert_eq!(files.content(other), "old a");
     }
 }
 

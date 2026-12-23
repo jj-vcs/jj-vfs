@@ -240,7 +240,7 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
 }
 
 /// Settings whose excludes, those of the user, hold `rules`.
-fn excluding(rules: &str) -> SettingsReply {
+pub fn excluding(rules: &str) -> SettingsReply {
     SettingsReply::good(&[("excludes", rules)])
 }
 

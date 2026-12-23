@@ -16,6 +16,9 @@
 //! one file. Needs `/dev/fuse` and `fusermount3`; skips with a message without
 //! them, unless `JJ_VFS_REQUIRE_E2E=1`.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::ffi::OsStr;

@@ -26,9 +26,10 @@
 //!   number stays reserved for that name for as long as this state lives. So
 //!   `readdir` and a later lookup give the same one. The inode itself is made
 //!   by the first lookup: listing a large directory makes none, and no tree
-//!   below is read. If the inode has left the store since, the next lookup
-//!   makes a new one, under a new number. Not for the marker, which has no tree
-//!   entry to make it from.
+//!   below is read. An inode that nobody needs leaves the store and gives its
+//!   number back (see [`super::retire`]), for the next lookup. If it left
+//!   without that, the next lookup takes a new number. Not for the marker,
+//!   which has no tree entry to make it from.
 //! * **Offsets.** `.` has 1, `..` has 2, and the entries follow. A `readdir`
 //!   goes on with the entry after the offset it is given. An entry keeps its
 //!   offset: a new one goes to the end, and a removed one leaves a gap. So none
@@ -102,6 +103,9 @@ pub(super) const DIRECTORY_HANDLE: FileHandle = FileHandle::new(0);
 const DOT: u64 = 1;
 const DOT_DOT: u64 = 2;
 
+/// The mode of a directory of the tree, for which jj has none.
+const MODE: u16 = 0o755;
+
 /// A directory as its parent's tree entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeDirectory {
@@ -143,6 +147,12 @@ impl TreeDirectory {
     }
 }
 
+/// The name that a tree has for `node`.
+fn name_of(node: &TreeNode) -> &str {
+    let path = node.origin_path();
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 /// The state of one directory inode.
 pub struct DirectoryState {
     inner: NodeState<Inner>,
@@ -179,7 +189,7 @@ pub(super) struct Inner {
     asked_mode: Option<u16>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Times {
     pub(super) atime: SystemTime,
     pub(super) mtime: SystemTime,
@@ -211,6 +221,8 @@ pub(super) struct Children {
     /// By the offset that each is listed at.
     entries: BTreeMap<u64, Child>,
     offsets: HashMap<String, u64>,
+    /// How many entries the tree has.
+    tree_len: usize,
 }
 
 pub(super) struct Child {
@@ -239,6 +251,7 @@ impl Children {
         let mut children = Self {
             entries: BTreeMap::new(),
             offsets: HashMap::with_capacity(entries.len()),
+            tree_len: 0,
         };
         if let Some(ino) = marker {
             children.add(MARKER_NAME.to_owned(), ino, FileType::Directory);
@@ -265,6 +278,7 @@ impl Children {
                 entry: Some(kind),
                 reserved: Some(registration),
             });
+            children.tree_len += 1;
         }
         Ok(children)
     }
@@ -374,7 +388,7 @@ impl Inner {
 impl DirectoryState {
     /// `time` is the one that the directory showed before a restart, if any.
     pub(super) fn new(tree: TreeDirectory, time: Option<SystemTime>) -> Self {
-        Self::with(Some(tree), Listing::Cold, time, 0o755)
+        Self::with(Some(tree), Listing::Cold, time, MODE)
     }
 
     /// A directory that no tree has. It shows the clock, as one that was just
@@ -606,6 +620,104 @@ impl DirectoryState {
         Ok(())
     }
 
+    /// The entry that the directory can be made from again, or `None`; as for a
+    /// file. Its listing must be exactly that of the tree, with no inode made
+    /// from it: every number is reserved then.
+    pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeDirectory>> {
+        let inner = self.lock()?;
+        let Inner {
+            tree,
+            marker,
+            listing,
+            table,
+            half_changed,
+            unlinked,
+            times,
+            recorded,
+            mode,
+            // Of a state that goes.
+            version: _,
+            fetching: _,
+            replaced: _,
+            // Of a request that runs, and so has a reference.
+            asked_mode: _,
+        } = &*inner;
+        let as_in_tree = match listing {
+            // The next one that needs it reads it again.
+            Listing::Cold | Listing::Failed(..) => true,
+            // Another read would not notice what is missing.
+            Listing::Broken => false,
+            Listing::Loaded(children) => {
+                let Children {
+                    entries,
+                    offsets: _,
+                    tree_len,
+                } = children;
+                entries.len() == *tree_len
+                    && entries
+                        .values()
+                        .all(|child| child.entry.is_some() && child.reserved.is_some())
+            }
+        };
+        let same = as_in_tree
+            && marker.is_none()
+            && table.changes().is_empty()
+            && !half_changed
+            && !unlinked
+            && *mode == MODE
+            && *times == recorded.map(Times::all);
+        Ok(tree.clone().filter(|_| same))
+    }
+
+    /// How many entries are in memory.
+    pub(super) fn listed(&self) -> VfsResult<usize> {
+        Ok(match &self.lock()?.listing {
+            Listing::Loaded(children) => children.entries.len(),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => 0,
+        })
+    }
+
+    /// Whether the next lookup of the inode `ino`, made from `node`, would make
+    /// the same node again.
+    pub(super) fn makes(&self, ino: InodeId, node: &TreeNode) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        let Inner { tree, listing, .. } = &mut *inner;
+        let (Some(tree), Listing::Loaded(children)) = (tree, listing) else {
+            return Ok(false);
+        };
+        let name = name_of(node);
+        let Some(child) = children.get_mut(OsStr::new(name)) else {
+            return Ok(false);
+        };
+        let Some(entry) = child.entry.clone().filter(|_| child.ino == ino) else {
+            return Ok(false);
+        };
+        Ok(tree.child(name, entry).is_same_object(node))
+    }
+
+    /// Takes back the number of `node`, whose inode has left the store. The
+    /// next lookup makes it again, as if nobody had looked before, but a size
+    /// or a target that was fetched meanwhile is not fetched again.
+    pub(super) fn put_back(&self, node: &TreeNode, number: Registration) -> VfsResult<()> {
+        let mut inner = self.lock()?;
+        if let Listing::Loaded(children) = &mut inner.listing
+            && let Some(child) = children.get_mut(OsStr::new(name_of(node)))
+        {
+            child.ino = number.ino();
+            child.reserved = Some(number);
+            match (&mut child.entry, node) {
+                (Some(TreeEntryKind::File { size, .. }), TreeNode::File(file)) => {
+                    *size = file.size;
+                }
+                (Some(TreeEntryKind::Symlink { target, .. }), TreeNode::Symlink(symlink)) => {
+                    target.clone_from(&symlink.target);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is. None is stored once names have
     /// changed: a restart may bring the listing of the tree back.
@@ -649,6 +761,34 @@ impl DirectoryState {
         std::mem::take(&mut inner.replaced).cancel();
         // Changed now, so never the time of the old one, stored or not.
         (inner.times, inner.recorded) = (None, None);
+    }
+
+    /// Changes the tree and the names of a listed directory, as a checkout
+    /// will: `None` removes the name.
+    #[cfg(test)]
+    pub(super) fn check_out(&self, tree_id: TreeId, name: &str, entry: Option<TreeEntryKind>) {
+        if entry.is_none() {
+            self.remove_name(name);
+        }
+        let mut inner = self.lock().unwrap();
+        inner.tree.as_mut().unwrap().tree_id = tree_id;
+        let Listing::Loaded(children) = &mut inner.listing else {
+            panic!("not listed");
+        };
+        match entry {
+            Some(_) => children.get_mut(name.as_ref()).unwrap().entry = entry,
+            None => children.tree_len -= 1,
+        }
+    }
+
+    /// Removes a name that the tree has, as a program will.
+    #[cfg(test)]
+    pub(super) fn remove_name(&self, name: &str) {
+        let mut inner = self.lock().unwrap();
+        let Listing::Loaded(children) = &mut inner.listing else {
+            panic!("not listed");
+        };
+        children.remove(name);
     }
 
     fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
@@ -744,13 +884,22 @@ impl DirectoryBackend for DirectoryBinding {
             };
             tree.child(&name.to_string_lossy(), entry)
         };
-        if let (TreeNode::Directory(_), Some(overlay)) = (&node, states.overlay()) {
-            let (ino, parent) = (INodeNo::from(ino), INodeNo::from(self.ino()));
-            overlay.classifier().link_dir(ino, parent, name.to_owned());
+        let classifier = states.overlay().map(|overlay| overlay.classifier());
+        let dir = INodeNo::from(self.ino());
+        if let (TreeNode::Directory(_), Some(classifier)) = (&node, classifier) {
+            classifier.link_dir(ino.into(), dir, name.to_owned());
         }
         states
             .staged(self.ino(), registration, node)
             .publish(&self.owner);
+        // It had left the store, and what is written to it from now on has to
+        // count, too.
+        if name == GITIGNORE_NAME
+            && let (Some(classifier), Some(file)) = (classifier, states.file(ino))
+        {
+            file.attach_rules(classifier.cell_for(ino.into()))?;
+            classifier.set_dir_gitignore(dir, Some(ino.into()));
+        }
         Ok(Some(ino))
     }
 

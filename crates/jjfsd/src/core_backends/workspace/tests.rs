@@ -769,3 +769,75 @@ fn a_panic_in_a_read_ends_no_changes() {
     assert_eq!(refused.errno(), libc::EROFS);
     ws.shared(|_core| ());
 }
+
+/// The node goes right after its backend said what it lacks. A name is still
+/// in the directory, so it gets another inode. A number has none any more.
+#[test]
+fn a_node_that_leaves_the_store_meanwhile_is_no_error_of_the_disk() {
+    let f = tree_fixture(|fake| {
+        let entry = |name: &str| TreeEntry {
+            name: name.to_owned(),
+            kind: TreeEntryKind::File {
+                file_id: fake.insert_file(name.as_bytes()),
+                executable: false,
+                size: None,
+            },
+        };
+        vec![entry("by name"), entry("by number")]
+    });
+    let (ws, op) = (&f.workspace, &f.op);
+    let leaves_once = || {
+        let (store, left) = (f.store.clone(), Mutex::new(Vec::new()));
+        let left = Arc::new(left);
+        let seen = left.clone();
+        ws.seam.set(move |ino| {
+            let mut left = left.lock().unwrap();
+            if ino != InodeId::ROOT && left.is_empty() {
+                store.remove_inode(ino).unwrap();
+                left.push(ino);
+            }
+        });
+        seen
+    };
+
+    let left = leaves_once();
+    let (ino, size) = found(pending(ws.lookup(op, InodeId::ROOT, "by name".as_ref())).run());
+    assert_eq!(size, 7);
+    assert_eq!(left.lock().unwrap().len(), 1);
+    assert_ne!(left.lock().unwrap()[0], ino);
+
+    ws.seam.set(|_| {});
+    let lookup = ws.lookup(op, InodeId::ROOT, "by number".as_ref());
+    let (ino, _) = found(pending(lookup).run());
+    // Another node whose size is not known, so that `getattr` lacks it.
+    let state = f.states.file(ino).unwrap();
+    let mut tree = state.tree_file().unwrap();
+    tree.size = None;
+    state.replace(tree);
+    drop(state);
+    let left = leaves_once();
+    let gone = ready(ws.getattr(op, ino)).unwrap_err();
+    assert_eq!(gone.errno(), libc::ENOENT);
+    assert_eq!(*left.lock().unwrap(), [ino]);
+}
+
+#[test]
+fn a_directory_that_jjfsd_lists_for_itself_leaves_memory() {
+    let f = tree_fixture(|fake| {
+        let below = |entries| TreeEntryKind::Tree {
+            tree_id: fake.insert_tree(entries),
+        };
+        let entry = |name: &str, kind| TreeEntry {
+            name: name.to_owned(),
+            kind,
+        };
+        vec![entry("dir", below(vec![entry("deep", below(Vec::new()))]))]
+    });
+    let dir = found(pending(f.workspace.lookup(&f.op, InodeId::ROOT, "dir".as_ref())).run()).0;
+    f.workspace.list(&f.op, "dir/deep").unwrap();
+    assert!(f.workspace.uses.is_used(dir));
+    f.workspace.forgotten(dir, 1);
+    assert!(!f.workspace.uses.is_used(dir));
+    f.workspace.list(&f.op, "dir/missing").unwrap();
+    assert!(!f.workspace.uses.is_used(dir));
+}

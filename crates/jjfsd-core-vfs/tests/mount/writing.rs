@@ -68,7 +68,7 @@ fn chmod(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
 }
 
 /// `kill -9`. The guard removes the dead mount.
-fn kill(mut jjfsd: Jjfsd) {
+pub fn kill(mut jjfsd: Jjfsd) {
     jjfsd.kill().unwrap();
 }
 

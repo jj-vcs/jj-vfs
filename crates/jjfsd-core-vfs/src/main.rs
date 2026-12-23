@@ -36,13 +36,15 @@
 //!   with a limit after a signal and the end of the stream (see [`finish`]).
 //!   Their files fail after it, and nothing can be lost.
 //! * **Exit status:** 0 after a stop, 1 after an error, 2 for a bad command
-//!   line. Never `jjfsd`'s 3 (changes left behind).
+//!   line. With `--writable` also `jjfsd`'s 3: changes are left behind.
 //! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
 //!   jjfsd left in the state directory, too, and the kernel caches nothing.
 //!   Files can change, and files, directories and symlinks can be made,
 //!   removed, renamed and linked. A snapshot reports that, and a checkout
-//!   brings another tree (see [`WorkspaceControl`]). Unfinished are the end,
-//!   which does not say what no snapshot has taken, and the caches.
+//!   brings another tree (see [`WorkspaceControl`]). The end gives jj-daemon
+//!   time to take the changes, waits for the programs without a limit, and says
+//!   what is left (see [`WritableStop`]). Unfinished are the caches, and the
+//!   mount goes on taking changes when jj-daemon has another version of jj-lib.
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod kernel;
@@ -77,12 +79,23 @@ use jjfsd::control::DirtySignal;
 use jjfsd::control::run_control_with;
 use jjfsd::core_backends::CommittedTree;
 use jjfsd::core_backends::READS_MAY_TAKE;
+use jjfsd::core_backends::Workspace;
 use jjfsd::core_backends::WorkspaceControl;
 use jjfsd::marker::MarkerConfig;
 use jjfsd::overlay::Overlay;
 use jjfsd::read_only_control::ReadOnlyControl;
 use jjfsd::read_only_state::ReadOnlyState;
 use jjfsd::settings::SettingsHandle;
+use jjfsd::settling::CONTROL_ENDED;
+use jjfsd::settling::CountsChanges;
+use jjfsd::settling::EXIT_CHANGES_LEFT;
+use jjfsd::settling::NOT_ATTACHED;
+use jjfsd::settling::Settle;
+use jjfsd::settling::Stopped;
+use jjfsd::settling::close_for_good;
+use jjfsd::settling::is_settled;
+use jjfsd::settling::settle_before_unmount;
+use jjfsd::settling::stopped;
 use jjfsd::startup::Connected;
 use jjfsd::startup::Exit;
 use jjfsd::startup::Places;
@@ -133,7 +146,8 @@ fn main() -> ExitCode {
     };
     let _spans = init_tracing();
     match run(args, writable) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Stopped::Clean) => ExitCode::SUCCESS,
+        Ok(Stopped::ChangesLeft) => ExitCode::from(EXIT_CHANGES_LEFT),
         Err(error) => {
             eprintln!("{NAME}: {error}");
             ExitCode::FAILURE
@@ -223,7 +237,7 @@ fn parse_args() -> Result<(Args, Option<Writable>), String> {
     Ok((args, writable))
 }
 
-fn run(args: Args, writable: Option<Writable>) -> VfsResult<()> {
+fn run(args: Args, writable: Option<Writable>) -> VfsResult<Stopped> {
     validate_workspace(&args.workspace)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -246,7 +260,7 @@ fn serve(
     args: &Args,
     writable: Option<Writable>,
     runtime: &tokio::runtime::Handle,
-) -> VfsResult<()> {
+) -> VfsResult<Stopped> {
     let Places {
         socket,
         mount,
@@ -262,7 +276,7 @@ fn serve(
     jjfsd::overlay::raise_open_file_limit();
     let (dirty_signal, dirty_receiver) = DirtySignal::new();
     let state = if writable.is_some() {
-        Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal)
+        Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal.clone())
             .map(|overlay| State::Writable(Arc::new(overlay)))
     } else {
         // Nothing raises the signal: there are no changes to announce.
@@ -340,7 +354,7 @@ fn serve(
         Started::Signal => {
             tracing::info!("stopped before the settings arrived; nothing was mounted");
             control.abort();
-            return Ok(());
+            return Ok(Stopped::Clean);
         }
         Started::Failed(error) => {
             control.abort();
@@ -379,13 +393,14 @@ fn serve(
     );
     if writable.is_some() {
         tracing::warn!(
-            "--writable is unfinished: at the end it does not say what no snapshot has taken, and \
-             the kernel caches nothing, so files cannot be read while jj-daemon is away"
+            "--writable is unfinished: the kernel caches nothing, so files cannot be read while \
+             jj-daemon is away, and the mount goes on taking changes when jj-daemon has another \
+             version of jj-lib"
         );
     }
 
-    let (ended, result) = runtime.block_on(async {
-        let (exit, gone) = tokio::select! {
+    let (exit, gone) = runtime.block_on(async {
+        tokio::select! {
             // It says so once nothing is mounted at our path.
             exit = wait_for_exit(&mount, &mut control, &mut signals) => {
                 let gone = matches!(exit, Exit::Unmounted);
@@ -393,7 +408,20 @@ fn serve(
             }
             // After an abort the mount is still there: `join` removes it.
             _ = session_over => (Exit::Unmounted, false),
+        }
+    });
+    if let State::Writable(overlay) = &*state {
+        let stop = WritableStop {
+            workspace,
+            overlay,
+            attach_state: &dirty_signal,
+            state_dir: &state_dir,
+            wait: args.shutdown_wait,
+            mount: &mount,
         };
+        return runtime.block_on(stop.run(session, exit, gone, control, &mut signals));
+    }
+    let (ended, result) = runtime.block_on(async {
         // From here on jj-daemon has no mount to ask for anything.
         control.abort();
         let (unmount, result) = match exit {
@@ -410,21 +438,131 @@ fn serve(
                 (true, Err(error))
             }
         };
+        let detach = if unmount {
+            Detach::Now
+        } else {
+            Detach::Done { gone }
+        };
         let limit = unmount.then_some(args.shutdown_wait);
-        let ended = finish(session, limit, gone, &mount, &mut signals).await;
+        let ended = finish(session, detach, limit, &mount, &mut signals).await;
         (ended, result)
     });
-    // What the end of the overlay would do, which never comes, see above.
-    if let State::Writable(overlay) = &*state {
+    ended.and(result).map(|_| Stopped::Clean)
+}
+
+/// The end of a mount with local changes. As the default `jjfsd` does it (see
+/// [`jjfsd::settling`]):
+///
+/// 1. While the mount and the `Control` stream live, jj-daemon gets time to
+///    take the changes.
+/// 2. The mount leaves the tree. Programs that still use it are waited for
+///    **without a limit**: one that stored through a mapping hears of no error
+///    if the session ends before the kernel has written its pages back. A
+///    signal ends this wait, and with it what is not written back yet.
+/// 3. What came meanwhile is waited for as before.
+/// 4. The last look, and only then the end of the stream.
+struct WritableStop<'a> {
+    workspace: Arc<Workspace>,
+    overlay: &'a Overlay,
+    attach_state: &'a DirtySignal,
+    state_dir: &'a Path,
+    wait: Duration,
+    mount: &'a Path,
+}
+
+impl WritableStop<'_> {
+    async fn run(
+        self,
+        session: Session,
+        exit: Exit,
+        gone: bool,
+        control: tokio::task::JoinHandle<VfsResult<()>>,
+        signals: &mut Signals,
+    ) -> VfsResult<Stopped> {
+        let counter: Arc<dyn CountsChanges> = self.workspace.clone();
+        let (ended, why, settled) = match exit {
+            Exit::Signal | Exit::Unmounted => {
+                let detach = if matches!(exit, Exit::Signal) {
+                    tracing::info!("shutting down");
+                    Detach::Now
+                } else {
+                    tracing::info!("the mount is gone");
+                    Detach::Done { gone }
+                };
+                let settled = self.settle(&counter, NOT_ATTACHED, signals).await;
+                let ended = finish(session, detach, None, self.mount, signals).await;
+                // Not after a signal that cut the wait short: nobody waits
+                // again then. Nor after a first settle that gave up, which
+                // has said so. Below is counted and told what came later.
+                let again = settled
+                    && matches!(ended, Ok(Ended::MountGone))
+                    && !is_settled(self.overlay, self.attach_state);
+                let settled = if again {
+                    self.settle(&counter, NOT_ATTACHED, signals).await
+                } else {
+                    settled
+                };
+                (ended, Ok(()), settled)
+            }
+            Exit::ControlEnded(error) => {
+                tracing::error!(%error, "the Control stream ended; shutting down");
+                let ended = finish(session, Detach::Now, None, self.mount, signals).await;
+                // Nothing takes changes from here on, so this counts them. One
+                // can have come after the stream's last look.
+                let settled = self.settle(&counter, CONTROL_ENDED, signals).await;
+                (ended, Err(error), settled)
+            }
+        };
+        let settled = close_for_good(
+            &counter,
+            self.overlay,
+            self.attach_state,
+            self.state_dir,
+            settled,
+            signals,
+        )
+        .await;
+        control.abort();
+        // What the end of the overlay would do, which never comes: see `serve`.
         if let Ok(Ended::MountGone) = ended {
-            workspace.mount_gone();
+            self.workspace.mount_gone();
         } else {
-            workspace.log_removed();
+            self.workspace.log_removed();
         }
-        overlay.repair_index_at_shutdown();
-        overlay.clean_times().sync();
+        self.overlay.repair_index_at_shutdown();
+        self.overlay.clean_times().sync();
+        stopped(ended.and(why), settled)
     }
-    ended.and(result)
+
+    async fn settle(
+        &self,
+        counter: &Arc<dyn CountsChanges>,
+        detached: &'static str,
+        signals: &mut Signals,
+    ) -> bool {
+        settle_before_unmount(Settle {
+            handler: counter,
+            overlay: self.overlay,
+            attach_state: self.attach_state,
+            state_dir: self.state_dir,
+            wait: self.wait,
+            detached,
+            signals,
+        })
+        .await
+    }
+}
+
+/// Whether [`finish`] has to take the mount out of the tree.
+#[derive(Clone, Copy)]
+enum Detach {
+    Now,
+    /// Somebody else did, or will when the session ends. `gone` says that it
+    /// has happened. From then on the path may be someone else's mount, so only
+    /// the session is asked about ours.
+    Done {
+        gone: bool,
+    },
 }
 
 /// How a session came to its end without an error.
@@ -448,16 +586,14 @@ const LETTING_GO: Duration = Duration::from_secs(1);
 
 /// Ends the session: unmounts and serves the programs that still use the mount
 /// for at most `limit`, so that a service manager that sends one SIGTERM never
-/// waits without end. Without a `limit` it waits for the end of an unmount from
-/// outside: nobody asked this process to end then. It holds the state directory
-/// meanwhile, and says so in the log. A signal ends either wait.
-///
-/// `gone` says that the mount has left the tree already. From then on the path
-/// may be someone else's mount, so only the session is asked about ours.
+/// waits without end. Without a `limit` it waits until they let go: after an
+/// unmount from outside, as nobody asked this process to end then, and for a
+/// mount with local changes (see [`WritableStop`]). It holds the state
+/// directory meanwhile, and says so in the log. A signal ends either wait.
 async fn finish(
     mut session: Session,
+    detach: Detach,
     limit: Option<Duration>,
-    gone: bool,
     mount: &Path,
     signals: &mut Signals,
 ) -> VfsResult<Ended> {
@@ -468,12 +604,10 @@ async fn finish(
     std::thread::Builder::new()
         .name("unmount".to_owned())
         .spawn(move || {
-            let detached = if limit.is_some() {
-                session.detach()
-            } else if gone {
-                Ok(Detached::Gone)
-            } else {
-                Ok(Detached::Dead)
+            let detached = match detach {
+                Detach::Now => session.detach(),
+                Detach::Done { gone: true } => Ok(Detached::Gone),
+                Detach::Done { gone: false } => Ok(Detached::Dead),
             };
             // A dead one is still to be removed, by `join`.
             if let Ok(detached @ (Detached::Gone | Detached::Unknown)) = detached {

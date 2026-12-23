@@ -1121,12 +1121,16 @@ pub(crate) fn count_and_record_changes(
     owner: UserContext,
     overlay: &Overlay,
 ) -> VfsResult<ChangesLeft> {
+    count_and_record(&mut LockedNodes::new(locked, context, owner), overlay)
+}
+
+/// See [`count_and_record_changes`].
+pub(crate) fn count_and_record(
+    nodes: &mut impl Nodes,
+    overlay: &Overlay,
+) -> VfsResult<ChangesLeft> {
     let _reads = overlay.begin_walk(StoreWalk::Count);
-    let found = walk(
-        &mut LockedNodes::new(locked, context, owner),
-        Some(overlay),
-        false,
-    )?;
+    let found = walk(nodes, Some(overlay), false)?;
     if !found.entries.is_empty() {
         overlay
             .write_manifest(&found.manifest(&overlay.root_tree_id(), overlay.current_generation()));

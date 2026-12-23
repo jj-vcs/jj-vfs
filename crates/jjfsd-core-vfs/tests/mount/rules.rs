@@ -34,10 +34,12 @@ use crate::grpc_common::SettingsReply;
 use crate::snapshots::attached;
 use crate::snapshots::excluding;
 use crate::snapshots::snapshot;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
+use crate::subject::end_with;
 use crate::writable::shown;
 use crate::writing::kill;
 
@@ -130,7 +132,7 @@ fn rules_that_change(which: Which) -> Steps {
         kill(jjfsd);
         let jjfsd = start_which(which, &place, &server);
         assert_eq!(shown(&place), before);
-        end_which(which, jjfsd);
+        end_with(Left::Changes, which, &place, &server, jjfsd);
     } else {
         end_which(which, jjfsd);
     }
@@ -253,6 +255,6 @@ fn a_link_that_is_not_ignored_any_more_keeps_its_time() {
             jjfsd = start_which(which, &place, &server);
             assert_eq!(time("x.user"), old);
         }
-        end_which(which, jjfsd);
+        end_with(Left::Unchecked, which, &place, &server, jjfsd);
     }
 }

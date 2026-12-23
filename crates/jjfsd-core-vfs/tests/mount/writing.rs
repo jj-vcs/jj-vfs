@@ -45,12 +45,13 @@ use crate::jjfsd_guard::Jjfsd;
 use crate::remote::RemoteDaemon;
 use crate::remote::big;
 use crate::state_directory::lost;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::end_default;
-use crate::subject::stop;
+use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
 use crate::writable::shown;
@@ -170,7 +171,7 @@ fn a_write_by_another_user_takes_the_setuid_bit_away() {
     assert_eq!(mode(), 0o6777);
     open_to_write(&path).unwrap().write_all(b"x").unwrap();
     assert_eq!(mode(), 0o777);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// The kernel writes such pages later, when the program is long gone.
@@ -197,7 +198,7 @@ fn a_shared_mapping_writes_as_with_the_default_jjfsd() {
         };
         let read = fs::read(&path).unwrap();
         results.push((output.status.success(), read));
-        crate::subject::end(which, jjfsd);
+        crate::subject::end_with(Left::Changes, which, &place, &server, jjfsd);
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[1], (true, b"ALpha".to_vec()));
@@ -400,9 +401,14 @@ fn every_answered_write_is_there_after_a_kill() {
     assert!(written_in_all > 0);
 }
 
-fn start_on(daemon: &RemoteDaemon, place: &Place) -> Jjfsd {
+fn command_on(daemon: &RemoteDaemon, place: &Place) -> Command {
     let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
-    place.start_command(Which::CoreVfs, command.arg("--writable"))
+    command.arg("--writable");
+    command
+}
+
+fn start_on(daemon: &RemoteDaemon, place: &Place) -> Jjfsd {
+    place.start_command(Which::CoreVfs, &mut command_on(daemon, place))
 }
 
 #[test]
@@ -464,7 +470,12 @@ fn a_frozen_or_killed_daemon_fails_first_changes_only_and_changes_nothing() {
     assert!(fs::read(at("big-2")).unwrap() == expected);
     assert_eq!(fs::read(at("a.txt")).unwrap(), b"APHA!");
     assert!(lost(&place.state()).is_empty());
-    stop(ours);
+    stop_with(
+        Left::Changes,
+        &place,
+        &mut command_on(&daemon, &place),
+        ours,
+    );
 }
 
 /// A write only waits until jjfsd goes on.
@@ -489,7 +500,7 @@ fn writes_wait_for_a_frozen_jjfsd() {
     kill(ours);
     let ours = start(&place, &server);
     assert_eq!(fs::read(&path).unwrap(), b"01pha");
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// The limit counts what is open already, so a low one refuses every new file.
@@ -531,7 +542,7 @@ fn without_free_descriptors_changes_fail_and_change_nothing() {
     kill(ours);
     let ours = start(&place, &server);
     assert_eq!(shown(&place), after);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// Runs in a mount namespace of its own, where the state directory is on a disk
@@ -627,4 +638,232 @@ fn a_full_disk_refuses_writes_and_loses_none() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("DONE"), "{text}\n{errors}");
     eprintln!("{text}");
+}
+
+/// What `ls` shows of the time of the last change of a file, and of the last
+/// change of its status.
+fn times(path: &Path) -> (SystemTime, SystemTime) {
+    let shown = fs::metadata(path).unwrap();
+    let nanos = u32::try_from(shown.ctime_nsec()).unwrap();
+    let changed = Duration::new(shown.ctime().try_into().unwrap(), nanos);
+    (shown.modified().unwrap(), SystemTime::UNIX_EPOCH + changed)
+}
+
+/// A build runs again for a file with another time, and leaves out one whose
+/// time went back. A restart changes no content, so it may change no time: not
+/// of a file that the tree has too nor of a new one, after a clean stop nor
+/// after a kill.
+#[test]
+fn a_restart_changes_the_time_of_no_changed_file() {
+    if !can_mount() {
+        return;
+    }
+    let whats = [
+        "appended",
+        "cut",
+        "mode",
+        "moved",
+        "set",
+        "set-later",
+        "touched",
+        "unlooked",
+        "written",
+    ];
+    let tree = whats.iter().fold(Tree::new(), |tree, what| {
+        tree.file(&format!("old-{what}"), "0123456789")
+    });
+    let server = Server::new(&tree);
+    for is_killed in [true, false] {
+        let place = Place::new();
+        let mut ours = start(&place, &server);
+        let at = |name: &str| place.mount().join(name);
+        let mut names = vec!["new-empty".to_owned()];
+        File::create(at("new-empty")).unwrap();
+        for what in whats {
+            fs::write(at(&format!("new-{what}")), "0123456789").unwrap();
+            if what != "unlooked" {
+                times(&at(&format!("old-{what}")));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        for kind in ["old", "new"] {
+            let name = |what: &str| format!("{kind}-{what}");
+            let path = |what: &str| at(&name(what));
+            let set = |what: &str, time| {
+                let times = fs::FileTimes::new().set_modified(time);
+                open_to_write(path(what)).unwrap().set_times(times).unwrap();
+            };
+            for what in ["written", "moved", "set", "set-later", "touched"] {
+                fs::write(path(what), "edited").unwrap();
+            }
+            let mut appended = File::options().append(true).open(path("appended")).unwrap();
+            for _ in 0..3 {
+                times(&path("appended"));
+                appended.write_all(b"more").unwrap();
+            }
+            open_to_write(path("cut")).unwrap().set_len(3).unwrap();
+            fs::rename(path("moved"), path("moved-to")).unwrap();
+            for what in ["mode", "unlooked"] {
+                chmod(path(what), 0o755).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            set(
+                "set",
+                SystemTime::UNIX_EPOCH + Duration::from_nanos(1_234_567_890),
+            );
+            set("set-later", SystemTime::now() + Duration::from_secs(1000));
+            set("touched", SystemTime::now());
+            names.extend(whats.map(|what| name(if what == "moved" { "moved-to" } else { what })));
+        }
+        let look = || {
+            names
+                .iter()
+                .map(|name| times(&at(name)))
+                .collect::<Vec<_>>()
+        };
+        let mut before = look();
+        for restart in 1..=2 {
+            std::thread::sleep(Duration::from_millis(20));
+            if is_killed {
+                kill(ours);
+            } else {
+                stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+            }
+            ours = start(&place, &server);
+            let after = look();
+            for (name, (was, is)) in names.iter().zip(before.iter().zip(&after)) {
+                let what = format!("{name} after restart {restart} (killed: {is_killed})");
+                assert_eq!(is.0, was.0, "{what}");
+                // Nothing keeps that one if jjfsd links or moves the bytes.
+                assert!(is.1 >= was.1, "{what}: {:?} is before {:?}", is.1, was.1);
+            }
+            before = after;
+        }
+        kill(ours);
+    }
+}
+
+/// The name of a file that was renamed and then touched is given to a new one.
+/// After a restart that one shows its own time, and no other name's.
+#[test]
+fn a_restart_gives_no_file_the_time_of_what_had_its_name() {
+    if !can_mount() {
+        return;
+    }
+    let tree = Tree::new()
+        .file("by-write", "0123456789")
+        .file("by-chmod", "0123456789")
+        .file("by-rename", "0123456789")
+        .symlink("link", "by-write");
+    let server = Server::new(&tree);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let at = |name: &str| place.mount().join(name);
+    let names = ["by-write", "by-chmod", "by-rename", "link"];
+    let pause = || std::thread::sleep(Duration::from_millis(20));
+    for name in names {
+        fs::symlink_metadata(at(name)).unwrap();
+        fs::rename(at(name), at(&format!("{name}-2"))).unwrap();
+        if name == "by-rename" {
+            fs::write(at("other"), "the new one").unwrap();
+            fs::rename(at("other"), at(name)).unwrap();
+        } else {
+            fs::write(at(name), "the new one").unwrap();
+        }
+    }
+    pause();
+    let touch = |name: &str| {
+        let status = Command::new("touch").arg("-h").arg(at(name)).status();
+        assert!(status.unwrap().success());
+        fs::symlink_metadata(at(name)).unwrap().modified().unwrap()
+    };
+    let touched = names.map(|name| touch(&format!("{name}-2")));
+    pause();
+    for name in names {
+        match name {
+            "by-chmod" => chmod(at(name), 0o755).unwrap(),
+            _ => fs::write(at(name), "the new one, edited").unwrap(),
+        }
+    }
+    let before = names.map(|name| times(&at(name)).0);
+    for (name, (before, touched)) in names.iter().zip(before.iter().zip(&touched)) {
+        assert_ne!(before, touched, "{name}");
+    }
+    pause();
+    kill(ours);
+    let ours = start(&place, &server);
+    assert_eq!(names.map(|name| times(&at(name)).0), before);
+    kill(ours);
+}
+
+/// Both times are those of the change, however late somebody looks.
+#[test]
+fn the_first_look_at_a_change_is_no_change() {
+    if !can_mount() {
+        return;
+    }
+    let whats = ["written", "cut", "mode"];
+    let tree = whats
+        .iter()
+        .fold(Tree::new(), |tree, what| tree.file(what, "0123456789"));
+    let server = Server::new(&tree);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let at = |name: &str| place.mount().join(name);
+    let long = Duration::from_millis(200);
+    for name in [&whats[..], &["new"]].concat() {
+        let mut options = File::options();
+        let file = options.write(true).create(true).truncate(false);
+        let file = file.open(at(name));
+        std::thread::sleep(long);
+        let before = SystemTime::now();
+        match name {
+            "cut" => file.unwrap().set_len(3).unwrap(),
+            "mode" => chmod(at(name), 0o755).unwrap(),
+            _ => file.unwrap().write_all_at(b"edited", 0).unwrap(),
+        }
+        std::thread::sleep(2 * long);
+        let (modified, changed) = times(&at(name));
+        let is_of_the_change = |time| time > before - long && time < before + long;
+        assert!(is_of_the_change(changed), "{name}: {changed:?}, {before:?}");
+        if name != "mode" {
+            assert!(is_of_the_change(modified), "{name}: {modified:?}");
+        }
+        assert_eq!(times(&at(name)), (modified, changed), "{name}");
+    }
+    kill(ours);
+}
+
+/// A write right after somebody saw the time of the one before. Nobody saw the
+/// time of this one, so it may change with a restart, but not to before that.
+#[test]
+fn no_time_goes_back_behind_one_that_was_seen() {
+    if !can_mount() {
+        return;
+    }
+    let names: Vec<_> = (0..200).map(|number| format!("file-{number}")).collect();
+    let tree = names.iter().step_by(2);
+    let tree = tree.fold(Tree::new(), |tree, name| tree.file(name, "0123456789"));
+    let server = Server::new(&tree);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let at = |name: &str| place.mount().join(name);
+    let mut seen = Vec::new();
+    for (number, name) in names.iter().enumerate() {
+        // Of the tree, also one that no write has changed yet.
+        if number % 4 != 0 {
+            fs::write(at(name), "changed").unwrap();
+        }
+        let file = open_to_write(at(name)).unwrap();
+        seen.push(times(&at(name)));
+        file.write_all_at(b"again", 0).unwrap();
+    }
+    kill(ours);
+    let ours = start(&place, &server);
+    for (name, seen) in names.iter().zip(seen) {
+        let now = times(&at(name));
+        assert!(now.0 > seen.0, "{name}: {:?} after {:?}", now.0, seen.0);
+        assert!(now.1 >= seen.1, "{name}: {:?} after {:?}", now.1, seen.1);
+    }
+    kill(ours);
 }

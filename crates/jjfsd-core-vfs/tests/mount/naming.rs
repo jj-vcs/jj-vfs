@@ -40,6 +40,8 @@ use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::state_directory::lost;
+use crate::state_directory::lost_bytes;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
@@ -47,6 +49,7 @@ use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::exit_within;
 use crate::subject::stop;
+use crate::subject::stop_with;
 use crate::writable::command;
 use crate::writable::shown;
 use crate::writable::start;
@@ -307,7 +310,7 @@ fn what_no_snapshot_has_taken_is_served_again_after_a_kill() {
     assert_eq!(fs::read(at("new.txt")).unwrap(), b"new");
     assert_eq!(fs::read(at("a.txt")).unwrap(), b"edited");
     assert_eq!(lost(&place.state()), set_aside);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// `rm -r` and a listing while others make files, with several request threads.
@@ -375,7 +378,7 @@ fn many_programs_make_and_remove_files_in_one_directory() {
     let removed = Command::new("rm").arg("-rf").arg(&dir).output().unwrap();
     assert!(removed.status.success(), "{removed:?}");
     assert!(!dir.exists());
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// A program that looked the file up just before it went may open it just
@@ -451,7 +454,7 @@ fn a_removed_file_that_was_looked_up_can_still_be_opened() {
         drop(found);
         until_bytes_files(&place, 0);
     }
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// How many bytes files jjfsd keeps.
@@ -507,9 +510,9 @@ fn removed_files_leave_the_disk_but_not_while_they_are_open() {
     drop(held);
     until_bytes_files(&place, 0);
     assert!(!at("new.o").exists() && !at("a.txt").exists());
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
     let ours = start(&place, &server);
-    assert!(lost(&place.state()).is_empty());
+    assert!(lost_bytes(&place.state()).is_empty());
     stop(ours);
 }
 
@@ -546,6 +549,10 @@ fn a_stop_deletes_what_was_removed_only_if_the_mount_is_gone() {
             drop(held);
             assert!(exit_within(&mut ours, SOON).success());
         } else {
+            // Past what the option limits, it still waits for the program.
+            std::thread::sleep(Duration::from_secs(4));
+            assert!(ours.try_wait().unwrap().is_none());
+            ours.sigterm();
             assert!(exit_within(&mut ours, SOON).success());
             drop(held);
         }
@@ -596,10 +603,10 @@ m.close()
         assert!(!path.exists());
         until_bytes_files(&place, 0);
     }
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
     let ours = start(&place, &server);
     assert!(!place.mount().join("new.o").exists() && !place.mount().join("new.txt").exists());
-    assert!(lost(&place.state()).is_empty());
+    assert!(lost_bytes(&place.state()).is_empty());
     stop(ours);
 }
 
@@ -706,7 +713,7 @@ fn a_kill_while_files_come_and_go_loses_none_that_has_a_name() {
                 assert!(!named, "{} is set aside", path.display());
             }
         }
-        stop(ours);
+        stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 
         // The default one serves only what is ignored after a kill.
         let mut legacy = place.command_with_state(Which::Legacy, &server, &copied);

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `--writable`, as far as it goes: the changes that an earlier jjfsd left are
-//! served, and what is not supported yet is refused. [`crate::writing`] has the
+//! A mount that takes changes: the changes that an earlier jjfsd left are
+//! served, and what is not supported is refused. [`crate::writing`] has the
 //! changes of files, [`crate::naming`] those of names.
 
 use std::fs;
@@ -56,9 +56,7 @@ use crate::subject::stop_with;
 use crate::writing::kill;
 
 pub fn command(place: &Place, server: &Server) -> Command {
-    let mut command = place.command(Which::CoreVfs, server);
-    command.arg("--writable");
-    command
+    place.writable_command_to(&server.daemon.socket, &place.state())
 }
 
 /// Its stop does not wait long, as no test here takes a snapshot meanwhile.
@@ -153,7 +151,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("--writable is unfinished"), "{log}");
+    assert!(!log.contains("unfinished"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
@@ -178,8 +176,8 @@ const CHANGES_OF_A_FILE: [&str; 7] = [
 
 fn expect_in_use_by_writable(server: &Server, state: &Path) {
     let own = Place::new();
-    let mut command = own.command_with_state(Which::CoreVfs, server, state);
-    let mut jjfsd = Jjfsd::spawn(command.arg("--writable"), &own.mount());
+    let mut command = own.writable_command_to(&server.daemon.socket, state);
+    let mut jjfsd = Jjfsd::spawn(&mut command, &own.mount());
     let status = exit_within(&mut jjfsd, Duration::from_secs(20));
     assert_eq!(status.code(), Some(1), "{}", own.log());
     assert!(own.log().contains("another jjfsd uses"), "{}", own.log());

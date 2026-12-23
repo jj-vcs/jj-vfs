@@ -1003,7 +1003,8 @@ fn apply(handler: &dyn ControlHandler, settings: &Settings) -> Result<(), String
 /// The instance id sent in every `ControlAttach`: 32 lowercase hex digits,
 /// drawn at the first call and kept on every reconnect, so that jj-daemon
 /// can tell that jjfsd still holds every write it hasn't retired. A
-/// restart draws another (the overlay keeps no dirty entry across one), and
+/// restart draws another, also if it brings writes back: the generations start
+/// again, and a machine that crashed may have lost some writes. And
 /// so does a checkout whose apply pass failed or panicked
 /// ([`renew_instance_id`]): it may have retired some entries, and the next
 /// attach must not claim they are still held.

@@ -41,6 +41,7 @@
 
 mod generate;
 mod lockstep;
+mod meant;
 mod shrink;
 mod side;
 mod stress;
@@ -56,6 +57,7 @@ use generate::Rng;
 use lockstep::Mismatch;
 use lockstep::Pair;
 use lockstep::Report;
+use meant::Meant;
 use trace::Mode;
 use trace::Trace;
 
@@ -83,6 +85,8 @@ struct Profile {
     weights: &'static [(u32, &'static str)],
     seeds: &'static [u64],
     steps: usize,
+    /// The differences of a jjfsd on core_vfs that are meant to be there.
+    meant: &'static [Meant],
 }
 
 const FULL: Profile = Profile {
@@ -90,6 +94,7 @@ const FULL: Profile = Profile {
     weights: generate::FULL,
     seeds: &[1, 2, 3, 4],
     steps: 80,
+    meant: &[Meant::TimesOfRenamed],
 };
 
 /// Changes nothing through the mount, for a candidate that only reads. The
@@ -99,6 +104,7 @@ const READ_ONLY: Profile = Profile {
     weights: generate::READ_ONLY,
     seeds: &[1, 2],
     steps: 60,
+    meant: &[],
 };
 
 /// The recorded workflows.
@@ -106,6 +112,13 @@ const WORKFLOWS: [(&str, &str); 3] = [
     ("editor-save", include_str!("traces/editor_save.trace")),
     ("cargo-build", include_str!("traces/cargo_build.trace")),
     ("restart", include_str!("traces/restart.trace")),
+];
+
+/// The meant differences in those.
+const MEANT_IN_WORKFLOWS: &[Meant] = &[
+    Meant::EditsKept,
+    Meant::AccessTimes,
+    Meant::IgnoredDirectories,
 ];
 
 const BASELINE_BIN: &str = "JJFSD_DIFF_BASELINE_BIN";
@@ -159,9 +172,13 @@ fn binaries() -> &'static (Binary, Binary) {
         .unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn pair() -> Pair<'static> {
+/// `meant` counts only between the two that differ so.
+fn pair(meant: &'static [Meant]) -> Pair<'static> {
     let (baseline, candidate) = binaries();
+    let is_meant = (baseline.implementation, candidate.implementation)
+        == (Implementation::Legacy, Implementation::CoreVfs);
     Pair {
+        meant: if is_meant { meant } else { &[] },
         baseline,
         candidate,
         fuse_threads: number("JJFSD_DIFF_FUSE_THREADS").unwrap_or(FUSE_THREADS),
@@ -178,8 +195,12 @@ fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
 
 /// Runs `body` as the differential run `name`: checks the prerequisites and
 /// records the outcome. `body` returns what to record besides.
-fn run(name: &str, body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>) {
-    let pair = pair();
+fn run(
+    name: &str,
+    meant: &'static [Meant],
+    body: impl FnOnce(&Pair) -> Vec<(&'static str, String)>,
+) {
+    let pair = pair(meant);
     let record = |outcome: &str, details: &[(&str, String)]| {
         let binaries = [("baseline", pair.baseline), ("candidate", pair.candidate)];
         manifest::record(&format!("differential/{name}"), outcome, &binaries, details);
@@ -219,7 +240,7 @@ fn leaves_all_out(pair: &Pair) -> bool {
 }
 
 fn run_profile(profile: &Profile) {
-    let left_out = leaves_all_out(&pair());
+    let left_out = leaves_all_out(&pair(profile.meant));
     let seeds: Vec<u64> = match std::env::var("JJFSD_DIFF_SEEDS") {
         Err(_) => profile.seeds.to_vec(),
         Ok(list) => list
@@ -235,30 +256,36 @@ fn run_profile(profile: &Profile) {
     // By operation, over all seeds: a profile whose links all fail, say,
     // compares nothing about links.
     let mut succeeded = BTreeSet::new();
+    let mut applied = BTreeSet::new();
     for seed in &seeds {
         let mut trace = Trace {
             name: format!("{}-{seed}", profile.name),
             mode: Mode::EveryStep,
             steps: Vec::new(),
         };
-        run(&format!("{}/every-step", trace.name), |pair| {
-            let mut rng = Rng::new(*seed);
-            let mut queued = None;
-            let mut made = 0;
-            let report = pair.run(trace.mode, |view| {
-                made += 1;
-                (made <= length)
-                    .then(|| generate::step(&mut rng, &mut queued, profile.weights, view))
-            });
-            trace.steps.clone_from(&report.steps);
-            succeeded.extend(report.succeeded.iter().cloned());
-            settle(pair, &trace, &report)
-        });
+        run(
+            &format!("{}/every-step", trace.name),
+            profile.meant,
+            |pair| {
+                let mut rng = Rng::new(*seed);
+                let mut queued = None;
+                let mut made = 0;
+                let report = pair.run(trace.mode, |view| {
+                    made += 1;
+                    (made <= length)
+                        .then(|| generate::step(&mut rng, &mut queued, profile.weights, view))
+                });
+                trace.steps.clone_from(&report.steps);
+                succeeded.extend(report.succeeded.iter().cloned());
+                applied.extend(report.applied.iter().copied());
+                settle(pair, &trace, &report)
+            },
+        );
         if trace.steps.is_empty() && !left_out {
             return; // FUSE is missing, and `run` has said so.
         }
         trace.mode = Mode::Sparse;
-        run(&format!("{}/sparse", trace.name), |pair| {
+        run(&format!("{}/sparse", trace.name), profile.meant, |pair| {
             replay(pair, &trace)
         });
     }
@@ -279,7 +306,19 @@ fn run_profile(profile: &Profile) {
             "no step of these operations succeeded in the profile {}: {idle:?}",
             profile.name
         );
+        check_applied(profile.name, profile.meant, &applied);
     }
+}
+
+/// Fails if one of the differences `meant` did not come up in any run: then
+/// nothing shows that it is still there.
+fn check_applied(name: &str, meant: &'static [Meant], applied: &BTreeSet<Meant>) {
+    let mut unused = pair(meant).meant.to_vec();
+    unused.retain(|meant| !applied.contains(meant));
+    assert!(
+        unused.is_empty(),
+        "{name}: these meant differences never came up: {unused:?}"
+    );
 }
 
 /// Runs the steps of `trace` as they are. Fails if both sides refused every
@@ -385,19 +424,29 @@ fn read_only_profile() {
 
 #[test]
 fn workflows() {
+    let mut applied = BTreeSet::new();
     for (name, text) in WORKFLOWS {
         let mut trace = Trace::parse(text).unwrap();
         assert_eq!(trace.name, name);
         for mode in [Mode::EveryStep, Mode::Sparse] {
             trace.mode = mode;
-            run(&format!("{name}/{}", mode.name()), |pair| {
-                let report = pair.run_steps(trace.mode, &trace.steps);
-                let details = settle(pair, &trace, &report);
-                // A step that fails alike on both sides shows nothing.
-                assert!(report.refused.is_empty(), "{name}: {:?}", report.refused);
-                details
-            });
+            run(
+                &format!("{name}/{}", mode.name()),
+                MEANT_IN_WORKFLOWS,
+                |pair| {
+                    let report = pair.run_steps(trace.mode, &trace.steps);
+                    applied.extend(report.applied.iter().copied());
+                    let details = settle(pair, &trace, &report);
+                    // A step that fails alike on both sides shows nothing.
+                    assert!(report.refused.is_empty(), "{name}: {:?}", report.refused);
+                    details
+                },
+            );
         }
+    }
+    // Without FUSE nothing ran, and `run` has said so.
+    if harness::prerequisites("differential/workflows", harness::MOUNT) {
+        check_applied("workflows", MEANT_IN_WORKFLOWS, &applied);
     }
 }
 
@@ -406,7 +455,7 @@ fn stress_profile() {
     let rounds = number("JJFSD_DIFF_ROUNDS").unwrap_or(2);
     assert!(rounds > 0, "the stress profile has no rounds");
     for round in 1..=rounds {
-        run(&format!("stress-{round}"), |pair| {
+        run(&format!("stress-{round}"), &[], |pair| {
             stress::compare(pair);
             vec![("fuse_threads", pair.fuse_threads.to_string())]
         });
@@ -418,8 +467,8 @@ fn stress_profile() {
 #[test]
 fn replay_a_trace() {
     // Before the file is read: it may be one of another run, and gone.
-    if leaves_all_out(&pair()) {
-        return run("replay", |_| {
+    if leaves_all_out(&pair(MEANT_IN_WORKFLOWS)) {
+        return run("replay", MEANT_IN_WORKFLOWS, |_| {
             unreachable!("a sequence that is left out does not run")
         });
     }
@@ -428,7 +477,11 @@ fn replay_a_trace() {
         PathBuf::from,
     );
     let trace = Trace::load(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
-    run(&format!("replay/{}", trace.name), |pair| {
+    let profile = [&FULL, &READ_ONLY]
+        .into_iter()
+        .find(|profile| trace.name.starts_with(profile.name));
+    let meant = profile.map_or(MEANT_IN_WORKFLOWS, |profile| profile.meant);
+    run(&format!("replay/{}", trace.name), meant, |pair| {
         replay(pair, &trace)
     });
 }
@@ -438,6 +491,24 @@ mod self_test {
 
     use super::side::Aspect;
     use super::*;
+
+    /// A step that fails alike on both sides shows nothing, so a trace of such
+    /// steps alone compares nothing.
+    #[test]
+    fn a_replay_in_which_no_step_succeeds_does_not_agree() {
+        let Some(pair) = legacy_twice(None) else {
+            return;
+        };
+        let trace = Trace {
+            name: "refused".to_owned(),
+            mode: Mode::Sparse,
+            steps: vec!["read missing.txt".to_owned()],
+        };
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| replay(&pair, &trace)));
+        let error = result.expect_err("a replay of refused steps alone agreed");
+        let said = crate::harness::panic_message(&*error);
+        assert!(said.contains("no step succeeded"), "{said}");
+    }
 
     /// A run of a jjfsd that only reads leaves the replay out before it looks
     /// at the file, which may be of another run and gone.
@@ -554,6 +625,7 @@ mod self_test {
             baseline: legacy,
             candidate: legacy,
             fuse_threads: FUSE_THREADS,
+            meant: &[],
             tamper,
         })
     }
@@ -621,24 +693,6 @@ mod self_test {
         let sound = legacy_twice(None).unwrap();
         let report = sound.run_steps(saved.mode, &saved.steps);
         assert!(report.mismatch.is_none(), "{}", report.mismatch.unwrap());
-    }
-
-    /// A step that fails alike on both sides shows nothing, so a trace of such
-    /// steps alone compares nothing.
-    #[test]
-    fn a_replay_in_which_no_step_succeeds_does_not_agree() {
-        let Some(pair) = legacy_twice(None) else {
-            return;
-        };
-        let trace = Trace {
-            name: "refused".to_owned(),
-            mode: Mode::Sparse,
-            steps: vec!["read missing.txt".to_owned()],
-        };
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| replay(&pair, &trace)));
-        let error = result.expect_err("a replay of refused steps alone agreed");
-        let said = crate::harness::panic_message(&*error);
-        assert!(said.contains("no step succeeded"), "{said}");
     }
 
     #[test]

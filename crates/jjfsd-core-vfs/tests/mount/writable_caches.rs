@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What the kernel keeps of a `--writable` mount. It asks jjfsd no more for
+//! What the kernel keeps of a writable mount. It asks jjfsd no more for
 //! what it got, and shows nothing old after any change.
 
 use std::collections::BTreeMap;

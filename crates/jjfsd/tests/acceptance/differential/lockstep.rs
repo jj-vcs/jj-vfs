@@ -16,9 +16,12 @@
 //! the first step after which they differ.
 
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
+use super::meant::Expected;
+use super::meant::Meant;
 use super::side::Aspect;
 use super::side::CouldNotAct;
 use super::side::Facts;
@@ -34,6 +37,8 @@ pub struct Pair<'a> {
     pub baseline: &'a Binary,
     pub candidate: &'a Binary,
     pub fuse_threads: u16,
+    /// The differences that are meant to be there.
+    pub meant: &'static [Meant],
     /// For the self test only: changes what was seen of the candidate.
     pub tamper: Option<fn(&mut Facts)>,
 }
@@ -114,6 +119,8 @@ pub struct Report {
     pub mismatch: Option<Mismatch>,
     /// The step that had nothing to act on; the run ended there.
     pub could_not_act: Option<String>,
+    /// The meant differences that the run came across.
+    pub applied: BTreeSet<Meant>,
 }
 
 impl Pair<'_> {
@@ -152,13 +159,26 @@ impl Pair<'_> {
         // mounts show, then how each jjfsd stops.
         let mut last = ["observe", "stop"].into_iter();
         let mut upcoming = Some(("start".to_owned(), false));
+        let mut expected = Expected::new(self.meant, mode);
+        // As `Marks` counts them: the start has no number.
+        let mut number = 0;
+        // Steps that no sequence names: they bring both sides together again.
+        let mut added = VecDeque::new();
         while let Some((step, given)) = upcoming {
-            marks.next();
+            let is_added = !given && matches!(&*step, "edit-again" | "commit");
+            if !is_added {
+                marks.next();
+                number += usize::from(step != "start");
+            }
             watch::progress();
             if given {
                 report.steps.push(step.clone());
             }
-            let look = mode == Mode::EveryStep || !given;
+            let look = mode == Mode::EveryStep || !(given || is_added);
+            // Only the baseline is asked. In a sparse run nothing looks at the
+            // edits of the candidate before they are left behind.
+            let left = (step == "restart" && expected.has(Meant::EditsKept))
+                .then(|| caught(|| sides[0].edits()));
             let mut seen = Vec::new();
             for side in &mut sides {
                 seen.push(caught(|| side.step(&step, look, &marks)));
@@ -175,12 +195,30 @@ impl Pair<'_> {
                     Facts::from([((Aspect::Failure, String::new()), error.to_string())])
                 })
             });
-            let (Some(baseline), Some(mut candidate)) = (seen.next(), seen.next()) else {
+            let (Some(mut baseline), Some(mut candidate)) = (seen.next(), seen.next()) else {
                 unreachable!("there are two sides")
             };
             if let Some(tamper) = self.tamper {
                 tamper(&mut candidate);
             }
+            if let Some(left) = left {
+                match (left, caught(|| sides[1].edits())) {
+                    (Ok(left), Ok(served)) => {
+                        expected.restarted_with(&left, &served, &mut baseline, &candidate);
+                        if !left.is_empty() {
+                            for side in &mut sides {
+                                side.edits_to_make_again.clone_from(&left);
+                            }
+                            added.extend(["edit-again", "commit"]);
+                        }
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        let key = (Aspect::Failure, "edits".to_owned());
+                        baseline.insert(key, error.to_string());
+                    }
+                }
+            }
+            expected.after(&step, number, &mut baseline, &candidate);
             let (differences, kinds) = differences(&baseline, &candidate);
             if !differences.is_empty() {
                 report.mismatch = Some(Mismatch {
@@ -202,11 +240,16 @@ impl Pair<'_> {
                     .refused
                     .push(format!("{step}: {}", result.map_or("", String::as_str)));
             }
+            if let Some(step) = added.pop_front() {
+                upcoming = Some((step.to_owned(), false));
+                continue;
+            }
             upcoming = next(&sides[0].view())
                 .map(|step| (step, true))
                 .or_else(|| last.next().map(|step| (step.to_owned(), false)));
         }
         sides.into_iter().for_each(discard);
+        report.applied.clone_from(expected.applied());
         report
     }
 }

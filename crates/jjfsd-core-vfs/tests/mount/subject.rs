@@ -40,6 +40,7 @@ use tempfile::TempDir;
 use crate::fixture::Tree;
 use crate::grpc_common::Daemon;
 use crate::jjfsd_guard::Jjfsd;
+use crate::writable::command;
 
 /// Whether tests can mount. A machine that must be able to and cannot fails.
 pub fn can_mount() -> bool {
@@ -366,11 +367,66 @@ pub fn exit_within(jjfsd: &mut Jjfsd, limit: Duration) -> ExitStatus {
     }
 }
 
-/// Stops ours with a signal and expects a clean end.
+/// Stops ours with a signal and expects a clean end, with nothing left behind.
+#[track_caller]
 pub fn stop(mut jjfsd: Jjfsd) {
     jjfsd.sigterm();
     let status = exit_within(&mut jjfsd, Duration::from_secs(20));
     assert_eq!(status.code(), Some(0));
+}
+
+/// What a stop leaves behind, with status 3.
+#[derive(Clone, Copy, Debug)]
+pub enum Left {
+    /// Changes that no checkout has retired.
+    Changes,
+    /// Ignored files, or files that an earlier jjfsd left, of which no snapshot
+    /// has told since whether they are changes.
+    Unchecked,
+    /// A checkout that is still running.
+    Unfinished,
+}
+
+impl Left {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Changes => "that jj-daemon has not snapshotted",
+            Self::Unchecked => "unmounting, but ignored files could not be checked",
+            Self::Unfinished => "retires the writes no snapshot had seen",
+        }
+    }
+}
+
+/// Stops ours, which is `--writable`, and expects that it tells of `left`.
+#[track_caller]
+pub fn stop_and_hear_of(left: Left, place: &Place, mut jjfsd: Jjfsd) {
+    let logged = place.log().len();
+    jjfsd.sigterm();
+    let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+    let log = place.log().split_off(logged);
+    assert_eq!(status.code(), Some(3), "{log}");
+    assert!(log.contains(left.text()), "{left:?}: {log}");
+}
+
+/// [`stop_and_hear_of`], and expects that the next one, which `command`
+/// starts, shows every file with the bytes that it has now.
+#[track_caller]
+pub fn stop_with(left: Left, place: &Place, command: &mut Command, jjfsd: Jjfsd) {
+    let files = || {
+        let mut files = contents(&place.mount());
+        files.retain(|path, _| !path.is_dir());
+        files.into_iter().map(|(path, (bytes, _))| (path, bytes))
+    };
+    let before: Vec<_> = files().collect();
+    stop_and_hear_of(left, place, jjfsd);
+    let mut next = place.start_command(Which::CoreVfs, command);
+    let after: BTreeMap<_, _> = files().collect();
+    for (path, bytes) in before {
+        let same = after.get(&path) == Some(&bytes);
+        assert!(same, "{path:?} is lost or has other bytes");
+    }
+    next.kill().unwrap();
+    next.wait().unwrap();
 }
 
 /// Ends the default jjfsd, which has no unsaved changes. How it stops is not
@@ -392,9 +448,19 @@ pub fn end_default(mut jjfsd: Jjfsd) {
 }
 
 /// [`stop`] or [`end_default`].
+#[track_caller]
 pub fn end(which: Which, jjfsd: Jjfsd) {
     match which {
         Which::CoreVfs => stop(jjfsd),
+        Which::Legacy => end_default(jjfsd),
+    }
+}
+
+/// [`stop_with`] or [`end_default`].
+#[track_caller]
+pub fn end_with(left: Left, which: Which, place: &Place, server: &Server, jjfsd: Jjfsd) {
+    match which {
+        Which::CoreVfs => stop_with(left, place, &mut command(place, server), jjfsd),
         Which::Legacy => end_default(jjfsd),
     }
 }

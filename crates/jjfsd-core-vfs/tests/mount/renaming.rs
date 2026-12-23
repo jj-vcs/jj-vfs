@@ -30,16 +30,19 @@ use rustix::fs::CWD;
 use rustix::fs::RenameFlags;
 use rustix::fs::renameat_with;
 
+use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::naming::until_bytes_files;
-use crate::state_directory::lost;
+use crate::state_directory::lost_bytes;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::stop;
+use crate::subject::stop_with;
 use crate::writable::command;
 use crate::writable::shown;
 use crate::writable::start;
@@ -236,10 +239,10 @@ fn a_file_that_is_replaced_is_always_there_and_whole() {
         stop(ours);
         panic!("replaced files stay, see the log:\n{}", place.log());
     }
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command, ours);
     let ours = start(&place, &server);
-    assert!(lost(&place.state()).is_empty());
-    stop(ours);
+    assert!(lost_bytes(&place.state()).is_empty());
+    stop_with(Left::Changes, &place, &mut command, ours);
 }
 
 /// As editors save: a new file next to it, synced, and renamed over it.
@@ -295,8 +298,36 @@ fn a_save_is_the_old_content_or_the_new_one_after_a_kill() {
             assert!(good.contains(&found), "{name}: {found}, not {good:?}");
             eprintln!("MEASURED {name}: {saved} saves, then {found}");
         }
-        stop(ours);
+        stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
     }
+}
+
+/// A file that is not ignored, moved to an ignored name that is taken. No
+/// snapshot has seen either of them, so only the index knows whose bytes are
+/// whose.
+#[test]
+fn a_visible_file_over_an_ignored_one_is_there_after_a_kill() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file(".gitignore", "*.o\n"));
+    let place = Place::new();
+    let at = |name: &str| place.mount().join(name);
+    let ours = start(&place, &server);
+    fs::write(at("t.o"), "ignored").unwrap();
+    fs::write(at("v.txt"), "visible").unwrap();
+    fs::rename(at("v.txt"), at("t.o")).unwrap();
+    kill(ours);
+
+    let ours = start(&place, &server);
+    assert_eq!(fs::read(at("t.o")).unwrap(), b"visible");
+    assert!(!at("v.txt").exists());
+    // The kill can come before the replaced bytes are deleted. They are all
+    // that is set aside then.
+    for path in lost_bytes(&place.state()) {
+        assert_eq!(fs::read(&path).unwrap(), b"ignored", "{path:?}");
+    }
+    kill(ours);
 }
 
 /// The same, but surely in between: a path handle is a lookup without an open.
@@ -321,7 +352,7 @@ fn a_replaced_file_that_was_looked_up_can_still_be_opened() {
         assert_eq!(fs::read(&again).unwrap(), b"old", "{name}");
         assert_eq!(fs::read(&path).unwrap(), b"new", "{name}");
     }
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// Maps two files, moves the first, puts another over the second, and stores
@@ -370,7 +401,7 @@ fn what_is_stored_through_a_mapping_stays_with_the_renamed_file() {
         let old = fs::read(place.mount().join(format!("old.{end}"))).unwrap();
         assert_eq!(old, b"next");
     }
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// As in the test of the writes: the state directory is on a disk of 1 MiB.

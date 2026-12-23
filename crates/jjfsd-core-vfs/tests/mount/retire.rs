@@ -33,11 +33,13 @@ use std::time::Instant;
 
 use crate::fixture::Tree;
 use crate::jjfsd_guard::Jjfsd;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::stop;
+use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable;
 
@@ -300,7 +302,7 @@ exit 0
     );
     until_retired(&place, FILES * 9 / 10);
     assert_eq!(run(SHOW), before);
-    stop(jjfsd);
+    stop_with(Left::Changes, &place, &mut command, jjfsd);
     let log = place.log();
     for wrong in ["forgotten too often", "that nobody uses"] {
         assert!(!log.contains(wrong), "{log}");

@@ -289,6 +289,61 @@ fn a_lookup_that_waits_gives_the_entry_after_the_last_forget() {
     assert!(!stays(&f, first));
 }
 
+fn until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < SOON, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// Nothing else keeps the inode: it is as new, and could be made again.
+#[test]
+fn a_lookup_that_waits_keeps_a_new_inode_through_the_last_forget() {
+    let f = tried(|fake| vec![sized(fake, "a", false)]);
+    let ino = list(&f, ROOT)[0].ino;
+    let hold = f.daemon.hold(|rpc, _| rpc == Rpc::StatFile);
+    let lookup = start(pending(f.workspace.lookup(&f.op, ROOT, "a".as_ref())));
+    hold.wait_for(1);
+    f.workspace.uses.add(ino, |found| found.given += 1);
+    forget(&f, [ino]);
+    assert!(stays(&f, ino));
+    drop(hold);
+    let LookupResult::Found(entry) = soon(&lookup).unwrap() else {
+        panic!("not there");
+    };
+    assert_eq!(entry.attr.ino, ino);
+    assert_eq!(f.daemon.fake.calls().stat_file, 1, "it was asked for again");
+    forget(&f, [ino]);
+    assert!(!stays(&f, ino));
+}
+
+/// The lookup lacks nothing. It is stopped in the core, at the lock of the
+/// inode, until the job for the last forget waits for its turn.
+#[test]
+fn a_lookup_in_the_core_keeps_the_inode_through_the_last_forget() {
+    let f = Arc::new(tried(|fake| vec![file(fake, "a")]));
+    // So that its time is stored, and nothing but a reference keeps it.
+    let ino = walk(&f, "a");
+    let inode = f.store.get_inode(ino).unwrap();
+    let locked = inode.lock().unwrap();
+    let (sender, found) = std::sync::mpsc::channel();
+    let looks = Arc::clone(&f);
+    std::thread::spawn(move || {
+        let _ = sender.send(look(&looks, ROOT, "a"));
+    });
+    until("no lookup", || f.workspace.guard.readers() == 1);
+    f.workspace.forgotten(ino, 1);
+    until("no job", || f.workspace.guard.waiting().1 == 1);
+    drop(locked);
+    let entry = found.recv_timeout(SOON).unwrap().unwrap().unwrap();
+    assert_eq!(entry.attr.ino, ino);
+    settle(&f);
+    assert!(stays(&f, ino));
+    forget(&f, [ino]);
+    assert!(!stays(&f, ino));
+}
+
 #[test]
 fn a_lookup_that_fails_or_is_given_up_leaves_no_inode() {
     let f = tried(|fake| vec![sized(fake, "a", false), sized(fake, "b", false)]);

@@ -50,10 +50,13 @@ fn no_more_than_the_limit_run_and_the_rest_follow_in_order() {
         let (gate, held) = mpsc::channel::<()>();
         gates.push(gate);
         let started = started_tx.clone();
-        waiters.submit(move || {
-            started.send(job).unwrap();
-            let _ = held.recv_timeout(PATIENCE);
-        });
+        waiters.submit(
+            move || {
+                started.send(job).unwrap();
+                let _ = held.recv_timeout(PATIENCE);
+            },
+            None,
+        );
     }
     let mut first = [(); 2].map(|()| started.recv_timeout(PATIENCE).unwrap());
     first.sort();
@@ -73,7 +76,7 @@ fn a_free_thread_is_used_again() {
     let waiters = waiters(8);
     for _ in 0..20 {
         let (done, finished) = mpsc::channel();
-        waiters.submit(move || done.send(()).unwrap());
+        waiters.submit(move || done.send(()).unwrap(), None);
         finished.recv_timeout(PATIENCE).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while waiters.0.queue().idle == 0 {
@@ -89,12 +92,15 @@ fn a_job_that_panics_does_not_take_its_thread_with_it() {
     let waiters = waiters(1);
     let dropped = Arc::new(AtomicUsize::new(0));
     let reply = Dropped(dropped.clone());
-    waiters.submit(move || {
-        let _reply = reply;
-        panic!("expected by the test");
-    });
+    waiters.submit(
+        move || {
+            let _reply = reply;
+            panic!("expected by the test");
+        },
+        None,
+    );
     let (done, finished) = mpsc::channel();
-    waiters.submit(move || done.send(()).unwrap());
+    waiters.submit(move || done.send(()).unwrap(), None);
     finished.recv_timeout(PATIENCE).unwrap();
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
@@ -106,27 +112,36 @@ fn closing_drops_what_has_not_started_and_leaves_the_rest() {
     let (started_tx, started) = mpsc::channel();
     let (gate, held) = mpsc::channel::<()>();
     let (done, finished) = mpsc::channel();
-    waiters.submit(move || {
-        started_tx.send(()).unwrap();
-        let _ = held.recv_timeout(PATIENCE);
-        done.send(()).unwrap();
-    });
+    waiters.submit(
+        move || {
+            started_tx.send(()).unwrap();
+            let _ = held.recv_timeout(PATIENCE);
+            done.send(()).unwrap();
+        },
+        None,
+    );
     started.recv_timeout(PATIENCE).unwrap();
     for _ in 0..3 {
         let reply = Dropped(dropped.clone());
-        waiters.submit(move || {
-            let _reply = reply;
-            panic!("must not run");
-        });
+        waiters.submit(
+            move || {
+                let _reply = reply;
+                panic!("must not run");
+            },
+            None,
+        );
     }
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     waiters.close();
     assert_eq!(dropped.load(Ordering::SeqCst), 3);
     let late = Dropped(dropped.clone());
-    waiters.submit(move || {
-        let _late = late;
-        panic!("must not run");
-    });
+    waiters.submit(
+        move || {
+            let _late = late;
+            panic!("must not run");
+        },
+        None,
+    );
     assert_eq!(dropped.load(Ordering::SeqCst), 4);
     drop(gate);
     finished.recv_timeout(PATIENCE).unwrap();
@@ -144,12 +159,66 @@ fn a_job_that_gets_no_thread_is_dropped_and_the_next_one_tries_again() {
     });
     let dropped = Arc::new(AtomicUsize::new(0));
     let reply = Dropped(dropped.clone());
-    waiters.submit(move || {
-        let _reply = reply;
-        panic!("must not run");
-    });
+    waiters.submit(
+        move || {
+            let _reply = reply;
+            panic!("must not run");
+        },
+        None,
+    );
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     let (done, finished) = mpsc::channel();
-    waiters.submit(move || done.send(()).unwrap());
+    waiters.submit(move || done.send(()).unwrap(), None);
     finished.recv_timeout(PATIENCE).unwrap();
+}
+
+#[test]
+fn closing_cancels_what_runs_and_only_that() {
+    let waiters = waiters(3);
+    let (told_tx, told) = mpsc::channel();
+    let tell = |what: &'static str| {
+        let told = told_tx.clone();
+        move || told.send(what).unwrap()
+    };
+    let cancel = |what| Some(Box::new(tell(what)) as super::Cancel);
+
+    waiters.submit(tell("done"), cancel("the one that is done"));
+    assert_eq!(told.recv_timeout(PATIENCE), Ok("done"));
+    // The thread forgets the cancel after the job, and then it is free.
+    let deadline = Instant::now() + PATIENCE;
+    while waiters.0.queue().idle == 0 {
+        assert!(Instant::now() < deadline, "the thread is not free again");
+        std::thread::yield_now();
+    }
+
+    let mut gates = Vec::new();
+    for name in ["first", "panics", "third"] {
+        let (gate, held) = mpsc::channel::<()>();
+        gates.push(gate);
+        let started = tell("started");
+        let on_cancel: super::Cancel = match name {
+            "panics" => Box::new(|| panic!("expected by the test")),
+            _ => Box::new(tell(name)),
+        };
+        waiters.submit(
+            move || {
+                started();
+                let _ = held.recv_timeout(PATIENCE);
+            },
+            Some(on_cancel),
+        );
+        assert_eq!(told.recv_timeout(PATIENCE), Ok("started"));
+    }
+    waiters.submit(tell("must not run"), cancel("the one that waits"));
+    assert!(told.try_recv().is_err());
+
+    waiters.close();
+    let mut cancelled: Vec<_> = told.try_iter().collect();
+    cancelled.sort_unstable();
+    assert_eq!(cancelled, ["first", "third"]);
+    waiters.close();
+    drop(gates);
+    drop(waiters);
+    drop(told_tx);
+    assert!(told.recv_timeout(PATIENCE).is_err());
 }

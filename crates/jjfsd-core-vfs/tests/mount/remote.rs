@@ -32,6 +32,7 @@ use tempfile::TempDir;
 
 use crate::fixture::Tree;
 use crate::subject::Server;
+use crate::subject::freeze;
 
 const DIRECTORY: &str = "JJFSD_TEST_FAKE_DAEMON_DIR";
 const CHUNK_DELAY: &str = "JJFSD_TEST_FAKE_DAEMON_CHUNK_DELAY_MS";
@@ -132,7 +133,7 @@ impl RemoteDaemon {
     }
 
     pub fn freeze(&self) {
-        kill_process(Pid::from_child(&self.process), Signal::STOP).unwrap();
+        freeze(Pid::from_child(&self.process));
     }
 
     pub fn thaw(&self) {

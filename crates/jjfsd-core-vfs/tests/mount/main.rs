@@ -39,6 +39,7 @@ mod jjfsd_guard;
 mod changes_refused;
 mod command_line;
 mod faults;
+mod kernel_cache;
 mod remote;
 mod same_as_jjfsd;
 mod state_directory;

@@ -117,6 +117,8 @@ impl Tree {
 pub struct State {
     /// Reads of these wait.
     pub held: HashSet<InodeId>,
+    /// Reads of these fail at once.
+    pub broken: HashSet<InodeId>,
     /// Reads of these count as those of large files.
     pub large: HashSet<InodeId>,
     /// Lookups of these wait.
@@ -337,6 +339,9 @@ impl ReadOperations for HeldFs {
         size: u32,
     ) -> Answer<Vec<u8>> {
         self.call("read", op);
+        if self.state().broken.contains(&ino) {
+            return Answer::Ready(Err(VfsError::from_errno(libc::EHOSTUNREACH)));
+        }
         let op = *op;
         let wait = if self.state().large.contains(&ino) {
             Wait::LargeContent

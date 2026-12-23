@@ -373,6 +373,31 @@ pub fn stop(mut jjfsd: Jjfsd) {
     assert_eq!(status.code(), Some(0));
 }
 
+/// Stops `process` with SIGSTOP and waits until each of its threads has
+/// stopped. The signal alone is not enough: until a thread runs into it, it
+/// goes on serving requests.
+pub fn freeze(process: Pid) {
+    kill_process(process, Signal::STOP).unwrap();
+    let tasks = format!("/proc/{}/task", process.as_raw_nonzero());
+    // The state follows the name, which is in parentheses. A thread that has
+    // ended serves nothing either.
+    let is_stopped = |stat: String| {
+        let state = stat.rsplit_once(") ").map(|(_, state)| state);
+        state.is_some_and(|state| state.starts_with(['T', 't', 'Z', 'X']))
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut stats = fs::read_dir(&tasks)
+            .unwrap()
+            .filter_map(|task| fs::read_to_string(task.ok()?.path().join("stat")).ok());
+        if stats.all(is_stopped) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "it does not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Ends the default jjfsd, which has no unsaved changes. How it stops is not
 /// what these tests are about, and it waits without a limit for whoever holds
 /// the mount, such as a sandbox that started meanwhile. So it is killed if it

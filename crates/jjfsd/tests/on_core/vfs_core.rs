@@ -101,6 +101,8 @@ pub fn tree_of(root: TreeId, owner: UserContext, extensions: &Extensions) -> Com
 #[derive(Default)]
 struct Kernel {
     told: Mutex<Vec<Told>>,
+    /// The last that was refused.
+    refused: Mutex<Option<InodeId>>,
     notifier: Mutex<Option<Arc<dyn InvalidationNotifier>>>,
 }
 
@@ -111,20 +113,30 @@ enum Told {
 }
 
 impl Kernel {
-    fn send(&self) {
+    /// Fails if one is refused, after all were sent.
+    fn send(&self) -> VfsResult<()> {
         let told = std::mem::take(&mut *self.told.lock().unwrap());
         let notifier = self.notifier.lock().unwrap().clone();
         let Some(notifier) = notifier else {
-            return;
+            return Ok(());
         };
+        let mut result = Ok(());
         for told in told {
-            // As in the program, a refusal of the kernel is not an error.
-            let _ = match told {
-                Told::Entry(parent, name) => notifier.inval_entry(parent.into(), &name),
-                Told::Attributes(ino) => notifier.inval_inode(ino.into(), -1, 0),
-                Told::Inode(ino) => notifier.inval_inode(ino.into(), 0, -1),
+            let (ino, sent) = match told {
+                Told::Entry(ino, name) => (ino, notifier.inval_entry(ino.into(), &name)),
+                Told::Attributes(ino) => (ino, notifier.inval_inode(ino.into(), -1, 0)),
+                Told::Inode(ino) => (ino, notifier.inval_inode(ino.into(), 0, -1)),
             };
+            // The kernel does not have it, which is as good.
+            if sent
+                .as_ref()
+                .is_err_and(|error| error.errno() != libc::ENOENT)
+            {
+                *self.refused.lock().unwrap() = Some(ino);
+                result = sent;
+            }
         }
+        result
     }
 }
 
@@ -145,15 +157,14 @@ impl KernelCaches for Caches {
     }
 
     fn flush(&self, _: Duration) -> VfsResult<()> {
-        self.0.send();
-        Ok(())
+        self.0.send()
     }
 
     // The stand-in for the kernel looks nothing up on its own.
     fn lookups(&self, _: InodeId) {}
 
     fn refused(&self) -> Option<InodeId> {
-        None
+        *self.0.refused.lock().unwrap()
     }
 }
 
@@ -215,7 +226,8 @@ impl VfsCore {
 
     /// Tells the kernel what a call of the `Control` handler left.
     pub fn send_invalidations(&self) {
-        self.kernel.send();
+        // Nobody waits for it, so a refusal is not an error, as in the program.
+        let _ = self.kernel.send();
     }
 
     /// The entry of an answer, which gives a reference.

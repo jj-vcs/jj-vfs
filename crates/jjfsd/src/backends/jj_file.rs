@@ -46,13 +46,13 @@
 //! * Clean and larger than `HANDOFF_MIN_BYTES`: the first read asks jj-daemon
 //!   once for an open, read-only descriptor of the file in its content cache
 //!   (`CasClient::open_content`), holding one of the overlay's slots for open
-//!   files (see `Overlay::take_hold_slot`), and then serves every read with
-//!   `pread` on it, no `ReadFile`, no window. When the size is known, the slot
-//!   and the descriptor are asked for without the store lock, as the `ReadFile`
-//!   above (jj-daemon may download the whole file first), and the answer is
-//!   kept under the lock only if the file is still clean with the same file id,
-//!   size and origin path and no other read answered first (with a descriptor,
-//!   or with no descriptor and a `ReadFile` reply that was kept); otherwise the
+//!   files (see `content::HoldSlots`), and then serves every read with `pread`
+//!   on it, no `ReadFile`, no window. When the size is known, the slot and the
+//!   descriptor are asked for without the store lock, as the `ReadFile` above
+//!   (jj-daemon may download the whole file first), and the answer is kept
+//!   under the lock only if the file is still clean with the same file id, size
+//!   and origin path and no other read answered first (with a descriptor, or
+//!   with no descriptor and a `ReadFile` reply that was kept); otherwise the
 //!   descriptor closes, the slot is given back, and the read runs under the
 //!   lock as before. Without a usable descriptor, the same unlocked fetch makes
 //!   the read's `ReadFile` too, kept under the `ReadFile` rule above unless
@@ -113,8 +113,6 @@
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 use std::time::SystemTime;
 
 use core_vfs_reimpl::backends::FileBackend;
@@ -133,131 +131,17 @@ use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::WorkspaceRef;
 use crate::classify::RuleCell;
+use crate::content::Content;
+use crate::content::FetchRange;
+use crate::content::Fetches;
+use crate::content::HANDOFF_MIN_BYTES;
+use crate::content::HoldSlot;
+use crate::content::check_reply;
+use crate::content::copy_from_window;
+use crate::content::fetch_range;
+use crate::content::usable;
 
 mod write;
-
-/// The most content a clean file holds: one window, aligned to this size.
-/// Each `ReadFile` has a fixed cost (about 0.85 ms, measured on Linux), so a
-/// larger window means fewer calls for a large read; 4 MiB bounds what each
-/// open clean file holds.
-const WINDOW_BYTES: u64 = 4 << 20;
-
-/// A clean file larger than this reads through jj-daemon's descriptor.
-/// Measured on Linux against 4 MiB: the first read of a 1 MiB file took a
-/// median 0.7 ms instead of 2.0 ms; files of 64 KiB and under did not change.
-const HANDOFF_MIN_BYTES: u64 = 512 << 10;
-
-/// How long a clean file remembers that jj-daemon failed to fetch its
-/// content: the kernel retries a failed read at once (a second `FUSE_READ`
-/// of the same page), and that retry fails with the same error instead of
-/// waiting for the content again. Short, so the failure can't outlive its
-/// cause: a read after it asks jj-daemon again.
-const FAILURE_HOLD: Duration = Duration::from_secs(1);
-
-/// The fetches of a clean file's content from jj-daemon, numbered as they
-/// start (under the store lock, though some finish without it): the last
-/// failure, which stands for `FAILURE_HOLD`, and the last success. A failure
-/// is remembered only if no fetch that started later succeeded, and a
-/// success clears a failure of a fetch that started before it, so that
-/// fetches finishing out of order never leave an older failure standing.
-#[derive(Default)]
-struct Fetches {
-    /// The number of the last fetch started.
-    started: u64,
-    /// The number of the latest fetch that succeeded.
-    succeeded: u64,
-    /// The latest failure: its error, until when it stands, and its number.
-    failed: Option<(VfsError, Instant, u64)>,
-}
-
-impl Fetches {
-    /// Starts a fetch: its number.
-    fn start(&mut self) -> u64 {
-        self.started += 1;
-        self.started
-    }
-
-    /// Fetch `fetch` failed with `error`: remembered for `FAILURE_HOLD`
-    /// unless a later fetch succeeded or failed already. Returns `error`.
-    fn failed(&mut self, fetch: u64, error: VfsError) -> VfsError {
-        let latest = self
-            .failed
-            .as_ref()
-            .is_none_or(|(_, _, last)| fetch > *last);
-        if fetch > self.succeeded && latest {
-            self.failed = Some((error.clone(), Instant::now() + FAILURE_HOLD, fetch));
-        }
-        error
-    }
-
-    /// Fetch `fetch` succeeded: clears a failure of an earlier fetch.
-    fn succeeded(&mut self, fetch: u64) {
-        self.succeeded = self.succeeded.max(fetch);
-        if self
-            .failed
-            .as_ref()
-            .is_some_and(|(_, _, last)| *last < fetch)
-        {
-            self.failed = None;
-        }
-    }
-
-    /// The failure that stands, if any.
-    fn standing(&self) -> Option<VfsError> {
-        self.failed
-            .as_ref()
-            .filter(|(_, until, _)| Instant::now() < *until)
-            .map(|(error, _, _)| error.clone())
-    }
-}
-
-/// What a clean file larger than `HANDOFF_MIN_BYTES` knows of jj-daemon's
-/// descriptor of its content.
-enum Content {
-    /// Not asked since the file was opened, or since its content changed.
-    Unasked,
-    /// The descriptor, and the slot it holds until it closes.
-    File {
-        file: std::fs::File,
-        _slot: HoldSlot,
-    },
-    /// No descriptor: read with `ReadFile` until the answer is dropped.
-    ReadFile,
-}
-
-/// One of the overlay's slots for open files, given back when dropped.
-struct HoldSlot(Arc<crate::overlay::Overlay>);
-
-impl HoldSlot {
-    fn take(context: &FsContext<'_>) -> Option<Self> {
-        let overlay = context.extensions.get::<Arc<crate::overlay::Overlay>>()?;
-        overlay.take_hold_slot().then(|| Self(Arc::clone(overlay)))
-    }
-}
-
-impl Drop for HoldSlot {
-    fn drop(&mut self) {
-        self.0.give_back_hold_slot();
-    }
-}
-
-/// Whether jj-daemon's descriptor can serve a clean file of `size` bytes:
-/// a regular file of that length, open read-only (not `O_PATH`, which can't
-/// be read).
-fn usable(file: &std::fs::File, size: u64) -> bool {
-    use rustix::fs::OFlags;
-    #[cfg(target_os = "linux")]
-    let path_only = OFlags::PATH;
-    #[cfg(not(target_os = "linux"))]
-    let path_only = OFlags::empty();
-    let read_only = rustix::fs::fcntl_getfl(file).is_ok_and(|flags| {
-        flags & OFlags::ACCMODE == OFlags::RDONLY && !flags.intersects(path_only)
-    });
-    read_only
-        && file
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
-}
 
 /// Where a file's content is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,6 +368,12 @@ impl JjFile {
     }
 }
 
+/// One of the overlay's slots for open files.
+fn take_slot(context: &FsContext<'_>) -> Option<HoldSlot> {
+    let overlay = context.extensions.get::<Arc<crate::overlay::Overlay>>()?;
+    overlay.hold_slots().take()
+}
+
 /// The `CasClient` and the served workspace, from the context's extensions.
 fn cas_and_workspace<'a>(
     context: &'a FsContext<'_>,
@@ -546,7 +436,12 @@ impl JjFile {
         {
             return read;
         }
-        let (start, want, ask, windowed) = self.fetch_range(offset, buffer.len(), size);
+        let FetchRange {
+            start,
+            want,
+            ask,
+            windowed,
+        } = fetch_range(self.read_end, offset, buffer.len(), size);
         let fetch = self.fetches.start();
         let bytes = context
             .block_on(cas.read_file_sized(
@@ -565,27 +460,6 @@ impl JjFile {
             self.content = Content::ReadFile;
         }
         Ok(self.keep_fetched(start, bytes, windowed, offset, buffer))
-    }
-
-    /// What one `ReadFile` for a read of `len` bytes at `offset`, before the
-    /// end of a file of `size` bytes, asks for: `(start, want, ask,
-    /// windowed)`, the bytes expected (`want`) and asked for (`ask`, one
-    /// more at the end) from `start`, and whether they become the window.
-    fn fetch_range(&self, offset: u64, len: usize, size: u64) -> (u64, u64, u64, bool) {
-        // A file no larger than a window is fetched whole by any read.
-        let windowed = offset == self.read_end || size <= WINDOW_BYTES;
-        let (start, want) = if windowed {
-            let start = offset - offset % WINDOW_BYTES;
-            (start, WINDOW_BYTES.min(size - start))
-        } else {
-            (offset, (len as u64).min(size - offset))
-        };
-        let ask = if start + want == size {
-            want.saturating_add(1)
-        } else {
-            want
-        };
-        (start, want, ask, windowed)
     }
 
     /// Serves `buffer` from `offset` with the `bytes` of a `ReadFile` from
@@ -640,7 +514,12 @@ impl JjFile {
         let (cas, workspace) = cas_and_workspace(context).ok()?;
         let (cas, workspace) = (Arc::clone(cas), workspace.clone());
         let (file_id, origin_path) = (file_id.clone(), origin_path.clone());
-        let (start, want, ask, windowed) = self.fetch_range(offset, len, size);
+        let FetchRange {
+            start,
+            want,
+            ask,
+            windowed,
+        } = fetch_range(self.read_end, offset, len, size);
         let fetch = self.fetches.start();
         let read_file = {
             let (cas, workspace) = (Arc::clone(&cas), workspace.clone());
@@ -675,7 +554,7 @@ impl JjFile {
                 // `ReadFile` the read then needs runs here as well.
                 Content::Unasked => {
                     return Some(ReadFetch::new(move |context| {
-                        let opened = HoldSlot::take(context).map(|slot| {
+                        let opened = take_slot(context).map(|slot| {
                             let file = context.block_on(cas.open_content(
                                 &workspace,
                                 &origin_path,
@@ -825,7 +704,7 @@ impl JjFile {
     fn drop_window(&mut self) {
         self.window = None;
         self.content = Content::Unasked;
-        self.fetches.failed = None;
+        self.fetches.forget_failure();
         self.read_end = 0;
     }
 
@@ -833,11 +712,7 @@ impl JjFile {
     /// byte at `offset`.
     fn read_window(&self, offset: u64, buffer: &mut [u8]) -> Option<usize> {
         let (start, bytes) = self.window.as_ref()?;
-        let skip = usize::try_from(offset.checked_sub(*start)?).ok()?;
-        let rest = bytes.get(skip..).filter(|rest| !rest.is_empty())?;
-        let n = rest.len().min(buffer.len());
-        buffer[..n].copy_from_slice(&rest[..n]);
-        Some(n)
+        copy_from_window(*start, bytes, offset, buffer)
     }
 }
 
@@ -870,19 +745,6 @@ struct HandedOver {
     answer: VfsResult<Result<(std::fs::File, HoldSlot), Fetched>>,
 }
 
-/// Fails a `ReadFile` reply that is not the `want` bytes asked for.
-fn check_reply(origin_path: &str, bytes: &[u8], want: u64) -> VfsResult<()> {
-    if bytes.len() as u64 == want {
-        Ok(())
-    } else {
-        Err(JjFile::reply_error(
-            origin_path,
-            bytes.len() as u64,
-            &want.to_string(),
-        ))
-    }
-}
-
 /// Serves a read of a clean file of `size` bytes, past `HANDOFF_MIN_BYTES`,
 /// from jj-daemon's descriptor of its content, asking for one first if
 /// `content` is `Unasked`. `None`: read with `ReadFile`.
@@ -900,7 +762,7 @@ fn read_content(
     if let Content::Unasked = content {
         // Without a slot, `Unasked` as without a descriptor: `read_clean`
         // settles it once a `ReadFile` succeeds.
-        let slot = HoldSlot::take(context)?;
+        let slot = take_slot(context)?;
         let (cas, workspace) = cas_and_workspace(context).ok()?;
         let fetch = fetches.start();
         let file = match context.block_on(cas.open_content(workspace, origin_path, file_id, size)) {
@@ -1133,47 +995,5 @@ impl FileBackend for JjFile {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::usable;
-
-    /// A file of the right length, open read-only, is usable; the fixtures
-    /// below differ from it in one way each.
-    fn file_of(len: usize) -> (tempfile::TempPath, std::fs::File) {
-        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        std::fs::write(&path, vec![7; len]).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        (path, file)
-    }
-
-    #[test]
-    fn a_read_only_regular_file_of_the_size_is_usable() {
-        let (_path, file) = file_of(10);
-        assert!(usable(&file, 10));
-        assert!(!usable(&file, 11));
-    }
-
-    /// Of its own length, so that only the file-type check refuses it.
-    #[test]
-    fn a_directory_is_not_usable() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = std::fs::File::open(dir.path()).unwrap();
-        let len = file.metadata().unwrap().len();
-        assert!(!usable(&file, len));
-    }
-
-    /// `O_PATH` has no access bits, as `O_RDONLY`, and `fstat` works on it,
-    /// but it can't be read.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_o_path_descriptor_is_not_usable() {
-        use rustix::fs::Mode;
-        use rustix::fs::OFlags;
-        let (path, _) = file_of(10);
-        let fd = rustix::fs::open(&*path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
-        assert!(!usable(&std::fs::File::from(fd), 10));
     }
 }

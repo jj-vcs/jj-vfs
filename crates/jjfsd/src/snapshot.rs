@@ -94,7 +94,6 @@ use core_vfs_reimpl::user_context::UserContext;
 use core_vfs_reimpl::vfs_core::VfsCore;
 use futures::StreamExt as _;
 
-use crate::backends::jj_symlink::JjSymlinkState;
 use crate::backends::locked::LockedNodes;
 use crate::backends::locked::jj_directory;
 use crate::backends::locked::register_child;
@@ -114,6 +113,7 @@ use crate::local_file::JjFileState;
 use crate::local_file::LocalFile;
 use crate::marker_tree::MARKER_NAME;
 use crate::nodes::DirectoryNode;
+use crate::nodes::JjSymlinkState;
 use crate::nodes::Nodes;
 use crate::nodes::SplitCopy;
 use crate::overlay::Overlay;

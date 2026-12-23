@@ -84,7 +84,6 @@ use super::read_only;
 use super::restore::restore;
 use super::symlink::TreeSymlink;
 use super::workspace::RequestSource;
-use crate::backends::jj_directory::JjNotHydrated;
 use crate::cas::TreeEntry;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
@@ -95,6 +94,7 @@ use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::ChangeTable;
 use crate::name_rules::EntryChange;
 use crate::nodes::DirectoryNode;
+use crate::nodes::JjNotHydrated;
 use crate::overlay::Overlay;
 use crate::tree_pages::read_whole_tree;
 

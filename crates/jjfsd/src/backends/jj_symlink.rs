@@ -30,64 +30,7 @@ use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
 
 use crate::cas::SymlinkId;
-
-/// Where a symlink comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum JjSymlinkState {
-    /// From a tree entry; `target` is `None` until read.
-    Clean {
-        symlink_id: SymlinkId,
-        origin_path: String,
-        target: Option<String>,
-    },
-    /// Created locally at `generation` (the workspace `gen` counter).
-    Local { target: String, generation: u64 },
-}
-
-impl JjSymlinkState {
-    /// Makes this symlink a local one with no generation: an overlay entry.
-    /// Does nothing while its target is not loaded.
-    pub fn become_overlay(&mut self) {
-        if let Some(target) = self.target().map(str::to_owned) {
-            *self = Self::Local {
-                target,
-                generation: crate::classify::OVERLAY_GENERATION,
-            };
-        }
-    }
-
-    /// Gives a symlink that stopped being an overlay entry the real
-    /// generation `generation`. Does nothing for any other symlink.
-    pub fn heal_generation(&mut self, generation: u64) {
-        if let Self::Local {
-            generation: own, ..
-        } = self
-            && *own == crate::classify::OVERLAY_GENERATION
-        {
-            *own = generation;
-        }
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        matches!(self, Self::Local { .. })
-    }
-
-    /// The `gen` counter value of its creation; `None` while clean.
-    pub fn generation(&self) -> Option<u64> {
-        match self {
-            Self::Local { generation, .. } => Some(*generation),
-            Self::Clean { .. } => None,
-        }
-    }
-
-    /// The target, if known without a call.
-    pub fn target(&self) -> Option<&str> {
-        match self {
-            Self::Clean { target, .. } => target.as_deref(),
-            Self::Local { target, .. } => Some(target),
-        }
-    }
-}
+pub use crate::nodes::JjSymlinkState;
 
 /// A symlink of the workspace.
 pub struct JjSymlink {

@@ -626,6 +626,8 @@ mod tests {
     use crate::cas::CasClient;
     use crate::cas::WorkspaceRef;
     use crate::checkout::JjControlHandler;
+    use crate::core_backends::test_support::Fixture;
+    use crate::core_backends::test_support::changed_fixture;
 
     /// What a stop works on, with no mount and no jj-daemon.
     struct Stop {
@@ -636,35 +638,57 @@ mod tests {
         overlay: Arc<Overlay>,
         handler: Arc<dyn CountsChanges>,
         signals: Signals,
+        /// The runtime of the workspace of [`Self::on_core_vfs`].
+        _workspace: Option<Fixture>,
     }
 
     impl Stop {
-        fn new() -> Self {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let state_dir = tempfile::tempdir().unwrap();
+        /// One of the default jjfsd, and one of that on `core_vfs`.
+        fn both() -> [Self; 2] {
+            [Self::on_the_reimplementation(), Self::on_core_vfs()]
+        }
+
+        fn on_the_reimplementation() -> Self {
             let cas = Arc::new(crate::fake_cas::FakeCas::new());
             let root = cas.insert_tree(vec![]);
-            let workspace = WorkspaceRef::new("repo", "default");
-            let client: Arc<dyn CasClient> = cas;
+            Self::with(root.clone(), |overlay, runtime| {
+                let workspace = WorkspaceRef::new("repo", "default");
+                let client: Arc<dyn CasClient> = cas;
+                let mut extensions = root_extensions(client.clone(), workspace.clone(), None);
+                extensions.insert(Arc::clone(overlay));
+                let core = Arc::new(VfsCore::new(
+                    Box::new(root_directory(root)),
+                    UserContext::new(1000, 1000),
+                    extensions,
+                    Arc::new(RealClock),
+                    runtime.handle().clone(),
+                ));
+                let handler = JjControlHandler::new(core, Arc::clone(overlay), client, workspace);
+                (Arc::new(handler), None)
+            })
+        }
+
+        fn on_core_vfs() -> Self {
+            let root = crate::fake_cas::FakeCas::new().insert_tree(vec![]);
+            Self::with(root, |overlay, _| {
+                let fixture = changed_fixture(overlay, |_| vec![]);
+                (fixture.workspace.clone(), Some(fixture))
+            })
+        }
+
+        fn with(
+            root: crate::cas::TreeId,
+            make: impl FnOnce(
+                &Arc<Overlay>,
+                &tokio::runtime::Runtime,
+            ) -> (Arc<dyn CountsChanges>, Option<Fixture>),
+        ) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
             let (attach_state, receiver) = DirtySignal::new();
-            let overlay = Arc::new(
-                Overlay::new(state_dir.path(), root.clone(), attach_state.clone()).unwrap(),
-            );
-            let mut extensions = root_extensions(client.clone(), workspace.clone(), None);
-            extensions.insert(Arc::clone(&overlay));
-            let core = Arc::new(VfsCore::new(
-                Box::new(root_directory(root)),
-                UserContext::new(1000, 1000),
-                extensions,
-                Arc::new(RealClock),
-                runtime.handle().clone(),
-            ));
-            let handler = Arc::new(JjControlHandler::new(
-                core,
-                Arc::clone(&overlay),
-                client,
-                workspace,
-            ));
+            let overlay = Overlay::new(state_dir.path(), root, attach_state.clone());
+            let overlay = Arc::new(overlay.unwrap());
+            let (handler, workspace) = make(&overlay, &runtime);
             let signals = {
                 let _guard = runtime.enter();
                 Signals::install().unwrap()
@@ -677,6 +701,7 @@ mod tests {
                 overlay,
                 handler,
                 signals,
+                _workspace: workspace,
             }
         }
 
@@ -699,23 +724,24 @@ mod tests {
     /// ignored file that no snapshot has checked: the stop is not clean.
     #[test]
     fn a_checkout_after_the_last_look_is_not_overlooked() {
-        let stop = Stop::new();
-        stop.add_ignored_file();
-        let mut signals = stop.signals;
-        let mut close = || {
-            stop.runtime.block_on(close_for_good(
-                &stop.handler,
-                &stop.overlay,
-                &stop.attach_state,
-                stop.state_dir.path(),
-                true,
-                &mut signals,
-            ))
-        };
-        assert!(close());
-        // What a checkout does that brings other rules.
-        stop.overlay.classifier().mark_rules_changed();
-        assert!(!close());
+        for stop in Stop::both() {
+            stop.add_ignored_file();
+            let mut signals = stop.signals;
+            let mut close = || {
+                stop.runtime.block_on(close_for_good(
+                    &stop.handler,
+                    &stop.overlay,
+                    &stop.attach_state,
+                    stop.state_dir.path(),
+                    true,
+                    &mut signals,
+                ))
+            };
+            assert!(close());
+            // What a checkout does that brings other rules.
+            stop.overlay.classifier().mark_rules_changed();
+            assert!(!close());
+        }
     }
 
     /// An ignored file that a checkout made a change while a program had it
@@ -723,35 +749,36 @@ mod tests {
     /// stop is not clean, although the count finds nothing.
     #[test]
     fn a_file_released_before_the_stop_is_not_overlooked() {
-        let stop = Stop::new();
-        let ino = core_vfs_reimpl::types::INodeNo::from(100);
-        let classifier = stop.overlay.classifier();
-        classifier.mark_ignored(
-            ino,
-            core_vfs_reimpl::types::INodeNo::ROOT,
-            "x.o".into(),
-            crate::overlay_index::Persist {
-                kind: crate::overlay_index::PersistKind::File { executable: false },
-                data: "bytes".to_owned(),
-                perm: None,
-            },
-        );
-        assert!(classifier.hold(ino));
-        assert!(!classifier.unmark(ino), "it waits for its handle");
-        // The end of the last handle.
-        assert!(classifier.release_hold(ino));
-        stop.overlay.record_mutation();
-        let (attach_state, mut signals) = (&stop.attach_state, stop.signals);
-        let settled = stop.runtime.block_on(settle_before_unmount(Settle {
-            handler: &stop.handler,
-            overlay: &stop.overlay,
-            attach_state,
-            state_dir: stop.state_dir.path(),
-            wait: Duration::from_secs(60),
-            detached: NOT_ATTACHED,
-            signals: &mut signals,
-        }));
-        assert!(!settled, "nobody has snapshotted the file");
+        for stop in Stop::both() {
+            let ino = core_vfs_reimpl::types::INodeNo::from(100);
+            let classifier = stop.overlay.classifier();
+            classifier.mark_ignored(
+                ino,
+                core_vfs_reimpl::types::INodeNo::ROOT,
+                "x.o".into(),
+                crate::overlay_index::Persist {
+                    kind: crate::overlay_index::PersistKind::File { executable: false },
+                    data: "bytes".to_owned(),
+                    perm: None,
+                },
+            );
+            assert!(classifier.hold(ino));
+            assert!(!classifier.unmark(ino), "it waits for its handle");
+            // The end of the last handle.
+            assert!(classifier.release_hold(ino));
+            stop.overlay.record_mutation();
+            let (attach_state, mut signals) = (&stop.attach_state, stop.signals);
+            let settled = stop.runtime.block_on(settle_before_unmount(Settle {
+                handler: &stop.handler,
+                overlay: &stop.overlay,
+                attach_state,
+                state_dir: stop.state_dir.path(),
+                wait: Duration::from_secs(60),
+                detached: NOT_ATTACHED,
+                signals: &mut signals,
+            }));
+            assert!(!settled, "nobody has snapshotted the file");
+        }
     }
 
     /// A checkout during the wait that raises the question about ignored files
@@ -759,42 +786,44 @@ mod tests {
     /// would ask for a snapshot in the middle of it.
     #[test]
     fn a_notice_after_a_checkout_waits_for_its_answer() {
-        let stop = Stop::new();
-        stop.add_ignored_file();
-        let (overlay, attach_state) = (&*stop.overlay, &stop.attach_state);
-        let (mut receiver, mut signals) = (stop.receiver, stop.signals);
-        // The question is there from the start, and a request is running.
-        overlay.classifier().mark_rules_changed();
-        attach_state.attach_for_tests(1);
-        let settle = settle_before_unmount(Settle {
-            handler: &stop.handler,
-            overlay,
-            attach_state,
-            state_dir: stop.state_dir.path(),
-            wait: Duration::from_secs(60),
-            detached: NOT_ATTACHED,
-            signals: &mut signals,
-        });
-        let script = async {
-            // The first notice: the wait has begun.
-            assert!(receiver.recv().await);
-            // The checkout has raised the question again, its answer is out not
-            // before `attach_for_tests(0)`.
+        for stop in Stop::both() {
+            stop.add_ignored_file();
+            let (overlay, attach_state) = (&*stop.overlay, &stop.attach_state);
+            let (mut receiver, mut signals) = (stop.receiver, stop.signals);
+            // The question is there from the start, and a request is running.
             overlay.classifier().mark_rules_changed();
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert_eq!(receiver.try_recv(), None, "a notice before the answer");
-            attach_state.attach_for_tests(0);
-            let notice = tokio::time::timeout(Duration::from_secs(30), receiver.recv());
-            assert_eq!(notice.await, Ok(true), "no notice after the answer");
-        };
-        stop.runtime.block_on(async {
-            // Biased, so that the wait has seen every tick of the sleep first.
-            tokio::select! {
-                biased;
-                settled = settle => panic!("the wait ended: {settled}"),
-                () = script => {}
-            }
-        });
+            attach_state.attach_for_tests(1);
+            let settle = settle_before_unmount(Settle {
+                handler: &stop.handler,
+                overlay,
+                attach_state,
+                state_dir: stop.state_dir.path(),
+                wait: Duration::from_secs(60),
+                detached: NOT_ATTACHED,
+                signals: &mut signals,
+            });
+            let script = async {
+                // The first notice: the wait has begun.
+                assert!(receiver.recv().await);
+                // The checkout has raised the question again, its answer is out
+                // not before `attach_for_tests(0)`.
+                overlay.classifier().mark_rules_changed();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(receiver.try_recv(), None, "a notice before the answer");
+                attach_state.attach_for_tests(0);
+                let notice = tokio::time::timeout(Duration::from_secs(30), receiver.recv());
+                assert_eq!(notice.await, Ok(true), "no notice after the answer");
+            };
+            stop.runtime.block_on(async {
+                // Biased, so that the wait has seen every tick of the sleep
+                // first.
+                tokio::select! {
+                    biased;
+                    settled = settle => panic!("the wait ended: {settled}"),
+                    () = script => {}
+                }
+            });
+        }
     }
 
     /// Status 3 tells the user that there are changes to put back: an unmount

@@ -35,7 +35,8 @@
 //!   connection, or the end of the `Control` stream. The mount leaves the tree
 //!   at once. Programs that still use it are served until the last one lets go,
 //!   with a limit after a signal and the end of the stream (see [`finish`]).
-//!   Their files fail after it, and nothing can be lost.
+//!   Their files fail after it, and nothing can be lost. What a killed program
+//!   waits for is given up (see [`KilledPrograms`]).
 //! * **Exit status:** 0 after a stop, 1 after an error, 2 for a bad command
 //!   line. With `--writable` also `jjfsd`'s 3: changes are left behind.
 //! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
@@ -377,19 +378,21 @@ fn serve(
     let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
     let (mounted, session_over) =
         MountedWorkspace::new(workspace.clone(), Arc::new(Kernel(invalidator.clone())));
-    let session = match *state {
-        State::ReadOnly(_) => Session::mount(
-            Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),
-            &mount,
-            &SessionConfig::unchanging(NAME, workers),
-            &invalidator,
-        ),
-        State::Writable(_) => Session::mount(
-            Arc::new(ReadWrite::invalidated(mounted, WAIT_LIMITS)),
-            &mount,
-            &SessionConfig::invalidated(NAME, workers),
-            &invalidator,
-        ),
+    let (session, killed_programs) = match *state {
+        State::ReadOnly(_) => {
+            let operations = Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS));
+            let killed = KilledPrograms::of(&operations, ReadOnly::end_waits_of_killed_programs);
+            let config = SessionConfig::unchanging(NAME, workers);
+            let session = Session::mount(operations, &mount, &config, &invalidator);
+            (session, killed)
+        }
+        State::Writable(_) => {
+            let operations = Arc::new(ReadWrite::invalidated(mounted, WAIT_LIMITS));
+            let killed = KilledPrograms::of(&operations, ReadWrite::end_waits_of_killed_programs);
+            let config = SessionConfig::invalidated(NAME, workers);
+            let session = Session::mount(operations, &mount, &config, &invalidator);
+            (session, killed)
+        }
     };
     let session = match session {
         Ok(session) => session,
@@ -419,6 +422,8 @@ fn serve(
             _ = session_over => (Exit::Unmounted, false),
         }
     });
+    // To the end of the stop, whatever that waits for.
+    let _ending_waits = killed_programs.end_their_waits(runtime);
     if let State::Writable(overlay) = &*state {
         let stop = WritableStop {
             workspace,
@@ -574,6 +579,50 @@ impl WritableStop<'_> {
             signals,
         })
         .await
+    }
+}
+
+/// The programs that were killed while they wait for an answer of the mount.
+/// The kernel lets them go only with the answer, and the session ends only
+/// after them, so a stop would wait for a slow download that nobody wants.
+struct KilledPrograms(Arc<dyn Fn() + Send + Sync>);
+
+impl KilledPrograms {
+    /// `end_waits` ends the waits of the killed programs in `operations`.
+    fn of<T: Send + Sync + 'static>(operations: &Arc<T>, end_waits: fn(&T)) -> Self {
+        // Weak: the session is over when the operations are dropped.
+        let operations = Arc::downgrade(operations);
+        Self(Arc::new(move || {
+            if let Some(operations) = operations.upgrade() {
+                end_waits(&operations);
+            }
+        }))
+    }
+
+    /// Ends their waits at once and then every second, until the result is
+    /// dropped. Programs that live are served as before.
+    fn end_their_waits(self, runtime: &tokio::runtime::Handle) -> EndingWaits {
+        const EVERY: Duration = Duration::from_secs(1);
+        let task = runtime.spawn(async move {
+            loop {
+                // It reads files of `/proc`. The next round waits for it.
+                let end_waits = Arc::clone(&self.0);
+                if let Err(error) = tokio::task::spawn_blocking(move || end_waits()).await {
+                    tracing::warn!(%error, "cannot end the waits of killed programs");
+                }
+                tokio::time::sleep(EVERY).await;
+            }
+        });
+        EndingWaits(task.abort_handle())
+    }
+}
+
+/// See [`KilledPrograms::end_their_waits`].
+struct EndingWaits(tokio::task::AbortHandle);
+
+impl Drop for EndingWaits {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

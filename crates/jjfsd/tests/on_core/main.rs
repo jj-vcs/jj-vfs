@@ -47,6 +47,7 @@ mod checkout;
 mod client;
 mod expected;
 mod locking;
+mod records;
 mod snapshot;
 mod vfs_core;
 

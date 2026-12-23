@@ -67,7 +67,32 @@ impl SessionConfig {
             ..Self::new(fs_name, workers)
         }
     }
+
+    /// [`Self::with_long_waits`] for a file system that never changes while it
+    /// is mounted, such as [`ReadOnly::unchanging`]. The kernel keeps names,
+    /// absent ones too, attributes and symlink targets until it needs the
+    /// memory.
+    ///
+    /// [`ReadOnly::unchanging`]: crate::ReadOnly::unchanging
+    pub fn unchanging(fs_name: impl Into<String>, workers: NonZeroUsize) -> Self {
+        let config = Self::with_long_waits(fs_name, workers);
+        Self {
+            cache: CacheTtls {
+                entry: UNCHANGING,
+                attr: UNCHANGING,
+                negative: UNCHANGING,
+            },
+            kernel: KernelOptions {
+                cache_symlinks: true,
+                ..config.kernel
+            },
+            ..config
+        }
+    }
 }
+
+/// Longer than a mount lives. A year, since the protocol has no "forever".
+const UNCHANGING: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// How long the kernel may answer from its caches. Zero, the default, makes it
 /// ask every time. Anything longer is safe only if every change the kernel did

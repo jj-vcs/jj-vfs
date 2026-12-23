@@ -52,7 +52,7 @@ use core_vfs_fuse::TransportError;
 
 /// The numbers of a mount go to the next one, wherever that is. So each test
 /// runs alone, or it would find the mounts of another.
-fn alone() -> MutexGuard<'static, ()> {
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }

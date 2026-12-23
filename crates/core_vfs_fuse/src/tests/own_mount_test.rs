@@ -27,6 +27,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use rustix::fs::Mode;
+use rustix::fs::OFlags;
+use rustix::io::Errno;
+
 use super::Connection;
 use super::Look;
 use super::MountId;
@@ -83,6 +87,31 @@ fn a_mount_that_comes_during_the_look_is_not_mixed_with_ours() {
         let expected = if comes_after < 3 { theirs } else { OURS };
         assert_eq!(found, expected, "after {comes_after} looks");
     }
+}
+
+/// The same if it was there before ours, too: ours shows only in the middle.
+#[test]
+fn a_mount_around_the_middle_look_is_not_mixed_with_ours() {
+    let theirs = MountId {
+        id: 133,
+        device: (0, 96),
+        unique: Some(4_294_967_401),
+    };
+    let mut looks = 0;
+    let found = MountId::from_looks(|kind| {
+        let there = if looks == 1 { OURS } else { theirs };
+        looks += 1;
+        Ok(Look {
+            id: if kind == UNIQUE_ID {
+                there.unique
+            } else {
+                Some(there.id)
+            },
+            device: there.device,
+        })
+    })
+    .unwrap();
+    assert!(found == OURS || found == theirs, "mixed: {found:?}");
 }
 
 #[test]
@@ -294,10 +323,42 @@ struct Silent;
 
 impl fuser::Filesystem for Silent {}
 
+/// All looks go to the mount that was opened, whatever comes to its path
+/// meanwhile. Without a descriptor they go to the path.
+#[test]
+fn a_mount_is_asked_through_the_descriptor_that_pins_it() {
+    // A dead mount of this test may get the numbers those tests look for.
+    let _alone = super::on_an_older_kernel::alone();
+    let pin = |path: &Path| {
+        let how = OFlags::PATH | OFlags::CLOEXEC;
+        rustix::fs::open(path, how, Mode::empty())
+    };
+    if !Path::new("/dev/fuse").exists() {
+        assert!(std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let below = MountId::at(&path).unwrap();
+    let pinned = pin(&path);
+    let _session = fuser::Session::new(Silent, &path, &fuser::Config::default()).unwrap();
+    let above = MountId::at(&path).unwrap();
+    assert_ne!(above, below);
+    assert_eq!(MountId::of_pinned(&path, pinned).unwrap(), below);
+    for none_free in [Errno::MFILE, Errno::NFILE] {
+        let found = MountId::of_pinned(&path, Err(none_free)).unwrap();
+        assert_eq!(found, above, "{none_free}");
+    }
+    let gone = MountId::of_pinned(&path, Err(Errno::NOENT)).unwrap_err();
+    assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+}
+
 /// Someone gets between our mount and the look at whose it is. A parent
 /// directory that moves takes a mount along, so this needs no privileges.
 #[test]
 fn a_mount_that_took_the_place_of_ours_during_the_setup_is_not_ours() {
+    // A dead mount of this test may get the numbers those tests look for.
+    let _alone = super::on_an_older_kernel::alone();
     if !Path::new("/dev/fuse").exists() {
         assert!(std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"));
         return;

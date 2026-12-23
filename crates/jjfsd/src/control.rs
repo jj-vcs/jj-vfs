@@ -296,6 +296,14 @@ impl DirtySignal {
             .is_some_and(|session| session.checkout_due.load(Ordering::SeqCst))
     }
 
+    /// Has a stream attached for a test, with `unanswered` requests.
+    #[cfg(feature = "test-hooks")]
+    pub fn attach_for_tests(&self, unanswered: usize) {
+        let session = SessionState::default();
+        session.unanswered.store(unanswered, Ordering::SeqCst);
+        self.stream.set(Some(Arc::new(session)));
+    }
+
     /// Marks jjfsd as stopping: every `WorkspaceDirty` sent from now on, on
     /// this stream or a later one, carries `stopping`, so that jj-daemon
     /// snapshots at once instead of after its interval or a retry's backoff,

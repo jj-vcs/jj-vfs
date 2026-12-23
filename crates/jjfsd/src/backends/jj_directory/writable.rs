@@ -334,6 +334,7 @@ impl JjDirectory {
     pub fn ensure_hydrated(&mut self, context: &FsContext<'_>) -> VfsResult<&mut VirtualDirectory> {
         self.load_time(context);
         self.forget_transient_failure(context);
+        self.check_may_hydrate(context)?;
         self.fill_missing(context);
         self.restore_pending(context);
         let result = match &mut self.inner {
@@ -524,6 +525,16 @@ impl JjDirectory {
         }
     }
 
+    /// Fails for an unread directory during a walk that may not read
+    /// ([`Overlay::may_fetch`]). Before the hydration, which would cache the
+    /// refusal as a failure for the user operations that follow.
+    fn check_may_hydrate(&self, context: &FsContext<'_>) -> VfsResult<()> {
+        if self.not_hydrated().is_some() {
+            crate::overlay::jj_daemon(context)?;
+        }
+        Ok(())
+    }
+
     /// Runs `call` on the wrapped backend: first retries a transient failure
     /// whose pause is over, then stamps a read that failed during `call` with
     /// the time it returned, so the pause counts from there even when the
@@ -535,6 +546,7 @@ impl JjDirectory {
     ) -> VfsResult<T> {
         self.load_time(context);
         self.forget_transient_failure(context);
+        self.check_may_hydrate(context)?;
         self.fill_missing(context);
         self.restore_pending(context);
         let result = match &mut self.inner {
@@ -849,10 +861,7 @@ impl JjDirectory {
             .base
             .clone()
             .ok_or_else(|| VfsError::internal("a directory without a tree misses entries"))?;
-        let cas = context
-            .extensions
-            .require::<Arc<dyn crate::cas::CasClient>>()?;
-        let workspace = context.extensions.require::<crate::cas::WorkspaceRef>()?;
+        let (cas, workspace) = crate::overlay::jj_daemon(context)?;
         let allocator = context
             .extensions
             .require::<core_vfs_reimpl::inode_store::InodeAllocator>()?;

@@ -29,9 +29,7 @@ use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::FileType;
 
-use crate::cas::CasClient;
 use crate::cas::SymlinkId;
-use crate::cas::WorkspaceRef;
 
 /// Where a symlink comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,8 +200,7 @@ impl SymlinkBackend for JjSymlink {
             target: target @ None,
         } = &mut self.state
         {
-            let cas = context.extensions.require::<Arc<dyn CasClient>>()?;
-            let workspace = context.extensions.require::<WorkspaceRef>()?;
+            let (cas, workspace) = crate::overlay::jj_daemon(context)?;
             *target =
                 Some(context.block_on(cas.read_symlink(workspace, origin_path, symlink_id))?);
         }

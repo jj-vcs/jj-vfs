@@ -110,6 +110,8 @@ use crate::control::ControlFailure;
 use crate::control::SnapshotOutcome;
 use crate::marker::MARKER_NAME;
 use crate::overlay::Overlay;
+use crate::overlay::StoreWalk;
+use crate::overlay::WalkGuard;
 
 /// How many `WriteFile` calls a snapshot runs at once.
 pub const PARALLEL_UPLOADS: usize = 8;
@@ -492,6 +494,15 @@ impl Walk<'_, '_, '_> {
         {
             return Ok(false);
         }
+        // Without its committed content, which a walk may not be allowed to
+        // read, a clean entry stays a change.
+        let in_memory = kind == FileType::Symlink
+            && self
+                .symlink(child)?
+                .is_some_and(|symlink| symlink.target().is_some());
+        if clean && !in_memory && !overlay.may_fetch() {
+            return Ok(false);
+        }
         let context = self.context;
         let entry = match kind {
             FileType::RegularFile => {
@@ -682,6 +693,13 @@ impl Walk<'_, '_, '_> {
         {
             symlink.heal_generation(overlay.record_mutation());
         }
+        if symlink.target().is_none() && overlay.is_none() && !crate::overlay::may_fetch(context) {
+            // The count needs no target, and the manifest says that it is not
+            // known by an empty one, which no symlink has.
+            let target = String::new();
+            self.push(path, ChangedEntryKind::Symlink { target });
+            return Ok(());
+        }
         if symlink.target().is_none() {
             // Loads a target the tree did not inline (one `ReadSymlink`).
             core_vfs_reimpl::backends::SymlinkBackend::getattr(symlink, context)?;
@@ -862,6 +880,12 @@ pub(crate) fn prepare_classes(
             }
             InodeKind::Directory { .. } => {}
         }
+    }
+    if !overlay.restored_dirs().is_empty() {
+        // Entries in a directory that could not be read were not looked at.
+        classifier.mark_unfinished();
+    } else {
+        classifier.note_examined();
     }
     Ok(())
 }
@@ -1163,7 +1187,6 @@ fn split_links(
                      until a later snapshot",
                     name.to_string_lossy()
                 );
-                classifier.mark_rules_changed();
             }
         }
     }
@@ -1193,12 +1216,34 @@ pub(crate) fn has_changes(
     context: &FsContext<'_>,
     owner: UserContext,
 ) -> VfsResult<bool> {
+    let reads = context
+        .extensions
+        .get::<Arc<Overlay>>()
+        .map(|overlay| overlay.begin_walk(StoreWalk::Snapshot));
     prepare_classes(locked, context, owner)?;
-    Ok(!walk(locked, context, owner, None)?.entries.is_empty())
+    let found = walk(locked, context, owner, None)?;
+    reads.as_ref().map_or(Ok(()), WalkGuard::check)?;
+    Ok(!found.entries.is_empty())
 }
 
-/// How many entries a snapshot would report, after writing them to the
-/// manifest when there are any: for a stop that leaves them behind.
+/// The changes a stop finds in the store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangesLeft {
+    /// How many entries a snapshot would report.
+    pub count: usize,
+    /// How many of them are files that a snapshot found no longer ignored:
+    /// their bytes are still the overlay's, and the next start shows them in
+    /// place.
+    pub kept_in_place: usize,
+    /// The generation of the last mutation it saw.
+    pub generation: u64,
+}
+
+/// What a snapshot would report, after writing it to the manifest when there
+/// is anything: for a stop that leaves it behind. Asks jj-daemon for nothing
+/// ([`StoreWalk::Count`]): an entry that it cannot tell to be ignored, or whose
+/// committed content it would have to read to move it into the overlay, counts
+/// as a change.
 ///
 /// Unlike a snapshot it does not re-evaluate the overlay entries against edited
 /// rules: nothing here makes the edit survive the stop, and an ignored file
@@ -1211,13 +1256,22 @@ pub(crate) fn count_and_record_changes(
     context: &FsContext<'_>,
     owner: UserContext,
     overlay: &Overlay,
-) -> VfsResult<usize> {
+) -> VfsResult<ChangesLeft> {
+    let _reads = overlay.begin_walk(StoreWalk::Count);
     let found = walk(locked, context, owner, None)?;
     if !found.entries.is_empty() {
         overlay
             .write_manifest(&found.manifest(&overlay.root_tree_id(), overlay.current_generation()));
     }
-    Ok(found.entries.len())
+    Ok(ChangesLeft {
+        count: found.entries.len(),
+        kept_in_place: found
+            .staging
+            .iter()
+            .filter(|(_, path)| overlay.is_ignored_path(path))
+            .count(),
+        generation: overlay.current_generation(),
+    })
 }
 
 fn internal(error: VfsError) -> ControlFailure {
@@ -1272,7 +1326,9 @@ async fn upload_all<'u>(
 }
 
 /// Takes a snapshot of the workspace served by `fs` (see the module
-/// documentation).
+/// documentation). Once a stop has given up on jj-daemon
+/// ([`Overlay::close_fetching`]), one that needs something jjfsd has not read
+/// fails as a whole: it never reports a file in doubt as a change.
 pub fn snapshot(
     fs: &VfsCore,
     overlay: &Overlay,
@@ -1290,14 +1346,23 @@ pub fn snapshot(
     let context = fs.create_context(owner);
     let (start, mut entries, uploads, manifest) = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
-        if let Err(error) = prepare_classes(&mut locked, &context, owner) {
+        let reads = overlay.begin_walk(StoreWalk::Snapshot);
+        prepare_classes(&mut locked, &context, owner).map_err(internal)?;
+        // Most refusals come from there: fail before the walk makes a pin.
+        if let Err(error) = reads.check() {
+            overlay.keep_announced();
             return Err(internal(error));
         }
         let start = overlay.begin_snapshot();
         overlay.clean_orphans(&mut locked);
         // Under the store lock, so no create, rename or hydration races it.
         overlay.compact_index();
-        match walk(&mut locked, &context, owner, Some(overlay)) {
+        let found = walk(&mut locked, &context, owner, Some(overlay)).and_then(|found| {
+            // An entry in doubt is in it as a change: report none of it.
+            reads.check().inspect_err(|_| delete_pins(&found.uploads))?;
+            Ok(found)
+        });
+        match found {
             Ok(found) => {
                 let manifest = if found.entries.is_empty() {
                     overlay.mark_clean(start.snapshot_gen);
@@ -1316,8 +1381,13 @@ pub fn snapshot(
             }
             Err(error) => {
                 // The walk cleared `dirty_announced`; the changes are still
-                // there, so jj-daemon must hear about them again.
-                overlay.reannounce();
+                // there, so jj-daemon must hear about them again, unless the
+                // next snapshot would fail as well.
+                if reads.refused() {
+                    overlay.keep_announced();
+                } else {
+                    overlay.reannounce();
+                }
                 return Err(internal(error));
             }
         }

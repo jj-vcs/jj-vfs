@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -70,6 +71,7 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
         assert_eq!(fs::read(at(name))?, b"another");
         Ok(())
     };
+    let private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
     let fifo = Command::new("mkfifo").arg(at("fifo")).output().unwrap();
     assert!(!fifo.status.success());
     let results = [
@@ -104,6 +106,26 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
             "an ignored file without a name",
             nameless("target/nameless"),
         ),
+        ("mkdir", fs::create_dir(at("dir"))),
+        ("mkdir below", fs::create_dir(at("dir/below"))),
+        ("a file in it", fs::write(at("dir/below/x"), "x")),
+        ("mkdir, private", private(&at("target/private"))),
+        ("mkdir over a directory", fs::create_dir(at("src"))),
+        ("mkdir over a file", fs::create_dir(at("a.txt"))),
+        ("mkdir over a new file", fs::create_dir(at("src/run"))),
+        ("mkdir .jj", fs::create_dir(at(".jj"))),
+        ("mkdir in .jj", fs::create_dir(at(".jj/new"))),
+        ("mkdir, long name", fs::create_dir(at(&"d".repeat(255)))),
+        ("mkdir, longer name", fs::create_dir(at(&"d".repeat(256)))),
+        ("rmdir", fs::remove_dir(at(&"d".repeat(255)))),
+        ("rmdir, not empty", fs::remove_dir(at("dir"))),
+        ("rmdir, not empty in the tree", fs::remove_dir(at("src"))),
+        ("rmdir of a file", fs::remove_dir(at("a.txt"))),
+        ("rmdir of nothing", fs::remove_dir(at("none"))),
+        ("rmdir .jj", fs::remove_dir(at(".jj"))),
+        ("rm -r", fs::remove_dir_all(at("src/deep"))),
+        ("it is made again", fs::create_dir(at("src/deep"))),
+        ("a file in that", fs::write(at("src/deep/x"), "x")),
         ("rules", fs::write(at("src/.gitignore"), "*.tmp\n")),
         ("a file by the rules", fs::write(at("src/a.tmp"), "tmp")),
         ("rules go", fs::remove_file(at("src/.gitignore"))),
@@ -162,7 +184,17 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
     assert_eq!(ours.1, legacy.1);
     // After a kill the default one has set aside what no snapshot took.
     let of = |name: &str| ours.2.iter().find(|(path, ..)| path == name);
-    for new in ["new.txt", "src/empty", "src/run", "target/o", "src/a.tmp"] {
+    for new in [
+        "new.txt",
+        "src/empty",
+        "src/run",
+        "target/o",
+        "src/a.tmp",
+        "dir/below",
+        "dir/below/x",
+        "target/private",
+        "src/deep/x",
+    ] {
         assert_eq!(of(new), ours.1.iter().find(|(path, ..)| path == new));
         assert!(of(new).is_some(), "{new}");
     }
@@ -233,8 +265,7 @@ fn many_programs_make_and_remove_files_in_one_directory() {
     let ours = start(&place, &server);
     check();
     let removed = Command::new("rm").arg("-rf").arg(&dir).output().unwrap();
-    // The directory itself can't go yet, but every file in it does.
-    assert!(!removed.status.success());
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!dir.exists());
     stop(ours);
 }

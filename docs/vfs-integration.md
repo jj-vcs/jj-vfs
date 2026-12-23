@@ -107,8 +107,8 @@ exactly one, so a build cannot select both or neither by mistake. The
 read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
-directory. Files can change on it, and files and directories can be made and
-removed. It refuses every rename, link, new symlink, snapshot and checkout. The
+directory. Files can change on it, and files, directories and symlinks can be
+made and removed. It refuses every rename, link, snapshot and checkout. The
 target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
@@ -574,6 +574,15 @@ ignored or to `.gitignore`. `mv` copies after `EXDEV`. An editor or build tool
 that saves by renaming an ignored temporary file over a tracked one may just
 fail. Whether the candidate may refuse them is open. If it does, list each as an
 expected difference in the comparison of the two binaries.
+
+### Expected differences
+
+The comparison of the two binaries has to show these differences, and no
+others. A test shows each on both.
+
+| What | Default jjfsd | Candidate |
+| --- | --- | --- |
+| A new or edited file, or a new symlink, that no snapshot has taken, after a crash | Its bytes or its target go to `lost-*` | Served again. A symlink in the place of a tracked name still goes to `lost-*` |
 
 ### Sync and durability
 

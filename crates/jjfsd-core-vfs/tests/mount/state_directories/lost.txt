@@ -1,0 +1,114 @@
+# As `killed`, and then started and stopped once more, which moved the changes to lost-*. The ignored file was removed.
+# Made by tests/mount/left_behind.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a7472656520726f6f74\tf\t1700000000\t0
+|\t747265653a7472656520726f6f74\tf\t1700000002\t0
+|target\t-\t/
+|a.txt\t66696c6520612e747874\tf\t1700000003\t0
+|a.txt\t-
+|\t747265653a7472656520726f6f74\tf\t1700000004\t0
+|new.txt\t-\t/
+|\t-
+|soft\t-\t/
+|src\t747265653a7472656520737263\tf\t1700000001\t0
+|src/old.rs\t66696c65207372632f6f6c642e7273\tf\t1700000005\t0
+|src\t747265653a7472656520737263\tf\t1700000006\t0
+|src/old.rs\t-\t/
+|src/old.rs\t-\t/
+|src\t-
+|src/old.rs\t-
+|made\t-\t/
+|run.sh\t66696c652072756e2e7368\tx\t1700000007\t0
+|run.sh\t-
+|\t747265653a7472656520726f6f74\tf\t1700000000\t0
+|\t747265653a7472656520726f6f74\tf\t1700000008\t0
+|target\t-\t/
+f 644 1 - lock
+d 755 1 - lost-1700000000
+f 644 1 - lost-1700000000/manifest
+|# jjfsd: the changes its last snapshot walk saw, on top of root-tree.
+|# Put them back by hand: a staging file holds a file's bytes, maybe newer than the walk.
+|# file <staging file or file id> <x if executable, else -> <path>
+|# symlink <path> <target>; deleted <path>; tree <tree id> <path>
+|root-tree\t7472656520726f6f74
+|generation\t7
+|file\tstaging/2\t-\ta.txt
+|file\tstaging/3\t-\tnew.txt
+|symlink\tsoft\ta.txt
+|deleted\tsrc/old.rs
+f 644 1 - lost-1700000000/origins
+|staging/2\tcommitted\ta.txt
+|staging/3\tnew\tnew.txt
+|symlink\tsoft\ta.txt\t5
+|staging/6\tnew\tlater.txt
+|staging/7\tnew\tempty
+|symlink\tmade/soft\tnowhere\t18
+|staging/8\tcommitted\trun.sh
+d 755 1 - lost-1700000000/staging
+f 644 1 - lost-1700000000/staging/2
++ALpha
+f 644 1 - lost-1700000000/staging/3
++written after it
+f 644 1 - lost-1700000000/staging/6
++later
+f 644 1 - lost-1700000000/staging/8
+|#!/bin/sh
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 - overlay/index
+|set\ttarget\td\t\t755
+|set\ttarget/out\tf\t1700000000000000001-1\t644
+|del\ttarget/out
+|del\ttarget
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+f 644 1 - .gitignore
+|target/
+|*.o
+|*.env
+f 644 1 - a.txt
++alpha
+l 777 1 - link
++a.txt
+f 755 1 - run.sh
+|#!/bin/sh
+d 755 1 - src
+d 755 1 - src/deep
+f 644 1 - src/deep/mod.rs
++deep
+f 644 1 - src/lib.rs
++lib
+f 644 1 - src/old.rs
++old
+== set aside
+f - - - manifest
+|# jjfsd: the changes its last snapshot walk saw, on top of root-tree.
+|# Put them back by hand: a staging file holds a file's bytes, maybe newer than the walk.
+|# file <staging file or file id> <x if executable, else -> <path>
+|# symlink <path> <target>; deleted <path>; tree <tree id> <path>
+|root-tree\t7472656520726f6f74
+|generation\t7
+|file\tstaging/2\t-\ta.txt
+|file\tstaging/3\t-\tnew.txt
+|symlink\tsoft\ta.txt
+|deleted\tsrc/old.rs
+f - - - origins
+|staging/2\tcommitted\ta.txt
+|staging/3\tnew\tnew.txt
+|symlink\tsoft\ta.txt\t5
+|staging/6\tnew\tlater.txt
+|staging/7\tnew\tempty
+|symlink\tmade/soft\tnowhere\t18
+|staging/8\tcommitted\trun.sh
+f - - - staging/2
++ALpha
+f - - - staging/3
++written after it
+f - - - staging/6
++later
+f - - - staging/8
+|#!/bin/sh

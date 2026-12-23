@@ -127,7 +127,7 @@ fn names_move_as_with_the_default_jjfsd() {
     let server = Server::new(&workspace_tree());
     let mut seen = Vec::new();
     for which in [Which::Legacy, Which::CoreVfs] {
-        let place = crate::writing::with_an_ignored_file(&server);
+        let place = crate::writing::with_an_ignored_file();
         let begin = || match which {
             Which::Legacy => place.start(which, &server),
             Which::CoreVfs => start(&place, &server),

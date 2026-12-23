@@ -656,6 +656,7 @@ others. A test shows each on both.
 | A new file, directory or symlink called `.git` or `.jj`, and all below it | A change, and jj-daemon refuses every snapshot with it | Ignored. If the default jjfsd uses the state directory later, it is a change again |
 | A file that was renamed to `.gitignore`, until the next snapshot | Its rules are not known, so no new file is ignored | Its rules count at once |
 | A name of a hard link that is not ignored any more, after the snapshot that gives it a file of its own | Shows the time of that snapshot | Shows the times of the link: nobody wrote to it |
+| The time of a directory that jj has and that holds a further name of an ignored file, a hard link, after a restart | Shows the time at which jjfsd put that name back | Shows the time at which its names last changed, so the restart alone does not make a build run again |
 | Such a name that can't get a file of its own, for a full disk say | The snapshot leaves it out, and only the log says so | The snapshot fails and names the path |
 | A new file that only the user's excludes ignored, when jj-daemon comes back with others | Not announced. The next snapshot has it | Announced at once |
 | Changes that a stop leaves behind, with exit status 3 | The next start moves the bytes to `lost-*` | The next start shows new and edited files again. A rename or deletion of a file that jj has may be undone |

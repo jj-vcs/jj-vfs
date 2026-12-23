@@ -20,8 +20,8 @@
 //! * **The names are not.** `core_vfs_reimpl` and `jjfsd` are this crate here
 //!   (`extern crate self`). It has all that they have, but for the types that a
 //!   test makes a mount of: [`vfs_core::VfsCore`], [`backends::jj_directory`],
-//!   [`checkout::JjControlHandler`] and [`snapshot`]. Those drive a
-//!   `core_backends::Workspace`.
+//!   [`checkout::JjControlHandler`], [`snapshot`] and [`locking`]. Those drive
+//!   a `core_backends::Workspace`.
 //! * **What fails is listed,** in [`expected`], each with its reason. A test on
 //!   the list that passes fails the run.
 //! * **What only the default dispatcher has** cannot be reached from here: its
@@ -46,17 +46,21 @@ mod backends;
 mod checkout;
 mod client;
 mod expected;
+mod locking;
 mod snapshot;
 mod vfs_core;
+
+/// See [`locking`].
+mod inode {
+    pub use crate::locking::InodeKind;
+}
 
 use default_dispatcher::clock;
 use default_dispatcher::error;
 use default_dispatcher::extensions;
 use default_dispatcher::filesystem;
 use default_dispatcher::fs_context;
-use default_dispatcher::inode;
 use default_dispatcher::inode_store;
-use default_dispatcher::locking;
 use default_dispatcher::types;
 use default_dispatcher::user_context;
 use real_jjfsd::cas;

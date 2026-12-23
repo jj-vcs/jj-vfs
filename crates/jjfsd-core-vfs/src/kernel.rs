@@ -30,6 +30,10 @@ impl KernelCaches for Kernel {
         self.0.entry(parent, name);
     }
 
+    fn lookups(&self, parent: InodeId) {
+        self.0.lookups(parent);
+    }
+
     fn attributes(&self, ino: InodeId) {
         self.0.attributes(ino);
     }
@@ -40,5 +44,9 @@ impl KernelCaches for Kernel {
 
     fn flush(&self, limit: Duration) -> VfsResult<()> {
         self.0.flush(limit)
+    }
+
+    fn refused(&self) -> Option<InodeId> {
+        self.0.refused()
     }
 }

@@ -63,11 +63,11 @@
 //!   dropped.
 //! * Hard links come back as one inode: records that name one bytes file are
 //!   the names of one file. A hydration makes the inode at the first such name
-//!   it meets and defers the others, which `snapshot::restore_links` links
-//!   under the store lock: at the start, before anything is served (it hydrates
-//!   their directories), and at later snapshots for those whose directory could
-//!   not be read yet. No bytes file a record names is ever deleted or set
-//!   aside.
+//!   it meets and defers the others, which `backends::snapshot::restore_links`
+//!   links under the store lock: at the start, before anything is served (it
+//!   hydrates their directories), and at later snapshots for those whose
+//!   directory could not be read yet. No bytes file a record names is ever
+//!   deleted or set aside.
 //! * Unlinked files that are still open keep their staging file. Their inodes
 //!   are queued as orphans and their staging files deleted by the next snapshot
 //!   or checkout that finds them closed.
@@ -317,12 +317,12 @@ pub struct Overlay {
     clean_times: crate::clean_times::CleanTimes,
     /// Hard links after a restart: the directories that hold records of a
     /// bytes file other records name too, not hydrated yet for them; see
-    /// `snapshot::restore_links`.
+    /// `backends::snapshot::restore_links`.
     link_dirs: Mutex<Vec<String>>,
     /// Further names of a linked file whose directory's hydration found the
     /// inode of their bytes made already, as `(directory path, name,
     /// record)`: they need that inode, which only a pass under the store lock
-    /// can reach (`snapshot::restore_links`).
+    /// can reach (`backends::snapshot::restore_links`).
     deferred_links: Mutex<Vec<(String, String, Persist)>>,
     /// The inode made this run for each bytes file that several records
     /// name, so further names find it.

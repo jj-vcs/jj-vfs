@@ -35,10 +35,13 @@
 //!   [`Pending::cancelled_by`]) or by the file system (see
 //!   [`ReadOperations::connection_ended`]), and is waited for. An unmount alone
 //!   ends nothing: programs that still use the mount get their answers.
+//! * **A program that was killed** in a read holds up the end of the connection
+//!   until it has its answer. [`Waiters::end_reads`] ends such reads.
 //!
 //! [`ReadOperations::connection_ended`]: crate::ReadOperations::connection_ended
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroUsize;
@@ -105,10 +108,11 @@ impl<T> Answer<T> {
 
 /// The rest of an operation that has to wait.
 ///
-/// * **It must end by its own deadline.** Nothing else ends it while the
-///   connection lives, and a program that was killed in a read may not be gone
-///   before its answer: the kernel waits for it, and the session for the
-///   kernel.
+/// * **It must end by its own deadline.** Nothing else ends it by itself while
+///   the connection lives, and a program that was killed in a read may not be
+///   gone before its answer: the kernel waits for it, and the session for the
+///   kernel. A daemon that is to end can end such reads (see
+///   [`ReadOnly::end_reads_of_killed_programs`]).
 /// * **It must end soon after the connection does.** [`Self::cancelled_by`] or
 ///   [`ReadOperations::connection_ended`] is there to cancel it. The end of a
 ///   session waits for every answer that has started, without a limit. One may
@@ -116,6 +120,7 @@ impl<T> Answer<T> {
 /// * It may never run: an answer is dropped if the connection ends first. So it
 ///   must not hold anything that only running it would settle.
 ///
+/// [`ReadOnly::end_reads_of_killed_programs`]: crate::ReadOnly::end_reads_of_killed_programs
 /// [`ReadOperations::connection_ended`]: crate::ReadOperations::connection_ended
 #[must_use = "the operation is given up unless it runs"]
 pub struct Pending<T> {
@@ -125,9 +130,10 @@ pub struct Pending<T> {
 }
 
 impl<T> Pending<T> {
-    /// Calls `cancel` if the connection ends while this answer runs, and only
-    /// then. So a file system that outlives the connection can give up this one
-    /// wait and keep the others: its own work, and what other transports ask.
+    /// Calls `cancel` if the connection ends while this answer runs, or if it
+    /// is a read of a killed program that a daemon ends. So a file system that
+    /// outlives the connection can give up this one wait and keep the others:
+    /// its own work, and what other transports ask.
     ///
     /// It is called at most once, from another thread, and possibly just before
     /// `run` begins or after it ended. It must not block.
@@ -163,12 +169,24 @@ fn start_thread(work: Job) -> io::Result<()> {
         .map(|_| ())
 }
 
+struct Waiting {
+    number: u64,
+    job: Job,
+    cancel: Option<Cancel>,
+    reader: Option<u32>,
+}
+
+struct Running {
+    cancel: Cancel,
+    reader: Option<u32>,
+}
+
 #[derive(Default)]
 struct Queue {
-    waiting: VecDeque<(Job, Option<Cancel>)>,
-    /// How to cancel the jobs that run, by the number of the job.
-    running: HashMap<u64, Cancel>,
-    /// The number of the next job that starts.
+    waiting: VecDeque<Waiting>,
+    /// The jobs that run and can be cancelled, by the number of the job.
+    running: HashMap<u64, Running>,
+    /// The number of the next job that comes.
     next: u64,
     threads: usize,
     /// Threads that wait for a job.
@@ -195,13 +213,17 @@ impl Shared {
         let _serving = Serving::start();
         let mut queue = self.queue();
         loop {
-            if let Some((job, cancel)) = queue.waiting.pop_front() {
+            if let Some(next) = queue.waiting.pop_front() {
+                let Waiting {
+                    number,
+                    job,
+                    cancel,
+                    reader,
+                } = next;
                 // Under the same lock, so `close` finds the job in one place or
                 // the other.
-                let number = queue.next;
-                queue.next += 1;
                 if let Some(cancel) = cancel {
-                    queue.running.insert(number, cancel);
+                    queue.running.insert(number, Running { cancel, reader });
                 }
                 drop(queue);
                 if catch_unwind(AssertUnwindSafe(job)).is_err() {
@@ -244,8 +266,14 @@ impl Waiters {
     /// Runs `job` on a thread of its own, as soon as one is free. Drops it if
     /// the session has ended.
     ///
-    /// `cancel` is called if the session ends while `job` runs.
-    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static, cancel: Option<Cancel>) {
+    /// `cancel` is called if the session ends while `job` runs. `reader` is the
+    /// thread that waits for the answer, if [`Self::end_reads`] may end it.
+    pub(crate) fn submit_for(
+        &self,
+        reader: Option<u32>,
+        job: impl FnOnce() + Send + 'static,
+        cancel: Option<Cancel>,
+    ) {
         {
             let mut queue = self.0.queue();
             if queue.closed {
@@ -253,7 +281,14 @@ impl Waiters {
                 drop(queue);
                 return;
             }
-            queue.waiting.push_back((Box::new(job), cancel));
+            let number = queue.next;
+            queue.next += 1;
+            queue.waiting.push_back(Waiting {
+                number,
+                job: Box::new(job),
+                cancel,
+                reader,
+            });
             if queue.waiting.len() <= queue.idle || queue.threads == self.0.limit {
                 self.0.changed.notify_one();
                 return;
@@ -274,6 +309,43 @@ impl Waiters {
         }
     }
 
+    /// Ends the reads whose reader `is_gone`, and nothing else: drops those
+    /// that have not started, and cancels those that run.
+    pub(crate) fn end_reads(&self, is_gone: impl Fn(u32) -> bool) {
+        let mut readers: Vec<(u64, u32)> = {
+            let queue = self.0.queue();
+            let waiting = queue.waiting.iter().map(|job| (job.number, job.reader));
+            let running = queue.running.iter().map(|(n, job)| (*n, job.reader));
+            waiting
+                .chain(running)
+                .filter_map(|(number, reader)| Some((number, reader?)))
+                .collect()
+        };
+        // Not under the lock: it may take a while. A job that ends meanwhile is
+        // not found below, as no other gets its number.
+        readers.retain(|(_, reader)| is_gone(*reader));
+        if readers.is_empty() {
+            return;
+        }
+        let ends: HashSet<u64> = readers.into_iter().map(|(number, _)| number).collect();
+        let (given_up, running) = {
+            let mut queue = self.0.queue();
+            let waiting = std::mem::take(&mut queue.waiting);
+            let (given_up, waiting) = waiting
+                .into_iter()
+                .partition::<VecDeque<_>, _>(|job| ends.contains(&job.number));
+            queue.waiting = waiting;
+            let running: Vec<Running> = ends
+                .iter()
+                .filter_map(|number| queue.running.remove(number))
+                .collect();
+            (given_up, running)
+        };
+        // Both may do anything, so not under the lock either.
+        drop(given_up);
+        cancel_each(running.into_iter().map(|running| running.cancel));
+    }
+
     /// Drops what has not started, now and from now on, and cancels what runs.
     pub(crate) fn close(&self) {
         let mut queue = self.0.queue();
@@ -283,11 +355,15 @@ impl Waiters {
         self.0.changed.notify_all();
         drop(queue);
         drop(given_up);
-        for cancel in running.into_values() {
-            // Each on its own: one that panics must not keep the others.
-            if catch_unwind(AssertUnwindSafe(cancel)).is_err() {
-                tracing::error!("the cancel of an operation panicked");
-            }
+        cancel_each(running.into_values().map(|running| running.cancel));
+    }
+}
+
+fn cancel_each(cancels: impl IntoIterator<Item = Cancel>) {
+    for cancel in cancels {
+        // Each on its own: one that panics must not keep the others.
+        if catch_unwind(AssertUnwindSafe(cancel)).is_err() {
+            tracing::error!("the cancel of an operation panicked");
         }
     }
 }

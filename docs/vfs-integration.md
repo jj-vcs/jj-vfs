@@ -389,8 +389,9 @@ observer or under a state lock. Drop all guards before waiting on
 kernel notifications. Check cancellation in the adapter before publication.
 Once publication starts, complete it even if the caller disconnects.
 fuser 0.19 does not pass on the kernel's interrupts. Until it does, only the
-end of the connection cancels, and the request of a killed program runs until
-its answer.
+end of the connection cancels by itself, and the request of a killed program
+runs until its answer. A daemon that is to end can end the reads of killed
+programs with `end_reads_of_killed_programs`.
 
 ### After a panic
 

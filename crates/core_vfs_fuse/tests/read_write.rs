@@ -909,3 +909,40 @@ fn a_write_after_the_unmount_is_made() {
         .fh;
     assert_eq!(tree.core.read(&tree.op, ino, fh, 0, 10).unwrap(), b"kept");
 }
+
+/// Bytes that the kernel took from a program can be in a write. So no write
+/// ends early, also if the program that waits for it was killed.
+#[test]
+fn a_write_of_a_killed_program_is_made() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let tree = Tree::new(at.owner);
+    let ino = tree.file(ROOT, "f", b"text");
+    let fs = Changing::new(tree);
+    let operations = Arc::new(ReadWrite::new(fs.clone(), limits(NonZeroUsize::MIN)));
+    let mounted = operations.clone();
+    let session = Session::mount(mounted, &at.path, &config(), &Invalidator::new()).unwrap();
+    fs.update(|watch| watch.hold = true);
+    let mut program = Command::new("dd")
+        .arg(format!("of={}", at.path.join("f").display()))
+        .args(["if=/dev/zero", "bs=4", "count=1", "conv=notrunc"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    fs.wait("the write", |watch| watch.waiting == 1);
+    program.kill().unwrap();
+    operations.end_reads_of_killed_programs();
+    thread::sleep(Duration::from_millis(300));
+    let ended = program.try_wait().unwrap();
+    let cancelled = fs.watch().cancelled;
+    fs.update(|watch| watch.hold = false);
+    program.wait().unwrap();
+    session.unmount().unwrap();
+    assert_eq!((ended, cancelled), (None, 0));
+    let tree = fs.fs.tree();
+    let flags = OpenFlags::new(libc::O_RDONLY);
+    let fh = tree.core.open(&tree.op, ino, flags).unwrap().fh;
+    assert_eq!(tree.core.read(&tree.op, ino, fh, 0, 10).unwrap(), [0; 4]);
+}

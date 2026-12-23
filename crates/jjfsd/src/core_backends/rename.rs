@@ -29,6 +29,9 @@
 //!   tree has none: after a crash it is back at its old name, as with the
 //!   default jjfsd. So is the content that the tree has for a changed file that
 //!   was renamed, next to the changed one at its new name.
+//! * **An exchange** goes the same way. What the tree has is not exchanged with
+//!   what only this mount has: after a crash one of them would be there twice,
+//!   or not at all. That is `EXDEV`, but the default jjfsd does it.
 //! * **Hard links:** a name moves only to where it is ignored, too. Everything
 //!   else is `EXDEV`, and `mv` copies.
 
@@ -47,6 +50,7 @@ use super::directory::DirectoryBinding;
 use super::directory::DirectoryState;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
+use super::names::Before;
 use super::names::NAME_MAX;
 use super::names::unlinked;
 use crate::classify::GITIGNORE_NAME;
@@ -59,6 +63,7 @@ use crate::overlay::Overlay;
 pub(super) struct Renaming {
     from: (InodeId, OsString),
     to: (InodeId, OsString),
+    exchange: bool,
     /// What the core believes to do itself is done.
     done: bool,
 }
@@ -94,15 +99,12 @@ impl InodeStates {
         let target = self.directory(to.0)?.find(to.0, to.1)?;
         // The core says it if one is missing that must be there.
         if let (Some((_, kind)), Some((target, _))) = (source, target) {
-            match flags {
-                // The core forgets this one if both are names of one file.
-                NOREPLACE => return Err(already_exists(to.1)),
-                // Refused until the step that makes it.
-                EXCHANGE => return Err(errno(libc::EINVAL)),
-                _ => {}
+            // The core forgets this if both are names of one file.
+            if flags == NOREPLACE {
+                return Err(already_exists(to.1));
             }
             // It holds the source, for which the core says `EINVAL`.
-            if target == from.0 {
+            if target == from.0 && flags != EXCHANGE {
                 return Err(errno(match kind {
                     FileType::Directory => libc::ENOTEMPTY,
                     _ => libc::EISDIR,
@@ -112,6 +114,7 @@ impl InodeStates {
         *self.renaming() = Some(Renaming {
             from: (from.0, from.1.to_owned()),
             to: (to.0, to.1.to_owned()),
+            exchange: flags == EXCHANGE,
             done: false,
         });
         Ok(RenameScope(self))
@@ -123,6 +126,12 @@ impl InodeStates {
             Some(Node::Directory(state)) => Ok(state),
             Some(_) => Err(errno(libc::ENOTDIR)),
             None => Err(errno(libc::ENOENT)),
+        }
+    }
+
+    fn rename_is_done(&self) {
+        if let Some(renaming) = self.renaming().as_mut() {
+            renaming.done = true;
         }
     }
 
@@ -180,11 +189,18 @@ impl DirectoryBinding {
     fn rename(&self) -> VfsResult<InodeId> {
         let (states, overlay) = self.changes()?;
         let gone = || VfsError::internal("no rename is announced");
-        let (from, to) = {
+        let (from, to, exchange) = {
             let renaming = states.renaming();
             let renaming = renaming.as_ref().ok_or_else(gone)?;
-            (renaming.from.clone(), renaming.to.clone())
+            (
+                renaming.from.clone(),
+                renaming.to.clone(),
+                renaming.exchange,
+            )
         };
+        if exchange {
+            return Self::exchange(&states, &overlay, [from, to]);
+        }
         let classifier = overlay.classifier();
         let (source_dir, target_dir) = (states.directory(from.0)?, states.directory(to.0)?);
 
@@ -268,10 +284,123 @@ impl DirectoryBinding {
         source_dir.changed(from.0, &states, &overlay, &old, (change(leaves), None))?;
         let arrived = (change(arrives), Some(kind));
         target_dir.changed(to.0, &states, &overlay, &new, arrived)?;
-        if let Some(renaming) = states.renaming().as_mut() {
-            renaming.done = true;
-        }
+        states.rename_is_done();
         overlay.test_point("rename:moved");
         Ok(moved)
+    }
+
+    /// Makes the entries at the two `places` change places. Returns the inode
+    /// that was at the first.
+    fn exchange(
+        states: &InodeStates,
+        overlay: &Overlay,
+        places: [(InodeId, OsString); 2],
+    ) -> VfsResult<InodeId> {
+        let classifier = overlay.classifier();
+        let dirs = [
+            states.directory(places[0].0)?,
+            states.directory(places[1].0)?,
+        ];
+
+        // Every check.
+        let [(one_dir, one_name), (other_dir, other_name)] = &places;
+        let befores = [
+            dirs[0].before(*one_dir, overlay, one_name)?,
+            dirs[1].before(*other_dir, overlay, other_name)?,
+        ];
+        let missing = || errno(libc::ENOENT);
+        let [one, other] = &befores;
+        let entries = [
+            one.child.ok_or_else(missing)?,
+            other.child.ok_or_else(missing)?,
+        ];
+        let paths = befores.each_ref().map(Before::path);
+        let holds = |outer: &str, inner: &str| {
+            let rest = inner.strip_prefix(outer);
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        };
+        if holds(&paths[0], &paths[1]) || holds(&paths[1], &paths[0]) {
+            return Err(errno(libc::EINVAL));
+        }
+        let mut stay = [false; 2];
+        for (at, there) in [(0, 1), (1, 0)] {
+            let (dir, before) = (places[there].0, &befores[there]);
+            let is_dir = entries[at].1 == FileType::Directory;
+            let ino = INodeNo::from(entries[at].0);
+            dirs[there].check_links(dir, overlay, states, before, (ino, is_dir))?;
+            stay[at] = classifier.is_ignored_node(ino) && {
+                // As the default one, which has taken both names away by now.
+                let _rules = places
+                    .each_ref()
+                    .map(|(dir, name)| WithoutRules::of(overlay, *dir, name));
+                dirs[there].is_ignored(dir, states, overlay, before, is_dir)?
+            };
+        }
+        // Without a record for one of them, a crash would show the other one
+        // twice or not at all.
+        let mut recorded = [false; 2];
+        for (at, (ino, kind)) in entries.into_iter().enumerate() {
+            recorded[at] = match kind {
+                FileType::Directory => !states.directory(ino)?.is_of_a_tree()?,
+                _ => classifier.holds_records_at_or_below(&paths[at]),
+            };
+        }
+        if recorded[0] != recorded[1] {
+            return Err(errno(libc::EXDEV));
+        }
+        let mut nodes = Vec::with_capacity(2);
+        for (at, there) in [(0, 1), (1, 0)] {
+            let node = states.node(entries[at].0).ok_or_else(missing)?;
+            if places[there].1 == GITIGNORE_NAME
+                && let Node::File(file) = &node
+            {
+                file.attach_rules(classifier.cell_for(entries[at].0.into()))?;
+            }
+            nodes.push(node);
+        }
+
+        // The index.
+        overlay.test_point("rename:begin");
+        let ignored = entries.map(|(ino, _)| classifier.is_ignored_node(ino.into()));
+        let place = |at: usize| (INodeNo::from(places[at].0), places[at].1.clone());
+        let [one, other] = [(0, 1), (1, 0)].map(|(at, there)| RenamedEntry {
+            ino: entries[at].0.into(),
+            is_dir: entries[at].1 == FileType::Directory,
+            from: place(at),
+            to: place(there),
+            stays: stay[at],
+            replaced: None,
+        });
+        let recorded = overlay.note_exchanged(&one, &other);
+        recorded.map_err(|error| index_error(&error))?;
+        overlay.test_point("rename:recorded");
+
+        // The state in memory.
+        for (at, dir) in dirs.iter().enumerate() {
+            dir.unlist(places[at].0, befores[at].text)?;
+        }
+        for (at, there) in [(0, 1), (1, 0)] {
+            let (dir, name, (ino, kind)) = (places[there].0, befores[there].text, entries[at]);
+            dirs[there].list(dir, name, ino, kind)?;
+            if let Node::File(file) = &nodes[at] {
+                file.set_place(dir, name)?;
+            }
+        }
+        for before in befores.iter().filter(|before| before.base_kind.is_some()) {
+            if let Some(path) = before.tree_path() {
+                states.forget_moved_times(&path);
+            }
+        }
+        for (at, there) in [(0, 1), (1, 0)] {
+            // As in a rename: whatever a snapshot could report of the name.
+            let before = &befores[at];
+            let reported = before.base_kind.is_some() || !ignored[at] || !stay[there];
+            let change = reported.then(|| overlay.record_mutation());
+            let now = (change, Some(entries[there].1));
+            dirs[at].changed(places[at].0, states, overlay, before, now)?;
+        }
+        states.rename_is_done();
+        overlay.test_point("rename:moved");
+        Ok(entries[0].0)
     }
 }

@@ -52,6 +52,7 @@ use jjfsd_proto::v1alpha::WriteFileResponse;
 use jjfsd_proto::v1alpha::WriteSymlinkRequest;
 use jjfsd_proto::v1alpha::WriteSymlinkResponse;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToClient;
+use jjfsd_proto::v1alpha::tree_entry;
 use jjfsd_proto::v1alpha::vfs_control_server::VfsControl;
 use jjfsd_proto::v1alpha::vfs_control_server::VfsControlServer;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjects;
@@ -228,6 +229,14 @@ pub struct Fake {
     pub stat_status: Mutex<Option<Code>>,
     /// Makes `ReadTree` fail with this status.
     pub read_tree_status: Mutex<Option<Code>>,
+    /// The most entries `ReadTree` sends in a page, whatever size was asked
+    /// for. The tokens of such pages are good for their tree alone.
+    pub read_tree_page: Mutex<Option<usize>>,
+    /// Makes `ReadTree` answer a page that was asked for with a token with
+    /// that same token, unless it is the last one.
+    pub repeat_page_token: Mutex<bool>,
+    /// `ReadTree` sends the targets of symlinks along.
+    pub inline_targets: Mutex<bool>,
     /// Makes `ReadFile` fail with this status.
     pub read_file_status: Mutex<Option<Code>>,
     /// Makes `ReadSymlink` fail with this status.
@@ -403,13 +412,17 @@ impl VfsObjects for Objects {
         let entries = trees
             .get(&request.tree_id)
             .ok_or_else(|| Status::not_found("no such tree"))?;
+        // A token names its tree, so that one used for another tree is seen.
+        let token = |at: usize| format!("{}@{at}", request.tree_id.escape_ascii());
         let start: usize = if request.page_token.is_empty() {
             0
         } else {
             request
                 .page_token
-                .parse()
-                .map_err(|_| Status::invalid_argument("bad page token"))?
+                .rsplit_once('@')
+                .and_then(|(_, at)| at.parse().ok())
+                .filter(|at| token(*at) == request.page_token)
+                .ok_or_else(|| Status::invalid_argument("bad page token"))?
         };
         if start > entries.len() {
             return Err(Status::invalid_argument("bad page token"));
@@ -419,13 +432,25 @@ impl VfsObjects for Objects {
         } else {
             request.page_size as usize
         };
-        let end = (start + size).min(entries.len());
+        let size = size.min(self.0.read_tree_page.lock().unwrap().unwrap_or(usize::MAX));
+        let end = start.saturating_add(size).min(entries.len());
+        let mut page = entries[start..end].to_vec();
+        if *self.0.inline_targets.lock().unwrap() {
+            let targets = self.0.symlinks.lock().unwrap();
+            for entry in &mut page {
+                if let Some(tree_entry::Kind::Symlink(symlink)) = &mut entry.kind {
+                    symlink.target = targets.get(&symlink.symlink_id).cloned();
+                }
+            }
+        }
         Ok(Response::new(ReadTreeResponse {
-            entries: entries[start..end].to_vec(),
-            next_page_token: if end < entries.len() {
-                end.to_string()
-            } else {
+            entries: page,
+            next_page_token: if end == entries.len() {
                 String::new()
+            } else if *self.0.repeat_page_token.lock().unwrap() && start > 0 {
+                request.page_token
+            } else {
+                token(end)
             },
         }))
     }

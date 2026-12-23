@@ -40,8 +40,8 @@
 //!   `spawn_blocking` before they touch inodes. No lock is held across a call
 //!   that waits on jj-daemon's command flow.
 //! * **Two dispatchers.** The daemon runs on `core_vfs_reimpl` with `backends`.
-//!   `core_backends` holds the backends for `core_vfs`, which nothing mounts
-//!   yet.
+//!   `core_backends` holds the backends for `core_vfs`, which the separate
+//!   binary `jjfsd-core-vfs` mounts for reading only.
 //!
 //! Module owners: `cas`, `fake_cas` and the types in `control` are
 //! contracts; `cas_grpc` and `control` are A4; `marker`, `cli` and the binary

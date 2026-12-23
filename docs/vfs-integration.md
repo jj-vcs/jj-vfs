@@ -668,6 +668,7 @@ others. A test shows each on both.
 | Changes that a stop leaves behind, with exit status 3 | The next start moves the bytes to `lost-*` | The next start shows new and edited files again. A rename or deletion of a file that jj has may be undone |
 | An exchange (`RENAME_EXCHANGE`) of something as in the tree with something new or changed | Done | `EXDEV`: see [above](#failure-during-a-rename) |
 | A second signal while a stop waits for programs that use the unmounted files | No effect: the stop waits until they let go | The stop ends. What a program stored through a mapping, and the kernel has not written back by then, is lost |
+| A new or edited file from before a restart, in a directory whose tree jj-daemon says it has lost | Is in `lost-*` since the start | Not in the snapshot, whose log says so. It stays on disk and is a change of the next commit that is checked out. A stop until then ends with status 3 |
 | A snapshot that needs content from jj-daemon after the stop gave up | Fails | Is answered. Its checkout is refused on both, so the change is still left behind |
 | A write at the largest offset that there is, or past it | Fails, but the file counts as changed | Fails with `EFBIG` at once, and the file is as before |
 | A directory whose tree jj-daemon does not have or can't decode | Fails until the next start or checkout | Fails, and is asked for again after a second |

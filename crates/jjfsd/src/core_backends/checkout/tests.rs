@@ -38,6 +38,7 @@ mod forgetting;
 mod join;
 mod limit;
 mod links;
+mod lost;
 mod mapped;
 mod merge;
 mod read_only;

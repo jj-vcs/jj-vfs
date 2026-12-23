@@ -28,6 +28,7 @@ use crate::fixture::workspace_tree;
 use crate::harness;
 use crate::harness::check;
 use crate::harness::check_eq;
+use crate::kernel;
 use crate::subject::Exit;
 use crate::subject::Subject;
 
@@ -83,7 +84,9 @@ fn clean_mtime_old_handle() {
         let shown = mtime(&subject, "a.txt");
         drop(old);
         // For jjfsd to take the close, which nothing announces, and for a
-        // time taken anew to differ.
+        // time taken anew to differ. The kernel knows when it has taken it,
+        // where it shows that.
+        kernel::all_answered(subject.path(), Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(500));
         check_eq!(
             mtime(&subject, "a.txt"),

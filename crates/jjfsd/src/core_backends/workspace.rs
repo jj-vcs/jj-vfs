@@ -115,6 +115,7 @@ use super::guard::Guard;
 use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
+use super::names::NAME_MAX;
 use super::order::Held as HeldLock;
 use super::retire::Search;
 use super::retire::Uses;
@@ -466,6 +467,9 @@ impl Workspace {
         parent: InodeId,
         name: &OsStr,
     ) -> Reply<LookupResult> {
+        if name.len() > NAME_MAX {
+            return Reply::Ready(Err(VfsError::from_errno(libc::ENAMETOOLONG)));
+        }
         let (op, name) = (*op, OsString::from(name));
         let search = Search::new(self);
         self.serve(move |workspace| {

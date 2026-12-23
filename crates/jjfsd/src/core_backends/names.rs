@@ -72,8 +72,8 @@ use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;
 
-/// The longest name that can be made, in bytes, as on Linux. The default jjfsd
-/// can't look up a longer one.
+/// The longest name that can be made or looked up, in bytes, as on Linux and
+/// with the default jjfsd.
 pub(super) const NAME_MAX: usize = 255;
 
 /// A name before it changes.

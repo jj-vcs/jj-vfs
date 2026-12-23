@@ -841,6 +841,33 @@ fn a_name_is_refused_as_by_the_default_jjfsd() {
     assert_eq!((made.attr.ino, made.attr.perm), (target.ino("n"), 0o600));
 }
 
+/// Whether anything can have such a name or not, and also with the default.
+#[test]
+fn a_name_that_is_too_long_is_not_just_absent() {
+    let (cas, root) = fixture_with_rules("target/\n");
+    let legacy = Mount::new(cas.clone(), root.clone());
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    legacy.mkdir("target");
+    target.mkdir("target", 0o755).unwrap();
+    let longest = "n".repeat(255);
+    let longer = "n".repeat(256);
+    for dir in ["", "src", "target"] {
+        let theirs = legacy.ino(dir);
+        let refused = legacy.fs.lookup(owner(), theirs, longer.as_ref());
+        assert_eq!(errno(refused), libc::ENAMETOOLONG, "the default, {dir:?}");
+
+        let ino = target.ino(dir);
+        let look = |name: &str| wait(target.workspace.lookup(&target.op, ino, name.as_ref()));
+        assert_eq!(errno(look(&longer)), libc::ENAMETOOLONG, "{dir:?}");
+        let absent = look(&longest).unwrap();
+        assert!(matches!(absent, LookupResult::NotFound { .. }), "{dir:?}");
+        target.create(&join(dir, &longest), b"fits");
+        assert!(matches!(look(&longest), Ok(LookupResult::Found(_))));
+        assert_eq!(errno(look(&longer)), libc::ENAMETOOLONG, "{dir:?}");
+    }
+}
+
 #[test]
 fn rules_apply_from_the_moment_they_change() {
     let (cas, root) = fixture_with_rules("*.o\n");

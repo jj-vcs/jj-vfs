@@ -477,3 +477,89 @@ fn a_chmod_600_on_a_healthy_disk_does_not_come_back_666() {
     let m = m.restart(root);
     assert_eq!(perm(&m, "k"), 0o600);
 }
+
+#[test]
+fn a_renamed_directory_keeps_the_modes_below_it() {
+    let files: &[(&str, &[u8])] = &[("a.txt", b"alpha"), ("keys/id", b"key")];
+    let (m, root) = mount(files);
+    chmod(&m, "keys/id", 0o600);
+    chmod(&m, "a.txt", 0o600);
+    // Renames that no snapshot saw: a restart shows the committed tree.
+    m.rename("keys", "k2");
+    m.rename("a.txt", "b.txt");
+    assert_eq!(perm(&m, "k2/id"), 0o600);
+    let m = m.restart(root.clone());
+    assert_eq!(perm(&m, "keys/id"), 0o600);
+    assert_eq!(perm(&m, "a.txt"), 0o600);
+
+    // After a restart, `keys` is renamed before anyone listed it, and the
+    // rename is committed.
+    let m = m.restart(root);
+    m.rename("keys", "k2");
+    let moved = commit(&m, &[("a.txt", b"alpha"), ("k2/id", b"key")]);
+    let m = m.restart(moved);
+    assert_eq!(perm(&m, "k2/id"), 0o600);
+}
+
+/// Two unread directories, exchanged: each file keeps its mode, after the
+/// commit; before it, a crash shows 644 (no record for those paths).
+#[test]
+fn exchanged_unread_directories_keep_their_own_modes() {
+    let files: &[(&str, &[u8])] = &[("d1/x", b"one"), ("d2/x", b"two")];
+    let swapped: &[(&str, &[u8])] = &[("d1/x", b"two"), ("d2/x", b"one")];
+    for checkout in [false, true] {
+        let (m, root) = mount(files);
+        chmod(&m, "d1/x", 0o600);
+        chmod(&m, "d2/x", 0o640);
+        let m = m.restart(root);
+        m.rename("d1", "t");
+        m.rename("d2", "d1");
+        m.rename("t", "d2");
+        let outcome = m.handler().snapshot().unwrap();
+        let swapped = tree_of(&m.env.cas, swapped);
+        let m = if checkout {
+            // A second snapshot copies again: nothing may change.
+            m.handler().snapshot().unwrap();
+            m.handler()
+                .checkout(&swapped, Some(outcome.snapshot_gen))
+                .unwrap();
+            assert_eq!((perm(&m, "d1/x"), perm(&m, "d2/x")), (0o640, 0o600));
+            m.restart(swapped)
+        } else {
+            m.crash(swapped)
+        };
+        // Before the checkout: no record for these paths and contents.
+        let expected = if checkout {
+            (0o640, 0o600)
+        } else {
+            (0o644, 0o644)
+        };
+        assert_eq!(
+            (perm(&m, "d1/x"), perm(&m, "d2/x")),
+            expected,
+            "checkout: {checkout}"
+        );
+    }
+}
+
+/// The target path already has a record for the moved file's content, with
+/// another mode, from its own history. The move replaces it with the
+/// source's 600.
+#[test]
+fn a_moved_directory_keeps_its_mode_over_a_stale_target_record() {
+    let (m, _old) = mount(&[("e/f", b"Y"), ("z", b"z")]);
+    chmod(&m, "e/f", 0o640);
+    let moved = tree_of(&m.env.cas, &[("d/f", b"Y"), ("z", b"z")]);
+    m.handler().checkout(&moved, None).unwrap();
+    chmod(&m, "d/f", 0o600);
+    let m = m.restart(moved);
+    m.rename("d", "e");
+    let outcome = m.handler().snapshot().unwrap();
+    let renamed = tree_of(&m.env.cas, &[("e/f", b"Y"), ("z", b"z")]);
+    m.handler()
+        .checkout(&renamed, Some(outcome.snapshot_gen))
+        .unwrap();
+    assert_eq!(perm(&m, "e/f"), 0o600, "live");
+    let m = m.restart(renamed);
+    assert_eq!(perm(&m, "e/f"), 0o600, "after a restart");
+}

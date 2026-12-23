@@ -222,6 +222,10 @@ pub struct Merge<'c, N, T> {
     /// The modes of the files the apply pass will retire with a kept mode,
     /// collected by the recording pass and written before the apply pass.
     mode_changes: Vec<crate::mode_store::FileMode>,
+    /// Directories nobody listed that the checkout shows at a new path with
+    /// the tree they had, as `(from, to)`: their files have no nodes to carry
+    /// their modes, so the records below `from` are copied below `to`.
+    moves: Vec<(String, String)>,
     /// The directories that a pass found to be as in the new tree, with no
     /// change at or below them. No later pass looks again: nobody else changes
     /// the workspace for as long as there is a merge, and the merge itself
@@ -277,6 +281,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             recording: false,
             kept: HashSet::new(),
             mode_changes: Vec::new(),
+            moves: Vec::new(),
             clean: HashSet::new(),
             kept_at: HashSet::new(),
             trees: HashMap::new(),
@@ -320,7 +325,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         if recorded.is_ok() {
             // The modes of the files about to be retired, on disk before any
             // is (a write that fails stays in memory; see `mode_store`).
-            overlay.modes().checkout(&self.mode_changes);
+            overlay.modes().checkout(&self.mode_changes, &self.moves);
         }
         self.recording = false;
         self.apply = true;
@@ -401,6 +406,14 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             // tree, so it is read again; its cached failure must not stop the
             // checkout halfway.
             unread @ (DirectoryNode::Unread(_) | DirectoryNode::Failed(_)) => {
+                if self.recording
+                    && let (Some(tree_id), DirectoryNode::Unread(state)) = (new_tree, &unread)
+                    && state.origin_path != path
+                    && state.tree_id == *tree_id
+                {
+                    self.moves
+                        .push((state.origin_path.clone(), path.to_owned()));
+                }
                 if let Some(tree_id) = new_tree
                     && !matches!(&unread, DirectoryNode::Unread(state)
                         if state.tree_id == *tree_id && state.origin_path == path)

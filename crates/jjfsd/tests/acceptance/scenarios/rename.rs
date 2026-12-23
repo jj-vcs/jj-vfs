@@ -88,7 +88,9 @@ fn rename() {
         );
         fs::rename(at("hole"), at("tree2/hole")).expect("rename an empty directory");
 
-        // Refusals.
+        // Refusals. The kernel answers the first four (a directory into itself
+        // or below itself, a directory over a file, a file over a directory)
+        // before FUSE sees the call, so every implementation passes them.
         check_eq!(
             observe::errno(fs::rename(at("tree2"), at("tree2/sub/inside"))),
             Some(libc::EINVAL),

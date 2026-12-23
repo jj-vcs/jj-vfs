@@ -17,6 +17,7 @@
 //! `.jj` marker as the one synthetic entry (not a user file, not writable),
 //! and the link count and kind of directories.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 
@@ -26,7 +27,29 @@ use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::observe;
+use crate::observe::Node;
 use crate::subject::Subject;
+
+/// The marker as jjfsd's README has it.
+fn marker(subject: &Subject) -> BTreeMap<String, Node> {
+    let socket = subject.socket().to_str().expect("a UTF-8 socket path");
+    let workspace = "repository_id = \"repo\"\nworkspace_name = \"ws\"\n";
+    BTreeMap::from([
+        ("daemon.sock".to_owned(), Node::symlink(socket)),
+        ("repo".to_owned(), Node::dir(0o555)),
+        ("repo/store".to_owned(), Node::dir(0o555)),
+        ("repo/store/type".to_owned(), Node::file(0o444, "jj_daemon")),
+        ("working_copy".to_owned(), Node::dir(0o555)),
+        (
+            "working_copy/type".to_owned(),
+            Node::file(0o444, "jj_daemon"),
+        ),
+        (
+            "working_copy/workspace".to_owned(),
+            Node::file(0o444, workspace),
+        ),
+    ])
+}
 
 #[test]
 fn namespace_listing() {
@@ -81,6 +104,13 @@ fn namespace_listing() {
             observe::listing(&at("wide/dir")).expect("empty dir"),
             Vec::<String>::new(),
             "an empty directory"
+        );
+
+        // What the marker holds: jj finds the workspace through it.
+        check_eq!(
+            observe::walk(&at(".jj")).expect("walk of the marker"),
+            marker(&subject),
+            "what the marker holds"
         );
 
         if !harness::takes_changes("new and removed names, and changes of the marker") {

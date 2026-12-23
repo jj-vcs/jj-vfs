@@ -560,6 +560,58 @@ fn a_finished_rename_over_an_unmarked_symlink_does_not_bring_it_back() {
     }
 }
 
+/// The tree tracked the path of the user's symlink for a while, so the link is
+/// a visible change, and its record is kept. No snapshot saw it, and now the
+/// tree has nothing there. An ignored symlink with the same target takes the
+/// name: the record there is equal to the one that was kept, but it is the new
+/// link's.
+#[test]
+fn an_equal_symlink_over_an_unmarked_one_keeps_its_own_record() {
+    let (m, _, cas) = mount("*.o\n");
+    m.symlink("x.o", MINE);
+    let snap = m.handler().snapshot().unwrap().snapshot_gen;
+    let theirs = symlink("x.o", cas.insert_symlink("THEIRS"));
+    let tracks = tree_of(&cas, "*.o\n", vec![theirs]);
+    m.handler().checkout(&tracks, Some(snap)).unwrap();
+    let without = tree_of(&cas, "*.o\n", vec![file("a", cas.insert_file(b"a"))]);
+    m.handler().checkout(&without, Some(snap)).unwrap();
+    let link = write_support_crash::Node::Link(MINE.into());
+    assert_eq!(node(&m, "x.o"), link);
+    m.symlink("new.o", MINE);
+    rename_over(&m, "new.o", "x.o").unwrap();
+    assert_eq!(node(&m, "x.o"), link);
+    let m = m.crash(without);
+    assert_eq!(node(&m, "x.o"), link, "{}", findable(&m));
+}
+
+/// What a rename took from one name is not settled by another name: the old
+/// file's record stays. No rename does this; the directory is called directly.
+#[test]
+fn another_name_does_not_settle_what_a_rename_replaced() {
+    use core_vfs_reimpl::types::FileType::RegularFile;
+    let (m, landed) = promoted();
+    m.write("new", b"NEW");
+    let (old, new) = (m.ino("x.o"), m.ino("new"));
+    {
+        let context = m.env.context();
+        let mut locked = core_vfs_reimpl::locking::lock_all(m.fs.store()).unwrap();
+        let top = core_vfs_reimpl::types::INodeNo::ROOT;
+        let inode = locked.get_mut(top).unwrap();
+        let core_vfs_reimpl::inode::InodeKind::Directory { backend } = &mut inode.kind else {
+            panic!("the root is not a directory");
+        };
+        let took = backend
+            .remove_child_to_replace(&context, "x.o".as_ref(), new, RegularFile)
+            .unwrap();
+        assert_eq!(took, old);
+        backend
+            .add_child(&context, "other".as_ref(), new, RegularFile)
+            .unwrap();
+    }
+    let m = m.crash(landed);
+    assert_eq!(m.try_ino("x.o").map(|_| m.read("x.o")).unwrap(), b"OLD");
+}
+
 /// The symlink was renamed to `y`; its record stays at `x.o`. What happens to
 /// another entry at `x.o` is not about it.
 #[test]

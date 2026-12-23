@@ -61,6 +61,7 @@ use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::user_context::UserContext;
 use core_vfs_reimpl::types::INodeNo;
+use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
@@ -74,7 +75,7 @@ use super::order::NodeState;
 use super::read_only;
 use super::restore::restore;
 use super::symlink::TreeSymlink;
-use super::workspace::ObjectSource;
+use super::workspace::RequestSource;
 use crate::cas::TreeEntry;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
@@ -149,6 +150,8 @@ struct Inner {
     listing: Listing,
     /// Held by the one request that reads this tree.
     fetching: Arc<tokio::sync::Mutex<()>>,
+    /// Fires when `tree` is replaced.
+    replaced: CancellationToken,
     /// Every time field: the clock at the first `getattr`, then fixed.
     time: Option<SystemTime>,
     /// The time that is stored for after a restart.
@@ -298,6 +301,7 @@ impl DirectoryState {
                     marker: None,
                     listing,
                     fetching: Arc::default(),
+                    replaced: CancellationToken::new(),
                     time,
                     recorded: time,
                     mode,
@@ -337,7 +341,7 @@ impl DirectoryState {
         &self,
         ino: InodeId,
         states: &Arc<InodeStates>,
-        source: &ObjectSource,
+        source: &RequestSource<'_>,
         guard: &WorkspaceGuard,
     ) -> VfsResult<()> {
         let fetching = Arc::clone(&self.lock()?.fetching);
@@ -345,7 +349,7 @@ impl DirectoryState {
         if !self.needs_listing()? {
             return Ok(());
         }
-        let (tree, version, marker) = {
+        let (tree, version, marker, replaced) = {
             let inner = self.lock()?;
             if !Arc::ptr_eq(&inner.fetching, &fetching) {
                 // Of another tree, whose reads wait for each other.
@@ -354,18 +358,20 @@ impl DirectoryState {
             let Some(tree) = inner.tree.clone() else {
                 return Ok(());
             };
-            (tree, inner.version, inner.marker)
+            (tree, inner.version, inner.marker, inner.replaced.clone())
+        };
+        let read = read_whole_tree(
+            &*source.cas,
+            &source.workspace,
+            &tree.origin_path,
+            &tree.tree_id,
+        );
+        let Some(read) = source.fetch(&replaced, read)? else {
+            return Ok(());
         };
         // Before the lock below, so that it is dropped after it: numbers that
         // go back take the lock of the table.
-        let loaded = source
-            .fetch(read_whole_tree(
-                &*source.cas,
-                &source.workspace,
-                &tree.origin_path,
-                &tree.tree_id,
-            ))?
-            .and_then(|entries| Children::new(states, ino, marker, entries));
+        let loaded = read.and_then(|entries| Children::new(states, ino, marker, entries));
         if let Ok(children) = &loaded {
             states.forget_other_times(&tree.origin_path, children.places.keys());
         }
@@ -463,6 +469,7 @@ impl DirectoryState {
         inner.version += 1;
         inner.listing = Listing::Cold;
         inner.fetching = Arc::default();
+        std::mem::take(&mut inner.replaced).cancel();
         // Changed now, so never the time of the old one, stored or not.
         (inner.time, inner.recorded) = (None, None);
     }

@@ -19,9 +19,12 @@
 //!   and the FUSE crate knows no jj-daemon.
 //! * **Kinds of waits map one to one** ([`wait_of`]), so a stuck large file
 //!   takes no thread from a listing or a small file.
-//! * **The end of the connection** ends every wait, also one that starts later
-//!   (see [`Workspace::cancel_pending`]). The session drops the file system
-//!   when it is over, and that tells the binary.
+//! * **The end of the connection** cancels each answer that the session waits
+//!   for (see [`Pending::canceller`]), and nothing else that uses the
+//!   workspace. The session drops the file system when it is over, and that
+//!   tells the binary.
+//!
+//! [`Pending::canceller`]: jjfsd::core_backends::Pending::canceller
 
 use std::convert::identity;
 use std::ffi::OsStr;
@@ -82,7 +85,11 @@ fn answer<T: 'static, U: 'static>(reply: Reply<T>, convert: fn(T) -> U) -> Answe
     match reply {
         Reply::Ready(result) => Answer::Ready(result.map(convert)),
         Reply::Pending(pending) => {
-            Answer::pending(wait_of(pending.kind()), move || pending.run().map(convert))
+            let (kind, cancel) = (wait_of(pending.kind()), pending.canceller());
+            match Answer::pending(kind, move || pending.run().map(convert)) {
+                Answer::Pending(answer) => Answer::Pending(answer.cancelled_by(cancel)),
+                ready => ready,
+            }
         }
     }
 }
@@ -149,10 +156,6 @@ impl ReadOperations for MountedWorkspace {
     fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
         self.workspace.releasedir(op, ino, fh)
     }
-
-    fn connection_ended(&self) {
-        self.workspace.cancel_pending();
-    }
 }
 
 /// Every change is refused, as the defaults do.
@@ -187,6 +190,31 @@ mod tests {
     use jjfsd::fake_cas::FakeCas;
 
     use super::*;
+
+    /// Another transport, or jjfsd's own work, goes on with the workspace.
+    #[test]
+    fn the_end_of_the_connection_is_not_the_end_of_the_workspace() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cas = Arc::new(FakeCas::new());
+        let tree = CommittedTree {
+            root: cas.insert_tree(Vec::new()),
+            cas,
+            workspace: WorkspaceRef::new("repo", "ws"),
+            marker: None,
+            times: None,
+            owner: UserContext::new(1, 1),
+        };
+        let workspace = tree.open(runtime.handle()).unwrap();
+        let (mounted, _over) = MountedWorkspace::new(workspace.clone());
+        mounted.connection_ended();
+        let op = OpContext::new(UserContext::new(1, 1));
+        let Reply::Pending(listing) =
+            workspace.opendir(&op, InodeId::ROOT, OpenFlags::new(libc::O_RDONLY))
+        else {
+            panic!("nothing to fetch");
+        };
+        listing.run().unwrap();
+    }
 
     /// On a mount a handle that stays shows as nothing but memory.
     #[test]

@@ -455,8 +455,9 @@ fn a_waiting_read_keeps_the_bytes_it_found() {
     let ReadPlan::Content(plan) = state.plan_read(at as u64, 20).unwrap() else {
         panic!("the end of the read is not here");
     };
-    let source = &file.f.workspace.source;
-    let held = state.fetch_content(plan, source, || true).unwrap();
+    let request = CancellationToken::new();
+    let source = file.f.workspace.source.for_request(&request);
+    let held = state.fetch_content(plan, &source, || true).unwrap();
     // One that goes on where the last read ended fetches a whole window.
     state.lock().unwrap().read_end = 3 * WINDOW as u64;
     file.read(3 * WINDOW, 10).unwrap();

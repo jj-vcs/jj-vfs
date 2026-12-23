@@ -1275,12 +1275,9 @@ impl Merge<'_, '_, '_> {
                 // A new node: whatever time was shown at this path for other
                 // content must not come back for this one.
                 self.overlay.clean_times().forget(path);
-                NewChild::File(Box::new(JjFile::clean(
-                    file_id,
-                    path.to_owned(),
-                    executable,
-                    size,
-                )))
+                let mut file = JjFile::clean(file_id, path.to_owned(), executable, size);
+                file.adopt_mode(self.overlay.modes());
+                NewChild::File(Box::new(file))
             }
             TreeEntryKind::Symlink { symlink_id, target } => {
                 // As for a file: no older time may come back for a new node.

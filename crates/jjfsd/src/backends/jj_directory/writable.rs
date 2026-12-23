@@ -821,7 +821,11 @@ impl JjDirectory {
                 } else {
                     format!("{}/{}", base.origin_path, entry.name)
                 };
-                let (kind, child) = super::tree_child(entry.kind, origin, attr);
+                let modes = context
+                    .extensions
+                    .get::<Arc<crate::overlay::Overlay>>()
+                    .map(|overlay| overlay.modes());
+                let (kind, child) = super::tree_child(entry.kind, origin, attr, modes);
                 let Some(directory) = self.hydrated_mut() else {
                     return;
                 };

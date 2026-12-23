@@ -38,6 +38,11 @@
 //! * **Messages** of refused requests are not compared, their codes are.
 //! * **The device number, `st_blocks`, `st_blksize`** and the `.jj` marker,
 //!   which names this mount's socket, are not looked at.
+//! * **No step** uses extended attributes, `statfs`, file locks or `mmap`.
+//! * **Reads** go through the page cache, so a fault in what jjfsd stored can
+//!   show only after a restart.
+//! * **A fault that both sides have** is no difference. Each side alone is
+//!   checked by the scenarios.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

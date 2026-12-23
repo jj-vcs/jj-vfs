@@ -29,6 +29,7 @@ use core_vfs::core_vfs::types::TimeOrNow;
 use super::super::AttrChanges;
 use super::super::Reply;
 use super::super::file::ChangePlan;
+use super::super::order::Held as HeldLock;
 use super::super::test_support::*;
 use super::*;
 use crate::cas::TreeId;
@@ -167,6 +168,15 @@ impl Open {
 
     fn append(&self, data: &[u8]) -> VfsResult<u32> {
         self.start_append(data).wait()
+    }
+
+    fn start_sync(&self, datasync: bool) -> Reply<()> {
+        let (ws, op) = (&self.f.workspace, &self.f.op);
+        ws.fsync(op, self.ino, self.fh, datasync)
+    }
+
+    fn sync(&self) -> VfsResult<()> {
+        self.start_sync(false).wait()
     }
 
     fn start_set(&self, changes: AttrChanges) -> Reply<BackendAttr> {
@@ -837,4 +847,106 @@ fn appends_at_the_same_time_keep_every_record() {
     records.sort_by_key(|record| record.split_once(':').unwrap().0);
     let expected = (0..THREADS).flat_map(|t| (0..RECORDS).map(move |r| format!("{t}:{r:03}")));
     assert!(records.into_iter().eq(expected));
+}
+
+/// How often the data directory and the index were flushed.
+fn flushes(files: &Files) -> (usize, usize) {
+    files.overlay.overlay_syncs()
+}
+
+#[test]
+fn an_fsync_flushes_what_a_changed_file_needs() {
+    let files = Files::new();
+    let file = files.open(TOLD);
+    // Nothing of a file of the tree is here.
+    ready(file.start_sync(false)).unwrap();
+    assert_eq!(flushes(&files), (0, 0));
+    file.write(0, b"X").unwrap();
+    for (n, datasync) in [(1, false), (2, true)] {
+        file.start_sync(datasync).wait().unwrap();
+        assert_eq!(flushes(&files), (n, n));
+    }
+    // The names of a directory, and of a workspace without a state directory.
+    let (ws, op) = (&files.f.workspace, &files.f.op);
+    let flags = OpenFlags::new(libc::O_RDONLY);
+    let root = ws.opendir(op, InodeId::ROOT, flags).wait().unwrap();
+    ws.fsyncdir(op, root.directory_handle).wait().unwrap();
+    assert_eq!(flushes(&files), (3, 3));
+    let bare = super::super::test_support::fixture();
+    let root = bare.workspace.opendir(&bare.op, InodeId::ROOT, flags);
+    let root = root.wait().unwrap().directory_handle;
+    ready(bare.workspace.fsyncdir(&bare.op, root)).unwrap();
+}
+
+#[test]
+fn an_fsync_needs_the_handle_of_the_file() {
+    let files = Files::new();
+    let (file, other) = (files.open(TOLD), files.open(RUN));
+    file.write(0, b"X").unwrap();
+    let wrong = Open {
+        fh: other.fh,
+        ..file.clone()
+    };
+    assert_eq!(wrong.sync().unwrap_err().errno(), libc::EBADF);
+    assert_eq!(flushes(&files), (0, 0));
+}
+
+/// No lock is held while the disk works: the file, and all others, can be read
+/// and changed.
+#[test]
+fn a_slow_fsync_holds_up_nobody() {
+    let files = Files::new();
+    let (file, other) = (files.open(TOLD), files.open(RUN));
+    file.write(0, b"X").unwrap();
+    let during = Arc::new(AtomicBool::new(false));
+    let (one, two, done) = (file.clone(), other.clone(), during.clone());
+    files.overlay.set_test_hook(Some(Arc::new(move |point| {
+        if point == "sync:taken" {
+            // The guard of the workspace, too, which would stop a checkout.
+            HeldLock::check_none();
+            let (one, two) = (one.clone(), two.clone());
+            let (sender, changes) = std::sync::mpsc::channel();
+            let change = move || {
+                one.write(1, b"Y")?;
+                one.chmod(0o755)?;
+                two.write(0, b"Z")?;
+                Ok(one.read())
+            };
+            std::thread::spawn(move || sender.send(change()));
+            assert_eq!(soon(&changes).unwrap(), b"XY23456789");
+            done.store(true, Ordering::SeqCst);
+        }
+    })));
+    let sync = pending(file.start_sync(false));
+    soon(&start(sync)).unwrap();
+    assert!(during.load(Ordering::SeqCst));
+    assert_eq!(flushes(&files), (1, 1));
+}
+
+/// What cannot be flushed is an error of this fsync. A later one tries again.
+#[test]
+fn an_fsync_that_fails_says_so() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let files = Files::new();
+    let file = files.open(TOLD);
+    file.write(0, b"X").unwrap();
+    let data = files.state.path().join("overlay/data");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Searchable, so the file opens, but the directory itself does not.
+    set_mode(0o300);
+    assert_eq!(file.sync().unwrap_err().errno(), libc::EACCES);
+    set_mode(0o700);
+    assert_eq!(flushes(&files), (0, 0));
+    file.sync().unwrap();
+    assert_eq!(flushes(&files), (1, 1));
+    // One that is given up before it starts flushes nothing.
+    let sync = pending(file.start_sync(false));
+    let cancel = sync.canceller();
+    cancel();
+    assert_cancelled(sync.run());
+    assert_eq!(flushes(&files), (1, 1));
 }

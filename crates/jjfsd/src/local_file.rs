@@ -109,8 +109,9 @@ pub(crate) struct LocalAttrs {
     uploaded: Option<FileId>,
     /// Created empty and not written yet: the staging file may not exist.
     pub(crate) unwritten: bool,
-    /// An `fsync` succeeded since the file turned dirty, so bytes in the
-    /// staging file were reported durable. A later write doesn't clear it:
+    /// An `fsync` succeeded, or was started (see [`LocalFile::start_sync`]),
+    /// since the file turned dirty, so bytes in the staging file were or will
+    /// be reported durable. A later write doesn't clear it:
     /// the bytes before that write still are. Only retiring the file does.
     fsynced: bool,
 }
@@ -648,18 +649,8 @@ impl LocalFile {
     /// Makes a dirty file's content durable (see the module docs). `datasync`
     /// syncs only the bytes and the size.
     pub fn sync(&mut self, overlay: Option<&Overlay>, datasync: bool) -> VfsResult<()> {
-        if !self.is_dirty() || self.local.unwritten {
-            // A clean file has nothing local. A file created and never
-            // written has no bytes (at most an empty staging file, which a
-            // snapshot walk made to pin it), and its name is only in memory.
+        let Some(file) = self.bytes_to_sync()? else {
             return Ok(());
-        }
-        let file = match &self.held {
-            // The open data file: its path may have been vacated by a checkout.
-            Some(held) => held.try_clone()?,
-            None => {
-                fs::File::open(self.staging_path()?).map_err(|error| self.staging_error(error))?
-            }
         };
         let synced = if datasync {
             file.sync_data()
@@ -680,6 +671,32 @@ impl LocalFile {
         overlay.sync_new_origins();
         self.local.fsynced = true;
         Ok(())
+    }
+
+    /// The first step of an fsync whose caller flushes the file itself, with no
+    /// lock held; `None` if there is nothing to flush. A copy made from now on
+    /// (see [`Self::unpin`]) is synced: the flush may cover the old file only.
+    pub fn start_sync(&mut self) -> VfsResult<Option<fs::File>> {
+        let file = self.bytes_to_sync()?;
+        self.local.fsynced |= file.is_some();
+        Ok(file)
+    }
+
+    fn bytes_to_sync(&self) -> VfsResult<Option<fs::File>> {
+        if !self.is_dirty() || self.local.unwritten {
+            // A clean file has nothing local. A file created and never
+            // written has no bytes (at most an empty staging file, which a
+            // snapshot walk made to pin it), and its name is only in memory.
+            return Ok(None);
+        }
+        let file = match &self.held {
+            // The open data file: its path may have been vacated by a checkout.
+            Some(held) => held.try_clone()?,
+            None => {
+                fs::File::open(self.staging_path()?).map_err(|error| self.staging_error(error))?
+            }
+        };
+        Ok(Some(file))
     }
 
     /// Writes all of `data`, or fails. The bytes before a failure may be in the

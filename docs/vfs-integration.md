@@ -107,7 +107,8 @@ exactly one, so a build cannot select both or neither by mistake. The
 read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
-directory, and refuses every new change, snapshot and checkout. The target
+directory. Files can change on it. It refuses every change of a name, `fsync`,
+snapshot and checkout. The target
 is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.

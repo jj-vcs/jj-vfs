@@ -346,3 +346,38 @@ fn a_reported_file_s_path_is_no_partner_path() {
     let published = private_bytes_at(&m, &root, "a.o", "p", "p");
     assert_eq!(published, Vec::<usize>::new());
 }
+
+/// Only bytes that are not there make a record worthless. If they cannot be
+/// looked at, the file would lose its path for good.
+#[test]
+fn a_start_that_cannot_look_at_the_bytes_fails_and_keeps_the_records() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (m, root) = mount("*.o\n");
+    m.write("x.o", b"bytes");
+    let dir = tempfile::tempdir().unwrap();
+    copy(m.env.state_dir.path(), dir.path());
+    let data = dir.path().join("overlay/data");
+    let index = || std::fs::read_to_string(dir.path().join("overlay/index")).unwrap();
+    let before = index();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Its names can be read, but nothing about the files.
+    set_mode(0o600);
+    let (signal, _receiver) = DirtySignal::new();
+    let started = Overlay::new(dir.path(), root.clone(), signal);
+    set_mode(0o700);
+    let error = started.map(drop).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
+    assert_eq!(index(), before);
+    let m = Mount::over(m.env.cas.clone(), root, dir);
+    assert_eq!(m.read("x.o"), b"bytes");
+}

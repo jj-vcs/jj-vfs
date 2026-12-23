@@ -1269,6 +1269,22 @@ fn can_mount() -> bool {
     false
 }
 
+/// The binary under test. The crate of the other one runs this file, too, and
+/// then it is that one, as a writable mount.
+fn jjfsd() -> Command {
+    let ours = option_env!("CARGO_BIN_EXE_jjfsd");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    match (ours, other) {
+        (Some(ours), _) => Command::new(ours),
+        (None, Some(other)) => {
+            let mut command = Command::new(other);
+            command.arg("--writable");
+            command
+        }
+        (None, None) => panic!("cargo builds one of the two"),
+    }
+}
+
 /// Starting, stopping and checking the `jjfsd` binary serving the daemon's
 /// workspace.
 impl Jjfsd {
@@ -1278,7 +1294,7 @@ impl Jjfsd {
 
     /// With `log`, jjfsd's debug log goes to that file instead of stderr.
     fn start_with_log(daemon: &Daemon, log: Option<&Path>) -> Jjfsd {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_jjfsd"));
+        let mut command = jjfsd();
         daemon.isolate(&mut command);
         if let Some(log) = log {
             command

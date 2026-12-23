@@ -593,3 +593,42 @@ fn a_crash_in_the_middle_of_a_first_change_leaves_a_whole_file() {
         }
     }
 }
+
+/// Wherever a change panics, the next jjfsd finds what was answered, and the
+/// file of the panic whole.
+#[test]
+fn a_panic_in_a_change_loses_nothing_after_a_restart() {
+    type Change = fn(&Target);
+    let changes: [(Change, &[u8]); 3] = [
+        (|target| target.write("a.txt", 0, b"X"), b"alpha"),
+        (|target| target.chmod("a.txt", 0o755), b"alpha"),
+        (|target| target.truncate("a.txt", 2), b"al"),
+    ];
+    let (cas, root) = write_support_dirs::fixture();
+    for (change, kept) in changes {
+        for step in ["change:kept", "change:recorded"] {
+            let state = tempfile::tempdir().unwrap();
+            let target = Target::start(&cas, &root, state.path());
+            let other = "src/lib.rs";
+            let mut expected = target.read(other).unwrap();
+            target.write(other, 0, b"!");
+            expected[0] = b'!';
+            target.overlay.set_test_hook(Some(Arc::new(move |point| {
+                assert!(point != step, "on purpose");
+            })));
+            let call = std::panic::AssertUnwindSafe(|| change(&target));
+            assert!(std::panic::catch_unwind(call).is_err(), "{step}");
+            target.overlay.set_test_hook(None);
+            assert_eq!(target.read(other).unwrap(), expected, "{step}");
+            drop(target);
+            let shown = same_in_both(&cas, &root, state.path());
+            assert_eq!(shown[other].3, expected, "{step}");
+            let kept = if step == "change:kept" {
+                b"alpha"
+            } else {
+                kept
+            };
+            assert_eq!(shown["a.txt"].3, kept, "{step}");
+        }
+    }
+}

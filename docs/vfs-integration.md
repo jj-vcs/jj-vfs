@@ -355,8 +355,13 @@ line, until a restart. For a directory that includes every lookup in it. All
 other inodes go on. In the legacy binary a panic under the store lock fails the
 whole mount in this way.
 
-**Open:** what happens with writes. A change can lock several inodes, and a panic
-then poisons all of them. A snapshot must not skip a file that it can't read.
+A change can lock several inodes, and a panic then poisons all of them. So
+after a panic in a change the [workspace](../crates/jjfsd/src/core_backends/workspace.rs)
+takes no further one: each gets `EROFS` until a restart. Reads, `fsync` and the
+connection to jj-daemon go on. The restart finds every write that was answered.
+A panic in a read ends no writes.
+
+**To do:** a snapshot must fail on a file that it can't read, never skip it.
 
 ### A stalled object read
 

@@ -510,6 +510,17 @@ impl InodeStates {
         }
     }
 
+    /// The directories with a name for `ino`; none if it is gone. Takes the
+    /// lock of the inode.
+    pub(super) fn parents(&self, ino: InodeId) -> Vec<InodeId> {
+        let Some(inode) = self.store.get_inode(ino) else {
+            return Vec::new();
+        };
+        // After a panic the parents may be wrong, but no worse than none.
+        let inode = inode.lock().unwrap_or_else(PoisonError::into_inner);
+        inode.parents.clone()
+    }
+
     /// Whether a directory has a name for `ino`. `None` if the store does not
     /// have it. Takes the lock of the inode, and an error if a panic left that.
     pub(super) fn is_named(&self, ino: InodeId) -> Option<VfsResult<bool>> {

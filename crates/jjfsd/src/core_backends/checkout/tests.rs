@@ -47,6 +47,8 @@ struct Kernel {
     told: Mutex<Vec<String>>,
     /// How many more flushes run into their limit.
     late: AtomicUsize,
+    /// Refuses this inode in as many flushes.
+    refuses: Mutex<Option<(InodeId, usize)>>,
     /// Hears of each flush as it begins.
     flushing: Option<mpsc::Sender<()>>,
 }
@@ -69,6 +71,14 @@ impl Kernel {
         }
     }
 
+    /// Refuses `ino` in the next `times` flushes.
+    fn refusing(ino: InodeId, times: usize) -> Self {
+        Self {
+            refuses: Some((ino, times)).into(),
+            ..Self::default()
+        }
+    }
+
     fn told(&self) -> Vec<String> {
         std::mem::take(&mut *self.told.lock().unwrap())
     }
@@ -83,6 +93,10 @@ impl KernelCaches for Kernel {
         self.note(format!("{parent}/{}", name.display()));
     }
 
+    fn lookups(&self, parent: InodeId) {
+        self.note(format!("lookups {parent}"));
+    }
+
     fn attributes(&self, ino: InodeId) {
         self.note(format!("attributes {ino}"));
     }
@@ -91,8 +105,18 @@ impl KernelCaches for Kernel {
         self.note(format!("inode {ino}"));
     }
 
+    fn refused(&self) -> Option<InodeId> {
+        self.refuses.lock().unwrap().map(|(ino, _)| ino)
+    }
+
     fn flush(&self, limit: Duration) -> VfsResult<()> {
         self.note("flush".to_owned());
+        if let Some((_, times)) = &mut *self.refuses.lock().unwrap()
+            && *times > 0
+        {
+            *times -= 1;
+            return Err(VfsError::from_errno(libc::EBUSY));
+        }
         if let Some(flushing) = &self.flushing {
             flushing.send(()).ok();
         }

@@ -204,6 +204,16 @@ impl WriteOperations for MountedWorkspace {
         answer(self.workspace.mkdir(op, parent, name, mode), identity)
     }
 
+    fn symlink(
+        &self,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        target: &OsStr,
+    ) -> Answer<EntryResult> {
+        answer(self.workspace.symlink(op, parent, name, target), identity)
+    }
+
     fn unlink(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
         answer(self.workspace.unlink(op, parent, name), identity)
     }

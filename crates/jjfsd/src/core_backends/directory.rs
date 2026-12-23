@@ -36,8 +36,8 @@
 //! * **Directories without a tree** are made here or by an earlier jjfsd, and
 //!   have their listing from the start. What an earlier jjfsd left in one that
 //!   has a tree is there when its listing first shows (see [`super::restore`]).
-//! * **Files can be made, and files and symlinks removed** (see
-//!   [`super::names`]). Every other change fails with `EROFS`.
+//! * **Entries can be made and removed** (see [`super::names`]), and the mode
+//!   and the times set. Every other change fails with `EROFS`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -180,14 +180,14 @@ pub(super) struct Inner {
 }
 
 #[derive(Clone, Copy)]
-struct Times {
-    atime: SystemTime,
-    mtime: SystemTime,
-    ctime: SystemTime,
+pub(super) struct Times {
+    pub(super) atime: SystemTime,
+    pub(super) mtime: SystemTime,
+    pub(super) ctime: SystemTime,
 }
 
 impl Times {
-    fn all(time: SystemTime) -> Self {
+    pub(super) fn all(time: SystemTime) -> Self {
         Self {
             atime: time,
             mtime: time,
@@ -839,10 +839,10 @@ impl DirectoryBackend for DirectoryBinding {
     fn symlink(
         &mut self,
         _context: &FsContext<'_>,
-        _link_name: &OsStr,
-        _target: &OsStr,
+        link_name: &OsStr,
+        target: &OsStr,
     ) -> VfsResult<InodeId> {
-        Err(read_only())
+        self.change_names(|directory| directory.make_symlink(link_name, target))
     }
 
     /// Needs no tree: a stat of a directory never asks jj-daemon.

@@ -36,6 +36,7 @@ mod join;
 mod limit;
 mod merge;
 mod moved_times;
+mod reserved;
 
 /// The kernel, as far as a checkout sees it.
 #[derive(Default)]

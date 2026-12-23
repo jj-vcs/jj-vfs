@@ -251,10 +251,10 @@ impl<F: WriteOperations> ReadWrite<F> {
         }
     }
 
-    /// See [`ReadOnly::end_reads_of_killed_programs`]. A write of a killed
-    /// program goes on, also while it waits.
-    pub fn end_reads_of_killed_programs(&self) {
-        self.reads.end_reads_of_killed_programs();
+    /// See [`ReadOnly::end_waits_of_killed_programs`]. A change of a
+    /// killed program goes on, also while it waits.
+    pub fn end_waits_of_killed_programs(&self) {
+        self.reads.end_waits_of_killed_programs();
     }
 
     fn fs(&self) -> &F {

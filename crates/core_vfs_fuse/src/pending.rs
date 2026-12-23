@@ -35,8 +35,9 @@
 //!   [`Pending::cancelled_by`]) or by the file system (see
 //!   [`ReadOperations::connection_ended`]), and is waited for. An unmount alone
 //!   ends nothing: programs that still use the mount get their answers.
-//! * **A program that was killed** in a read holds up the end of the connection
-//!   until it has its answer. [`Waiters::end_reads`] ends such reads.
+//! * **A program that was killed** while it waits holds up the end of the
+//!   connection until it has its answer. [`Waiters::end_waits`] ends such
+//!   waits.
 //!
 //! [`ReadOperations::connection_ended`]: crate::ReadOperations::connection_ended
 
@@ -109,10 +110,10 @@ impl<T> Answer<T> {
 /// The rest of an operation that has to wait.
 ///
 /// * **It must end by its own deadline.** Nothing else ends it by itself while
-///   the connection lives, and a program that was killed in a read may not be
-///   gone before its answer: the kernel waits for it, and the session for the
-///   kernel. A daemon that is to end can end such reads (see
-///   [`ReadOnly::end_reads_of_killed_programs`]).
+///   the connection lives, and a program that was killed may not be gone before
+///   its answer: the kernel waits for it, and the session for the kernel. A
+///   daemon that is to end can end such waits, but for changes (see
+///   [`ReadOnly::end_waits_of_killed_programs`]).
 /// * **It must end soon after the connection does.** [`Self::cancelled_by`] or
 ///   [`ReadOperations::connection_ended`] is there to cancel it. The end of a
 ///   session waits for every answer that has started, without a limit. One may
@@ -120,7 +121,7 @@ impl<T> Answer<T> {
 /// * It may never run: an answer is dropped if the connection ends first. So it
 ///   must not hold anything that only running it would settle.
 ///
-/// [`ReadOnly::end_reads_of_killed_programs`]: crate::ReadOnly::end_reads_of_killed_programs
+/// [`ReadOnly::end_waits_of_killed_programs`]: crate::ReadOnly::end_waits_of_killed_programs
 /// [`ReadOperations::connection_ended`]: crate::ReadOperations::connection_ended
 #[must_use = "the operation is given up unless it runs"]
 pub struct Pending<T> {
@@ -130,8 +131,8 @@ pub struct Pending<T> {
 }
 
 impl<T> Pending<T> {
-    /// Calls `cancel` if the connection ends while this answer runs, or if it
-    /// is a read of a killed program that a daemon ends. So a file system that
+    /// Calls `cancel` if the connection ends while this answer runs, or if a
+    /// daemon ends the wait of a killed program for it. So a file system that
     /// outlives the connection can give up this one wait and keep the others:
     /// its own work, and what other transports ask.
     ///
@@ -173,12 +174,12 @@ struct Waiting {
     number: u64,
     job: Job,
     cancel: Option<Cancel>,
-    reader: Option<u32>,
+    asker: Option<u32>,
 }
 
 struct Running {
     cancel: Cancel,
-    reader: Option<u32>,
+    asker: Option<u32>,
 }
 
 #[derive(Default)]
@@ -218,12 +219,12 @@ impl Shared {
                     number,
                     job,
                     cancel,
-                    reader,
+                    asker,
                 } = next;
                 // Under the same lock, so `close` finds the job in one place or
                 // the other.
                 if let Some(cancel) = cancel {
-                    queue.running.insert(number, Running { cancel, reader });
+                    queue.running.insert(number, Running { cancel, asker });
                 }
                 drop(queue);
                 if catch_unwind(AssertUnwindSafe(job)).is_err() {
@@ -266,11 +267,11 @@ impl Waiters {
     /// Runs `job` on a thread of its own, as soon as one is free. Drops it if
     /// the session has ended.
     ///
-    /// `cancel` is called if the session ends while `job` runs. `reader` is the
-    /// thread that waits for the answer, if [`Self::end_reads`] may end it.
+    /// `cancel` is called if the session ends while `job` runs. `asker` is the
+    /// thread that waits for the answer, if [`Self::end_waits`] may end it.
     pub(crate) fn submit_for(
         &self,
-        reader: Option<u32>,
+        asker: Option<u32>,
         job: impl FnOnce() + Send + 'static,
         cancel: Option<Cancel>,
     ) {
@@ -287,7 +288,7 @@ impl Waiters {
                 number,
                 job: Box::new(job),
                 cancel,
-                reader,
+                asker,
             });
             if queue.waiting.len() <= queue.idle || queue.threads == self.0.limit {
                 self.0.changed.notify_one();
@@ -309,25 +310,25 @@ impl Waiters {
         }
     }
 
-    /// Ends the reads whose reader `is_gone`, and nothing else: drops those
-    /// that have not started, and cancels those that run.
-    pub(crate) fn end_reads(&self, is_gone: impl Fn(u32) -> bool) {
-        let mut readers: Vec<(u64, u32)> = {
+    /// Ends the jobs whose asker `is_gone`, and nothing else: drops those that
+    /// have not started, and cancels those that run.
+    pub(crate) fn end_waits(&self, is_gone: impl Fn(u32) -> bool) {
+        let mut askers: Vec<(u64, u32)> = {
             let queue = self.0.queue();
-            let waiting = queue.waiting.iter().map(|job| (job.number, job.reader));
-            let running = queue.running.iter().map(|(n, job)| (*n, job.reader));
+            let waiting = queue.waiting.iter().map(|job| (job.number, job.asker));
+            let running = queue.running.iter().map(|(n, job)| (*n, job.asker));
             waiting
                 .chain(running)
-                .filter_map(|(number, reader)| Some((number, reader?)))
+                .filter_map(|(number, asker)| Some((number, asker?)))
                 .collect()
         };
         // Not under the lock: it may take a while. A job that ends meanwhile is
         // not found below, as no other gets its number.
-        readers.retain(|(_, reader)| is_gone(*reader));
-        if readers.is_empty() {
+        askers.retain(|(_, asker)| is_gone(*asker));
+        if askers.is_empty() {
             return;
         }
-        let ends: HashSet<u64> = readers.into_iter().map(|(number, _)| number).collect();
+        let ends: HashSet<u64> = askers.into_iter().map(|(number, _)| number).collect();
         let (given_up, running) = {
             let mut queue = self.0.queue();
             let waiting = std::mem::take(&mut queue.waiting);

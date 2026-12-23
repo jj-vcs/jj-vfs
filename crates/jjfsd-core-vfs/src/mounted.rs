@@ -39,10 +39,12 @@ use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs_fuse::Answer;
+use core_vfs_fuse::AttrChanges;
 use core_vfs_fuse::DirectoryEntry;
 use core_vfs_fuse::ReadOperations;
 use core_vfs_fuse::Wait;
 use core_vfs_fuse::WriteOperations;
+use jjfsd::core_backends::AttrChanges as WorkspaceChanges;
 use jjfsd::core_backends::PendingKind;
 use jjfsd::core_backends::Reply;
 use jjfsd::core_backends::Workspace;
@@ -158,9 +160,57 @@ impl ReadOperations for MountedWorkspace {
     }
 }
 
-/// Every change is refused, as the defaults do.
+/// Files can change. Every change of a name is refused, as the defaults do.
 impl WriteOperations for MountedWorkspace {
-    /// No write was taken, so none can have failed.
+    fn open_with(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
+        Answer::Ready(self.open(op, ino, flags))
+    }
+
+    fn write(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _flags: OpenFlags,
+    ) -> Answer<u32> {
+        answer(self.workspace.write(op, ino, fh, offset, data), identity)
+    }
+
+    fn setattr(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: Option<FileHandle>,
+        changes: AttrChanges,
+    ) -> Answer<AttrResult> {
+        let changes = WorkspaceChanges {
+            perm: changes.perm,
+            uid: changes.uid,
+            gid: changes.gid,
+            size: changes.size,
+            atime: changes.atime,
+            mtime: changes.mtime,
+            ctime: changes.ctime,
+        };
+        answer(self.workspace.setattr(op, ino, fh, changes), identity)
+    }
+
+    fn fallocate(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+    ) -> Answer<()> {
+        let allocated = self.workspace.fallocate(op, ino, fh, offset, length, mode);
+        Answer::Ready(allocated)
+    }
+
+    /// Every write was answered with its own result, so none is left to report.
     fn flush(&self, _op: &OpContext, _ino: InodeId, _fh: FileHandle) -> Answer<()> {
         Answer::Ready(Ok(()))
     }

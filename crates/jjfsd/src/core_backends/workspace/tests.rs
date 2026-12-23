@@ -15,7 +15,9 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::clock::Clock;
@@ -459,4 +461,118 @@ fn a_cancel_ends_a_fetch_whose_result_another_request_has_brought() {
         "f"
     );
     cancel_ends(&f, &waits);
+}
+
+/// Runs `call` on a thread of its own.
+fn aside<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(call()));
+    receiver
+}
+
+/// Waits until `count` requests wait for a shared guard.
+fn until_waiting(ws: &Workspace, count: usize) {
+    let start = Instant::now();
+    while ws.guard.waiting().0 != count {
+        assert!(start.elapsed() < SOON, "{:?} wait", ws.guard.waiting());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn every_request_waits_for_a_change_that_takes_several_steps() {
+    let f = fixture();
+    let file = f.add_file(f.tree_file("f", b"", true));
+    let link = f.add_symlink(symlink(&f, "l", "f", true));
+    let (root, op) = (InodeId::ROOT, f.op);
+    let flags = OpenFlags::new(libc::O_RDONLY);
+    let opened = |ws: &Workspace| ws.open(&op, file, flags).unwrap().fh;
+    let (one, other) = (opened(&f.workspace), opened(&f.workspace));
+    type Request = Box<dyn FnOnce(&Arc<Workspace>) -> bool + Send>;
+    let requests: Vec<(&str, Request)> = vec![
+        (
+            "lookup",
+            Box::new(move |ws| ready(ws.lookup(&op, root, "f".as_ref())).is_ok()),
+        ),
+        (
+            "getattr",
+            Box::new(move |ws| ready(ws.getattr(&op, file)).is_ok()),
+        ),
+        (
+            "readlink",
+            Box::new(move |ws| ready(ws.readlink(&op, link)).is_ok()),
+        ),
+        (
+            "open",
+            Box::new(move |ws| ws.open(&op, file, flags).is_ok()),
+        ),
+        (
+            "read",
+            Box::new(move |ws| ready(ws.read(&op, file, one, 0, 1)).is_ok()),
+        ),
+        (
+            "release",
+            Box::new(move |ws| ws.release(&op, file, other).is_ok()),
+        ),
+        (
+            "opendir",
+            Box::new(move |ws| ready(ws.opendir(&op, root, flags)).is_ok()),
+        ),
+        (
+            "readdir",
+            Box::new(move |ws| ready(ws.readdir(&op, root, DIRECTORY_HANDLE, 0, 9)).is_ok()),
+        ),
+        (
+            "releasedir",
+            Box::new(move |ws| ws.releasedir(&op, root, DIRECTORY_HANDLE).is_ok()),
+        ),
+    ];
+    for (name, request) in requests {
+        let change = f.workspace.guard.exclusive();
+        let ws = Arc::clone(&f.workspace);
+        let answer = aside(move || request(&ws));
+        until_waiting(&f.workspace, 1);
+        assert!(answer.try_recv().is_err(), "{name}");
+        drop(change);
+        assert!(answer.recv_timeout(SOON).unwrap(), "{name}");
+    }
+}
+
+/// The guard is free while jj-daemon is asked, for whatever it is asked.
+#[test]
+fn a_change_does_not_wait_for_what_a_request_fetches() {
+    let f = tree_fixture(|_| Vec::new());
+    let unsized_file = f
+        .states
+        .stage_file(InodeId::ROOT, f.tree_file("s", b"size", false));
+    let unsized_file = unsized_file.unwrap().publish(&f.op.user);
+    let file = f
+        .states
+        .stage_file(InodeId::ROOT, f.tree_file("f", b"bytes", true));
+    let file = file.unwrap().publish(&f.op.user);
+    let link = symlink(&f, "l", "target", false);
+    let link = f.states.stage_symlink(InodeId::ROOT, link).unwrap();
+    let link = link.publish(&f.op.user);
+    let (ws, op) = (&f.workspace, &f.op);
+    let fh = ws
+        .open(op, file, OpenFlags::new(libc::O_RDONLY))
+        .unwrap()
+        .fh;
+
+    let hold = f.daemon.hold(|_, _| true);
+    let size = start(pending(ws.getattr(op, unsized_file)));
+    let target = start(pending(ws.readlink(op, link)));
+    let listing = start(pending(ws.lookup(op, InodeId::ROOT, "x".as_ref())));
+    let content = start(pending(ws.read(op, file, fh, 0, 5)));
+    hold.wait_for(4);
+    let change = {
+        let ws = Arc::clone(ws);
+        aside(move || drop(ws.guard.exclusive()))
+    };
+    change.recv_timeout(SOON).expect("the change waits");
+    drop(hold);
+    assert_eq!(self::size(soon(&size)), 4);
+    assert_eq!(soon(&target).unwrap(), "target");
+    assert!(matches!(soon(&listing), Ok(LookupResult::NotFound { .. })));
+    assert_eq!(soon(&content).unwrap(), b"bytes");
 }

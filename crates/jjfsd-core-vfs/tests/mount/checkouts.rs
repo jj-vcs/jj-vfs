@@ -369,7 +369,12 @@ fn writes_during_snapshots_and_checkouts_are_never_lost() {
         .collect();
     let mut slowest = Duration::ZERO;
     let rounds = 30;
-    for round in 0..rounds {
+    let begun = Instant::now();
+    // More if a writer is slow, so that each has written during many.
+    let slow = || written.iter().any(|n| n.load(Ordering::SeqCst) <= rounds);
+    let mut round = 0;
+    while round < rounds || (slow() && begun.elapsed() < PATIENCE) {
+        round += 1;
         let result = snapshot(&server, &mut session).unwrap();
         tree = with_changes(&server, &tree, &result);
         let root = tree.load(&server.daemon.fake);
@@ -384,7 +389,7 @@ fn writes_during_snapshots_and_checkouts_are_never_lost() {
         writer.join().unwrap();
     }
     let last: Vec<_> = written.iter().map(|n| n.load(Ordering::SeqCst)).collect();
-    eprintln!("MEASURED {last:?} writes during {rounds} checkouts, the slowest took {slowest:?}");
+    eprintln!("MEASURED {last:?} writes during {round} checkouts, the slowest took {slowest:?}");
     assert!(last.iter().all(|count| *count > rounds), "{last:?}");
     let on_the_mount = |place: &Place| -> Vec<u64> {
         let read = |name: &String| count_in(&fs::read(place.mount().join(name)).unwrap());

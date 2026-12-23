@@ -31,9 +31,12 @@ use crate::observe;
 use crate::observe::Node;
 use crate::subject::Subject;
 
-/// 1,000 bytes, enough to need more than one read of a small buffer.
+/// More than the kernel reads at once, so that some of its reads reach the
+/// file system at a non-zero offset.
+const LENGTH: usize = 300_000;
+
 fn pattern() -> Vec<u8> {
-    (0..1000).map(|i| (i % 251) as u8).collect()
+    (0..LENGTH).map(|i| (i % 251) as u8).collect()
 }
 
 fn tree() -> Tree {
@@ -76,10 +79,18 @@ fn file_content() {
             "the size of an empty file"
         );
 
-        // Byte ranges of the 1,000-byte file, by offset (pread).
+        // Byte ranges by offset (pread). The far one comes first: the kernel
+        // has none of it yet, and reads ahead only from where a read begins.
         let file = fs::File::open(subject.join("pattern.bin")).expect("open");
         let expected = pattern();
-        for (offset, length) in [(0usize, 10usize), (5, 100), (250, 3), (990, 10), (999, 1)] {
+        for (offset, length) in [
+            (200_000usize, 100usize),
+            (0, 10),
+            (5, 100),
+            (250, 3),
+            (LENGTH - 10, 10),
+            (LENGTH - 1, 1),
+        ] {
             let mut buffer = vec![0u8; length];
             let read = file.read_at(&mut buffer, offset as u64).expect("read_at");
             check_eq!(read, length, "bytes read at {offset}");
@@ -94,18 +105,25 @@ fn file_content() {
         // is empty too; none is an error.
         let mut buffer = vec![0u8; 50];
         check_eq!(
-            file.read_at(&mut buffer, 980).expect("across the end"),
+            file.read_at(&mut buffer, LENGTH as u64 - 20)
+                .expect("across the end"),
             20,
             "a read across the end is short"
         );
-        check_eq!(buffer[..20], expected[980..], "the bytes before the end");
         check_eq!(
-            file.read_at(&mut buffer, 1000).expect("at the end"),
+            buffer[..20],
+            expected[LENGTH - 20..],
+            "the bytes before the end"
+        );
+        check_eq!(
+            file.read_at(&mut buffer, LENGTH as u64)
+                .expect("at the end"),
             0,
             "a read at the end"
         );
         check_eq!(
-            file.read_at(&mut buffer, 5000).expect("past the end"),
+            file.read_at(&mut buffer, LENGTH as u64 + 4000)
+                .expect("past the end"),
             0,
             "a read past the end"
         );

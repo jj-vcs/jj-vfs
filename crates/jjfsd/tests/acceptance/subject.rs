@@ -456,6 +456,11 @@ impl Subject {
         &self.daemon.fake
     }
 
+    /// The socket that jjfsd was given for jj-daemon.
+    pub fn socket(&self) -> &Path {
+        &self.daemon.socket
+    }
+
     /// The mount's root.
     pub fn path(&self) -> &Path {
         &self.mount

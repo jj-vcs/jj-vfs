@@ -1460,6 +1460,37 @@ impl LocalFile {
         file
     }
 
+    /// Moves the bytes of this dirty file to the new file `path`, which exists
+    /// then, also if nothing was ever written. Not while an upload has them.
+    /// It shows the times `atime` and `mtime`, also after a restart.
+    pub fn move_bytes_to(
+        &mut self,
+        path: PathBuf,
+        (atime, mtime): (SystemTime, SystemTime),
+    ) -> VfsResult<()> {
+        let unwritten = self.local.unwritten;
+        let JjFileState::Dirty { staging, .. } = &mut self.state else {
+            return Err(VfsError::internal("a clean file has no bytes to move"));
+        };
+        match fs::rename(&*staging, &path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && unwritten => {
+                fs::File::create_new(&path)?;
+            }
+            moved => moved?,
+        }
+        *staging = path;
+        self.local.unwritten = false;
+        self.local.atime = Some(atime);
+        self.local.mtime = Some(mtime);
+        let times = fs::FileTimes::new().set_accessed(atime);
+        let bytes = OpenOptions::new().write(true).open(self.staging_path()?);
+        let stored = bytes.and_then(|bytes| bytes.set_times(times.set_modified(mtime)));
+        if let Err(error) = stored {
+            tracing::warn!("cannot keep the times of a file for a restart: {error}");
+        }
+        Ok(())
+    }
+
     /// Makes this dirty file an overlay file (an ignored entry): its bytes
     /// move to `path` under the overlay directory, it takes no generation any
     /// more, and its times move with it. Returns how the index records it;

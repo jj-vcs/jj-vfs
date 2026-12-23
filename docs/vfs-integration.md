@@ -653,6 +653,8 @@ others. A test shows each on both.
 | An edited file that was renamed, after a crash | Its bytes go to `lost-*` | Served at the new name |
 | A new file, directory or symlink called `.git` or `.jj`, and all below it | A change, and jj-daemon refuses every snapshot with it | Ignored. If the default jjfsd uses the state directory later, it is a change again |
 | A file that was renamed to `.gitignore`, until the next snapshot | Its rules are not known, so no new file is ignored | Its rules count at once |
+| A name of a hard link that is not ignored any more, after the snapshot that gives it a file of its own | Shows the time of that snapshot | Shows the times of the link: nobody wrote to it |
+| Such a name that can't get a file of its own, for a full disk say | The snapshot leaves it out, and only the log says so | The snapshot fails and names the path |
 
 ### Sync and durability
 

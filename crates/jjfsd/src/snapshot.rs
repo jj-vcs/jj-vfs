@@ -1033,8 +1033,8 @@ fn split_links(nodes: &mut impl Nodes, overlay: &Overlay) -> bool {
                     return Err(VfsError::internal("a directory has no hard links"));
                 }
             };
-            nodes.split_off(ino, parent, &name, copy, generation)?;
-            classifier.finish_split(ino, parent, &name);
+            let recorded = nodes.split_off(ino, parent, &name, copy, generation)?;
+            classifier.finish_split(ino, parent, &name, recorded);
             // The kernel knows the name as the shared inode, whose link
             // count dropped.
             overlay.queue_name_change(parent, name.clone(), ino);
@@ -1048,6 +1048,7 @@ fn split_links(nodes: &mut impl Nodes, overlay: &Overlay) -> bool {
                      until a later snapshot",
                     name.to_string_lossy()
                 );
+                nodes.not_split(parent, &name, error);
             }
         }
     }

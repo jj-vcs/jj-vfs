@@ -198,7 +198,7 @@ impl Nodes for LockedNodes<'_, '_, '_> {
         name: &OsStr,
         copy: SplitCopy,
         generation: u64,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<bool> {
         let child = match copy {
             SplitCopy::File(file) => NewChild::File(Box::new(JjFile::with(*file))),
             SplitCopy::Symlink(state) => NewChild::Symlink(Box::new(JjSymlink::with(state))),
@@ -214,7 +214,8 @@ impl Nodes for LockedNodes<'_, '_, '_> {
         self.register(parent, name, new)?;
         self.locked
             .get_mut(ino)?
-            .add_remove_parent(None, Some(parent))
+            .add_remove_parent(None, Some(parent))?;
+        Ok(false)
     }
 
     fn listing(&self, path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>> {

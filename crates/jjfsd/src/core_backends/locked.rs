@@ -37,6 +37,7 @@ use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::types::FileType;
@@ -52,6 +53,7 @@ use super::symlink::SymlinkState;
 use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
 use crate::cas::TreeId;
+use crate::classify::index_error;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
 use crate::nodes::DirectoryNode;
@@ -62,6 +64,7 @@ use crate::nodes::SplitCopy;
 use crate::overlay::Overlay;
 use crate::overlay::TreeListing;
 use crate::overlay_index::Persist;
+use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;
 
 /// The nodes of a workspace that nobody else changes meanwhile.
@@ -84,6 +87,8 @@ pub(super) struct LockedNodes<'a> {
     names: HashMap<INodeNo, (INodeNo, OsString)>,
     /// What could not be read.
     failed: Option<INodeNo>,
+    /// Why a name is still a link, although it is not ignored any more.
+    unsplit: Option<VfsError>,
 }
 
 impl<'a> LockedNodes<'a> {
@@ -104,6 +109,7 @@ impl<'a> LockedNodes<'a> {
             current: None,
             names: HashMap::new(),
             failed: None,
+            unsplit: None,
         }
     }
 
@@ -114,6 +120,11 @@ impl<'a> LockedNodes<'a> {
 
     pub(super) fn into_missed(self) -> Missed {
         self.missed.into_inner()
+    }
+
+    /// Fails if a name could not get a file of its own.
+    pub(super) fn check_splits(&mut self) -> VfsResult<()> {
+        self.unsplit.take().map_or(Ok(()), Err)
     }
 
     /// `error`, which the walk ended with, with the path of the node that could
@@ -273,6 +284,8 @@ impl Nodes for LockedNodes<'_> {
         Err(super::read_only())
     }
 
+    /// The record of the link gives way to that of the new node in one step, so
+    /// a kill finds one or the other.
     fn split_off(
         &mut self,
         ino: INodeNo,
@@ -280,25 +293,70 @@ impl Nodes for LockedNodes<'_> {
         name: &OsStr,
         copy: SplitCopy,
         generation: u64,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<bool> {
+        let overlay = self.overlay;
+        let classifier = overlay.classifier();
+        overlay.test_point("split:begin");
         let Some(Node::Directory(directory)) = self.node(parent)? else {
             return Err(VfsError::internal("not a workspace directory"));
         };
         let (old, dir) = (InodeId::from(ino), InodeId::from(parent));
+        let path = classifier.dir_path(parent);
+        let path = path.ok_or_else(|| VfsError::internal("a directory without a path"))?;
+        let path = join_path(&path, &name.to_string_lossy());
+        let registration = self.states.reserve(dir)?;
+        let new = registration.ino().into();
         let node = match copy {
-            SplitCopy::File(file) => {
-                let name = name.to_string_lossy();
-                Node::File(Arc::new(FileState::local(*file, dir, &name)))
+            SplitCopy::File(mut file) => {
+                let link = self.file(ino)?.map(|mut link| link.dirty_attr(&RealClock));
+                let link = link.ok_or_else(|| VfsError::internal("the link is no file"))??;
+                let bytes = overlay.new_ignored_path();
+                file.move_bytes_to(bytes.clone(), (link.atime, link.mtime))?;
+                overlay.test_point("split:kept");
+                let recorded = classifier.record_change(&path, &file.overlay_entry(&bytes), new);
+                if let Err(error) = recorded {
+                    // Nothing names them, and the link has its own.
+                    if let Err(error) = std::fs::remove_file(&bytes) {
+                        tracing::warn!("cannot remove {}: {error}", bytes.display());
+                    }
+                    return Err(index_error(&error));
+                }
+                file.own_bytes_by(overlay.classifier_handle());
+                Node::File(Arc::new(FileState::local(
+                    *file,
+                    dir,
+                    &name.to_string_lossy(),
+                )))
             }
             SplitCopy::Symlink(symlink) => {
+                let target = symlink.target().unwrap_or_default().to_owned();
+                let entry = Persist {
+                    kind: PersistKind::Symlink,
+                    data: target,
+                    perm: None,
+                };
+                let recorded = classifier.record_changed_link(&path, &entry, new);
+                recorded.map_err(|error| index_error(&error))?;
                 Node::Symlink(Arc::new(SymlinkState::with(symlink, None)))
             }
         };
-        let registration = self.states.reserve(dir)?;
+        overlay.test_point("split:recorded");
         let new = self.states.publish_local(dir, registration, node)?;
-        directory.split(self.overlay.classifier(), name, (old, new), generation)?;
+        directory.split(classifier, name, (old, new), generation)?;
         self.states.remove_name(old, dir);
-        Ok(())
+        overlay.test_point("split:done");
+        Ok(true)
+    }
+
+    /// Fails the snapshot, which would leave out a change: see
+    /// [`Self::check_splits`].
+    fn not_split(&mut self, parent: INodeNo, name: &OsStr, error: VfsError) {
+        let dir = self.overlay.classifier().dir_path(parent);
+        let path = join_path(&dir.unwrap_or_default(), &name.to_string_lossy());
+        let text = format!("cannot give {path}, which is not ignored any more, its own file");
+        let named = VfsError::new(error.kind(), format!("{text}: {error}"));
+        let named = named.with_errno(error.errno());
+        self.unsplit.get_or_insert(named);
     }
 
     fn listing(&self, path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>> {

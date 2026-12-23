@@ -58,6 +58,7 @@ mod rename;
 mod restore;
 mod retire;
 mod snapshot;
+mod start;
 mod symlink;
 #[cfg(test)]
 mod test_support;

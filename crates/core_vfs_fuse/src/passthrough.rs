@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The FUSE passthrough decision of the adapter: when an open may be
-//! served by the kernel straight from a local backing file, and what happens
-//! when the kernel refuses.
+//! FUSE passthrough: when an open may be served by the kernel straight from a
+//! local backing file, and what happens when the kernel refuses.
 //!
-//! * Passthrough bypasses the daemon's write path, so a backend offers it only
-//!   for overlay files (see [`BackingFile`]); every other open takes the
-//!   standard path, always.
+//! * Passthrough bypasses the file system's write path, so which files may use
+//!   it is the file system's decision (see [`BackingFiles`]). An open without
+//!   an offer takes the standard path, always.
 //! * The kernel refuses to mix passthrough and normal opens of one inode: the
 //!   later open fails with `EIO`. So an inode is on one path at a time. While a
 //!   normal open of it is live, no backing file is offered; while a
@@ -46,10 +45,8 @@
 //!   the handles using it and dropped at the last `release`. Its identity
 //!   (device and inode of the file) is kept too: a later offer for a different
 //!   file is refused, never silently redirected.
-//! * No fuser types here (only [`OpenSink`] touches the reply), so the fallback
-//!   is testable without a mount or privileges.
-//!
-//! [`BackingFile`]: crate::filesystem::BackingFile
+//! * [`Passthrough`] uses no fuser types (only [`OpenSink`] touches the reply),
+//!   so the fallback is testable without a mount or privileges.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -64,10 +61,46 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::filesystem::BackingFile;
-use crate::types::FileHandle;
-use crate::types::INodeNo;
-use crate::types::OpenFlags;
+use core_vfs::core_vfs::op_context::OpContext;
+use core_vfs::core_vfs::types::FileHandle;
+use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::types::OpenFlags;
+
+use crate::operations::Operations;
+
+/// The files that opens may be served from without the file system.
+///
+/// The contract:
+/// * A file holds exactly the bytes the mount shows for the inode, and keeps
+///   doing so for as long as a handle is open. Reads and writes of a handle
+///   that uses it never reach [`Operations`], and nothing reports them, so the
+///   file system keeps no other copy and answers `getattr` from this file.
+/// * `O_TRUNC` arrives as a `setattr` of the size, which must be applied to
+///   this file, like every other `setattr`.
+/// * The open mode of the file protects nothing: the kernel opens it again with
+///   the caller's flags and the daemon's credentials.
+/// * Offer one file for every open of an inode, or none. While a handle uses a
+///   file, another one offered for its inode fails that open with `EBUSY`.
+/// * The kernel may refuse a file (it needs `CAP_SYS_ADMIN`, and a file system
+///   that is not stacked). The open is then served through [`Operations`].
+/// * [`Operations::release`] still comes for each handle, after the kernel gave
+///   up the file if it was the inode's last one.
+pub trait BackingFiles: Send + Sync {
+    /// The file for an open or create of `ino` that the file system just
+    /// answered. Asked only when the open may use one.
+    fn offer(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags) -> Option<File>;
+
+    /// The file offered for this open is not used, and the open is served
+    /// through [`Operations`]. No other open of the inode is answered
+    /// meanwhile, so this must not answer or wait for one.
+    fn unused(&self, caller: &OpContext, ino: InodeId);
+
+    /// The open was failed after the file system answered it as `fh`. The
+    /// kernel does not know this handle and will not release it. If the open
+    /// `created` the file, the kernel has no reference from it either. Called
+    /// before the caller hears of the failure, so before the session can end.
+    fn refused(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, created: bool);
+}
 
 /// The reply to one `open`, as far as passthrough is concerned.
 pub(crate) trait OpenSink {
@@ -87,8 +120,7 @@ pub(crate) trait OpenSink {
     fn refuse(self, errno: i32);
 }
 
-/// The open was failed (see the module docs); the backend's handle for it
-/// must be released, because the kernel never learns of it.
+/// The open was failed (see the module docs).
 #[derive(Debug)]
 pub(crate) struct OpenRefused;
 
@@ -106,19 +138,28 @@ enum HandleKind {
 }
 
 struct State<B> {
-    by_inode: HashMap<INodeNo, Registered<B>>,
+    by_inode: HashMap<InodeId, Registered<B>>,
     /// Open handles of each inode that took the standard path.
-    normal_opens: HashMap<INodeNo, usize>,
-    handles: HashMap<FileHandle, (INodeNo, HandleKind)>,
+    normal_opens: HashMap<InodeId, usize>,
+    /// The path of each handle, and how often it was given out. A file system
+    /// may give two inodes the same number, and two opens of one the same
+    /// handle; those are on one path, like all opens of an inode.
+    handles: HashMap<(InodeId, FileHandle), (HandleKind, usize)>,
     /// Inodes that were on passthrough since their last normal open: pages
     /// the kernel cached before that may predate writes it never saw.
-    stale_pages: HashSet<INodeNo>,
+    stale_pages: HashSet<InodeId>,
     /// Inodes whose backing file the kernel refused for a reason that depends
     /// on the file, so asking again would fail again.
-    unsupported: HashSet<INodeNo>,
+    unsupported: HashSet<InodeId>,
     /// Devices (`st_dev`) whose files the kernel refused with `ELOOP`: the
     /// filesystem is stacked too deep, so every file on it fails the same way.
     refused_devices: HashSet<u64>,
+}
+
+impl<B> State<B> {
+    fn track(&mut self, ino: InodeId, fh: FileHandle, kind: HandleKind) {
+        self.handles.entry((ino, fh)).or_insert((kind, 0)).1 += 1;
+    }
 }
 
 /// Bounds `State::unsupported`; forgetting an inode only costs a retry.
@@ -135,7 +176,7 @@ fn is_deterministic(errno: i32) -> bool {
 
 /// Passthrough state of one session.
 pub(crate) struct Passthrough<B> {
-    active: Arc<AtomicBool>,
+    active: AtomicBool,
     state: Mutex<State<B>>,
     /// When a registration error was last logged, for the rate limit.
     last_warning: Mutex<Option<Instant>>,
@@ -150,10 +191,10 @@ fn identity(file: &File) -> io::Result<(u64, u64)> {
 }
 
 impl<B> Passthrough<B> {
-    /// `active` is shared with whoever reports the state (the mount session).
-    pub(crate) fn new(active: Arc<AtomicBool>) -> Self {
+    /// Off until [`Self::set_active`].
+    pub(crate) fn new() -> Self {
         Self {
-            active,
+            active: AtomicBool::new(false),
             state: Mutex::new(State {
                 by_inode: HashMap::new(),
                 normal_opens: HashMap::new(),
@@ -183,7 +224,7 @@ impl<B> Passthrough<B> {
     /// kernel would refuse to mix with), or the inode already has a
     /// registration that the open must reuse, whatever the session state.
     /// An inode whose file the kernel refused for good is not asked again.
-    pub(crate) fn wants_offer(&self, ino: INodeNo) -> bool {
+    pub(crate) fn wants_offer(&self, ino: InodeId) -> bool {
         let state = self.state();
         state.by_inode.contains_key(&ino)
             || (self.is_active()
@@ -204,8 +245,8 @@ impl<B> Passthrough<B> {
         }
     }
 
-    /// Replies to an open of `ino` as handle `fh` with `flags`, using
-    /// `offer` if the rules allow. `Err` means the open was failed (the sink
+    /// Replies to an open of `ino` as handle `fh`, using `offer` if the
+    /// rules allow. `Err` means the open was failed (the sink
     /// got `refuse`) and `fh` is not tracked.
     ///
     /// The state lock is held across the registration and the reply on
@@ -217,12 +258,11 @@ impl<B> Passthrough<B> {
     pub(crate) fn open<S: OpenSink<Backing = B>>(
         &self,
         sink: S,
-        ino: INodeNo,
+        ino: InodeId,
         fh: FileHandle,
-        flags: OpenFlags,
-        offer: Option<BackingFile>,
+        offer: Option<File>,
     ) -> Result<(), OpenRefused> {
-        self.open_with(sink, ino, fh, flags, offer, || {})
+        self.open_with(sink, ino, fh, offer, || {}, || {})
     }
 
     /// [`Self::open`], calling `unused` if an offer was made and the open is
@@ -231,18 +271,21 @@ impl<B> Passthrough<B> {
     /// open can register the inode between the decision and the call: the
     /// backend may then release what it held for the offer. It must not call
     /// back into this module.
+    ///
+    /// If the open is failed, `refused` runs first, without the lock: the file
+    /// system must release `fh`, because the kernel never learns of it. Until
+    /// the sink is used up the request is open, and the session cannot end.
     pub(crate) fn open_with<S: OpenSink<Backing = B>>(
         &self,
         sink: S,
-        ino: INodeNo,
+        ino: InodeId,
         fh: FileHandle,
-        flags: OpenFlags,
-        offer: Option<BackingFile>,
+        offer: Option<File>,
         unused: impl FnOnce(),
+        refused: impl FnOnce(),
     ) -> Result<(), OpenRefused> {
         let mut state = self.state();
         let offered = offer.is_some();
-        let offer = offer.filter(|offer| offer.permits(flags));
 
         if state.by_inode.contains_key(&ino) {
             // The inode is on passthrough: this open joins it, even if the
@@ -250,7 +293,7 @@ impl<B> Passthrough<B> {
             // different file is refused instead of redirected, and not served
             // normally either: the kernel fails a normal open of an inode with
             // a backing file with `EIO`, so say what is wrong instead.
-            let offered = offer.as_ref().map(|offer| identity(&offer.file));
+            let offered = offer.as_ref().map(identity);
             let same = match offered {
                 None => true,
                 Some(Ok(offered)) => state
@@ -265,12 +308,14 @@ impl<B> Passthrough<B> {
                     "a backend offered another backing file for an inode that is open \
                      through passthrough; failing this open with EBUSY"
                 );
+                drop(state);
+                refused();
                 sink.refuse(libc::EBUSY);
                 return Err(OpenRefused);
             }
             let registered = state.by_inode.get_mut(&ino).expect("checked above");
             registered.handles += 1;
-            state.handles.insert(fh, (ino, HandleKind::Passthrough));
+            state.track(ino, fh, HandleKind::Passthrough);
             sink.reply(state.by_inode.get(&ino).map(|r| &r.backing), false);
             return Ok(());
         }
@@ -280,7 +325,7 @@ impl<B> Passthrough<B> {
             && !state.unsupported.contains(&ino);
         let usable = usable
             && offer.as_ref().is_none_or(|offer| {
-                identity(&offer.file).map_or(true, |(dev, _)| !state.refused_devices.contains(&dev))
+                identity(offer).map_or(true, |(dev, _)| !state.refused_devices.contains(&dev))
             });
         let Some(offer) = offer.filter(|_| usable) else {
             if offered {
@@ -289,8 +334,8 @@ impl<B> Passthrough<B> {
             self.open_normally(state, sink, ino, fh);
             return Ok(());
         };
-        let registered = identity(&offer.file).and_then(|identity| {
-            sink.open_backing(&offer.file).map(|backing| Registered {
+        let registered = identity(&offer).and_then(|identity| {
+            sink.open_backing(&offer).map(|backing| Registered {
                 backing,
                 identity,
                 handles: 1,
@@ -298,15 +343,14 @@ impl<B> Passthrough<B> {
         });
         match registered {
             Ok(registered) => {
-                state.handles.insert(fh, (ino, HandleKind::Passthrough));
+                state.track(ino, fh, HandleKind::Passthrough);
                 state.stale_pages.insert(ino);
                 let registered = state.by_inode.entry(ino).or_insert(registered);
                 sink.reply(Some(&registered.backing), false);
             }
             Err(error) => {
                 let device_refused = error.raw_os_error() == Some(libc::ELOOP)
-                    && identity(&offer.file)
-                        .is_ok_and(|(dev, _)| state.refused_devices.insert(dev));
+                    && identity(&offer).is_ok_and(|(dev, _)| state.refused_devices.insert(dev));
                 if error.raw_os_error() == Some(libc::EPERM) {
                     // Every later registration would fail the same way.
                     if self.active.swap(false, Ordering::Relaxed) {
@@ -354,25 +398,30 @@ impl<B> Passthrough<B> {
         &self,
         mut state: MutexGuard<'_, State<B>>,
         sink: S,
-        ino: INodeNo,
+        ino: InodeId,
         fh: FileHandle,
     ) {
         *state.normal_opens.entry(ino).or_insert(0) += 1;
-        state.handles.insert(fh, (ino, HandleKind::Normal));
+        state.track(ino, fh, HandleKind::Normal);
         // The first normal open after passthrough must not keep the kernel's
         // old pages; this open drops them, so later ones may keep theirs.
         let keep_cache = !state.stale_pages.remove(&ino);
         sink.reply(None, keep_cache);
     }
 
-    /// The handle `fh` is closed: drops its inode's registration with the
-    /// last passthrough handle, and then returns that inode, whose attributes
-    /// the caller must invalidate: writes and `mmap`s through the backing file
-    /// changed its size and times behind the kernel's back.
+    /// The handle `fh` of `ino` is closed: drops its inode's registration with
+    /// the last passthrough handle, and then returns that inode, whose
+    /// attributes the caller must invalidate: writes and `mmap`s through the
+    /// backing file changed its size and times behind the kernel's back.
     #[must_use]
-    pub(crate) fn release(&self, fh: FileHandle) -> Option<INodeNo> {
+    pub(crate) fn release(&self, ino: InodeId, fh: FileHandle) -> Option<InodeId> {
         let mut state = self.state();
-        let (ino, kind) = state.handles.remove(&fh)?;
+        let (kind, opens) = state.handles.get_mut(&(ino, fh))?;
+        let kind = *kind;
+        *opens -= 1;
+        if *opens == 0 {
+            state.handles.remove(&(ino, fh));
+        }
         match kind {
             HandleKind::Passthrough => {
                 if let Some(registered) = state.by_inode.get_mut(&ino) {
@@ -396,20 +445,64 @@ impl<B> Passthrough<B> {
         None
     }
 
-    /// Releases `fh`: first the kernel registration, then `release_backend`
-    /// (the backend's own release, which ends what it holds for the file).
-    /// In that order an open that lands in between finds the registration
-    /// gone and makes its own offer; the other way round it joined a
-    /// registration of a file the backend no longer held, and its writes
+    /// Releases `fh` of `ino`: first the kernel registration, then
+    /// `release_backend` (the backend's own release, which ends what it holds
+    /// for the file). In that order an open that lands in between finds the
+    /// registration gone and makes its own offer; the other way round it joined
+    /// a registration of a file the backend no longer held, and its writes
     /// bypassed the backend with nothing to see them. Returns the backend's
     /// result and what [`Self::release`] returned.
     #[must_use]
     pub(crate) fn release_then<R>(
         &self,
+        ino: InodeId,
         fh: FileHandle,
         release_backend: impl FnOnce() -> R,
-    ) -> (R, Option<INodeNo>) {
-        let released = self.release(fh);
+    ) -> (R, Option<InodeId>) {
+        let released = self.release(ino, fh);
         (release_backend(), released)
     }
 }
+
+/// Passthrough of one mount, for the replies that open files.
+pub(crate) struct BackedOpens {
+    pub(crate) operations: Arc<dyn Operations>,
+    pub(crate) passthrough: Passthrough<fuser::BackingId>,
+}
+
+/// One open that may be served from a backing file.
+pub(crate) struct BackedOpen {
+    pub(crate) opens: Arc<BackedOpens>,
+    pub(crate) caller: OpContext,
+    pub(crate) flags: OpenFlags,
+    pub(crate) created: bool,
+}
+
+impl BackedOpen {
+    /// Answers the open of `ino` as `fh`.
+    pub(crate) fn answer<S>(&self, sink: S, ino: InodeId, fh: FileHandle)
+    where
+        S: OpenSink<Backing = fuser::BackingId>,
+    {
+        let BackedOpens {
+            operations,
+            passthrough,
+        } = &*self.opens;
+        let Some(files) = operations.backing_files() else {
+            return sink.reply(None, true);
+        };
+        let offer = if passthrough.wants_offer(ino) {
+            files.offer(&self.caller, ino, self.flags)
+        } else {
+            None
+        };
+        let unused = || files.unused(&self.caller, ino);
+        let refused = || files.refused(&self.caller, ino, fh, self.created);
+        // `refused` has done what a refusal needs.
+        let _ = passthrough.open_with(sink, ino, fh, offer, unused, refused);
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/passthrough_test.rs"]
+mod tests;

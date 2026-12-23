@@ -82,11 +82,8 @@ pub struct KernelOptions {
     pub cache_symlinks: bool,
     /// Acknowledge writes from the page cache (`FUSE_WRITEBACK_CACHE`). The
     /// kernel drops acknowledged writes if the daemon crashes. Left off if
-    /// [`Self::passthrough`] is on.
+    /// there are backing files, whose writes survive that.
     pub writeback_cache: bool,
-    /// Let an open be served from a backing file (`FUSE_PASSTHROUGH`). The
-    /// mount then counts as one level of file system stacking.
-    pub passthrough: bool,
     /// Fail reads of an aborted connection with `ECONNABORTED` instead of
     /// `ENODEV` (`FUSE_ABORT_ERROR`). The session ends cleanly either way.
     pub abort_error: bool,

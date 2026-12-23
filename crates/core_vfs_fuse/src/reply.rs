@@ -47,6 +47,8 @@ use crate::convert::fuser_inode;
 use crate::convert::fuser_kind;
 use crate::error::reply_errno;
 use crate::lookups::LookupCounts;
+use crate::passthrough::BackedOpen;
+use crate::passthrough::OpenSink;
 
 /// How often a session that cannot end says what it waits for.
 const WAIT_WARNING: Duration = Duration::from_secs(10);
@@ -148,18 +150,13 @@ fn if_cached(can_cache: bool, ttl: Duration) -> Duration {
 /// and `FOPEN_NOFLUSH` besides the passthrough flag, and fails the open with
 /// `EINVAL` on any other (`FOPEN_KEEP_CACHE` included, which would mean
 /// nothing there, as the kernel's page cache is bypassed).
-pub fn fopen_flags(can_cache: bool, keep_cache: bool, passthrough: bool) -> FopenFlags {
+pub(crate) fn fopen_flags(can_cache: bool, keep_cache: bool, passthrough: bool) -> FopenFlags {
     if can_cache && keep_cache && !passthrough {
         FopenFlags::FOPEN_KEEP_CACHE
     } else {
         FopenFlags::empty()
     }
 }
-
-/// A file the kernel accepted as the backing store of opens. Dropping it ends
-/// the registration.
-#[derive(Debug)]
-pub struct Backing(fuser::BackingId);
 
 macro_rules! reply {
     ($(#[$doc:meta])* $name:ident($fuser:ty)) => {
@@ -206,14 +203,6 @@ reply!(
 reply!(
     /// The answer to a request that looks up or makes an entry.
     EntryReply(fuser::ReplyEntry)
-);
-reply!(
-    /// The answer to an `open` or `opendir`.
-    OpenReply(fuser::ReplyOpen)
-);
-reply!(
-    /// The answer to a `create`.
-    CreateReply(fuser::ReplyCreate)
 );
 reply!(
     /// The answer to a `readdir`, filled entry by entry.
@@ -279,60 +268,163 @@ impl EntryReply {
     }
 }
 
+/// The answer to an `open` or `opendir`.
+///
+/// Dropped unsent, it fails the request with `EIO`.
+#[must_use = "dropping a reply fails the request"]
+pub struct OpenReply {
+    sink: OpenedSink,
+    /// Absent for a directory, and without backing files.
+    backed: Option<(InodeId, BackedOpen)>,
+}
+
 impl OpenReply {
+    pub(crate) fn new(
+        reply: fuser::ReplyOpen,
+        request: Request,
+        backed: Option<(InodeId, BackedOpen)>,
+    ) -> Self {
+        let sink = OpenedSink {
+            reply,
+            request,
+            fh: FileHandle::new(0),
+            keep_cache: false,
+        };
+        Self { sink, backed }
+    }
+
     /// Opened as `fh`. `keep_cache` lets the kernel keep the pages it cached
     /// for the file before.
-    pub fn opened(self, fh: FileHandle, keep_cache: bool) {
-        self.reply.opened(
-            fuser::FileHandle(fh.as_u64()),
-            fopen_flags(keep_cache, keep_cache, false),
-        );
+    pub fn opened(mut self, fh: FileHandle, keep_cache: bool) {
+        self.sink.fh = fh;
+        self.sink.keep_cache = keep_cache;
+        match self.backed {
+            Some((ino, backed)) => backed.answer(self.sink, ino, fh),
+            None => self.sink.reply(None, true),
+        }
     }
 
-    /// Registers `file` for [`Self::opened_through`].
-    pub fn open_backing(&self, file: &File) -> io::Result<Backing> {
-        self.reply.open_backing(file).map(Backing)
-    }
-
-    /// Opened as `fh`, whose reads and writes go straight to `backing`.
-    pub fn opened_through(self, fh: FileHandle, backing: &Backing) {
-        self.reply.opened_passthrough(
-            fuser::FileHandle(fh.as_u64()),
-            fopen_flags(false, false, true),
-            &backing.0,
-        );
+    /// Fails the request with the errno of `error`, and logs one that points at
+    /// a bug or an outage.
+    pub fn error(self, error: &VfsError) {
+        self.sink.reply.error(self.sink.request.errno(error));
     }
 }
 
+/// What sends an [`OpenReply`].
+struct OpenedSink {
+    // Dropped first: a request is open until its answer is sent.
+    reply: fuser::ReplyOpen,
+    request: Request,
+    fh: FileHandle,
+    keep_cache: bool,
+}
+
+impl OpenSink for OpenedSink {
+    type Backing = fuser::BackingId;
+
+    fn open_backing(&self, file: &File) -> io::Result<fuser::BackingId> {
+        self.reply.open_backing(file)
+    }
+
+    fn reply(self, backing: Option<&fuser::BackingId>, keep_cache: bool) {
+        let fh = fuser::FileHandle(self.fh.as_u64());
+        let flags = fopen_flags(self.keep_cache, keep_cache, backing.is_some());
+        match backing {
+            Some(backing) => self.reply.opened_passthrough(fh, flags, backing),
+            None => self.reply.opened(fh, flags),
+        }
+    }
+
+    fn refuse(self, errno: i32) {
+        self.reply
+            .error(self.request.errno(&VfsError::from_errno(errno)));
+    }
+}
+
+/// The answer to a `create`.
+///
+/// Dropped unsent, it fails the request with `EIO`.
+#[must_use = "dropping a reply fails the request"]
+pub struct CreateReply {
+    // Dropped first: a request is open until its answer is sent.
+    reply: fuser::ReplyCreate,
+    request: Request,
+    /// Absent without backing files.
+    backed: Option<BackedOpen>,
+}
+
 impl CreateReply {
+    pub(crate) fn new(
+        reply: fuser::ReplyCreate,
+        request: Request,
+        backed: Option<BackedOpen>,
+    ) -> Self {
+        Self {
+            reply,
+            request,
+            backed,
+        }
+    }
+
     /// Created `entry` and opened it as `fh`. Hands the kernel one reference.
+    /// `keep_cache` is that of [`OpenReply::opened`].
     pub fn created(self, entry: &EntryResult, fh: FileHandle, keep_cache: bool) {
-        self.request.replies.lookups.add([entry.attr.ino]);
-        self.reply.created(
-            &self.request.listed_ttl(entry),
-            &fuser_attr(&entry.attr),
-            Generation(0),
-            fuser::FileHandle(fh.as_u64()),
-            fopen_flags(keep_cache, keep_cache, false),
-        );
+        let sink = CreatedSink {
+            reply: self.reply,
+            request: self.request,
+            entry,
+            fh,
+            keep_cache,
+        };
+        match self.backed {
+            Some(backed) => backed.answer(sink, entry.attr.ino, fh),
+            None => sink.reply(None, true),
+        }
     }
 
-    /// Registers `file` for [`Self::created_through`].
-    pub fn open_backing(&self, file: &File) -> io::Result<Backing> {
-        self.reply.open_backing(file).map(Backing)
+    /// Fails the request with the errno of `error`, and logs one that points at
+    /// a bug or an outage.
+    pub fn error(self, error: &VfsError) {
+        self.reply.error(self.request.errno(error));
+    }
+}
+
+/// What sends a [`CreateReply`].
+struct CreatedSink<'a> {
+    reply: fuser::ReplyCreate,
+    request: Request,
+    entry: &'a EntryResult,
+    fh: FileHandle,
+    keep_cache: bool,
+}
+
+impl OpenSink for CreatedSink<'_> {
+    type Backing = fuser::BackingId;
+
+    fn open_backing(&self, file: &File) -> io::Result<fuser::BackingId> {
+        self.reply.open_backing(file)
     }
 
-    /// Like [`Self::created`], with reads and writes going to `backing`.
-    pub fn created_through(self, entry: &EntryResult, fh: FileHandle, backing: &Backing) {
+    fn reply(self, backing: Option<&fuser::BackingId>, keep_cache: bool) {
+        let entry = self.entry;
         self.request.replies.lookups.add([entry.attr.ino]);
-        self.reply.created_passthrough(
-            &self.request.listed_ttl(entry),
-            &fuser_attr(&entry.attr),
-            Generation(0),
-            fuser::FileHandle(fh.as_u64()),
-            fopen_flags(false, false, true),
-            &backing.0,
-        );
+        let ttl = self.request.listed_ttl(entry);
+        let attr = fuser_attr(&entry.attr);
+        let generation = Generation(0);
+        let fh = fuser::FileHandle(self.fh.as_u64());
+        let flags = fopen_flags(self.keep_cache, keep_cache, backing.is_some());
+        match backing {
+            Some(backing) => self
+                .reply
+                .created_passthrough(&ttl, &attr, generation, fh, flags, backing),
+            None => self.reply.created(&ttl, &attr, generation, fh, flags),
+        }
+    }
+
+    fn refuse(self, errno: i32) {
+        self.reply
+            .error(self.request.errno(&VfsError::from_errno(errno)));
     }
 }
 

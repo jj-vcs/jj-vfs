@@ -87,6 +87,8 @@ use core_vfs_reimpl::vfs_core::VfsCore;
 
 use crate::backends::jj_directory::JjDirectory;
 use crate::backends::locked::LockedNodes;
+use crate::backends::snapshot::count_and_record_changes;
+use crate::backends::snapshot::has_changes;
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::PageTokens;
@@ -111,8 +113,6 @@ use crate::read_only::WriteGate;
 use crate::settling::CountsChanges;
 use crate::settling::NextStart;
 use crate::snapshot::ChangesLeft;
-use crate::snapshot::count_and_record_changes;
-use crate::snapshot::has_changes;
 use crate::snapshot::join_path;
 
 /// jjfsd's [`ControlHandler`]: snapshots and checkouts of one mount.

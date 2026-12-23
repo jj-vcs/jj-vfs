@@ -46,7 +46,7 @@ use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::clean_times::CleanTimes;
 use crate::content::HoldSlots;
-use crate::marker::MarkerConfig;
+use crate::marker_tree::MarkerConfig;
 use crate::overlay::Overlay;
 use crate::overlay::default_max_held_files;
 

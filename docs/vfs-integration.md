@@ -665,6 +665,23 @@ others. A test shows each on both.
 | A snapshot that needs content from jj-daemon after the stop gave up | Fails | Is answered. Its checkout is refused on both, so the change is still left behind |
 | A write at the largest offset that there is, or past it | Fails, but the file counts as changed | Fails with `EFBIG` at once, and the file is as before |
 | A directory whose tree jj-daemon does not have or can't decode | Fails until the next start or checkout | Fails, and is asked for again after a second |
+| What a program stored through a mapping, and the kernel has not written back, in a file that a checkout replaces | The page with it, from the old file, lies over the new content | The old file stays, with it, like any change |
+| The same in a file that a checkout removes | It goes with the file | The file stays, with it |
+| A checkout that replaces or removes a file that a program may have mapped, if a write to it is refused, or would be: its content can't be fetched, the disk is full | Goes on | Fails and names the file. The tree is the old one |
+
+What a program stores through a mapping while a checkout runs can come after the
+kernel has written the file back for it. It counts as made after the checkout
+then. In a file that was replaced, the page with it, from the old file, lies over
+the new content, as a change. A file that was removed is as after an `rm`: the
+program still has it, and it is gone once the program closes it. If a write is
+refused at that time, the program hears of it from `msync`, and the log names the
+file.
+
+The room for such a write is taken before the kernel writes back: a copy of the
+file, and space at the end of the index. A file system that copies on every
+write, such as btrfs or ZFS, needs new blocks even so. On a full disk it can
+refuse the write. The checkout fails then, and what was stored is lost, with an
+error for the program.
 
 On both, a mount namespace that was made while the mount was there counts as a
 program that uses the unmounted files until it ends. Users meet this with

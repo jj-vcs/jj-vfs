@@ -35,6 +35,7 @@ use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use core_vfs::core_vfs::error::VfsError;
@@ -59,7 +60,7 @@ const COPIED_AT_A_TIME: usize = 1 << 20;
 pub(super) struct Prepared {
     path: PathBuf,
     /// Of the file's content.
-    version: u64,
+    version: AtomicU64,
     kept: Kept,
     /// It belongs to a changed file now.
     used: AtomicBool,
@@ -109,7 +110,7 @@ impl Prepared {
             .open(&path)?;
         let prepared = Self {
             path,
-            version,
+            version: version.into(),
             kept,
             used: AtomicBool::new(false),
         };
@@ -122,7 +123,17 @@ impl Prepared {
 
     /// Whether it has exactly what a change of the content `version` keeps.
     pub(super) fn serves(&self, version: u64, kept: Kept) -> bool {
-        self.version == version && self.kept == kept
+        self.is_of(version) && self.kept == kept
+    }
+
+    pub(super) fn is_of(&self, version: u64) -> bool {
+        self.version.load(Ordering::Relaxed) == version
+    }
+
+    /// The file gets this content as its `version`. Called with the lock of the
+    /// file held.
+    pub(super) fn becomes(&self, version: u64) {
+        self.version.store(version, Ordering::Relaxed);
     }
 
     /// The file stays, also when this is dropped.

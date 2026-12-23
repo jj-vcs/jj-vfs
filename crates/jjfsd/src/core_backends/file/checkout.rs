@@ -27,6 +27,7 @@ use super::FileState;
 use super::Inner;
 use super::TreeFile;
 use crate::content::FAILURE_HOLD;
+use crate::core_backends::change::Prepared;
 use crate::overlay::Overlay;
 
 impl Inner {
@@ -40,8 +41,13 @@ impl Inner {
 impl FileState {
     /// Makes this the file `tree`. Its own bytes, if any, are deleted. Returns
     /// whether a request was waiting for other content: it goes on with this
-    /// one.
-    pub(in super::super) fn retire(&self, tree: TreeFile) -> VfsResult<bool> {
+    /// one. `all` has the content of `tree`, if somebody has fetched it: a
+    /// change finds it for as long as that is held.
+    pub(in super::super) fn retire(
+        &self,
+        tree: TreeFile,
+        all: Option<&Arc<Prepared>>,
+    ) -> VfsResult<bool> {
         let mut inner = self.lock()?;
         let awaited = inner.is_awaited();
         let old = inner.tree();
@@ -55,6 +61,10 @@ impl FileState {
         inner.file.retire(file_id, origin_path, executable, size);
         if !same {
             inner.content_replaced();
+            if let Some(all) = all {
+                all.becomes(inner.version);
+                inner.prepared = Arc::downgrade(all);
+            }
         }
         Ok(awaited && !same)
     }
@@ -81,7 +91,12 @@ impl FileState {
         let Some(tree) = inner.tree().filter(|_| inner.is_awaited()) else {
             return Ok(None);
         };
+        let (version, prepared) = (inner.version, inner.prepared.upgrade());
         inner.content_replaced();
+        // It is the same content, so what is here of it for a change stays.
+        if let Some(prepared) = prepared.filter(|prepared| prepared.is_of(version)) {
+            prepared.becomes(inner.version);
+        }
         let error = VfsError::eio("a checkout ended the read of this file");
         inner.failed = Some((error, Instant::now() + FAILURE_HOLD));
         Ok(Some(tree.origin_path))

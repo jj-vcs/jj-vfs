@@ -1,0 +1,599 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! What a program stores through a mapping, without a sync, in a file that a
+//! checkout replaces or removes on a `--writable` mount. It is there
+//! afterwards, or the program hears of the error.
+
+use std::fs;
+use std::io::BufRead as _;
+use std::io::BufReader;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Child;
+use std::process::ChildStdin;
+use std::process::ChildStdout;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+
+use jjfsd::cas_grpc::CALL_TIMEOUT;
+
+use crate::checkouts::checkout;
+use crate::checkouts::start_which;
+use crate::checkouts::with_changes;
+use crate::fixture::Tree;
+use crate::fixture::workspace_tree;
+use crate::remote::RemoteDaemon;
+use crate::remote::big;
+use crate::snapshots::PATIENCE;
+use crate::snapshots::attached;
+use crate::snapshots::reported;
+use crate::snapshots::snapshot;
+use crate::subject::Left;
+use crate::subject::Place;
+use crate::subject::Server;
+use crate::subject::Which;
+use crate::subject::can_mount;
+use crate::subject::stop_with;
+use crate::subject::within;
+use crate::writable::command;
+use crate::writable::start;
+use crate::writing::kill;
+
+/// Maps the file `$1`, reads its first byte, and does what each line says.
+/// Python, as a mapping needs `unsafe` here.
+const PROGRAM: &str = r#"
+import mmap, sys
+f = open(sys.argv[1], "r+b")
+m = mmap.mmap(f.fileno(), 0)
+f.close()
+m[0]
+print("mapped", flush=True)
+for line in sys.stdin:
+    order, _, data = line.rstrip("\n").partition(" ")
+    try:
+        if order == "store":
+            m[0:len(data)] = data.encode()
+            print("stored", flush=True)
+        elif order == "sync":
+            m.flush()
+            print("synced", flush=True)
+        else:
+            print(m[0:int(data)].decode(), flush=True)
+    except OSError as error:
+        print("error", error.errno, flush=True)
+"#;
+
+struct Mapping {
+    program: Child,
+    orders: ChildStdin,
+    answers: BufReader<ChildStdout>,
+}
+
+impl Mapping {
+    fn new(path: &Path) -> Self {
+        let mut program = Command::new("python3")
+            .args(["-c", PROGRAM])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the tests need python3");
+        let orders = program.stdin.take().unwrap();
+        let answers = BufReader::new(program.stdout.take().unwrap());
+        let mut mapping = Self {
+            program,
+            orders,
+            answers,
+        };
+        assert_eq!(mapping.heard(), "mapped");
+        mapping
+    }
+
+    fn heard(&mut self) -> String {
+        let mut line = String::new();
+        self.answers.read_line(&mut line).unwrap();
+        line.trim_end().to_owned()
+    }
+
+    fn ask(&mut self, order: &str) -> String {
+        writeln!(self.orders, "{order}").unwrap();
+        self.heard()
+    }
+
+    fn store(&mut self, data: &str) {
+        assert_eq!(self.ask(&format!("store {data}")), "stored");
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = self.program.kill();
+        let _ = self.program.wait();
+    }
+}
+
+#[test]
+fn what_is_stored_before_a_checkout_is_a_change_after_it() {
+    if !can_mount() {
+        return;
+    }
+    let trees = [
+        workspace_tree()
+            .file("a.txt", "other content")
+            .file("n", "n"),
+        workspace_tree().without("a.txt").file("n", "n"),
+    ];
+    for new in trees {
+        let mut server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let ours = start(&place, &server);
+        let mut session = attached(&mut server);
+        let path = place.mount().join("a.txt");
+        let mut mapping = Mapping::new(&path);
+        let before = fs::read_to_string(&path).unwrap();
+        mapping.store("KEPT");
+        let taken = snapshot(&server, &mut session).unwrap();
+        assert!(taken.entries.is_empty(), "nobody has seen it yet");
+        let root = new.load(&server.daemon.fake);
+        let keep = Some(taken.snapshot_gen);
+        checkout(&server, &mut session, &root, keep, &[]).unwrap();
+        let expected = format!("KEPT{}", &before[4..]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(fs::read_to_string(place.mount().join("n")).unwrap(), "n");
+        assert_eq!(mapping.ask("sync"), "synced");
+        let after = snapshot(&server, &mut session).unwrap();
+        let after = reported(&server, &after);
+        assert_eq!(after["a.txt"].0, expected);
+        assert_eq!(after.len(), 1, "{after:?}");
+        drop(mapping);
+        stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+    }
+}
+
+/// One of the expected differences: the default jjfsd does not know of the
+/// store when it replaces the file.
+#[test]
+fn the_default_jjfsd_puts_what_is_stored_over_the_new_content_or_removes_it() {
+    if !can_mount() {
+        return;
+    }
+    for removed in [false, true] {
+        let mut server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let default = start_which(Which::Legacy, &place, &server);
+        let mut session = attached(&mut server);
+        let path = place.mount().join("a.txt");
+        let mut mapping = Mapping::new(&path);
+        mapping.store("KEPT");
+        let taken = snapshot(&server, &mut session).unwrap();
+        let new = if removed {
+            workspace_tree().without("a.txt")
+        } else {
+            workspace_tree().file("a.txt", "other content")
+        };
+        let root = new.load(&server.daemon.fake);
+        let keep = Some(taken.snapshot_gen);
+        checkout(&server, &mut session, &root, keep, &[]).unwrap();
+        assert_eq!(mapping.ask("sync"), "synced");
+        let after = snapshot(&server, &mut session).unwrap();
+        let after = reported(&server, &after);
+        if removed {
+            assert!(!path.exists());
+            assert!(after.is_empty(), "{after:?}");
+        } else {
+            assert_eq!(fs::read_to_string(&path).unwrap(), "KEPTa content");
+            assert_eq!(after["a.txt"].0, "KEPTa content");
+        }
+        drop(mapping);
+        kill(default);
+    }
+}
+
+/// Each snapshot takes what is stored by then, and the checkout is to the
+/// commit made of it. The program always finds what it stored last.
+#[test]
+fn a_mapping_keeps_every_store_during_30_checkouts() {
+    if !can_mount() {
+        return;
+    }
+    let mut tree = workspace_tree().file("count", "00000000");
+    let mut server = Server::new(&tree);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let path = place.mount().join("count");
+    let mut mapping = Mapping::new(&path);
+    let mut count = 0;
+    let mut store = |mapping: &mut Mapping| {
+        assert_eq!(mapping.ask("read 8"), format!("{count:08}"));
+        count += 1;
+        mapping.store(&format!("{count:08}"));
+        count
+    };
+    for round in 0..30 {
+        store(&mut mapping);
+        if round % 3 == 0 {
+            assert_eq!(mapping.ask("sync"), "synced");
+        }
+        if round % 3 == 1 {
+            store(&mut mapping);
+        }
+        let taken = snapshot(&server, &mut session).unwrap();
+        store(&mut mapping);
+        tree = with_changes(&server, &tree, &taken);
+        let next = tree.clone().file("round", round.to_string());
+        let root = next.load(&server.daemon.fake);
+        let keep = Some(taken.snapshot_gen);
+        checkout(&server, &mut session, &root, keep, &[]).unwrap();
+    }
+    let last = store(&mut mapping);
+    assert_eq!(mapping.ask("sync"), "synced");
+    kill(ours);
+    drop(mapping);
+    let ours = start(&place, &server);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{last:08}"));
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+}
+
+/// The mount of a jjfsd whose jj-daemon sends 6 MiB in 2 s, with `big-0` and
+/// `big-1` mapped.
+struct Slow {
+    daemon: RemoteDaemon,
+    place: Place,
+    jjfsd: Option<crate::jjfsd_guard::Jjfsd>,
+}
+
+impl Slow {
+    fn start() -> (Self, [Mapping; 2]) {
+        let daemon = RemoteDaemon::start(Some(Duration::from_millis(20)));
+        let mut slow = Self {
+            daemon,
+            place: Place::new(),
+            jjfsd: None,
+        };
+        slow.start_jjfsd();
+        let mappings = [0, 1].map(|n| Mapping::new(&slow.path(n)));
+        (slow, mappings)
+    }
+
+    fn command(&self) -> Command {
+        let (socket, state) = (self.daemon.socket(), self.place.state());
+        let mut command = self.place.command_to(Which::CoreVfs, &socket, &state);
+        command.arg("--writable");
+        command
+    }
+
+    fn start_jjfsd(&mut self) {
+        let started = self
+            .place
+            .start_command(Which::CoreVfs, &mut self.command());
+        self.jjfsd = Some(started);
+    }
+
+    fn path(&self, n: u8) -> std::path::PathBuf {
+        self.place.mount().join(format!("big-{n}"))
+    }
+
+    /// Whether the file `n` is the one of `tree`, with `stored` at its start.
+    #[track_caller]
+    fn assert_shows(&self, n: u8, stored: &str, tree: u8) {
+        let mut expected = big(tree);
+        expected[..stored.len()].copy_from_slice(stored.as_bytes());
+        let path = self.path(n);
+        let (shown, _) = within(PATIENCE, move || fs::read(path).unwrap());
+        assert!(shown == expected, "big-{n}: {:?}", &shown[..8]);
+    }
+
+    /// The next snapshot has a change of `big-0` and of `big-1`, and no other.
+    fn assert_reports_both(&self) {
+        self.daemon.ask();
+        let after = self.daemon.answer();
+        for (name, is_changed) in [("big-0", true), ("big-1", true), ("a.txt", false)] {
+            let is_reported = after.contains(&format!("{name:?}: "));
+            assert_eq!(is_reported, is_changed, "{name}");
+        }
+    }
+
+    fn a_txt(&self) -> String {
+        fs::read_to_string(self.place.mount().join("a.txt")).unwrap()
+    }
+
+    fn end(mut self) {
+        let jjfsd = self.jjfsd.take().unwrap();
+        stop_with(Left::Changes, &self.place, &mut self.command(), jjfsd);
+    }
+}
+
+/// While it sends what the files have, and while it sends what they get.
+/// Nothing is replaced, and the stores are there.
+#[test]
+fn a_jj_daemon_that_is_killed_before_a_checkout_replaces_files_costs_no_store() {
+    if !can_mount() {
+        return;
+    }
+    for new in [false, true] {
+        let (mut slow, mut mappings) = Slow::start();
+        mappings[0].store("KEPT");
+        slow.daemon.ask_to_replace();
+        slow.daemon.wait_until_it_sends_big_1(new);
+        // After the write-back of `big-1`, if there was one.
+        mappings[1].store("LATE");
+        slow.daemon.kill();
+        slow.daemon.start_again();
+        assert_eq!(slow.a_txt(), "alpha", "{new}");
+        for mapping in &mut mappings {
+            assert_eq!(mapping.ask("sync"), "synced", "{new}");
+        }
+        slow.assert_shows(0, "KEPT", 0);
+        slow.assert_shows(1, "LATE", 1);
+        slow.daemon.ask();
+        let after = slow.daemon.answer();
+        for name in ["big-0", "big-1"] {
+            assert!(after.contains(&format!("{name:?}: ")), "{new}: {name}");
+        }
+        assert!(!after.contains("a.txt"));
+        drop(mappings);
+        slow.end();
+    }
+}
+
+/// Frozen for a moment, the checkout goes on afterwards. `big-0` has a store
+/// from before it and stays, `big-1` one from after its write-back, which is a
+/// change of its new content.
+#[test]
+fn a_jj_daemon_that_is_frozen_before_a_checkout_replaces_files_costs_no_store() {
+    if !can_mount() {
+        return;
+    }
+    let (slow, mut mappings) = Slow::start();
+    mappings[0].store("KEPT");
+    slow.daemon.ask_to_replace();
+    slow.daemon.wait_until_it_sends_big_1(false);
+    slow.daemon.freeze();
+    std::thread::sleep(Duration::from_secs(2));
+    slow.daemon.thaw();
+    slow.daemon.wait_until_it_sends_big_1(true);
+    slow.daemon.freeze();
+    mappings[1].store("LATE");
+    std::thread::sleep(Duration::from_secs(2));
+    slow.daemon.thaw();
+    assert_eq!(slow.daemon.answer(), "checked out");
+    assert_eq!(slow.a_txt(), "new");
+    slow.assert_shows(0, "KEPT", 0);
+    for mapping in &mut mappings {
+        assert_eq!(mapping.ask("sync"), "synced");
+    }
+    let mut expected = big(9);
+    // The page of the old file, with the store in it.
+    expected[..4096].copy_from_slice(&big(1)[..4096]);
+    expected[..4].copy_from_slice(b"LATE");
+    let shown = fs::read(slow.path(1)).unwrap();
+    let differ = |n: &usize| shown[*n] != expected[*n];
+    let first = (0..expected.len()).find(differ);
+    let last = (0..expected.len()).rfind(differ);
+    assert_eq!((shown.len(), first, last), (expected.len(), None, None));
+    drop(mappings);
+    slow.end();
+}
+
+/// The store comes after jjfsd had the kernel write back, and the kernel writes
+/// it back once more before the new tree is there. So the old file has a change
+/// by then, and all of it stays.
+#[test]
+fn a_store_that_is_written_back_before_the_new_tree_keeps_the_old_file() {
+    if !can_mount() {
+        return;
+    }
+    let (slow, mut mappings) = Slow::start();
+    mappings[0].store("KEPT");
+    slow.daemon.ask_to_replace();
+    slow.daemon.wait_until_it_sends_big_1(true);
+    // The new content of `big-1` is missing until it goes on.
+    slow.daemon.freeze();
+    mappings[1].store("LATE");
+    assert_eq!(mappings[1].ask("sync"), "synced");
+    slow.daemon.thaw();
+    assert_eq!(slow.daemon.answer(), "checked out");
+    assert_eq!(slow.a_txt(), "new");
+    assert_eq!(mappings[0].ask("sync"), "synced");
+    slow.assert_shows(0, "KEPT", 0);
+    slow.assert_shows(1, "LATE", 1);
+    slow.assert_reports_both();
+    drop(mappings);
+    slow.end();
+}
+
+/// The program that has mapped `big-1` sees the new content then, and stores
+/// into that.
+#[test]
+fn a_store_after_the_new_tree_changes_the_new_file() {
+    if !can_mount() {
+        return;
+    }
+    let (slow, mut mappings) = Slow::start();
+    mappings[0].store("KEPT");
+    slow.daemon.ask_to_replace();
+    assert_eq!(slow.daemon.answer(), "checked out");
+    mappings[1].store("LATE");
+    for mapping in &mut mappings {
+        assert_eq!(mapping.ask("sync"), "synced");
+    }
+    slow.assert_shows(0, "KEPT", 0);
+    slow.assert_shows(1, "LATE", 9);
+    slow.assert_reports_both();
+    drop(mappings);
+    slow.end();
+}
+
+/// Frozen for longer than jjfsd waits, so the checkout has to end. The kernel
+/// would write back by itself after 30 s, and the program would hear of the
+/// error.
+#[test]
+fn a_jj_daemon_that_stays_frozen_ends_the_checkout_and_costs_no_store() {
+    if !can_mount() {
+        return;
+    }
+    let (slow, mut mappings) = Slow::start();
+    mappings[0].store("KEPT");
+    slow.daemon.ask_to_replace();
+    slow.daemon.wait_until_it_sends_big_1(false);
+    slow.daemon.freeze();
+    std::thread::sleep(CALL_TIMEOUT + Duration::from_secs(3));
+    slow.daemon.thaw();
+    let answer = slow.daemon.answer();
+    assert!(answer.starts_with("error: "), "{answer}");
+    assert!(answer.contains("big-1"), "{answer}");
+    assert_eq!(slow.a_txt(), "alpha");
+    // What failed stands for a second.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(mappings[0].ask("sync"), "synced");
+    slow.assert_shows(0, "KEPT", 0);
+    slow.assert_shows(1, "", 1);
+    drop(mappings);
+    slow.end();
+}
+
+/// The kernel has written `big-0` back by the time the new `big-1` comes.
+#[test]
+fn a_jjfsd_that_is_killed_between_the_write_back_and_the_new_tree_loses_no_store() {
+    if !can_mount() {
+        return;
+    }
+    let (mut slow, mut mappings) = Slow::start();
+    mappings[0].store("KEPT");
+    slow.daemon.ask_to_replace();
+    slow.daemon.wait_until_it_sends_big_1(true);
+    kill(slow.jjfsd.take().unwrap());
+    drop(mappings);
+    // The process of the test ended with the stream it waited for.
+    slow.daemon.kill();
+    slow.daemon.start_again();
+    slow.start_jjfsd();
+    assert_eq!(slow.a_txt(), "alpha");
+    slow.assert_shows(0, "KEPT", 0);
+    slow.assert_shows(1, "", 1);
+    slow.end();
+}
+
+/// See `FULL_DISK` in `checkouts.rs`. `$4` is the program that maps the file
+/// `$5`.
+const FULL_DISK: &str = r#"
+set -u
+state=$1; mount=$2; meet=$3; program=$4; file=$5; shift 5
+fail() { echo "FAILED: $*"; kill -9 $pid; exit 1; }
+meet() {
+    touch "$meet/$1"
+    for _ in $(seq 900); do [ -e "$meet/$1-done" ] && return; sleep 0.1; done
+    fail "the test does not go on after $1"
+}
+ask() { echo "$1" >&"${MAPS[1]}"; read -r answer <&"${MAPS[0]}"; }
+mkdir -p "$state"; mount -t tmpfs -o size=1m tmpfs "$state" || exit 77
+"$@" & pid=$!
+for _ in $(seq 300); do mountpoint -q "$mount" && break; sleep 0.1; done
+mountpoint -q "$mount" || fail "no mount"
+coproc MAPS { exec python3 -c "$program" "$mount/$file"; }
+read -r answer <&"${MAPS[0]}"
+ask "store KEPT"
+[ "$answer" = stored ] || fail "a store: $answer"
+dd if=/dev/zero bs=4k of="$state/fill" 2> /dev/null && fail "it is not full"
+meet full
+[ "$(cat "$mount/a.txt")" = alpha ] || fail "a.txt after the refused checkout"
+# Room for a copy of the file, and nothing for the index.
+size=$(stat -c %s "$state/fill")
+truncate -s $((size - (100 << 10))) "$state/fill" || fail "no truncate"
+meet index
+[ "$(cat "$mount/a.txt")" = alpha ] || fail "a.txt after the second refusal"
+# And a little for the index.
+truncate -s $((size - (100 << 10) - (8 << 12))) "$state/fill" || fail "no truncate"
+meet room
+[ "$(cat "$mount/a.txt")" = new ] || fail "a.txt after the checkout"
+ask sync
+[ "$answer" = synced ] || fail "the sync: $answer"
+[ "$(head -c 4 "$mount/$file")" = KEPT ] || fail "the store is lost"
+[ "$(stat -c %s "$mount/$file")" = $((100 << 10)) ] || fail "the size"
+meet last
+kill "$MAPS_PID"
+kill -9 $pid; wait $pid 2> /dev/null; umount -l "$mount"
+echo DONE
+"#;
+
+/// The kernel would throw the store away if there were no room for the write.
+/// So it is not asked, and the store stays with the program until there is.
+#[test]
+fn a_full_disk_refuses_the_checkout_and_costs_no_store() {
+    if !can_mount() {
+        return;
+    }
+    // What the index has to record of it does not fit into a page that it has.
+    let mapped = format!("{}mapped", format!("{}/", "d".repeat(250)).repeat(8));
+    let base = Tree::new()
+        .file("a.txt", "alpha")
+        .file(&mapped, vec![b'.'; 100 << 10]);
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let meet = tempfile::tempdir().unwrap();
+    let jjfsd = command(&place, &server);
+    let mut namespace = Command::new("unshare");
+    namespace
+        .args(["-rm", "--propagation", "slave"])
+        .args(["bash", "-c", FULL_DISK, "-"])
+        .args([place.state(), place.mount(), meet.path().to_owned()])
+        .args([PROGRAM, &mapped])
+        .arg(jjfsd.get_program())
+        .args(jjfsd.get_args())
+        .env("RUST_LOG", "info");
+    let script = std::thread::spawn(move || within(PATIENCE * 2, move || namespace.output()));
+    let wait_for = |step: &str| -> bool {
+        while !meet.path().join(step).exists() {
+            if script.is_finished() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    let go_on = |step: &str| fs::write(meet.path().join(format!("{step}-done")), "").unwrap();
+    if !wait_for("full") {
+        let output = script.join().unwrap().0.unwrap();
+        eprintln!("skipped, or failed: {output:?}");
+        assert!(std::env::var_os("JJ_VFS_REQUIRE_E2E").is_none());
+        return;
+    }
+    let mut session = attached(&mut server);
+    let next = base
+        .clone()
+        .file("a.txt", "new")
+        .file(&mapped, vec![b'-'; 50 << 10]);
+    let root = next.load(&server.daemon.fake);
+    for step in ["full", "index"] {
+        assert!(wait_for(step), "{:?}", script.join().unwrap().0);
+        let refused = checkout(&server, &mut session, &root, Some(0), &[]).unwrap_err();
+        assert!(refused.message.contains("mapped"), "{}", refused.message);
+        go_on(step);
+    }
+    assert!(wait_for("room"), "{:?}", script.join().unwrap().0);
+    checkout(&server, &mut session, &root, Some(0), &[]).unwrap();
+    go_on("room");
+    assert!(wait_for("last"), "{:?}", script.join().unwrap().0);
+    let after = snapshot(&server, &mut session).unwrap();
+    let after = reported(&server, &after);
+    assert!(after[&mapped].0.starts_with("KEPT...."));
+    assert_eq!(after.len(), 1);
+    go_on("last");
+    let output = script.join().unwrap().0.unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(said.contains("DONE"), "{output:?}");
+}

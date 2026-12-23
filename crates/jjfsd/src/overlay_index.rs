@@ -670,6 +670,19 @@ impl Journal {
         self.append_ahead("rm\t\n", |_| {})
     }
 
+    /// Has the file system set `bytes` aside for the next lines, so that a full
+    /// disk does not refuse them. The file stays as long as it is, so whoever
+    /// reads it sees no difference. Does nothing on a file system that can't.
+    pub fn reserve(&mut self, bytes: u64) -> io::Result<()> {
+        self.repair()?;
+        let end = self.file.metadata()?.len();
+        let keep_size = rustix::fs::FallocateFlags::KEEP_SIZE;
+        match rustix::fs::fallocate(&self.file, keep_size, end, bytes) {
+            Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(()),
+            reserved => Ok(reserved?),
+        }
+    }
+
     /// Records `entry` at `path` before the entry exists; see
     /// [`Self::append_ahead`].
     pub fn set_ahead(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
@@ -1308,6 +1321,27 @@ mod tests {
             data: data.to_owned(),
             perm: None,
         }
+    }
+
+    /// Whoever reads the index must not see what is set aside, and lines still
+    /// go to its end.
+    #[test]
+    fn a_reserve_takes_room_and_leaves_the_index_as_it_is() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+        journal.set_ahead("a", &file("1")).unwrap();
+        let before = fs::read(&path).unwrap();
+        journal.reserve(1 << 20).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // In units of 512 bytes. Some file systems can't, and have none.
+        let blocks = fs::metadata(&path).unwrap().blocks();
+        assert!(blocks <= 16 || blocks >= 2 << 10, "{blocks}");
+        journal.set_ahead("b", &file("2")).unwrap();
+        let entries = BTreeMap::from([("a".to_owned(), file("1")), ("b".to_owned(), file("2"))]);
+        assert_eq!(load(&path).unwrap(), entries);
     }
 
     #[test]

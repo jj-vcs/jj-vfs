@@ -240,4 +240,16 @@ pub trait MergeNodes: Nodes {
 
     /// Whether a handle of the file `ino` is open.
     fn is_open(&self, ino: INodeNo) -> VfsResult<bool>;
+
+    /// The merge will put other content in the place of that of the file `ino`
+    /// at `path`: the entry `new`, or nothing. Its first pass says so for each
+    /// such file, and nothing has changed then.
+    fn will_replace(
+        &mut self,
+        _ino: INodeNo,
+        _path: &str,
+        _new: Option<&TreeEntryKind>,
+    ) -> VfsResult<()> {
+        Ok(())
+    }
 }

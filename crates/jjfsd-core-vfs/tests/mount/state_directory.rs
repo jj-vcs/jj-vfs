@@ -50,7 +50,7 @@ fn expect_refused(place: &Place, server: &Server, why: &str) {
 }
 
 /// The directories in `state` whose names start with `lost-`.
-fn lost(state: &Path) -> Vec<PathBuf> {
+pub fn lost(state: &Path) -> Vec<PathBuf> {
     fs::read_dir(state)
         .unwrap()
         .map(|entry| entry.unwrap().path())

@@ -220,7 +220,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_checkout::a_checkout_after_the_shutdown_closed_checkouts_retires_nothing", LAYOUT),
     ("write_checkout::checkout_retires_older_entries_and_keeps_newer_ones", LAYOUT),
     ("write_checkout::an_append_at_a_stale_offset_is_moved_and_invalidated", ByHand("what answers the kernel tells it, and that is not in `core_backends`. See `an_append_that_lands_elsewhere_makes_the_kernel_read_again` in `jjfsd-core-vfs`")),
-    ("write_checkout::an_invalidation_the_kernel_refuses_as_busy_is_sent_again", Undecided("`core_vfs_fuse` logs an invalidation that the kernel refuses, and sends it once")),
     ("write_classify::a_clean_tracked_file_that_matches_a_rule_stays_tracked_and_clean", LAYOUT),
     ("write_classify::a_gitignore_that_arrives_by_rename_is_unknown_so_creates_stay_dirty", LAYOUT),
     ("write_classify::a_tracked_file_in_a_renamed_directory_edited_under_a_new_rule_stays_tracked", LAYOUT),

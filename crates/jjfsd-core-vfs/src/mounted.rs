@@ -216,18 +216,18 @@ impl WriteOperations for MountedWorkspace {
         Answer::Ready(Ok(()))
     }
 
-    fn fsync(&self, op: &OpContext, ino: InodeId, _fh: FileHandle, _datasync: bool) -> Answer<()> {
-        Answer::Ready(self.workspace.fsync(op, ino))
+    fn fsync(&self, op: &OpContext, ino: InodeId, fh: FileHandle, datasync: bool) -> Answer<()> {
+        answer(self.workspace.fsync(op, ino, fh, datasync), identity)
     }
 
     fn fsyncdir(
         &self,
         op: &OpContext,
-        ino: InodeId,
-        _fh: FileHandle,
+        _ino: InodeId,
+        fh: FileHandle,
         _datasync: bool,
     ) -> Answer<()> {
-        Answer::Ready(self.workspace.fsync(op, ino))
+        answer(self.workspace.fsyncdir(op, fh), identity)
     }
 }
 

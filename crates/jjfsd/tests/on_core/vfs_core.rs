@@ -228,6 +228,11 @@ impl VfsCore {
         *references.open.entry(ino).or_default() += 1;
     }
 
+    /// A program holds `ino` from now on, so the kernel does not forget it.
+    pub fn hold(&self, ino: INodeNo) {
+        self.is_open(ino.into());
+    }
+
     fn is_closed(&self, user: UserContext, ino: InodeId) {
         let mut references = self.references.lock().unwrap();
         if let Some(open) = references.open.get_mut(&ino) {

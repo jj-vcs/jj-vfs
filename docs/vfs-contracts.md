@@ -421,7 +421,8 @@ under `.git`, and jj-daemon then refuses the whole snapshot. Skipping them in
 jj-daemon would delete them, because jjfsd retires every entry that a snapshot
 saw. So the core_vfs backend treats what is made at or below such a name as
 ignored, [whatever the rules and the tree say](../crates/jjfsd/tests/core_state_directory/rules.rs).
-Not covered yet: a file that the tree has below such a name, and that is changed.
+A changed file that the tree has below such a name is not reported either. It
+[stays through a checkout](../crates/jjfsd/src/core_backends/checkout/tests/reserved.rs).
 
 ## Persistence and failure review
 

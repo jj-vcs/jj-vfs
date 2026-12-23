@@ -24,7 +24,7 @@ use Why::Documented;
 
 /// Why a test fails here.
 pub enum Why {
-    /// It is meant, and `docs/vfs-integration.md` says so.
+    /// It is meant, and `docs/jjfsd-differences.md` says so.
     Documented(&'static str),
     /// The test looks at what only the default dispatcher has. What it guards
     /// needs a test of its own here.

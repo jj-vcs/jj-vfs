@@ -84,6 +84,16 @@ impl DirectoryBackend for Recording {
         self.calls.lock().unwrap().push("remove_child_to_move");
         self.inner.remove_child(context, name)
     }
+    fn remove_child_to_replace(
+        &mut self,
+        context: &FsContext<'_>,
+        name: &OsStr,
+        _by: INodeNo,
+        _kind: FileType,
+    ) -> VfsResult<INodeNo> {
+        self.calls.lock().unwrap().push("remove_child_to_replace");
+        self.inner.remove_child(context, name)
+    }
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
         self.inner.opendir(context, flags)
     }
@@ -193,8 +203,18 @@ fn a_hydrating_directory_passes_on_which_removal_it_was_asked_for() {
         .add_child(&context, OsStr::new("a"), ino, FileType::RegularFile)
         .unwrap();
     directory.remove_child(&context, OsStr::new("a")).unwrap();
+    directory
+        .add_child(&context, OsStr::new("a"), ino, FileType::RegularFile)
+        .unwrap();
+    directory
+        .remove_child_to_replace(&context, OsStr::new("a"), ino, FileType::RegularFile)
+        .unwrap();
     assert_eq!(
         *calls.lock().unwrap(),
-        ["remove_child_to_move", "remove_child"]
+        [
+            "remove_child_to_move",
+            "remove_child",
+            "remove_child_to_replace"
+        ]
     );
 }

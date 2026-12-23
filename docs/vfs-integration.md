@@ -108,8 +108,8 @@ read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
 directory. Files can change on it, and files, directories and symlinks can be
-made, removed and renamed. It refuses every hard link, snapshot and
-checkout. The target is a library that depends on neither fuser nor the legacy crate. Today it
+made, removed, renamed and linked. It refuses every snapshot and checkout. The
+target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
 

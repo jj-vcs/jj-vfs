@@ -17,6 +17,8 @@
 
 #[path = "core_state_directory/exchange.rs"]
 mod exchange;
+#[path = "core_state_directory/link.rs"]
+mod link;
 #[path = "core_state_directory/rename.rs"]
 mod rename;
 mod write_support;
@@ -248,8 +250,9 @@ fn copy(from: &Path) -> TempDir {
             if entry.file_type().unwrap().is_dir() {
                 fs::create_dir(&target).unwrap();
                 walk(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), &target).unwrap();
+            } else if let Err(error) = fs::copy(entry.path(), &target) {
+                // The bytes of a removed file may go at any time.
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{entry:?}");
             }
         }
     }
@@ -322,12 +325,14 @@ fn left_by_legacy() -> (Arc<FakeCas>, TreeId, TempDir) {
 /// Shows the same as the default jjfsd on a copy of the state directory, and
 /// leaves it so that the default one still does.
 fn same_in_both(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> Shown {
-    let legacy = Mount::over(cas.clone(), root.clone(), copy(state));
+    // One copy for both: a workspace that still runs on `state` deletes the
+    // bytes of removed files at any time.
+    let dir = copy(state);
+    let legacy = Mount::over(cas.clone(), root.clone(), copy(dir.path()));
     let expected = show_legacy(&legacy);
     let set_aside = lost(legacy.env.state_dir.path());
     drop(legacy);
 
-    let dir = copy(state);
     for _ in 0..2 {
         let target = Target::start(cas, root, dir.path());
         assert_eq!(target.show(), expected);

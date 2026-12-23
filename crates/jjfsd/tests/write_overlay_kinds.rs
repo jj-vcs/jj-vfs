@@ -1672,6 +1672,68 @@ fn an_unreadable_displaced_entry_fails_only_the_calls_that_need_it() {
     assert_eq!(snapshot_paths(&m), ["a", "x.lnk"]);
 }
 
+/// The read is of the whole tree, and can take a deadline. So a failure stands
+/// for a second for the calls about other names. One that needs the entry asks
+/// again at once, and so does everybody after a checkout.
+#[test]
+fn calls_about_other_names_do_not_read_an_unreadable_tree_again_at_once() {
+    let (m, _, id) = displaced_and_unreadable();
+    let reads = |m: &Mount| m.env.cas.calls().read_tree;
+    let start = std::time::Instant::now();
+    m.try_ino("x.lnk").unwrap_err();
+    let failed = reads(&m);
+    for _ in 0..5 {
+        assert_eq!(m.read("a"), b"a");
+        m.write("b", b"b");
+        assert!(m.try_ino("absent").is_err());
+    }
+    let after = reads(&m);
+    // None, unless the machine stalls for a second.
+    assert!(
+        after - failed <= start.elapsed().as_secs(),
+        "calls about other names read it {} times",
+        after - failed
+    );
+
+    m.try_ino("x.lnk").unwrap_err();
+    assert_eq!(reads(&m), after + 1, "a call about the entry");
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    m.ino("a");
+    assert!(reads(&m) > after + 1, "a call after the hold");
+
+    // The checkout asks jj-daemon itself; the next call finds the entry.
+    trees_are_back(&m);
+    let g = m.handler().snapshot().unwrap().snapshot_gen;
+    checkout(&m, &id, g);
+    m.ino("a");
+    let back = reads(&m);
+    assert_eq!(m.read("x.lnk"), b"COMMITTED");
+    assert_eq!(reads(&m), back, "the entry was there already");
+}
+
+/// The rules of a `.gitignore` are about the other names, so while one cannot
+/// be read, a failure stands for no call.
+#[test]
+fn calls_about_other_names_read_an_unreadable_gitignore_again() {
+    let (m, base, _) = mount(&[(".gitignore", b"sub/.gitignore\n"), ("sub/a", b"a")]);
+    m.symlink("sub/.gitignore", "somewhere");
+    let (_after, _id, g) = snapshot_apply(&m, &base, &[]);
+    let mut next = base;
+    next.insert("sub/.gitignore".into(), b"*.o\n".to_vec());
+    let id = build(&m.env.cas, &next);
+    checkout(&m, &id, g);
+    fail_trees(&m);
+    m.try_ino("sub/.gitignore").unwrap_err();
+    let failed = m.env.cas.calls().read_tree;
+    m.ino("sub/a");
+    assert!(m.env.cas.calls().read_tree > failed);
+    trees_are_back(&m);
+    m.ino("sub/a");
+    m.write("sub/x.o", b"object");
+    assert_eq!(snapshot_paths(&m), Vec::<String>::new(), "x.o is ignored");
+}
+
 /// A later checkout gives the name its entry itself; the read that was still
 /// waiting must not bring the file back once the user deleted it.
 #[test]

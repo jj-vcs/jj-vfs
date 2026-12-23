@@ -60,6 +60,31 @@ jobs:
       - name: Run check
         run: cargo check --workspace --all-targets --all-features
 
+      # core_vfs serves every transport, and core_vfs_fuse every dispatcher, so
+      # neither may bring along FUSE or the daemon. Whoever adds a dependency
+      # here has to say so. A build of the workspace hides a feature that only
+      # another crate asks for, so each is built alone, too.
+      - name: Check core_vfs and core_vfs_fuse on their own
+        run: |
+          set -o pipefail
+          depends() {
+            found=$(cargo tree --package "$1" --edges "$2" --depth 1 --target all \
+              --all-features --prefix none --format '{p}' |
+              sed '1d; /^\[/d; s/ .*//' | sort -u | xargs)
+            if [ "$found" != "$3" ]; then
+              echo "::error::$1 has the $2 dependencies '$found' instead of '$3'"
+              exit 1
+            fi
+          }
+          depends core_vfs normal "async-trait foldhash libc log tokio"
+          depends core_vfs build ""
+          depends core_vfs dev ""
+          depends core_vfs_fuse normal "core_vfs fuser libc rustix thiserror tracing"
+          depends core_vfs_fuse build ""
+          depends core_vfs_fuse dev "log tempfile"
+          cargo check -p core_vfs --all-targets
+          cargo check -p core_vfs_fuse --all-targets
+
   test:
     name: Test
     runs-on: ubuntu-latest

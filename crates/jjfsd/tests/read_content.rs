@@ -166,7 +166,8 @@ fn an_unusable_descriptor_falls_back_to_read_file() {
 }
 
 /// Content jj-daemon could not fetch fails the read with `EIO`, without a
-/// second wait through `ReadFile`, and the slot goes back.
+/// second wait through `ReadFile`, and the slot goes back. Once jj-daemon
+/// can fetch it, a read (after `FAILURE_HOLD`) succeeds.
 #[test]
 fn content_that_could_not_be_fetched_fails_without_read_file() {
     let env = env();
@@ -185,6 +186,134 @@ fn content_that_could_not_be_fetched_fails_without_read_file() {
     assert_eq!(env.cas.calls().open_content, 1);
     assert_eq!(env.cas.calls().read_file, 0);
     assert!(slots_all_free(&env));
+
+    env.cas.clear_error(Rpc::OpenContent);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, 10), content[..10]);
+}
+
+/// A clean file's `ReadFile` gives the file's size, which sets the
+/// deadline of the whole fetch.
+#[test]
+fn a_read_file_is_given_the_file_size() {
+    let env = env();
+    let content = pattern(1000);
+    let mut file = clean_file(&env, &content);
+    assert_eq!(read(&env, &mut file, 0, 1000), content);
+    assert_eq!(env.cas.read_sizes(), [Some(1000)]);
+}
+
+/// `FAILURE_HOLD`: how long a failed fetch fails the reads that would ask
+/// again, with a margin.
+const PAST_FAILURE_HOLD: std::time::Duration = std::time::Duration::from_millis(1100);
+
+/// A failed `ReadFile` fails the kernel's immediate retry of the read at
+/// once, with the same errno and no second call; a read after
+/// `FAILURE_HOLD` asks again and gets the content once jj-daemon is back.
+#[test]
+fn a_failed_read_file_fails_the_retry_at_once_then_asks_again() {
+    let env = env();
+    let content = pattern(1000);
+    let mut file = clean_file(&env, &content);
+    env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: jj-server sent nothing"),
+    );
+    let mut buffer = vec![0; 10];
+    let error = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    let retry = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!((error.errno(), retry.errno()), (libc::EIO, libc::EIO));
+    assert_eq!(env.cas.calls().read_file, 1);
+
+    env.cas.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, 1000), content);
+    assert_eq!(env.cas.calls().read_file, 2);
+}
+
+/// The same for a failed handoff: the retry fails at once without asking
+/// again, and after `FAILURE_HOLD` the file asks jj-daemon again.
+#[test]
+fn a_failed_handoff_fails_the_retry_at_once_then_asks_again() {
+    let env = env();
+    serve_cached(&env);
+    env.cas.inject_error(
+        Rpc::OpenContent,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: jj-server sent nothing"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+    let mut buffer = vec![0; 10];
+    file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    let retry = file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+    assert_eq!(retry.errno(), libc::EIO, "{retry}");
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 0));
+
+    env.cas.clear_error(Rpc::OpenContent);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, content.len()), content);
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (2, 0));
+}
+
+/// jj-daemon away on the first read: no descriptor (the content socket
+/// refused) and a failed `ReadFile`. The file is not settled on `ReadFile`:
+/// once jj-daemon is back, the next read asks for the descriptor and reads
+/// through it.
+#[test]
+fn a_read_while_jj_daemon_is_away_leaves_the_descriptor_unasked() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let env = env();
+    let back = Arc::new(AtomicBool::new(false));
+    {
+        let back = Arc::clone(&back);
+        env.cas.serve_content(Box::new(move |content| {
+            back.load(Ordering::SeqCst).then(|| cached(content))
+        }));
+    }
+    env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: connection refused"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+    let mut buffer = vec![0; 10];
+    file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+
+    back.store(true, std::sync::atomic::Ordering::SeqCst);
+    env.cas.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, content.len()), content);
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (2, 1));
+}
+
+/// With every slot for open files taken, and jj-daemon away (`ReadFile`
+/// fails), the file is not settled on `ReadFile`: once a slot is free and
+/// jj-daemon is back, the next read asks for the descriptor and reads
+/// through it.
+#[test]
+fn a_read_without_a_slot_that_fails_leaves_the_descriptor_unasked() {
+    let env = env();
+    serve_cached(&env);
+    env.overlay.set_max_held_files(0);
+    env.cas.inject_error(
+        Rpc::ReadFile,
+        core_vfs_reimpl::error::VfsError::eio("jj-daemon: Unavailable: connection refused"),
+    );
+    let content = pattern(HANDOFF_MIN + 1);
+    let mut file = clean_file(&env, &content);
+    let mut buffer = vec![0; 10];
+    file.read(&env.context(), None, 0, &mut buffer).unwrap_err();
+
+    env.overlay.set_max_held_files(1 << 20);
+    env.cas.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    assert_eq!(read(&env, &mut file, 0, content.len()), content);
+    let calls = env.cas.calls();
+    assert_eq!((calls.open_content, calls.read_file), (1, 1));
 }
 
 /// A cached file cut short behind the descriptor: the read past its new end

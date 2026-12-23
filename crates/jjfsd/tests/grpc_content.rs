@@ -263,13 +263,33 @@ async fn an_error_reply_gets_the_errno_of_its_status() {
     assert_eq!(error.errno(), libc::ENOENT, "{error}");
 }
 
+/// A download that keeps moving past the old budget of 1 MiB/s is not cut
+/// off: `pending` replies, each within the deadline, for longer than 12 call
+/// deadlines plus 1 s per MiB, and then the descriptor. The handoff deadline
+/// (64 KiB/s) is far past that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_replies_past_the_old_budget_still_hand_over() {
+    let (_daemon, listener, client) = rig().await;
+    let cached = temp_file(b"late");
+    let old_deadline = TIMEOUT * 12 + Duration::from_secs(SIZE >> 20);
+    let tick = TIMEOUT / 2;
+    let ticks = (old_deadline + TIMEOUT).as_millis() / tick.as_millis() + 1;
+    let mut script: Vec<_> = (0..ticks).map(|_| (tick, pending(), vec![])).collect();
+    script.push((Duration::ZERO, file(4), vec![cached.as_fd()]));
+    let started = Instant::now();
+    let (_, opened) = tokio::join!(answer(&listener, script), open(&client));
+    assert!(opened.is_some());
+    assert!(started.elapsed() > old_deadline, "{:?}", started.elapsed());
+}
+
 /// `pending` replies restart the deadline of each frame, but not past the
-/// handoff's own deadline (`fetch_deadline` of the size): then the handoff
-/// fails with `EIO`.
+/// handoff's own deadline (`fetch_deadline` of the size): a jj-daemon that
+/// keeps sending them fails the handoff with `EIO` rather than hold it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_replies_end_at_the_handoff_deadline() {
     let (_daemon, listener, client) = rig().await;
-    let overall = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(SIZE));
+    let size = 4;
+    let overall = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(size));
     let started = Instant::now();
     let (_, opened) = tokio::join!(
         async {
@@ -286,7 +306,7 @@ async fn pending_replies_end_at_the_handoff_deadline() {
             }
         },
         async {
-            let opened = open_result(&client).await;
+            let opened = open_sized(&client, size).await;
             let elapsed = started.elapsed();
             assert!(elapsed < overall + TIMEOUT, "{elapsed:?}");
             opened
@@ -294,21 +314,6 @@ async fn pending_replies_end_at_the_handoff_deadline() {
     );
     let error = opened.unwrap_err();
     assert_eq!(error.errno(), libc::EIO, "{error}");
-}
-
-/// The handoff's deadline grows with the size: a download of 4 MiB that
-/// keeps moving past the deadline of 1 MiB still hands over its file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_handoff_deadline_grows_with_the_size() {
-    let (_daemon, listener, client) = rig().await;
-    let cached = temp_file(b"late");
-    let small = jjfsd::cas_grpc::fetch_deadline(TIMEOUT, Some(SIZE));
-    let tick = TIMEOUT / 2;
-    let ticks = (small + TIMEOUT).as_millis() / tick.as_millis() + 1;
-    let mut script: Vec<_> = (0..ticks).map(|_| (tick, pending(), vec![])).collect();
-    script.push((Duration::ZERO, file(4), vec![cached.as_fd()]));
-    let (_, opened) = tokio::join!(answer(&listener, script), open_sized(&client, 4 * SIZE));
-    assert!(opened.unwrap().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

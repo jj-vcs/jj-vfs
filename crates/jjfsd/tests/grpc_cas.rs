@@ -987,6 +987,33 @@ async fn read_file_empty_chunks_restart_the_idle_deadline() {
     assert!(started.elapsed() > Duration::from_millis(300));
 }
 
+/// A download that keeps moving past the old budget of 1 MiB/s is not cut
+/// off: empty chunks, each within the idle deadline, for longer than 12 call
+/// deadlines plus 1 s per MiB of a 1 MiB file, and then the content. The
+/// fetch deadline (64 KiB/s) is far past that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_file_empty_chunks_past_the_old_budget_still_end_with_the_content() {
+    let daemon = Daemon::start();
+    let data = pattern(10);
+    put_file(&daemon, b"f", data.clone());
+    let timeout = Duration::from_millis(100);
+    let size = 1 << 20;
+    let old_deadline = timeout * 12 + Duration::from_secs(1);
+    // 3 s of empty chunks: past the old 2.2 s, within the new 17.2 s.
+    *daemon.fake.read_empty_chunks.lock().unwrap() = 100;
+    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(30);
+    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, timeout)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let read = client
+        .read_file_sized(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None, Some(size))
+        .await
+        .unwrap();
+    assert_eq!(read, data);
+    assert!(started.elapsed() > old_deadline, "{:?}", started.elapsed());
+}
+
 /// Empty chunks restart the idle deadline, but not past the fetch deadline:
 /// a jj-daemon that keeps sending them fails the read with `EIO` rather
 /// than hang it.
@@ -1014,36 +1041,7 @@ async fn read_file_empty_chunks_end_at_the_fetch_deadline() {
     assert_eq!(error.errno(), libc::EIO);
 }
 
-/// The fetch deadline grows with the file's size: a file listed at 2 MiB
-/// gets 2 s more than the base, so 1.5 s of empty chunks past the base
-/// still end with the content.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_file_fetch_deadline_grows_with_the_size() {
-    let daemon = Daemon::start();
-    let data = pattern(10);
-    put_file(&daemon, b"f", data.clone());
-    let timeout = Duration::from_millis(100);
-    // 2.7 s of empty chunks: past the base of 1.2 s, within 1.2 s + 2 s.
-    *daemon.fake.read_empty_chunks.lock().unwrap() = 90;
-    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(30);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, timeout)
-        .await
-        .unwrap();
-    let read = client
-        .read_file_sized(
-            &ws(),
-            "f",
-            &FileId::new(b"f".to_vec()),
-            0,
-            None,
-            Some(2 << 20),
-        )
-        .await
-        .unwrap();
-    assert_eq!(read, data);
-}
-
-/// 2 min plus 1 s per MiB of the size; 1 h without one.
+/// 2 min plus 1 s per 64 KiB of the size; 1 h without one.
 #[test]
 fn fetch_deadline_scales_with_the_size() {
     assert_eq!(
@@ -1052,7 +1050,7 @@ fn fetch_deadline_scales_with_the_size() {
     );
     assert_eq!(
         fetch_deadline(CALL_TIMEOUT, Some(1 << 30)),
-        Duration::from_secs(120 + 1024)
+        Duration::from_secs(120 + (1 << 14))
     );
     assert_eq!(
         fetch_deadline(CALL_TIMEOUT, None),

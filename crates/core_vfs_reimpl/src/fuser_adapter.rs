@@ -49,9 +49,9 @@
 //!   `notify_inval_inode` after mutating operations needs
 //!   `enable_readdir_caching`, which is off (`opendir` returns `can_cache =
 //!   false`). Invalidations come only from jjfsd's checkout, off FUSE threads.
-//! * Serves requests on [`AdapterConfig::n_threads`] threads, 1 for the demo.
-//!   Contract note: provisional; with one store-wide lock, more threads would
-//!   only queue on it.
+//! * Serves requests on [`AdapterConfig::n_threads`] threads, 1 by default.
+//!   Contract note: provisional; with one store-wide lock, more threads gain
+//!   only while a read waits on a fetch outside the lock (see `locking`).
 //!
 //! [`Filesystem`]: crate::filesystem::Filesystem
 //! [`UserContext`]: crate::user_context::UserContext

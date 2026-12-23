@@ -209,13 +209,17 @@ pub struct ReadFileRequest {
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReadFileResponse {
     /// At most 1 MiB. Chunks arrive in order and are contiguous. A chunk may be
-    /// empty: jj-daemon may send one while it waits, and each restarts jjfsd's
-    /// idle deadline (10 s), but not its deadline for the whole stream, past
-    /// which the read fails with EIO: 2 min plus 1 s per MiB of the file's size
-    /// when jjfsd knows it (about 19 min for 1 GiB), 1 h when it doesn't
-    /// (jjfsd's fetch_deadline). A file of known size that arrives slower than
-    /// about 1 MiB/s on average therefore fails: a reader blocked that long is
-    /// freed with an error rather than held, and the store lock with it.
+    /// empty: jj-daemon sends one while it waits for a download, and only in a
+    /// tick in which the download moved. Each chunk, empty or not, restarts
+    /// jjfsd's idle deadline (10 s), so a download that stops fails the read
+    /// with EIO within 10 s. Within that, the whole stream has a deadline,
+    /// past which the read fails with EIO too: 2 min plus 1 s per 64 KiB of the
+    /// file's size when jjfsd knows it (about 4.5 h for 1 GiB), 1 h when it
+    /// doesn't (jjfsd's fetch_deadline). It ends a jj-daemon that keeps sending
+    /// empty chunks without progress, and also a real download slower than
+    /// 64 KiB/s on average; it is that generous because a cut-off download
+    /// stops in jj-daemon (its last reader left), and a retry would start it
+    /// again from zero.
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
 }

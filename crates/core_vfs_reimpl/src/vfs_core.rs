@@ -60,6 +60,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use crate::backends::DirectoryBackend;
+use crate::backends::FileBackend;
 use crate::backends::FileDescriptor;
 use crate::backends::NewChild;
 use crate::backends::OpenResult;
@@ -344,6 +345,17 @@ fn directory_not_empty() -> VfsError {
 
 fn bad_handle(fh: FileHandle) -> VfsError {
     VfsError::invalid_argument(format!("file handle {fh} is not open")).with_errno(libc::EBADF)
+}
+
+/// The backend of the locked file `ino`.
+fn file_backend<'l>(
+    locked: &'l mut LockedInodes<'_>,
+    ino: INodeNo,
+) -> VfsResult<&'l mut Box<dyn FileBackend>> {
+    match &mut locked.get_mut(ino)?.kind {
+        InodeKind::File { backend, .. } => Ok(backend),
+        kind => Err(not_a_file(kind)),
+    }
 }
 
 /// The error for a file operation on something that is not a regular file.
@@ -1072,17 +1084,40 @@ impl Filesystem for VfsCore {
         let offset = to_i64_offset(offset)?;
         let context = self.create_context(user);
         let mut locked = lock_inode(&self.store, ino)?;
-        let backend = match &mut locked.get_mut(ino)?.kind {
-            InodeKind::File { backend, .. } => backend,
-            kind => return Err(not_a_file(kind)),
-        };
         let mut buffer = vec![0; size as usize];
         let mut filled = 0;
         // A backend may return fewer bytes than asked before the end of the
         // file; the kernel takes a short read as the end.
         while filled < buffer.len() {
             let position = offset.saturating_add(filled as i64);
-            let n = backend.read(&context, Some(fd.clone()), position, &mut buffer[filled..])?;
+            let rest = &mut buffer[filled..];
+            let mut served = None;
+            // Only before the first byte: a reply never mixes bytes copied
+            // before the lock was dropped with a file changed meanwhile.
+            let fetch = match filled {
+                0 => file_backend(&mut locked, ino)?.read_fetch(&context, position, rest.len()),
+                _ => None,
+            };
+            if let Some(fetch) = fetch {
+                // Other requests go on while the fetch waits (see `locking`).
+                drop(locked);
+                let fetched = fetch.run(&context);
+                locked = lock_inode(&self.store, ino)?;
+                // Defensive: the kernel sends no release for a handle with a
+                // read in flight. If one came, keep nothing (`EBADF`).
+                self.file_descriptor(fh)?;
+                served = file_backend(&mut locked, ino)?
+                    .read_fetched(&context, fetched, position, rest)?;
+            }
+            let n = match served {
+                Some(n) => n,
+                None => file_backend(&mut locked, ino)?.read(
+                    &context,
+                    Some(fd.clone()),
+                    position,
+                    rest,
+                )?,
+            };
             if n == 0 {
                 break;
             }

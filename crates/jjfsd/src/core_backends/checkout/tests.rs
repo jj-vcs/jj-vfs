@@ -33,6 +33,7 @@ use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 
 mod attach;
+mod forgetting;
 mod join;
 mod limit;
 mod links;
@@ -49,6 +50,8 @@ struct Kernel {
     told: Mutex<Vec<String>>,
     /// How many more flushes run into their limit.
     late: AtomicUsize,
+    /// Refuses this inode in as many flushes.
+    refuses: Mutex<Option<(InodeId, usize)>>,
     /// Hears of each flush as it begins.
     flushing: Option<mpsc::Sender<()>>,
 }
@@ -71,6 +74,14 @@ impl Kernel {
         }
     }
 
+    /// Refuses `ino` in the next `times` flushes.
+    fn refusing(ino: InodeId, times: usize) -> Self {
+        Self {
+            refuses: Some((ino, times)).into(),
+            ..Self::default()
+        }
+    }
+
     fn told(&self) -> Vec<String> {
         std::mem::take(&mut *self.told.lock().unwrap())
     }
@@ -85,6 +96,10 @@ impl KernelCaches for Kernel {
         self.note(format!("{parent}/{}", name.display()));
     }
 
+    fn lookups(&self, parent: InodeId) {
+        self.note(format!("lookups {parent}"));
+    }
+
     fn attributes(&self, ino: InodeId) {
         self.note(format!("attributes {ino}"));
     }
@@ -93,8 +108,18 @@ impl KernelCaches for Kernel {
         self.note(format!("inode {ino}"));
     }
 
+    fn refused(&self) -> Option<InodeId> {
+        self.refuses.lock().unwrap().map(|(ino, _)| ino)
+    }
+
     fn flush(&self, limit: Duration) -> VfsResult<()> {
         self.note("flush".to_owned());
+        if let Some((_, times)) = &mut *self.refuses.lock().unwrap()
+            && *times > 0
+        {
+            *times -= 1;
+            return Err(VfsError::from_errno(libc::EBUSY));
+        }
         if let Some(flushing) = &self.flushing {
             flushing.send(()).ok();
         }
@@ -109,6 +134,32 @@ impl KernelCaches for Kernel {
         std::thread::sleep(limit);
         let error = VfsError::new(VfsErrorKind::DeadlineExceeded, "the kernel is not done");
         Err(error.with_errno(libc::ETIMEDOUT))
+    }
+}
+
+impl KernelCaches for Arc<Kernel> {
+    fn entry(&self, parent: InodeId, name: &OsStr) {
+        (**self).entry(parent, name);
+    }
+
+    fn lookups(&self, parent: InodeId) {
+        (**self).lookups(parent);
+    }
+
+    fn attributes(&self, ino: InodeId) {
+        (**self).attributes(ino);
+    }
+
+    fn inode(&self, ino: InodeId) {
+        (**self).inode(ino);
+    }
+
+    fn refused(&self) -> Option<InodeId> {
+        (**self).refused()
+    }
+
+    fn flush(&self, limit: Duration) -> VfsResult<()> {
+        (**self).flush(limit)
     }
 }
 

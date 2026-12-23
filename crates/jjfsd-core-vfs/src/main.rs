@@ -40,8 +40,8 @@
 //! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
 //!   jjfsd left in the state directory, too, and the kernel caches nothing.
 //!   Files can change, and files, directories and symlinks can be made,
-//!   removed, renamed and linked. Snapshots and checkouts are refused (see
-//!   [`RefusingControl`]).
+//!   removed, renamed and linked. A snapshot reports that. Checkouts are
+//!   refused (see [`WorkspaceControl`]).
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod mounted;
@@ -74,11 +74,11 @@ use jjfsd::control::ControlOptions;
 use jjfsd::control::DirtySignal;
 use jjfsd::control::run_control_with;
 use jjfsd::core_backends::CommittedTree;
+use jjfsd::core_backends::WorkspaceControl;
 use jjfsd::marker::MarkerConfig;
 use jjfsd::overlay::Overlay;
 use jjfsd::read_only_control::ReadOnlyControl;
 use jjfsd::read_only_state::ReadOnlyState;
-use jjfsd::refusing_control::RefusingControl;
 use jjfsd::settings::SettingsHandle;
 use jjfsd::startup::Connected;
 use jjfsd::startup::Exit;
@@ -272,7 +272,8 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
         State::Writable(overlay) => {
             let workspace = tree.open_with_changes(overlay.clone(), runtime)?;
             workspace.restore_links();
-            (workspace, Arc::new(RefusingControl::new(root_tree_id)))
+            let handler = WorkspaceControl::new(workspace.clone(), overlay.clone());
+            (workspace, Arc::new(handler))
         }
     };
 
@@ -344,8 +345,7 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
     if writable {
         tracing::warn!(
             "--writable is unfinished: files can change on this mount, files, directories and \
-             symlinks can come and go, and be renamed and linked, but it refuses every snapshot \
-             and every checkout"
+             symlinks can come and go, and be renamed and linked, but it refuses every checkout"
         );
     }
 

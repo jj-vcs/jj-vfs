@@ -53,7 +53,7 @@ use crate::writable::start;
 
 /// Makes and removes files in every way that programs do. Returns what each
 /// attempt gave: an errno, or 0.
-fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
+pub fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
     let at = |name: &str| mount.join(name);
     let new = |name: &str, mode: u32| {
         let mut options = File::options();

@@ -240,7 +240,7 @@ impl Reachable for LockedInodes<'_> {
         }
     }
 
-    fn unreached_file(&mut self, ino: INodeNo) -> Option<&mut LocalFile> {
+    fn unreached_file(&mut self, ino: INodeNo) -> Option<impl DerefMut<Target = LocalFile>> {
         match &mut self.get_mut(ino).ok()?.kind {
             InodeKind::File { backend, .. } => backend
                 .as_any_mut()

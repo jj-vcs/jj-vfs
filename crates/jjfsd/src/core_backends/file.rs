@@ -50,6 +50,7 @@
 //!
 //! [`InodeStates::file`]: super::InodeStates::file
 
+use std::ops::DerefMut;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -754,6 +755,18 @@ impl FileState {
     pub(super) fn attach_rules(&self, cell: Arc<RuleCell>) -> VfsResult<()> {
         self.lock()?.file.attach_rules(cell);
         Ok(())
+    }
+
+    /// The local file, for a snapshot. It may move the bytes, but must leave
+    /// the content as it is.
+    pub(super) fn locked(&self) -> VfsResult<impl DerefMut<Target = LocalFile>> {
+        Ok(self
+            .lock()?
+            .part(|inner| &inner.file, |inner| &mut inner.file))
+    }
+
+    pub(super) fn is_open(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.opens > 0)
     }
 
     /// What an fsync has to flush; `None` for a file of the tree.

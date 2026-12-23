@@ -608,7 +608,9 @@ impl LocalFile {
             .map_err(|error| self.staging_error(error))
             .and_then(|_| {
                 let synced = if fsynced {
-                    fs::File::open(&copy).and_then(|file| file.sync_data())
+                    let synced = fs::File::open(&copy).and_then(|file| file.sync_data());
+                    overlay.test_point("copy:synced");
+                    synced
                 } else {
                     Ok(())
                 };

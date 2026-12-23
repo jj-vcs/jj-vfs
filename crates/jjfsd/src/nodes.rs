@@ -151,7 +151,7 @@ pub trait Reachable {
     fn detach(&mut self, ino: INodeNo, parent: INodeNo);
 
     /// The file `ino`; `None` if it is something else.
-    fn unreached_file(&mut self, ino: INodeNo) -> Option<&mut LocalFile>;
+    fn unreached_file(&mut self, ino: INodeNo) -> Option<impl DerefMut<Target = LocalFile>>;
 }
 
 /// The nodes of a workspace that a checkout merges with another tree (see

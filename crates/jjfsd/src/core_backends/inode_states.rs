@@ -338,8 +338,15 @@ impl InodeStates {
         match self.node(ino) {
             Some(Node::File(state)) => {
                 if let Some((file, time)) = state.time_to_record()? {
+                    if let Some(overlay) = self.overlay() {
+                        overlay.test_point("time:shown");
+                    }
                     times.put(&file.origin_path, &file.file_id, file.executable, time);
-                    state.time_recorded(time)?;
+                    if !state.time_recorded(&file, time)? {
+                        // A change came first and has forgotten it: the same
+                        // content must not come back with an old time.
+                        times.forget(&file.origin_path);
+                    }
                 }
             }
             Some(Node::Symlink(state)) => {

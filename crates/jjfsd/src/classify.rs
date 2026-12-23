@@ -852,6 +852,45 @@ impl Classifier {
         }
     }
 
+    /// Writes the record of a change to the tracked file at `path`, whose bytes
+    /// are in the file that `entry` names. To be called before the change is
+    /// answered: from then on a restart finds it. On an error the index has no
+    /// such record. It is kept as [`Self::retain_record`] says.
+    pub fn record_change(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
+        let mut state = self.state();
+        Self::journal_change(&mut state, path, entry)?;
+        let kept = (path.to_owned(), entry.clone(), ino);
+        state.retained.insert(entry.data.clone(), kept);
+        Self::settle_discards(&mut state);
+        Ok(())
+    }
+
+    /// Writes `perm` into the record of the changed tracked file whose bytes
+    /// are in the file `data`, before the mode changes. On an error the record
+    /// is as before.
+    pub fn record_change_perm(&self, data: &str, perm: u16) -> io::Result<()> {
+        let mut state = self.state();
+        let Some((stored, mut entry, ino)) = state.retained.get(data).cloned() else {
+            return Err(io::Error::other("a changed file has no record"));
+        };
+        entry.kind = PersistKind::File {
+            executable: perm & 0o111 != 0,
+        };
+        entry.perm = Some(perm);
+        let path = Self::retained_path(&state, data, &stored);
+        Self::journal_change(&mut state, &path, &entry)?;
+        state.retained.insert(data.to_owned(), (path, entry, ino));
+        Ok(())
+    }
+
+    fn journal_change(state: &mut State, path: &str, entry: &Persist) -> io::Result<()> {
+        let journal = state.journal.as_mut();
+        let journal = journal.ok_or_else(|| io::Error::other("there is no index"))?;
+        journal.set_ahead(path, entry)?;
+        state.index_lines += 1;
+        Ok(())
+    }
+
     /// Whether some record of the index still names the bytes file `path`: a
     /// further name of the file that waits to be linked again after a
     /// restart. Its bytes are that name's, whoever else lets go of them.

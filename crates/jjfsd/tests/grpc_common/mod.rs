@@ -129,8 +129,14 @@ pub enum SettingsReply {
 }
 
 impl SettingsReply {
-    /// Good settings: jjfsd's own jj-lib version, these excludes.
+    /// Good settings: the jj-lib version of the jjfsd these tests are built
+    /// with, these excludes.
     pub fn good(excludes: &[(&str, &str)]) -> Self {
+        Self::good_for(jjfsd::settings::JJ_LIB_VERSION, excludes)
+    }
+
+    /// Good settings for a jjfsd that links jj-lib `version`.
+    pub fn good_for(version: &str, excludes: &[(&str, &str)]) -> Self {
         Self::Settings(jjfsd_proto::v1alpha::Settings {
             excludes: excludes
                 .iter()
@@ -139,7 +145,7 @@ impl SettingsReply {
                     content: content.as_bytes().to_vec(),
                 })
                 .collect(),
-            jj_lib_version: jjfsd::settings::JJ_LIB_VERSION.to_owned(),
+            jj_lib_version: version.to_owned(),
         })
     }
 

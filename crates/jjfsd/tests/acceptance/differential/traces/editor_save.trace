@@ -1,0 +1,31 @@
+jjfsd differential trace 1
+# An editor's saves: a backup by rename and a new file, then a temporary file
+# renamed over the original, with a reader that holds the old file open.
+name editor-save
+mode every-step
+steps
+open s0 src/lib.rs r
+create src/.lib.rs.swp 0600
+write src/.lib.rs.swp 4096 1
+rename src/lib.rs src/lib.rs~ plain
+create src/lib.rs 0644
+open s1 src/lib.rs rw
+write-at s1 0 5000 2
+sync s1
+close s1
+chmod src/lib.rs 0644
+unlink src/lib.rs~
+unlink src/.lib.rs.swp
+read-at s0 0 end
+stat-open s0
+snapshot
+commit
+create src/lib.rs.tmp 0600
+write src/lib.rs.tmp 6000 3
+chmod src/lib.rs.tmp 0755
+rename src/lib.rs.tmp src/lib.rs plain
+sync-dir src
+read src/lib.rs
+close s0
+commit
+stat src/lib.rs

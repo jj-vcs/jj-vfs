@@ -413,6 +413,28 @@ impl Workspace {
         self.delete_bytes();
     }
 
+    /// Logs who keeps the bytes of removed files, for an end that leaves them.
+    pub fn log_removed(&self) {
+        let Some(overlay) = self.states.overlay() else {
+            return;
+        };
+        let open: Vec<InodeId> = self.handles().values().copied().collect();
+        let table = self.uses.table();
+        for ino in overlay.orphans().into_iter().map(InodeId::from) {
+            tracing::debug!(
+                %ino,
+                references = table.used.get(&ino).map_or(0, |found| found.given),
+                handles = open.iter().filter(|open| **open == ino).count(),
+                queued = table.queued.contains(&ino),
+                running = table.running,
+                "a removed file is still there"
+            );
+        }
+        for (ino, _) in &table.removed {
+            tracing::debug!(%ino, "the bytes of a removed file are still to be deleted");
+        }
+    }
+
     /// Deletes the bytes of the removed files that are out of the store. Waits
     /// for the disk, so call it without a guard.
     fn delete_bytes(&self) {

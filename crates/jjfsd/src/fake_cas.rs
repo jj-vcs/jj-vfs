@@ -173,6 +173,8 @@ struct State {
     /// The repo path whose page tokens go round in a circle, and how many
     /// pages of it were asked for.
     page_cycle: Option<(String, usize)>,
+    /// The repo path whose pages break a rule of the protocol, and which.
+    broken_pages: Option<(String, BrokenPages)>,
     /// The most bytes one `ReadFile` returns, to fake a short reply.
     read_file_cap: Option<u64>,
     /// Bytes added to every `ReadFile` reply, past what was asked for, to
@@ -259,6 +261,34 @@ impl Default for FakeCas {
     }
 }
 
+/// How the pages of [`FakeCas::break_pages_at`] break the protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokenPages {
+    /// The second page has no entries, and there is a third.
+    Empty,
+    /// The first page has all entries but the first, which comes after them.
+    OutOfOrder,
+}
+
+impl BrokenPages {
+    /// The page `token` of a tree with `entries`.
+    fn page(self, entries: &[TreeEntry], token: &str) -> TreePage {
+        let split = entries.len().min(1);
+        let (first, rest) = entries.split_at(split);
+        let (page, next) = match (self, token) {
+            (Self::Empty, "") => (first, Some("empty")),
+            (Self::Empty, "empty") => (&[][..], Some("rest")),
+            (Self::OutOfOrder, "") => (rest, Some("rest")),
+            (Self::Empty, _) => (rest, None),
+            (Self::OutOfOrder, _) => (first, None),
+        };
+        TreePage {
+            entries: page.to_vec(),
+            next_page_token: next.map(str::to_owned),
+        }
+    }
+}
+
 impl FakeCas {
     pub fn new() -> Self {
         Self {
@@ -273,6 +303,7 @@ impl FakeCas {
                 path_errors: HashMap::new(),
                 repeat_page_token: None,
                 page_cycle: None,
+                broken_pages: None,
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
                 read_ranges: Vec::new(),
@@ -390,6 +421,13 @@ impl FakeCas {
         self.state().repeat_page_token = repo_path.map(str::to_owned);
     }
 
+    /// Fakes a broken server: every later `ReadTree` at `repo_path` answers
+    /// in pages that break the rule `broken`, and that end. Every entry comes,
+    /// so a reader that does not look has a whole listing. `None` ends it.
+    pub fn break_pages_at(&self, repo_path: Option<&str>, broken: BrokenPages) {
+        self.state().broken_pages = repo_path.map(|path| (path.to_owned(), broken));
+    }
+
     /// Fakes a broken server: the next-page tokens of every later `ReadTree`
     /// at `repo_path` go 1, 2, 1, 2 and so on, one entry a page. After 100
     /// pages the call fails, so a test of a reader that goes round ends.
@@ -489,6 +527,11 @@ impl CasClient for FakeCas {
             cycles = true;
         }
         let entries = state.trees.get(tree_id.as_bytes(), "tree")?;
+        if let Some((path, broken)) = &state.broken_pages
+            && path == repo_path
+        {
+            return Ok(broken.page(entries, page_token));
+        }
         // The token is the index of the first entry of the page.
         let start = if page_token.is_empty() {
             0

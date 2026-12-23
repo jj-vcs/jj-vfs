@@ -185,6 +185,7 @@ fn everything_that_the_default_jjfsd_makes_is_known() {
         "lent",
         "lock",
         "manifest.new",
+        "modes.tmp",
         "overlay/index.reserve",
         "overlay/index.tmp",
     ] {
@@ -412,4 +413,27 @@ fn a_lock_that_is_no_file_is_refused() {
     fs::create_dir(&lock).unwrap();
     let error = ReadOnlyState::open(dir.path()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+/// A file mode the default jjfsd recorded is no unknown name: its store is
+/// one of the state directory's own files.
+#[test]
+fn a_state_directory_with_recorded_modes_is_not_an_unknown_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (signal, _receiver) = DirtySignal::new();
+    let overlay = Overlay::new(dir.path(), TreeId::new(vec![1]), signal).unwrap();
+    drop(overlay);
+    let modes = jjfsd::mode_store::ModeStore::open(dir.path()).unwrap();
+    modes
+        .set("key.pem", &FileId::new(vec![7]), false, 0o600)
+        .unwrap();
+    drop(modes);
+    assert!(dir.path().join(jjfsd::mode_store::FILE_NAME).is_file());
+    match ReadOnlyState::open(dir.path()) {
+        Ok(state) => drop(state),
+        Err(error) => {
+            let text = error.to_string();
+            assert!(!text.contains("does not know that name"), "{text}");
+        }
+    }
 }

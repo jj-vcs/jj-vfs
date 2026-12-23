@@ -47,6 +47,7 @@ use std::io;
 use std::path::Path;
 
 use crate::manifest;
+use crate::mode_store;
 use crate::overlay::LEFTOVER_DIRS;
 use crate::overlay::OVERLAY_DIR_NAME;
 use crate::overlay::OWNER;
@@ -57,7 +58,7 @@ use crate::overlay::lock_state_dir;
 
 /// All that a jjfsd of today makes in a state directory, besides `lost-*`.
 /// Files that it renames into place are left under their first name by a crash.
-const KNOWN: [&str; 12] = [
+const KNOWN: [&str; 14] = [
     "clean-times",
     "clean-times.tmp",
     "lent",
@@ -65,6 +66,8 @@ const KNOWN: [&str; 12] = [
     manifest::MANIFEST,
     MANIFEST_IN_PROGRESS,
     manifest::ORIGINS,
+    mode_store::FILE_NAME,
+    mode_store::TEMPORARY_NAME,
     OVERLAY_DIR_NAME,
     OWNER,
     OWNER_IN_PROGRESS,

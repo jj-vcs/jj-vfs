@@ -32,6 +32,7 @@
 //! Nothing here locks, waits or calls jj-daemon.
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -132,6 +133,15 @@ pub(crate) enum Content {
     },
     /// No descriptor: read with `ReadFile` until the answer is dropped.
     ReadFile,
+}
+
+impl Content {
+    /// That nobody has asked. All files share one: most are never read, and
+    /// there can be very many.
+    pub(crate) fn unasked() -> Arc<Self> {
+        static UNASKED: LazyLock<Arc<Content>> = LazyLock::new(|| Arc::new(Content::Unasked));
+        Arc::clone(&UNASKED)
+    }
 }
 
 /// Slots for files that jjfsd holds open for a long time: data files lent to

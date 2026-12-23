@@ -197,6 +197,12 @@ pub trait ControlHandler: Send + Sync + 'static {
         }
     }
 
+    /// Whether jj-daemon waits for the answers: a stream attached, or one ended
+    /// while a request still ran. The next stream attaches only once that has
+    /// finished, so a handler can stop waiting for what only the answer needs.
+    /// Must not block: called on a runtime thread.
+    fn answers_are_awaited(&self, _awaited: bool) {}
+
     /// Whether [`Self::checkout_keeping`] keeps files. Announced to jj-daemon
     /// in `ControlAttach.capabilities` as [`CAP_KEEP_PATHS`]. `false` by
     /// default, like the refusing default of `checkout_keeping`.
@@ -1242,6 +1248,7 @@ async fn run_session(
 
     let mut queue: VecDeque<PendingRequest> = VecDeque::new();
     let mut running: Option<JoinHandle<Completed>> = None;
+    handler.answers_are_awaited(true);
     let end = loop {
         if running.is_none()
             && let Some(request) = queue.pop_front()
@@ -1343,6 +1350,7 @@ async fn run_session(
     // Detached from here on, so that a shutdown waiting on this stream sees
     // at once that it broke.
     drop(attached);
+    handler.answers_are_awaited(false);
     // A request in flight is void, but the handler cannot be interrupted: wait
     // for it, within limits, so that the next attach sees a settled
     // workspace. One that takes longer is left for the next stream to wait

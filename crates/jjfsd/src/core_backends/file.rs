@@ -108,6 +108,7 @@ use crate::overlay::Overlay;
 use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;
 
+mod checkout;
 #[cfg(test)]
 mod tests;
 
@@ -142,8 +143,11 @@ struct Inner {
     /// Counts the times that `file` got other content or stopped being clean.
     /// What was fetched for one version is never used for another.
     version: u64,
-    /// Fires when `version` changes.
-    replaced: CancellationToken,
+    /// Fires when `version` changes. Made for the first fetch, as `fetching`,
+    /// and both go with the last close, or with the fetch of the size if the
+    /// file is not open, unless a request has `fetching`: only such a one waits
+    /// for this. There can be very many files.
+    replaced: Option<CancellationToken>,
     /// What some running request has fetched for the first change.
     prepared: Weak<Prepared>,
     /// The mode of the last `chmod`, with the bits that the core drops. Each
@@ -171,7 +175,7 @@ struct Inner {
     /// How many fetches have begun, so the number of the last one.
     fetches: u64,
     /// Held by the one read that fetches bytes of this version.
-    fetching: Arc<tokio::sync::Mutex<()>>,
+    fetching: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 struct Failure {
@@ -205,6 +209,9 @@ pub(super) struct ContentFetch {
     tree: TreeFile,
     size: u64,
     version: u64,
+    /// The one of a first plan, made before the request has `fetching`, may be
+    /// dropped by the file and then never fires. Nobody waits for that one:
+    /// [`FileState::fetch_content`] plans again once it has its turn.
     replaced: CancellationToken,
     /// The read.
     offset: u64,
@@ -321,14 +328,42 @@ impl Inner {
         });
     }
 
+    /// Whether a checkout has moved the file since `tree`. If a fetch for the
+    /// old path has failed, jj-daemon may have looked at the path, so nobody
+    /// gets that error: the caller asks the core again, and then jj-daemon at
+    /// the new path. An answer is good for both.
+    fn has_moved_since(&self, tree: &TreeFile) -> bool {
+        self.tree()
+            .is_some_and(|now| now.origin_path != tree.origin_path)
+    }
+
     /// The content is another one now, so nothing that was fetched counts, nor
     /// what is being fetched.
     fn content_replaced(&mut self) {
         self.version += 1;
-        self.fetching = Arc::default();
-        std::mem::take(&mut self.replaced).cancel();
+        self.fetching = None;
+        if let Some(replaced) = self.replaced.take() {
+            replaced.cancel();
+        }
         self.pieces.clear();
         self.forget_content();
+    }
+
+    fn replaced(&mut self) -> CancellationToken {
+        self.replaced.get_or_insert_default().clone()
+    }
+
+    fn fetching(&mut self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(self.fetching.get_or_insert_default())
+    }
+
+    /// Drops what only fetches need, if the file is not open and no request
+    /// has `fetching`.
+    fn drop_unneeded(&mut self) {
+        if self.opens == 0 && !self.is_awaited() {
+            self.fetching = None;
+            self.replaced = None;
+        }
     }
 
     fn pieces(&self) -> impl Iterator<Item = Arc<Piece>> + '_ {
@@ -385,7 +420,7 @@ impl Inner {
 
     fn forget_content(&mut self) {
         self.window = None;
-        self.content = Arc::new(Content::Unasked);
+        self.content = Content::unasked();
         self.failed = None;
         self.read_end = 0;
     }
@@ -505,7 +540,7 @@ impl FileState {
                 Inner {
                     file,
                     version: 0,
-                    replaced: CancellationToken::new(),
+                    replaced: None,
                     prepared: Weak::new(),
                     asked_mode: None,
                     place: (dir, name.to_owned()),
@@ -513,11 +548,11 @@ impl FileState {
                     opens: 0,
                     pieces: Vec::new(),
                     window: None,
-                    content: Arc::new(Content::Unasked),
+                    content: Content::unasked(),
                     read_end: 0,
                     failed: None,
                     fetches: 0,
-                    fetching: Arc::default(),
+                    fetching: None,
                 },
             ),
         }
@@ -534,10 +569,22 @@ impl FileState {
     /// content that was replaced meanwhile is dropped, a failure too: the
     /// caller asks the core again and finds what is missing then.
     pub(super) fn fetch_size(&self, source: &RequestSource<'_>) -> VfsResult<()> {
-        let (tree, version, replaced) = {
-            let inner = self.lock()?;
+        let result = self.ask_size(source);
+        // `ls -l` asks for the size of files that nobody opens, so no close
+        // comes that would do this.
+        self.lock()?.drop_unneeded();
+        result
+    }
+
+    fn ask_size(&self, source: &RequestSource<'_>) -> VfsResult<()> {
+        // Held to say that this waits, see `end_waits`.
+        let (tree, version, replaced, came, _waits) = {
+            let mut inner = self.lock()?;
+            let (waits, came) = (inner.fetching(), Came(inner.fetches));
             match inner.tree() {
-                Some(tree) if tree.size.is_none() => (tree, inner.version, inner.replaced.clone()),
+                Some(tree) if tree.size.is_none() => {
+                    (tree, inner.version, inner.replaced(), came, waits)
+                }
                 _ => return Ok(()),
             }
         };
@@ -545,11 +592,16 @@ impl FileState {
             .cas
             .stat_file(&source.workspace, &tree.origin_path, &tree.file_id);
         let Some(size) = source.fetch(&replaced, stat)? else {
-            return Ok(());
+            // If a checkout has ended this, asking again would hold it up
+            // again.
+            return self.lock()?.failed_since(came);
         };
         let mut inner = self.lock()?;
         if inner.version == version && inner.file.size.is_none() {
-            inner.file.size = Some(size?);
+            match size {
+                Err(_) if inner.has_moved_since(&tree) => {}
+                size => inner.file.size = Some(size?),
+            }
         }
         Ok(())
     }
@@ -557,11 +609,12 @@ impl FileState {
     /// What a read of `len` bytes at `offset` needs first. Fails at once while
     /// the failure of an earlier fetch stands.
     pub(super) fn plan_read(&self, offset: u64, len: usize) -> VfsResult<ReadPlan> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let Some(tree) = inner.tree() else {
             return Ok(ReadPlan::Local(Vec::new()));
         };
         let Some(size) = tree.size else {
+            inner.standing()?;
             return Ok(ReadPlan::Size);
         };
         let (local, ranges) = inner.find(offset, len, size);
@@ -573,7 +626,7 @@ impl FileState {
             tree,
             size,
             version: inner.version,
-            replaced: inner.replaced.clone(),
+            replaced: inner.replaced(),
             offset,
             len,
             ask_descriptor: is_large(size) && matches!(*inner.content, Content::Unasked),
@@ -599,7 +652,7 @@ impl FileState {
         source: &RequestSource<'_>,
         wanted: impl Fn() -> bool,
     ) -> VfsResult<Vec<Arc<Piece>>> {
-        let fetching = Arc::clone(&self.lock()?.fetching);
+        let fetching = self.lock()?.fetching();
         let _alone = source.alone(&fetching)?;
         if !wanted() {
             return Ok(Vec::new());
@@ -642,6 +695,7 @@ impl FileState {
                 inner.add(&pieces);
                 local.extend(pieces);
             }
+            Err(_) if inner.has_moved_since(&plan.tree) => {}
             Err(FetchError::NotKept(error)) => return Err(error),
             Err(FetchError::Failed(error)) => {
                 inner.failed(fetch, &error);
@@ -659,11 +713,12 @@ impl FileState {
     /// What a change needs first that goes on with the first `keep` bytes, or
     /// all for `None`. Fails if a fetch has failed that began after it `came`.
     pub(super) fn plan_change(&self, keep: Option<u64>, came: Came) -> VfsResult<ChangePlan> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let Some(tree) = inner.tree() else {
             return Ok(ChangePlan::Ready(None));
         };
         let Some(size) = tree.size else {
+            inner.failed_since(came)?;
             return Ok(ChangePlan::Size);
         };
         let kept = Kept::of(keep, tree.size);
@@ -676,7 +731,7 @@ impl FileState {
             tree,
             size,
             version: inner.version,
-            replaced: inner.replaced.clone(),
+            replaced: inner.replaced(),
             keep,
             kept,
             came,
@@ -693,7 +748,7 @@ impl FileState {
         overlay: &Overlay,
         wanted: impl Fn() -> bool,
     ) -> VfsResult<Option<Arc<Prepared>>> {
-        let fetching = Arc::clone(&self.lock()?.fetching);
+        let fetching = self.lock()?.fetching();
         let _alone = source.alone(&fetching)?;
         if !wanted() {
             return Ok(None);
@@ -719,6 +774,7 @@ impl FileState {
                 inner.prepared = Arc::downgrade(&prepared);
                 Ok(Some(prepared))
             }
+            Err(_) if inner.has_moved_since(&plan.tree) => Ok(None),
             Err(FetchError::NotKept(error)) => Err(error),
             Err(FetchError::Failed(error)) => {
                 inner.failed(fetch, &error);
@@ -1147,6 +1203,7 @@ impl FileBackend for FileBinding {
         inner.opens = inner.opens.saturating_sub(1);
         if inner.opens == 0 {
             inner.forget_content();
+            inner.drop_unneeded();
         }
         Ok(())
     }

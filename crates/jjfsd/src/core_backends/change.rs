@@ -77,6 +77,8 @@ pub(super) struct ChangeFetch {
     pub(super) tree: TreeFile,
     pub(super) size: u64,
     pub(super) version: u64,
+    /// The one of a first plan may never fire, and nobody waits for it, as for
+    /// a read: `FileState::fetch_change` plans again once it has its turn.
     pub(super) replaced: CancellationToken,
     /// The change goes on with this many bytes at most.
     pub(super) keep: Option<u64>,

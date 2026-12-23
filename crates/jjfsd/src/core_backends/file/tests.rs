@@ -445,6 +445,75 @@ fn content_replaced_during_the_fetch_is_never_mixed() {
     }
 }
 
+/// A checkout moves the file, with the same content, while a read fetches it
+/// under the old path. The answer counts for the new one, too. A failure does
+/// not: jj-daemon may have looked at the path.
+#[test]
+fn a_file_that_moves_during_the_fetch_is_read_once_or_asked_for_at_the_new_path() {
+    for (len, is_sized, rpc) in [
+        (1000, true, Rpc::ReadFile),
+        (HANDOFF_MIN + 1, true, Rpc::OpenContent),
+        (1000, false, Rpc::StatFile),
+    ] {
+        for fails in [false, true] {
+            let content = pattern(len);
+            let f = Arc::new(fixture());
+            let ino = f.add_file(f.tree_file("old", &content, is_sized));
+            let file = Open::again(&f, ino);
+            f.daemon.fake.serve_content(Box::new(|c| Some(cached(c))));
+            if fails {
+                let error = VfsError::permission_denied("no access to old");
+                f.daemon.fake.inject_error_at(rpc, "old", error);
+            }
+            let (state, tree) = (file.state(), f.tree_file("new", &content, is_sized));
+            file.once_meanwhile(move || {
+                state.retire(tree.clone()).unwrap();
+            });
+            let read = pending(file.start(0, len)).run();
+            assert!(read.unwrap() == content, "{rpc:?}, {fails}");
+            let asked = f.daemon.fake.call_log();
+            let asked = asked.iter().filter(|call| call.rpc == rpc);
+            let paths: Vec<_> = asked.filter_map(|c| c.repo_path.as_deref()).collect();
+            let expected = if fails {
+                vec!["old", "new"]
+            } else {
+                vec!["old"]
+            };
+            assert_eq!(paths, expected, "{rpc:?}");
+        }
+    }
+}
+
+/// If it fails at the new path, too, that is the answer.
+#[test]
+fn a_file_that_moves_during_the_fetch_and_fails_at_both_paths_fails_once() {
+    let file = Open::new(b"alpha");
+    let f = file.f.clone();
+    f.daemon
+        .fake
+        .inject_error(Rpc::ReadFile, VfsError::permission_denied("no access"));
+    let (state, tree) = (file.state(), f.tree_file("new", b"alpha", true));
+    file.once_meanwhile(move || {
+        state.retire(tree.clone()).unwrap();
+    });
+    let error = pending(file.start(0, 5)).run().unwrap_err();
+    assert_eq!(error.kind(), VfsErrorKind::PermissionDenied);
+    assert_eq!(file.calls().1, 2);
+}
+
+/// Nor does a failure at the old path stand for the reads after the move.
+#[test]
+fn a_failure_at_the_old_path_does_not_stand_at_the_new_one() {
+    let file = Open::new(b"alpha");
+    let f = file.f.clone();
+    let error = VfsError::permission_denied("no access to f");
+    f.daemon.fake.inject_error_at(Rpc::ReadFile, "f", error);
+    file.read(0, 5).unwrap_err();
+    let tree = f.tree_file("new", b"alpha", true);
+    file.state().retire(tree).unwrap();
+    assert_eq!(file.read(0, 5).unwrap(), b"alpha");
+}
+
 /// Another read replaces the window before the core has served this one.
 #[test]
 fn a_waiting_read_keeps_the_bytes_it_found() {
@@ -715,6 +784,82 @@ fn a_read_from_the_descriptor_holds_no_lock() {
     done.store(true, Ordering::SeqCst);
     reads.join().unwrap();
     assert!(seen, "nobody else got the lock during a read");
+}
+
+/// There can be very many files, and most are only looked at.
+#[test]
+fn only_a_file_that_is_fetched_has_room_for_that() {
+    let file = Open::new(b"hello");
+    let has_room = || {
+        let state = file.state();
+        let inner = state.lock().unwrap();
+        let shares_content = Arc::ptr_eq(&inner.content, &Content::unasked());
+        inner.replaced.is_some() || inner.fetching.is_some() || !shares_content
+    };
+    ready(file.f.workspace.getattr(&file.f.op, file.ino)).unwrap();
+    assert!(!has_room());
+    file.read(0, 5).unwrap();
+    assert!(has_room());
+    file.state().lock().unwrap().content_replaced();
+    assert!(!has_room());
+
+    file.read(0, 5).unwrap();
+    file.release().unwrap();
+    assert!(!has_room());
+}
+
+/// As for `ls -l`, where the tree does not say the size.
+#[test]
+fn a_file_that_only_told_its_size_has_no_room_for_fetches() {
+    for fails in [false, true] {
+        let f = fixture();
+        let ino = f.add_file(f.tree_file("f", b"hello", false));
+        if fails {
+            let error = VfsError::unavailable("away");
+            f.daemon.fake.inject_error(Rpc::StatFile, error);
+        }
+        let attr = pending(f.workspace.getattr(&f.op, ino)).run();
+        assert_eq!(attr.ok().map(|it| it.attr.size), (!fails).then_some(5));
+        let state = f.states.file(ino).unwrap();
+        let inner = state.lock().unwrap();
+        assert!(inner.replaced.is_none() && inner.fetching.is_none());
+    }
+}
+
+/// One of two requests for the size ends, and a checkout must still reach the
+/// other.
+#[test]
+fn a_size_that_came_leaves_what_another_request_needs() {
+    let f = fixture();
+    let ino = f.add_file(f.tree_file("f", b"hello", false));
+    let state = f.states.file(ino).unwrap();
+    // As a request that waits.
+    let (waits, replaced) = {
+        let mut inner = state.lock().unwrap();
+        (inner.fetching(), inner.replaced())
+    };
+    pending(f.workspace.getattr(&f.op, ino)).run().unwrap();
+    assert!(state.lock().unwrap().is_awaited());
+    state.lock().unwrap().content_replaced();
+    assert!(replaced.is_cancelled());
+    drop(waits);
+}
+
+/// Another handle's read may wait for the same fetch, and a checkout must reach
+/// it.
+#[test]
+fn what_a_running_fetch_needs_stays_after_the_last_close() {
+    let file = Open::new(b"hello");
+    let (state, replaced) = (file.state(), Arc::new(AtomicBool::new(false)));
+    let (seen, closed) = (replaced.clone(), file.clone());
+    file.once_meanwhile(move || {
+        closed.release().unwrap();
+        let token = state.lock().unwrap().replaced.clone();
+        state.lock().unwrap().content_replaced();
+        seen.store(token.is_some_and(|it| it.is_cancelled()), Ordering::SeqCst);
+    });
+    let _ = file.read(0, 5);
+    assert!(replaced.load(Ordering::SeqCst));
 }
 
 #[test]

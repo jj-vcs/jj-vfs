@@ -22,6 +22,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use core_vfs::core_vfs::error::VfsErrorKind;
+use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::RenameFlags;
@@ -40,16 +41,18 @@ use crate::control::ChangedEntryKind;
 use crate::control::DirtySignal;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
+use crate::marker_tree::MarkerConfig;
 use crate::nodes::DirectoryNode;
+use crate::nodes::Nodes as _;
 use crate::settings::Settings;
 
 /// A workspace with the files `a` and `dir/b`, and its state directory.
-struct Files {
-    f: Fixture,
-    overlay: Arc<Overlay>,
+pub(in super::super) struct Files {
+    pub f: Fixture,
+    pub overlay: Arc<Overlay>,
 }
 
-fn file(cas: &FakeCas, name: &str, content: &[u8]) -> TreeEntry {
+pub(in super::super) fn file(cas: &FakeCas, name: &str, content: &[u8]) -> TreeEntry {
     TreeEntry {
         name: name.to_owned(),
         kind: TreeEntryKind::File {
@@ -61,16 +64,20 @@ fn file(cas: &FakeCas, name: &str, content: &[u8]) -> TreeEntry {
 }
 
 impl Files {
-    fn start(state_dir: &Path) -> Self {
+    pub fn start(state_dir: &Path) -> Self {
         Self::start_with(state_dir, |_| Vec::new())
     }
 
     /// With `more` in the root directory.
-    fn start_with(state_dir: &Path, more: impl FnOnce(&FakeCas) -> Vec<TreeEntry>) -> Self {
+    pub fn start_with(state_dir: &Path, more: impl FnOnce(&FakeCas) -> Vec<TreeEntry>) -> Self {
         let signal = DirtySignal::new().0;
         let overlay = Overlay::new(state_dir, TreeId::new(vec![1]), signal).unwrap();
         let overlay = Arc::new(overlay);
-        let f = changed_fixture(&overlay, |cas| {
+        let marker = MarkerConfig {
+            daemon_socket: "/run/daemon.sock".into(),
+            workspace: WorkspaceRef::new("repo", "ws"),
+        };
+        let f = changed_fixture_with(&overlay, Some(&marker), |cas| {
             let tree_id = cas.insert_tree(vec![file(cas, "b", b"old b")]);
             let dir = TreeEntry {
                 name: "dir".to_owned(),
@@ -90,7 +97,7 @@ impl Files {
         Self { f, overlay }
     }
 
-    fn find(&self, path: &str) -> InodeId {
+    pub fn find(&self, path: &str) -> InodeId {
         path.split('/').fold(InodeId::ROOT, |parent, name| {
             let looked_up = self
                 .f
@@ -103,7 +110,7 @@ impl Files {
         })
     }
 
-    fn write(&self, path: &str, offset: u64, data: &[u8]) {
+    pub fn write(&self, path: &str, offset: u64, data: &[u8]) {
         let (ws, op, ino) = (&self.f.workspace, &self.f.op, self.find(path));
         let flags = OpenFlags::new(libc::O_RDWR);
         let fh = ws.open(op, ino, flags).unwrap().fh;
@@ -112,7 +119,7 @@ impl Files {
         ws.release(op, ino, fh).unwrap();
     }
 
-    fn create(&self, dir: &str, name: &str, data: &[u8]) {
+    pub fn create(&self, dir: &str, name: &str, data: &[u8]) {
         let (ws, op) = (&self.f.workspace, &self.f.op);
         let parent = if dir.is_empty() {
             InodeId::ROOT
@@ -127,7 +134,7 @@ impl Files {
         ws.release(op, entry.attr.ino, fh).unwrap();
     }
 
-    fn unlink(&self, dir: &str, name: &str) -> VfsResult<()> {
+    pub fn unlink(&self, dir: &str, name: &str) -> VfsResult<()> {
         let parent = if dir.is_empty() {
             InodeId::ROOT
         } else {
@@ -137,7 +144,26 @@ impl Files {
         ws.unlink(op, parent, OsStr::new(name)).wait()
     }
 
-    fn rename(&self, from: &str, to: &str) {
+    pub fn symlink(&self, name: &str, target: &str) {
+        let (ws, op) = (&self.f.workspace, &self.f.op);
+        let made = ws.symlink(op, InodeId::ROOT, OsStr::new(name), OsStr::new(target));
+        made.wait().unwrap();
+    }
+
+    pub fn rename(&self, from: &str, to: &str) {
+        assert_eq!(self.rename_with(from, to, RenameFlags::empty()), 0);
+    }
+
+    pub fn exchange(&self, one: &str, other: &str) {
+        assert_eq!(self.try_exchange(one, other), 0);
+    }
+
+    /// Returns the errno, 0 for none.
+    pub fn try_exchange(&self, one: &str, other: &str) -> i32 {
+        self.rename_with(one, other, RenameFlags::EXCHANGE)
+    }
+
+    fn rename_with(&self, from: &str, to: &str, flags: RenameFlags) -> i32 {
         let place = |path: &str| match path.rsplit_once('/') {
             Some((dir, name)) => (self.find(dir), name.to_owned()),
             None => (InodeId::ROOT, path.to_owned()),
@@ -145,18 +171,29 @@ impl Files {
         let ((from, name), (to, new_name)) = (place(from), place(to));
         let (ws, op) = (&self.f.workspace, &self.f.op);
         let (name, new_name) = (OsStr::new(&name), OsStr::new(&new_name));
-        let renamed = ws.rename(op, from, name, to, new_name, RenameFlags::empty());
-        renamed.wait().unwrap();
+        let renamed = ws.rename(op, from, name, to, new_name, flags);
+        renamed.wait().map_or_else(|error| error.errno(), |_| 0)
+    }
+
+    pub fn link(&self, from: &str, to: &str) {
+        let (dir, name) = to.rsplit_once('/').unwrap_or(("", to));
+        let parent = match dir {
+            "" => InodeId::ROOT,
+            dir => self.find(dir),
+        };
+        let (ws, op) = (&self.f.workspace, &self.f.op);
+        let linked = ws.link(op, self.find(from), parent, OsStr::new(name));
+        linked.wait().unwrap();
     }
 
     /// The kernel forgets the inode `ino`.
-    fn forget(&self, ino: InodeId) {
+    pub fn forget(&self, ino: InodeId) {
         self.f.workspace.forgotten(ino, u64::MAX);
         self.wait_for_the_job();
     }
 
     /// Until what can leave memory has left it.
-    fn wait_for_the_job(&self) {
+    pub fn wait_for_the_job(&self) {
         let start = Instant::now();
         while !self.f.workspace.uses.is_quiet() {
             assert!(start.elapsed() < SOON, "the job goes on");
@@ -164,17 +201,17 @@ impl Files {
         }
     }
 
-    fn bytes_files(&self) -> usize {
+    pub fn bytes_files(&self) -> usize {
         let data = std::fs::read_dir(self.overlay.state_dir().join("overlay/data"));
         data.unwrap().count()
     }
 
-    fn snapshot(&self) -> VfsResult<SnapshotOutcome> {
+    pub fn snapshot(&self) -> VfsResult<SnapshotOutcome> {
         self.f.workspace.snapshot()
     }
 
     /// The files that `outcome` reports, with the bytes that jj-daemon has.
-    fn reported(&self, outcome: &SnapshotOutcome) -> BTreeMap<String, String> {
+    pub fn reported(&self, outcome: &SnapshotOutcome) -> BTreeMap<String, String> {
         let workspace = WorkspaceRef {
             repository_id: "repo".to_owned(),
             workspace_name: "ws".to_owned(),
@@ -199,13 +236,15 @@ impl Files {
             .collect()
     }
 
-    fn pins(&self) -> usize {
+    pub fn pins(&self) -> usize {
         let pin = self.overlay.new_pin_path();
         std::fs::read_dir(pin.parent().unwrap()).unwrap().count()
     }
 }
 
-fn map<const N: usize>(entries: [(&str, &str); N]) -> BTreeMap<String, String> {
+pub(in super::super) fn map<const N: usize>(
+    entries: [(&str, &str); N],
+) -> BTreeMap<String, String> {
     let owned = |(path, bytes): (&str, &str)| (path.to_owned(), bytes.to_owned());
     entries.into_iter().map(owned).collect()
 }
@@ -315,6 +354,42 @@ fn a_file_that_a_panic_left_broken_fails_the_snapshot() {
             assert!(files.f.workspace.has_changes().is_err());
         }
     }
+}
+
+/// The one question is what the walk and the merge decide by.
+#[test]
+fn whether_a_node_is_dirty_is_what_its_state_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::start_with(dir.path(), |cas| {
+        let kind = TreeEntryKind::Symlink {
+            symlink_id: cas.insert_symlink("a"),
+            target: Some("a".to_owned()),
+        };
+        let name = "link".to_owned();
+        vec![TreeEntry { name, kind }, file(cas, "unseen", b"old")]
+    });
+    files.write("dir/b", 0, b"NEW");
+    files.symlink("new_link", "a");
+    let Some(Node::Directory(root)) = files.f.states.node(InodeId::ROOT) else {
+        panic!("no root");
+    };
+    let unseen = root.number_of("unseen").unwrap().unwrap();
+    let answers = Answers::default();
+    let mut nodes = LockedNodes::new(&files.f.states, &files.overlay, &answers);
+    let (regular, symlink) = (FileType::RegularFile, FileType::Symlink);
+    for (ino, kind, expected) in [
+        (files.find("a"), regular, false),
+        (files.find("dir/b"), regular, true),
+        (files.find("link"), symlink, false),
+        (files.find("new_link"), symlink, true),
+        (files.find("dir"), FileType::Directory, false),
+        // Nobody looked it up, so the store does not have it.
+        (unseen, regular, false),
+    ] {
+        let dirty = nodes.is_dirty(ino.into(), kind).unwrap();
+        assert_eq!(dirty, expected, "{ino} {kind:?}");
+    }
+    assert!(!nodes.is_known(unseen.into()));
 }
 
 #[test]

@@ -40,7 +40,6 @@
 //!   inode under a shard lock, and that takes this lock, so nothing here may
 //!   call the store, or drop an inode, while holding it.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -58,6 +57,7 @@ use core_vfs::core_vfs::inode_store::InodeStore;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::user_context::UserContext;
+use foldhash::HashMap;
 
 use super::answers::Answers;
 use super::directory::Children;
@@ -90,7 +90,10 @@ pub struct InodeStates {
     changes_ended: AtomicBool,
     /// The rename that runs, if any (see [`super::rename`]).
     renaming: Mutex<Option<Renaming>>,
-    entries: Mutex<HashMap<InodeId, Entry>>,
+    /// What a checkout or a snapshot has made without a request for it. Its end
+    /// looks whether somebody uses them by now.
+    made_unasked: Mutex<Vec<InodeId>>,
+    entries: Mutex<Entries>,
 }
 
 /// Where the changes made here are.
@@ -101,6 +104,10 @@ struct Changes {
     /// What running requests have fetched to judge new names.
     answers: Mutex<Vec<Weak<Answers>>>,
 }
+
+/// With a fast hash, as in the store: a snapshot asks for every node, and the
+/// numbers are our own.
+type Entries = HashMap<InodeId, Entry>;
 
 enum Entry {
     /// The number is taken by a node that is not published.
@@ -222,6 +229,7 @@ impl InodeStates {
             changes: None,
             changes_ended: AtomicBool::new(false),
             renaming: Mutex::default(),
+            made_unasked: Mutex::default(),
             entries: Mutex::default(),
         })
     }
@@ -243,6 +251,7 @@ impl InodeStates {
             }),
             changes_ended: AtomicBool::new(false),
             renaming: Mutex::default(),
+            made_unasked: Mutex::default(),
             entries: Mutex::default(),
         })
     }
@@ -323,20 +332,21 @@ impl InodeStates {
     /// The state of the inode `ino`; `None` if the store has no such inode, or
     /// one that is not jjfsd's.
     pub(super) fn node(&self, ino: InodeId) -> Option<Node> {
-        let current = self.store.get_inode(ino)?;
-        let entries = self.entries();
-        let node = match entries.get(&ino) {
+        self.node_of(ino, &self.store.get_inode(ino)?)
+    }
+
+    /// The state of the inode `ino`, which the store has as `current`. The
+    /// caller keeps that until this returns: dropping the last reference takes
+    /// the lock of the table.
+    fn node_of(&self, ino: InodeId, current: &Arc<Mutex<Inode>>) -> Option<Node> {
+        match self.entries().get(&ino) {
             Some(Entry::Published { inode, node })
-                if std::ptr::eq(inode.as_ptr(), Arc::as_ptr(&current)) =>
+                if std::ptr::eq(inode.as_ptr(), Arc::as_ptr(current)) =>
             {
                 node.upgrade()
             }
             _ => None,
-        };
-        // Before `current`: if that is the last reference by now, dropping it
-        // takes the lock.
-        drop(entries);
-        node
+        }
     }
 
     pub(super) fn inode(&self, ino: InodeId) -> Option<Arc<Mutex<Inode>>> {
@@ -363,6 +373,14 @@ impl InodeStates {
         self.register(ino).or_else(|_taken| self.reserve(parent))
     }
 
+    /// The directory `.jj`, if the root shows one.
+    pub(super) fn marker(&self) -> Option<InodeId> {
+        match self.node(InodeId::ROOT) {
+            Some(Node::Directory(root)) => root.marker(),
+            _ => None,
+        }
+    }
+
     /// The same for a snapshot, which must not take a node for another that
     /// could not be read: `None` only if the store has no such inode.
     pub(super) fn whole_node(&self, ino: InodeId) -> VfsResult<Option<Node>> {
@@ -372,7 +390,7 @@ impl InodeStates {
         if inode.is_poisoned() {
             return Err(VfsError::internal("a panic left it half-changed"));
         }
-        match self.node(ino) {
+        match self.node_of(ino, &inode) {
             Some(node) => Ok(Some(node)),
             None => Err(VfsError::internal(format!("inode {ino} has no state"))),
         }
@@ -515,8 +533,9 @@ impl InodeStates {
     /// it: two requests may both store it. Appends to a file, so call it with
     /// no lock held. A time that is lost costs a rebuild, never a write.
     ///
-    /// What was renamed has no path to store it for. As the time is then not
-    /// stored, the inode stays in memory.
+    /// What was renamed has no path to store it for. Its time is kept in memory
+    /// until a checkout, or, if that can't be, the inode is
+    /// ([`Self::lacks_time`]).
     pub(super) fn record_time(&self, ino: InodeId) -> VfsResult<()> {
         let Some(times) = self.times() else {
             return Ok(());
@@ -524,7 +543,7 @@ impl InodeStates {
         match self.node(ino) {
             Some(Node::File(state)) => {
                 if let Some((file, time)) = state.time_to_record()?
-                    && !times.is_moved_away(&file.origin_path)
+                    && times.takes(&file.origin_path)
                 {
                     if let Some(overlay) = self.overlay() {
                         overlay.test_point("time:shown");
@@ -539,7 +558,7 @@ impl InodeStates {
             }
             Some(Node::Symlink(state)) => {
                 if let Some((symlink, time)) = state.time_to_record()?
-                    && !times.is_moved_away(&symlink.origin_path)
+                    && times.takes(&symlink.origin_path)
                 {
                     times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
                     if !state.time_recorded(time)? {
@@ -549,7 +568,7 @@ impl InodeStates {
             }
             Some(Node::Directory(state)) => {
                 if let Some((tree, time)) = state.time_to_record()?
-                    && !times.is_moved_away(&tree.origin_path)
+                    && times.takes(&tree.origin_path)
                 {
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
                     if !state.time_recorded(&tree, time)? {
@@ -563,11 +582,18 @@ impl InodeStates {
     }
 
     /// Forgets the times stored for `path` and all below it, which a rename
-    /// took from there. What moved can store none for its old path any more.
+    /// took from there. For what moved they are kept in memory.
     pub(super) fn forget_moved_times(&self, path: &str) {
         if let Some(times) = self.times() {
-            times.forget_moved_tree(path);
+            times.keep_moved_tree(path);
         }
+    }
+
+    /// Whether the time that a node made from `tree` shows would be lost with
+    /// it: what is elsewhere now has nothing stored.
+    pub(super) fn lacks_time(&self, tree: &TreeNode) -> bool {
+        let times = self.times();
+        times.is_some_and(|times| times.lacks_moved(tree.origin_path()))
     }
 
     /// Forgets the time stored for `path`.
@@ -633,7 +659,11 @@ impl InodeStates {
         lock(&self.renaming)
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<InodeId, Entry>> {
+    pub(super) fn made_unasked(&self) -> MutexGuard<'_, Vec<InodeId>> {
+        lock(&self.made_unasked)
+    }
+
+    fn entries(&self) -> MutexGuard<'_, Entries> {
         lock(&self.entries)
     }
 }

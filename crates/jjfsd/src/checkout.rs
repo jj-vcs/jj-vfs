@@ -305,22 +305,10 @@ pub fn checkout_keeping(
 ) -> Result<(), ControlFailure> {
     let owner = fs.store().owner();
     let context = fs.create_context(owner);
-    let keep_paths: HashSet<String> = keep_paths
-        .iter()
-        .filter(|path| {
-            !path.is_empty()
-                && path
-                    .split('/')
-                    .all(|part| !part.is_empty() && part != "." && part != "..")
-        })
-        .cloned()
-        .collect();
+    let keep_paths = paths_to_keep(keep_paths);
     overlay.start_checkout(root_tree_id);
     // Every way out but success, a panic included, ends the phase.
-    let mut unfinished = Unfinished {
-        overlay,
-        applying: false,
-    };
+    let mut unfinished = Unfinished::new(overlay);
     let invalidations = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
         let keep = match keep_entries_after_gen {
@@ -360,8 +348,7 @@ pub fn checkout_keeping(
         // Taken only once the reads succeeded, so a failed checkout keeps
         // them for the next one.
         let uploads = overlay.take_uploads();
-        // From here on a failure may leave some entries retired.
-        unfinished.applying = true;
+        unfinished.applying();
         let applied = merge.publish(root_tree_id, uploads);
         let invalidations = merge.take_invalidations();
         // Releases the borrow of `locked`, and deletes unused kept copies.
@@ -375,7 +362,7 @@ pub fn checkout_keeping(
         overlay.set_root_tree_id(root_tree_id.clone());
         overlay.classifier().checkout_applied(keep);
         overlay.end_checkout(keep);
-        std::mem::forget(unfinished);
+        unfinished.done();
         // Names the merge took out behind the store's back (a link's name
         // that the tree tracks now) go from the store too, so `nlink` counts
         // what is left.
@@ -389,6 +376,13 @@ pub fn checkout_keeping(
     invalidations.merge(overlay.take_invalidations());
     invalidations.send(fs);
     Ok(())
+}
+
+/// Those of `paths` that can name an entry.
+pub(crate) fn paths_to_keep(paths: &[String]) -> HashSet<String> {
+    let is_name = |part: &str| !part.is_empty() && part != "." && part != "..";
+    let paths = paths.iter().filter(|path| path.split('/').all(is_name));
+    paths.cloned().collect()
 }
 
 /// Loads every directory on `path`, and its last entry, into the store, so
@@ -447,9 +441,28 @@ enum Prepared {
 /// One that failed or panicked in its apply pass (`applying`) may have
 /// retired some entries: the instance id changes, so that jj-daemon no
 /// longer takes this jjfsd as the one holding every write it reported.
-struct Unfinished<'a> {
+pub(crate) struct Unfinished<'a> {
     overlay: &'a Overlay,
     applying: bool,
+}
+
+impl<'a> Unfinished<'a> {
+    pub(crate) fn new(overlay: &'a Overlay) -> Self {
+        Self {
+            overlay,
+            applying: false,
+        }
+    }
+
+    /// From here on a failure may leave some entries retired.
+    pub(crate) fn applying(&mut self) {
+        self.applying = true;
+    }
+
+    /// The checkout reached [`Overlay::end_checkout`].
+    pub(crate) fn done(self) {
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for Unfinished<'_> {
@@ -584,7 +597,7 @@ impl TreeSource for DaemonTrees<'_> {
     }
 }
 
-fn kind_of(entry: &TreeEntryKind) -> FileType {
+pub fn kind_of(entry: &TreeEntryKind) -> FileType {
     match entry {
         TreeEntryKind::File { .. } => FileType::RegularFile,
         TreeEntryKind::Symlink { .. } => FileType::Symlink,
@@ -594,7 +607,8 @@ fn kind_of(entry: &TreeEntryKind) -> FileType {
 
 /// The merge of a workspace with another tree. [`Self::prepare`] reads and
 /// checks and changes no entry; [`Self::publish`] then needs no tree and no
-/// content.
+/// content. Whoever has one keeps everybody else from changing the workspace
+/// until it goes: `publish` relies on what `prepare` has seen.
 pub struct Merge<'c, N, T> {
     nodes: &'c mut N,
     source: &'c mut T,
@@ -613,6 +627,13 @@ pub struct Merge<'c, N, T> {
     recording: bool,
     /// The entries that pass made overlay entries.
     kept: HashSet<INodeNo>,
+    /// The directories that a pass found to be as in the new tree, with no
+    /// change at or below them. No later pass looks again: nobody else changes
+    /// the workspace for as long as there is a merge, and the merge itself
+    /// leaves them alone. An entry that it keeps gets bytes of its own, which
+    /// would show there too if it had a second name. Today only ignored files
+    /// can have one, but keeping an entry empties this all the same.
+    clean: HashSet<INodeNo>,
     /// Tree paths where the apply pass kept a change or an entry and did not
     /// look further: while there is any, the clean-time store keeps all its
     /// moved-away paths (see `CleanTimes::placed_again`).
@@ -660,6 +681,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             apply: false,
             recording: false,
             kept: HashSet::new(),
+            clean: HashSet::new(),
             kept_at: HashSet::new(),
             trees: HashMap::new(),
             missed: false,
@@ -691,6 +713,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             return Err(VfsError::internal("tree not read in the first pass"));
         }
         let overlay = self.overlay;
+        let _ends_moved = overlay.clean_times().ends_moved();
         self.uploads = uploads;
         // Kept entries first, with their index records: a record that cannot
         // be written fails here, before any directory has taken the new
@@ -704,6 +727,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         let applied = recorded
             .and_then(|()| self.merge_root(root_tree_id))
             .and_then(|()| {
+                overlay.test_point("checkout:placed");
                 // A line a failed attempt left queued (the entry is an overlay
                 // entry already, so the retry keeps nothing again) is written
                 // before this one answers.
@@ -788,7 +812,8 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         // ReadTree: after a `grep -r` most hydrated directories are like this.
         let same_base =
             base.is_some_and(|base| Some(&base.tree_id) == new_tree && base.origin_path == path);
-        if same_base && self.is_clean(ino)? {
+        if same_base && (self.clean.contains(&ino) || self.is_clean(ino)?) {
+            self.clean.insert(ino);
             if apply {
                 self.forget_failures_below(ino)?;
             }
@@ -919,11 +944,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 origin_path: path.to_owned(),
                 tree_id: tree_id.clone(),
             });
-            let base_kinds = new_entries
-                .iter()
-                .map(|(name, kind)| (OsString::from(name), kind_of(kind)))
-                .collect();
-            let taken = self.nodes.rebase(ino, base, base_kinds, new_changes)?;
+            let taken = self.nodes.rebase(ino, base, &new_entries, new_changes)?;
             // The kernel knows each such name as the overlay entry's inode,
             // which keeps its other names (fewer links now), or is gone.
             listing_changed |= !taken.is_empty();
@@ -1023,6 +1044,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             self.prepared.insert(child, prepared);
             return Ok(true);
         }
+        self.clean.clear();
         // Before the entry stops counting as the tree's: see the method.
         self.nodes.capture_base(parent)?;
         let Some(prepared) = self.prepared.remove(&child) else {
@@ -1284,24 +1306,15 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         if changes.is_some_and(|table| !table.changes().is_empty()) {
             return Ok(false);
         }
-        for (_, child, kind) in self.nodes.children(ino)? {
-            if !self.nodes.is_known(child) {
-                // Never handed to vfs_core, so never changed.
-                continue;
-            }
+        for (child, kind) in self.nodes.child_nodes(ino)? {
             let clean = match kind {
+                // One never handed to vfs_core has never changed.
+                FileType::Directory if !self.nodes.is_known(child) => true,
                 FileType::Directory => match self.nodes.directory(child)? {
                     Some(_) => self.is_clean(child)?,
                     None => true,
                 },
-                FileType::RegularFile => {
-                    !self.nodes.file(child)?.is_some_and(|file| file.is_dirty())
-                }
-                FileType::Symlink => !self
-                    .nodes
-                    .symlink(child)?
-                    .is_some_and(|symlink| symlink.is_dirty()),
-                _ => true,
+                _ => !self.nodes.is_dirty(child, kind)?,
             };
             if !clean {
                 return Ok(false);
@@ -1314,7 +1327,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
     /// failed read its tree again at the next call that needs it.
     fn forget_failures_below(&mut self, ino: INodeNo) -> VfsResult<()> {
         self.nodes.forget_failure(ino)?;
-        for (_, child, kind) in self.nodes.children(ino)? {
+        for (child, kind) in self.nodes.child_nodes(ino)? {
             // One that vfs_core has not seen was never read.
             if kind == FileType::Directory && self.nodes.is_known(child) {
                 self.forget_failures_below(child)?;

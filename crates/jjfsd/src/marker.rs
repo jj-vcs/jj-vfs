@@ -378,13 +378,13 @@ impl FileBackend for MarkerFile {
 
 /// A read-only symlink.
 pub struct MarkerSymlink {
-    target: String,
+    target: OsString,
     time: SystemTime,
 }
 
 impl SymlinkBackend for MarkerSymlink {
     fn readlink(&self) -> VfsResult<OsString> {
-        Ok(OsString::from(&self.target))
+        Ok(self.target.clone())
     }
 
     fn getattr(&mut self, _context: &FsContext<'_>) -> VfsResult<BackendAttr> {

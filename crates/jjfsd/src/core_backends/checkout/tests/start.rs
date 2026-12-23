@@ -20,7 +20,7 @@ use crate::settings::Settings;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
-fn excluding(rules: &str) -> Settings {
+pub(super) fn excluding(rules: &str) -> Settings {
     let excludes = IgnoreFile {
         origin: "excludes".to_owned(),
         content: rules.as_bytes().to_vec(),
@@ -37,7 +37,7 @@ fn rules(cas: &FakeCas) -> Vec<TreeEntry> {
 }
 
 /// Starts again after `change`, before anybody has looked at anything.
-fn after(state: &Path, change: impl FnOnce(&Files)) -> Files {
+pub(super) fn after(state: &Path, change: impl FnOnce(&Files)) -> Files {
     let start = || {
         let files = Files::start_with(state, rules);
         files.overlay.classifier().ignore_reserved_names();
@@ -228,6 +228,7 @@ fn a_slow_look_holds_up_nobody_and_announces() {
         let begun = Instant::now();
         files.overlay.apply_settings(&excluding("*.user"));
         assert!(ws.has_changes().unwrap());
+        ws.set_read_only(false);
         assert!(begun.elapsed() < Duration::from_millis(500));
         std::thread::sleep(Duration::from_secs(1));
         gate.open();
@@ -444,5 +445,56 @@ fn an_ignored_directory_with_a_tracked_file_ignores_the_others() {
         assert_eq!(announced(&files, ""), expected, "edited: {edited}");
         let entries = files.snapshot().unwrap().entries;
         assert_eq!(entries.len(), expected, "edited: {edited}");
+    }
+}
+
+/// Not of what was made since the start, which nobody can miss.
+#[test]
+fn a_look_tells_that_files_are_back() {
+    type Change = fn(&Files);
+    let nothing: Change = |_| {};
+    let cases: [(&str, Change, Change, bool); 9] = [
+        ("nothing", nothing, nothing, false),
+        (
+            "an ignored file",
+            |f| f.create("dir", "x.log", b"x"),
+            nothing,
+            false,
+        ),
+        ("a new file", |f| f.create("", "new", b"x"), nothing, true),
+        ("an edit", |f| f.write("dir/b", 0, b"new"), nothing, true),
+        ("a new symlink", |f| f.symlink("new", "a"), nothing, true),
+        (
+            "a file of this run",
+            nothing,
+            |f| f.create("", "new", b"x"),
+            false,
+        ),
+        (
+            "an edit of this run",
+            nothing,
+            |f| f.write("a", 0, b"new"),
+            false,
+        ),
+        (
+            "a symlink of this run",
+            nothing,
+            |f| f.symlink("new", "a"),
+            false,
+        ),
+        (
+            "one of this run and one from before",
+            |f| f.create("", "new2", b"x"),
+            |f| f.create("", "new1", b"x"),
+            true,
+        ),
+    ];
+    for (what, before, since, expected) in cases {
+        let state = tempfile::tempdir().unwrap();
+        let files = after(state.path(), before);
+        since(&files);
+        assert!(!files.overlay.has_told_of_files(), "{what}: at the start");
+        announced(&files, "");
+        assert_eq!(files.overlay.has_told_of_files(), expected, "{what}");
     }
 }

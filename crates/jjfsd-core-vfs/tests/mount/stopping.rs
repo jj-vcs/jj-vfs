@@ -45,7 +45,7 @@ use crate::subject::mounted_source;
 use crate::writable::command;
 use crate::writing::kill;
 
-const SOON: Duration = Duration::from_secs(20);
+pub const SOON: Duration = Duration::from_secs(20);
 
 /// Status 3: changes are left behind.
 const CHANGES_LEFT: Option<i32> = Some(3);
@@ -64,7 +64,7 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn until_detached(place: &Place) {
+pub fn until_detached(place: &Place) {
     until("the mount stays in the tree", || {
         mounted_source(&place.mount()).is_none()
     });
@@ -345,5 +345,100 @@ fn the_start_names_lost_files_only_if_there_are_any() {
     let told = |line: &str| line.contains("WARN") && line.contains(dir.to_str().unwrap());
     assert!(log.lines().any(told), "{log}");
     assert!(!log.contains("are at their places again"), "{log}");
+    kill(jjfsd);
+}
+
+/// Nobody looks for changes after the end of the wait, so a write that comes
+/// then is refused, or counted. The writes come at different times after it.
+#[test]
+fn no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let (mut answered, mut refused) = (0, 0);
+    for delay in 0..20 {
+        let place = Place::new();
+        let mut jjfsd = start(&place, &server, "1");
+        let dir = fs::File::open(place.mount()).unwrap();
+        jjfsd.sigterm();
+        until_detached(&place);
+        until("it does not wait for the program", || {
+            place.log().contains("programs still use")
+        });
+        let inside = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        jjfsd.sigterm();
+        std::thread::sleep(Duration::from_micros(delay * 250));
+        let written = fs::write(inside.join("late.txt"), "late");
+        let status = exit_within(&mut jjfsd, SOON);
+        drop(dir);
+        if let Err(error) = written {
+            refused += u32::from(error.raw_os_error() == Some(libc::EROFS));
+            continue;
+        }
+        answered += 1;
+        assert_eq!(status.code(), CHANGES_LEFT, "{delay}: {}", place.log());
+        let jjfsd = start(&place, &server, "1");
+        assert_eq!(read(&place, "late.txt"), "late");
+        kill(jjfsd);
+    }
+    eprintln!("MEASURED of 20 late writes, {answered} were answered and {refused} refused");
+}
+
+/// The kernel took the bytes and asks later: only a sync tells the program.
+#[test]
+fn what_is_stored_through_a_mapping_of_a_read_only_mount_fails_at_the_sync() {
+    if !can_mount() {
+        return;
+    }
+    const SCRIPT: &str = "import errno, mmap, os, sys
+f = open(sys.argv[1], 'r+b')
+m = mmap.mmap(f.fileno(), 0)
+assert m[0:5] == b'alpha'
+print('.', end='', flush=True)
+sys.stdin.readline()
+m[0:6] = b'MAPPED'
+try:
+    m.flush()
+except OSError as error:
+    print(errno.errorcode[error.errno], end='', flush=True)
+os._exit(0)
+";
+    let mut server = Server::new(&Tree::new().file("a.txt", "alpha, long"));
+    let place = Place::new();
+    let mut jjfsd = start(&place, &server, "1");
+    fs::write(place.mount().join("new.txt"), "new").unwrap();
+    let mut python = Command::new("python3");
+    let python = python.args(["-c", SCRIPT]).arg(place.mount().join("a.txt"));
+    let python = python.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut program = python.spawn().expect("the tests need python3");
+    let output = program.stdout.as_mut().unwrap();
+    output.read_exact(&mut [0]).unwrap();
+
+    let other = crate::grpc_common::SettingsReply::version("0.0.1");
+    let replies = &server.daemon.fake.settings_replies;
+    replies.lock().unwrap().push_back(other);
+    attached(&mut server).break_stream();
+    until("it takes changes", || {
+        place.log().contains("it is read-only now")
+    });
+    let refused = fs::write(place.mount().join("more.txt"), "").unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
+    drop(program.stdin.take());
+    let output = program.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let said = String::from_utf8(output.stdout).unwrap();
+    // The kernel passes on only that it failed.
+    assert!(["EROFS", "EIO"].contains(&&*said), "{said:?}");
+    let log = place.log();
+    assert!(log.contains("shows new and edited files again"), "{log}");
+    assert!(!log.contains("lost-*"), "{log}");
+
+    jjfsd.sigterm();
+    let status = exit_within(&mut jjfsd, SOON);
+    assert_eq!(status.code(), CHANGES_LEFT, "{}", place.log());
+    let jjfsd = start(&place, &server, "1");
+    assert_eq!(read(&place, "new.txt"), "new");
+    assert_eq!(read(&place, "a.txt"), "alpha, long");
     kill(jjfsd);
 }

@@ -651,12 +651,6 @@ fn keep_in_lost(
         &homeless.origin
     };
     let result = (|| -> io::Result<PathBuf> {
-        let dir = match lost {
-            Some(dir) => dir.clone(),
-            None => lost.insert(new_lost_dir(state_dir)?).clone(),
-        };
-        let kept = dir.join("overlay");
-        fs::create_dir_all(&kept)?;
         // Another name of a linked file keeps the bytes where they are.
         let shared = matches!(entry.kind, PersistKind::File { .. })
             && entries.iter().any(|(path, other)| {
@@ -677,6 +671,12 @@ fn keep_in_lost(
         if let Some(made) = already_kept(state_dir, &name, entry, shared.then_some(&data))? {
             return Ok(made);
         }
+        let dir = match lost {
+            Some(dir) => dir.clone(),
+            None => lost.insert(new_lost_dir(state_dir)?).clone(),
+        };
+        let kept = dir.join("overlay");
+        fs::create_dir_all(&kept)?;
         let target = std::iter::once(kept.join(&name))
             .chain((1..).map(|n| kept.join(format!("{name}-{n}"))))
             .find(|target| target.symlink_metadata().is_err())

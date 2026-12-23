@@ -86,6 +86,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -112,6 +113,7 @@ use crate::overlay_index;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
+use crate::settling::NextStart;
 
 /// What the snapshot walk reads at its start, atomically.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -126,6 +128,8 @@ pub struct SnapshotStart {
 struct OverlayState {
     generation: u64,
     dirty_announced: bool,
+    /// How many snapshots have begun.
+    snapshots_begun: u64,
     root_tree_id: TreeId,
     orphans: BTreeSet<INodeNo>,
     /// Per file, the generation it had when a snapshot pinned it and the id
@@ -256,6 +260,8 @@ pub struct Overlay {
     /// Start time of this run in nanoseconds, in the names of its ignored
     /// files.
     run_id: u128,
+    /// See [`Self::tell_that_files_are_back`].
+    has_told_of_files: AtomicBool,
     classifier: Arc<Classifier>,
     walk_reads: Mutex<WalkReads>,
     data_dir: PathBuf,
@@ -443,8 +449,9 @@ pub(crate) fn has_content(path: &Path) -> io::Result<bool> {
 }
 
 /// Moves every non-empty directory or file of `paths` into a new
-/// `<state_dir>/lost-<unix seconds>/`, keeping its name.
-fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
+/// `<state_dir>/lost-<unix seconds>/`, keeping its name. Returns that, if
+/// anything went there.
+fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<Option<PathBuf>> {
     let mut lost: Option<PathBuf> = None;
     for dir in paths {
         if !has_content(dir)? {
@@ -470,16 +477,32 @@ fn move_leftovers_aside(state_dir: &Path, paths: &[&Path]) -> io::Result<()> {
         let name = dir.file_name().unwrap_or_default();
         fs::rename(dir, target.join(name))?;
     }
-    if let Some(lost) = lost {
-        tracing::warn!(
-            "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` \
-             name the path of each staging file",
-            lost.display(),
-            manifest::MANIFEST,
-            manifest::ORIGINS,
-        );
+    Ok(lost)
+}
+
+fn tell_that_files_are_back() {
+    tracing::info!(
+        "new and edited files that an earlier jjfsd left, and that no commit has, are at their \
+         places again. Renames and deletions of files that jj has may be undone"
+    );
+}
+
+/// Says what became of what an earlier jjfsd left, some of which is in `lost`.
+/// Returns whether it said that files are back.
+fn tell_of_leftovers(lost: &Path, next_start: NextStart) -> io::Result<bool> {
+    if next_start == NextStart::ShowsThem && !has_content(&lost.join(LEFTOVER_DIRS[0]))? {
+        // `lost` has a list of the changes, and at most a copy of an upload.
+        tell_that_files_are_back();
+        return Ok(true);
     }
-    Ok(())
+    tracing::warn!(
+        "an earlier jjfsd left writes no snapshot saw; they are in {}, where `{}` and `{}` name \
+         the path of each staging file",
+        lost.display(),
+        manifest::MANIFEST,
+        manifest::ORIGINS,
+    );
+    Ok(false)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -1802,6 +1825,17 @@ impl Overlay {
     /// state directory. Files left by an earlier run are moved aside to a
     /// `lost-<unix seconds>` directory, never deleted.
     pub fn new(state_dir: &Path, root_tree_id: TreeId, signal: DirtySignal) -> io::Result<Self> {
+        Self::open(state_dir, root_tree_id, signal, NextStart::MovesThem)
+    }
+
+    /// [`Self::new`] for a mount that does `next_start` with the changes that
+    /// an earlier jjfsd left. Only what it says about them depends on that.
+    pub fn open(
+        state_dir: &Path,
+        root_tree_id: TreeId,
+        signal: DirtySignal,
+        next_start: NextStart,
+    ) -> io::Result<Self> {
         create_state_dir(state_dir)?;
         let lock = lock_state_dir(state_dir)?;
         let [staging_name, pins_name] = LEFTOVER_DIRS;
@@ -1809,10 +1843,14 @@ impl Overlay {
         let pins_dir = state_dir.join(pins_name);
         let manifest_path = state_dir.join(manifest::MANIFEST);
         let origins_path = state_dir.join(manifest::ORIGINS);
-        move_leftovers_aside(
+        let lost_dir = move_leftovers_aside(
             state_dir,
             &[&staging_dir, &pins_dir, &manifest_path, &origins_path],
         )?;
+        let has_told_of_files = match lost_dir {
+            Some(lost_dir) => tell_of_leftovers(&lost_dir, next_start)?,
+            None => false,
+        };
         let ignored_dir = state_dir.join(OVERLAY_DIR_NAME);
         let data_dir = ignored_dir.join("data");
         for dir in [&staging_dir, &pins_dir, &data_dir] {
@@ -1881,6 +1919,7 @@ impl Overlay {
             state: Mutex::new(OverlayState {
                 generation: 0,
                 dirty_announced: false,
+                snapshots_begun: 0,
                 root_tree_id,
                 orphans: BTreeSet::new(),
                 uploads: HashMap::new(),
@@ -1901,6 +1940,7 @@ impl Overlay {
             run_id: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos()),
+            has_told_of_files: AtomicBool::new(has_told_of_files),
             classifier,
             walk_reads: Mutex::default(),
             data_dir,
@@ -2030,6 +2070,56 @@ impl Overlay {
         self.signal.raise();
     }
 
+    /// Announces that something changed, unless that is announced already and
+    /// no snapshot has come since.
+    pub fn announce(&self) {
+        let mut state = self.state();
+        if !state.dirty_announced {
+            state.dirty_announced = true;
+            self.signal.raise();
+        }
+    }
+
+    /// [`Self::announce`], unless a snapshot has begun after
+    /// [`Self::snapshots_begun`] returned `before`.
+    pub fn announce_unless_snapshot_since(&self, before: u64) {
+        let mut state = self.state();
+        if state.snapshots_begun == before && !state.dirty_announced {
+            state.dirty_announced = true;
+            self.signal.raise();
+        }
+    }
+
+    /// How many snapshots have begun.
+    pub fn snapshots_begun(&self) -> u64 {
+        self.state().snapshots_begun
+    }
+
+    /// Says in the log that changes of an earlier jjfsd are back, once. The
+    /// start says so by itself if that one has left a list of them, which it
+    /// has not if it was killed.
+    pub fn tell_that_files_are_back(&self) {
+        if !self.has_told_of_files.swap(true, Ordering::SeqCst) {
+            tell_that_files_are_back();
+        }
+    }
+
+    pub fn has_told_of_files(&self) -> bool {
+        self.has_told_of_files.load(Ordering::SeqCst)
+    }
+
+    /// Whether this run made the file that the index describes with `entry`.
+    pub fn is_file_of_this_run(&self, entry: &Persist) -> bool {
+        let run = entry.data.split_once('-').map(|(run, _)| run);
+        matches!(entry.kind, PersistKind::File { .. })
+            && run.is_some_and(|run| run == self.run_id.to_string())
+    }
+
+    /// The bytes of the file that the index describes with `entry`.
+    pub fn read_recorded(&self, entry: &Persist) -> io::Result<Vec<u8>> {
+        fs::read(self.data_dir.join(&entry.data))
+    }
+
     /// The generation of the last mutation, 0 before any.
     pub fn current_generation(&self) -> u64 {
         self.state().generation
@@ -2040,6 +2130,7 @@ impl Overlay {
     pub fn begin_snapshot(&self) -> SnapshotStart {
         let mut state = self.state();
         state.dirty_announced = false;
+        state.snapshots_begun += 1;
         // jj-daemon sends one request at a time: the last checkout's answer
         // has gone.
         state.checkout_phase = CheckoutPhase::Idle;
@@ -2065,6 +2156,7 @@ impl Overlay {
             return None;
         }
         state.dirty_announced = false;
+        state.snapshots_begun += 1;
         state.checkout_phase = CheckoutPhase::Idle;
         Some(SnapshotStart {
             snapshot_gen: state.generation,

@@ -760,6 +760,24 @@ impl Classifier {
         }
     }
 
+    /// Every record of the index, for whoever judges them without the nodes.
+    pub fn records(&self) -> BTreeMap<String, Persist> {
+        let state = self.state();
+        let journal = state.journal.as_ref();
+        journal.map_or_else(BTreeMap::new, |journal| journal.entries().clone())
+    }
+
+    /// The rules that apply before every `.gitignore`, whether they could be
+    /// parsed, and a number that changes with them.
+    pub fn base_rules(&self) -> (Arc<GitIgnoreFile>, bool, u64) {
+        let state = self.state();
+        (
+            Arc::clone(&state.base.matcher),
+            state.base.known,
+            state.base_version,
+        )
+    }
+
     /// Whether an ignored entry may be a change that nobody knows of: a
     /// checkout (or a restart, or new excludes) may have made it one, and no
     /// snapshot since has decided that for every entry.

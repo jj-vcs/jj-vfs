@@ -22,6 +22,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jjfsd_proto::v1alpha::CheckoutRequest;
@@ -29,10 +30,13 @@ use jjfsd_proto::v1alpha::ControlFromDaemon;
 use jjfsd_proto::v1alpha::SnapshotRequest;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
 use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use tokio::sync::Notify;
 
 use crate::changes_refused::attempts;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
+use crate::grpc_common::Session;
+use crate::grpc_common::SettingsReply;
 use crate::jjfsd_guard::Jjfsd;
 use crate::state_directory::lost;
 use crate::state_directory::lost_bytes;
@@ -48,6 +52,7 @@ use crate::subject::expect_in_use;
 use crate::subject::mounted_source;
 use crate::subject::stop;
 use crate::subject::stop_with;
+use crate::writing::kill;
 
 pub fn command(place: &Place, server: &Server) -> Command {
     let mut command = place.command(Which::CoreVfs, server);
@@ -204,8 +209,59 @@ fn each_start_attaches_with_another_instance_id() {
     }
 }
 
+/// The attach of `session`, and whether a change is announced after it.
+async fn attach_announces(session: &mut Session) -> bool {
+    let attach = session.next().await.msg;
+    assert!(matches!(attach, Some(FromJjfsd::Attach(_))), "{attach:?}");
+    let Ok(message) = tokio::time::timeout(Duration::from_secs(2), session.next()).await else {
+        return false;
+    };
+    let is_announcement = matches!(message.msg, Some(FromJjfsd::WorkspaceDirty(_)));
+    assert!(is_announcement, "{message:?}");
+    true
+}
+
+/// The settings come late, and once more after the stream broke.
 #[test]
-fn what_was_left_is_announced() {
+fn only_a_change_that_was_left_is_announced() {
+    if !can_mount() {
+        return;
+    }
+    for (name, expected) in [("target/more", false), ("new.txt", true)] {
+        let mut server = Server::new(&workspace_tree());
+        let place = with_ignored_files(&server);
+        let ours = start(&place, &server);
+        fs::write(place.mount().join(name), "left").unwrap();
+        kill(ours);
+        for _ in 0..2 {
+            server.runtime.block_on(server.daemon.next_session());
+        }
+        let late = Arc::new(Notify::new());
+        let replies = &server.daemon.fake.settings_replies;
+        let held = SettingsReply::Held(late.clone());
+        replies.lock().unwrap().push_back(held);
+        let mut ours = Jjfsd::spawn(&mut command(&place, &server), &place.mount());
+        server.runtime.block_on(async {
+            let mut session = server.daemon.next_session().await;
+            let attach = session.next().await.msg;
+            assert!(matches!(attach, Some(FromJjfsd::Attach(_))), "{attach:?}");
+            let silent = session.silent_for(Duration::from_millis(500)).await;
+            assert!(silent, "{name}: before the settings");
+            late.notify_one();
+            let silent = session.silent_for(Duration::from_secs(2)).await;
+            assert_eq!(silent, !expected, "{name}");
+            session.break_stream();
+            let mut session = server.daemon.next_session().await;
+            let announced = attach_announces(&mut session).await;
+            assert_eq!(announced, expected, "{name}: after the stream broke");
+        });
+        ours.kill().unwrap();
+        ours.wait().unwrap();
+    }
+}
+
+#[test]
+fn ignored_files_that_were_left_are_neither_announced_nor_reported() {
     if !can_mount() {
         return;
     }
@@ -232,11 +288,7 @@ fn what_was_left_is_announced() {
             session.next().await.msg,
             Some(FromJjfsd::Attach(_))
         ));
-        let dirty = session.next().await.msg;
-        assert!(
-            matches!(dirty, Some(FromJjfsd::WorkspaceDirty(_))),
-            "{dirty:?}"
-        );
+        assert!(session.silent_for(Duration::from_secs(2)).await);
         for request in requests {
             session.send(ControlFromDaemon {
                 msg: Some(request.clone()),

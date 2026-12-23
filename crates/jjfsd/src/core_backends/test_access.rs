@@ -37,4 +37,10 @@ impl Workspace {
             .map(|(name, change)| (name.clone(), change.base_kind))
             .collect())
     }
+
+    /// Whether nothing is left to take out of memory. No job takes hold of the
+    /// workspace then until something is forgotten or closed.
+    pub fn is_quiet(&self) -> bool {
+        self.uses.is_quiet()
+    }
 }

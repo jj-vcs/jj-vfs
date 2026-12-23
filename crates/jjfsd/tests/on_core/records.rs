@@ -21,7 +21,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
-use std::time::Instant;
 
 use crate::control::ControlHandler as _;
 use crate::filesystem::Filesystem as _;
@@ -169,17 +168,12 @@ fn the_bytes_of_a_removed_file_go_with_its_last_use() {
     m.fs.write(owner(), ino, fh, 0, b"ALPHA").unwrap();
     m.unlink("a.txt");
     assert_eq!(recorded(&m), BTreeMap::new());
-    m.fs.forget(ino, 1 << 32);
     m.fs.write(owner(), ino, fh, 5, b"!").unwrap();
     assert_eq!(m.fs.read(owner(), ino, fh, 0, 64).unwrap(), b"ALPHA!");
     assert_eq!(data_files(&m), 1);
 
     m.fs.release(owner(), ino, fh).unwrap();
-    let start = Instant::now();
-    while data_files(&m) > 0 {
-        assert!(start.elapsed() < Duration::from_secs(10), "the bytes stay");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    assert_eq!(data_files(&m), 0);
 }
 
 /// A broken jj-daemon is not asked by every lookup, and what it has mended is

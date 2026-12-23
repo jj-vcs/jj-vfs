@@ -80,6 +80,8 @@ impl KernelCaches for Serving {
     }
 }
 
+/// Both the flush before the new tree is there, for the file that a program may
+/// have mapped, and the one after it.
 #[test]
 fn a_checkout_holds_no_lock_while_the_kernel_forgets() {
     let dir = tempfile::tempdir().unwrap();
@@ -91,10 +93,14 @@ fn a_checkout_holds_no_lock_while_the_kernel_forgets() {
     let ws = &files.f.workspace;
     ws.checkout(&root, Some(generation), &[], &kernel, &NO_LIMIT)
         .unwrap();
-    assert_eq!(kernel.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(kernel.flushes.load(Ordering::SeqCst), 2);
     assert_eq!(files.content("a"), "other a");
     let after = files.snapshot().unwrap();
-    let written = [("dir/b", "NEW b"), ("dir/during-0", "MADE")];
+    let written = [
+        ("dir/b", "NEW b"),
+        ("dir/during-0", "MADE"),
+        ("dir/during-1", "MADE"),
+    ];
     assert_eq!(files.reported(&after), map(written));
 }
 

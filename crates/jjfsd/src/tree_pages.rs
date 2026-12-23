@@ -15,7 +15,8 @@
 //! Reading a whole tree from jj-daemon, page by page.
 //!
 //! A listing that is cut short makes tracked names look absent, so this gives
-//! every entry or an error, whatever the server does with its page tokens.
+//! every entry or an error, whatever the server does with its page tokens. Only
+//! a server that ends the listing early, as if it were whole, goes unnoticed.
 
 use std::future::Future;
 use std::time::Duration;
@@ -25,7 +26,6 @@ use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 
 use crate::cas::CasClient;
-use crate::cas::NextPage;
 use crate::cas::PageTokens;
 use crate::cas::TreeEntry;
 use crate::cas::TreeId;
@@ -39,8 +39,9 @@ use crate::cas_grpc::UNKNOWN_SIZE_FETCH_DEADLINE;
 const MAX_PAGES: usize = 10_000;
 
 /// Every entry of the tree `tree_id` at `origin_path`, in the server's order.
-/// Fails if a page fails, if the server hands out a page token twice, which
-/// would go round for ever, or after [`MAX_PAGES`]. Each call has its deadline
+/// Fails if a page fails, if one breaks the rules that [`PageTokens`] checks
+/// (a token that comes twice, a page without entries before the last, names
+/// that go back), or after [`MAX_PAGES`]. Each call has its deadline
 /// in the client (10 s), and the whole tree has that of a download of unknown
 /// size (1 h), however slowly the pages come.
 pub(crate) async fn read_whole_tree(
@@ -80,15 +81,12 @@ async fn read_pages(
         let page = cas
             .read_tree(workspace, origin_path, tree_id, tokens.current(), 0)
             .await?;
+        let more = tokens
+            .advance(&page)
+            .map_err(|bad| VfsError::eio(format!("ReadTree of {origin_path:?} {bad}")))?;
         entries.extend(page.entries);
-        match tokens.advance(page.next_page_token) {
-            NextPage::Read => {}
-            NextPage::End => return Ok(entries),
-            NextPage::Repeated(token) => {
-                return Err(VfsError::eio(format!(
-                    "ReadTree of {origin_path:?} repeated page token {token:?}"
-                )));
-            }
+        if !more {
+            return Ok(entries);
         }
     }
     Err(VfsError::eio(format!(
@@ -134,7 +132,9 @@ mod tests {
             }
             Ok(TreePage {
                 entries: vec![TreeEntry {
-                    name: call.to_string(),
+                    // In byte order: "0" (then "1", "2") to "8", "90" to "98",
+                    // "990".
+                    name: format!("{}{}", "9".repeat(call / 9), call % 9),
                     kind: TreeEntryKind::Tree {
                         tree_id: TreeId::new(vec![1]),
                     },
@@ -231,6 +231,30 @@ mod tests {
         assert_eq!(same, (Err(libc::EIO), 2));
         let alternating = read(|token| some(if token == "x" { "y" } else { "x" })).await;
         assert_eq!(alternating, (Err(libc::EIO), 3));
+    }
+
+    /// The fake's tree is whole, but its pages break a rule of the protocol.
+    #[tokio::test]
+    async fn pages_that_break_the_protocol_are_an_error() {
+        use crate::fake_cas::BrokenPages;
+        for broken in [BrokenPages::Empty, BrokenPages::OutOfOrder] {
+            let fake = crate::fake_cas::FakeCas::new();
+            let entry = |name: &str| TreeEntry {
+                name: name.to_owned(),
+                kind: TreeEntryKind::Tree {
+                    tree_id: TreeId::new(vec![1]),
+                },
+            };
+            let root = fake.insert_tree(["a", "b", "c"].map(entry).into());
+            let workspace = WorkspaceRef::new("repo", "ws");
+            fake.break_pages_at(Some("dir"), broken);
+            let error = read_whole_tree(&fake, &workspace, "dir", &root).await;
+            let errno = error.map(|entries| entries.len()).map_err(|e| e.errno());
+            assert_eq!(errno, Err(libc::EIO), "{broken:?}");
+            fake.break_pages_at(None, broken);
+            let whole = read_whole_tree(&fake, &workspace, "dir", &root).await;
+            assert_eq!(whole.unwrap().len(), 3);
+        }
     }
 
     /// Each page comes in time, but there is always one more.

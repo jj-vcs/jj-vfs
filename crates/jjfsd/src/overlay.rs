@@ -102,7 +102,6 @@ use core_vfs_reimpl::types::INodeNo;
 use crate::backends::jj_file::JjFile;
 use crate::cas::CasClient;
 use crate::cas::FileId;
-use crate::cas::NextPage;
 use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
@@ -571,6 +570,9 @@ fn read_listing(context: &FsContext<'_>, path: &str, tree_id: &TreeId) -> VfsRes
     loop {
         let page =
             context.block_on(cas.read_tree(workspace, path, tree_id, tokens.current(), 0))?;
+        let more = tokens
+            .advance(&page)
+            .map_err(|bad| VfsError::eio(format!("ReadTree of {path} {bad}")))?;
         for entry in page.entries {
             let sub = match entry.kind {
                 crate::cas::TreeEntryKind::Tree { tree_id } => Some(tree_id),
@@ -578,14 +580,8 @@ fn read_listing(context: &FsContext<'_>, path: &str, tree_id: &TreeId) -> VfsRes
             };
             listing.insert(entry.name, sub);
         }
-        match tokens.advance(page.next_page_token) {
-            NextPage::Read => {}
-            NextPage::End => return Ok(listing),
-            NextPage::Repeated(token) => {
-                return Err(VfsError::eio(format!(
-                    "ReadTree of {path} repeated page token {token:?}"
-                )));
-            }
+        if !more {
+            return Ok(listing);
         }
     }
 }

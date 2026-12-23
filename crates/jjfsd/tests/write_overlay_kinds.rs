@@ -29,6 +29,7 @@ use jjfsd::cas::TreeEntry;
 use jjfsd::cas::TreeId;
 use jjfsd::control::ChangedEntryKind;
 use jjfsd::control::ControlHandler as _;
+use jjfsd::fake_cas::BrokenPages;
 use jjfsd::fake_cas::FakeCas;
 use write_support::owner;
 use write_support_dirs::Mount;
@@ -1911,4 +1912,87 @@ fn page_tokens_that_go_round_fail_the_read_of_a_displaced_entry() {
     // The lookup calls the directory twice, and each call tries the read.
     assert_eq!(m.env.cas.cycle_page_tokens_at(None), 2 * CYCLE_PAGES);
     assert_eq!(m.read("src/x.lnk"), b"COMMITTED");
+}
+
+/// Like the last one, but the name comes on the first page. So the reader has
+/// all it looks for when the token repeats, and only the token says that the
+/// listing is not whole.
+#[test]
+fn page_tokens_that_go_round_fail_the_read_of_a_displaced_entry_that_sorts_first() {
+    let (m, mut next, _) = mount(CYCLE_FILES);
+    m.symlink("src/0.lnk", "somewhere");
+    let (_after, _id, g) = snapshot_apply(&m, &next, &[]);
+    next.insert("src/0.lnk".into(), b"COMMITTED".to_vec());
+    let id = build(&m.env.cas, &next);
+    checkout(&m, &id, g);
+    m.env.cas.cycle_page_tokens_at(Some("src"));
+    let error = m.try_ino("src/0.lnk").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert_eq!(m.env.cas.cycle_page_tokens_at(None), 2 * CYCLE_PAGES);
+    assert_eq!(m.read("src/0.lnk"), b"COMMITTED");
+}
+
+/// What the protocol promises of the pages, and a server may break: a page
+/// before the last has an entry, and the names go on from page to page.
+const BROKEN: [BrokenPages; 2] = [BrokenPages::Empty, BrokenPages::OutOfOrder];
+
+#[test]
+fn broken_pages_fail_the_read_of_a_directory() {
+    for broken in BROKEN {
+        let (m, _, _) = mount(CYCLE_FILES);
+        m.env.cas.break_pages_at(Some("src"), broken);
+        let error = m
+            .try_ino("src/c")
+            .map(drop)
+            .expect_err(&format!("{broken:?}"));
+        assert_eq!(error.errno(), libc::EIO, "{broken:?}: {error}");
+    }
+}
+
+#[test]
+fn broken_pages_fail_a_checkout() {
+    for broken in BROKEN {
+        let (m, mut next, _) = mount(CYCLE_FILES);
+        assert_eq!(m.read("src/a"), b"a");
+        next.insert("src/d".into(), b"d".to_vec());
+        let id = build(&m.env.cas, &next);
+        m.env.cas.break_pages_at(Some("src"), broken);
+        let refused = m.handler().checkout(&id, None);
+        assert!(refused.is_err(), "{broken:?}");
+        m.env.cas.break_pages_at(None, broken);
+        m.handler().checkout(&id, None).unwrap();
+        assert_eq!(m.read("src/d"), b"d");
+    }
+}
+
+/// The listing that says what the commit tracks.
+#[test]
+fn broken_pages_make_no_tree_listing() {
+    for broken in BROKEN {
+        let (m, _, id) = mount(&[("a", b"a"), ("b", b"b"), ("c", b"c")]);
+        m.env.cas.break_pages_at(Some(""), broken);
+        let listing = m.env.overlay.tree_listing(&m.env.context(), "", &id);
+        assert!(listing.is_none(), "{broken:?}: {listing:?}");
+    }
+}
+
+/// The entry of a committed file that displaced an ignored one.
+#[test]
+fn broken_pages_fail_the_read_of_a_displaced_entry() {
+    for broken in BROKEN {
+        let (m, mut next, _) = mount(CYCLE_FILES);
+        m.symlink("src/x.lnk", "somewhere");
+        let (_after, _id, g) = snapshot_apply(&m, &next, &[]);
+        next.insert("src/x.lnk".into(), b"COMMITTED".to_vec());
+        let id = build(&m.env.cas, &next);
+        checkout(&m, &id, g);
+        m.env.cas.break_pages_at(Some("src"), broken);
+        let error = m
+            .try_ino("src/x.lnk")
+            .map(drop)
+            .expect_err(&format!("{broken:?}"));
+        assert_eq!(error.errno(), libc::EIO, "{broken:?}: {error}");
+        m.env.cas.break_pages_at(None, broken);
+        assert_eq!(m.read("src/x.lnk"), b"COMMITTED");
+    }
 }

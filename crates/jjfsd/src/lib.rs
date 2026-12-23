@@ -70,5 +70,6 @@ pub mod overlay_index;
 pub mod read_only;
 pub mod settings;
 pub mod snapshot;
+pub mod startup;
 pub mod telemetry;
 mod tree_pages;

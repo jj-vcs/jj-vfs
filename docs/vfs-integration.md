@@ -666,6 +666,12 @@ others. A test shows each on both.
 | A write at the largest offset that there is, or past it | Fails, but the file counts as changed | Fails with `EFBIG` at once, and the file is as before |
 | A directory whose tree jj-daemon does not have or can't decode | Fails until the next start or checkout | Fails, and is asked for again after a second |
 
+On both, a mount namespace that was made while the mount was there counts as a
+program that uses the unmounted files until it ends. Users meet this with
+sandboxed builds: jjfsd stays after a stop until every Nix build that began
+while it was mounted has ended. `unshare -m` does the same, but not with
+`--propagation slave`.
+
 ### Sync and durability
 
 Separate process recovery, machine-crash durability and repository history.

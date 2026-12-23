@@ -29,7 +29,9 @@
 //!    seen by the next round.
 //! 3. Under the same guard as a preparation that lacked nothing, the merge is
 //!    published. From there on it needs only the disk.
-//! 4. **Without the guard** the kernel forgets what it had cached.
+//! 4. **Without the guard** the kernel forgets what it had cached. The checkout
+//!    is done once the kernel has taken that. What it refuses, it is told
+//!    again.
 //!
 //! * **A read that waits for replaced content** goes on with the new content.
 //!   The kernel keeps the page of such a read locked, and an invalidation of
@@ -96,6 +98,7 @@ use crate::nodes::MergeNodes;
 use crate::nodes::Reachable as _;
 use crate::overlay::Overlay;
 use crate::snapshot::any_change;
+use crate::snapshot::join_path;
 use crate::tree_pages::read_whole_tree;
 
 #[cfg(test)]
@@ -109,6 +112,10 @@ pub const READS_MAY_TAKE: Duration = Duration::from_secs(30);
 /// How soon a checkout that waits for the kernel notices that nobody waits for
 /// its answer. Less than the 5 s that a new stream gives it.
 const STREAM_IS_ASKED_EVERY: Duration = Duration::from_secs(1);
+
+/// How long until the kernel hears again of what it refused to forget. Twice as
+/// long each time, up to [`STREAM_IS_ASKED_EVERY`].
+const FIRST_PAUSE: Duration = Duration::from_millis(10);
 
 /// How long a checkout waits for the kernel.
 pub struct Waits<'a> {
@@ -127,6 +134,11 @@ pub trait KernelCaches: Send + Sync {
     /// `name` in `parent` appeared, went or is another inode.
     fn entry(&self, parent: InodeId, name: &OsStr);
 
+    /// The lookups in `parent` that run now end before the kernel hears of
+    /// what is told after this. The answer to one may be from before a change,
+    /// and until it is there the kernel does not know the inode that changed.
+    fn lookups(&self, parent: InodeId);
+
     /// The attributes of `ino` changed, and its data did not.
     fn attributes(&self, ino: InodeId);
 
@@ -134,8 +146,12 @@ pub trait KernelCaches: Send + Sync {
     fn inode(&self, ino: InodeId);
 
     /// Waits until the kernel has taken all of the above, in that order. Fails
-    /// with the kind `DeadlineExceeded` after `limit`.
+    /// with the kind `DeadlineExceeded` after `limit`, and with another one if
+    /// it refused something since the last call.
     fn flush(&self, limit: Duration) -> VfsResult<()>;
+
+    /// Which inode that was, or in which directory a name.
+    fn refused(&self) -> Option<InodeId>;
 }
 
 /// The trees that were fetched for a merge.
@@ -427,7 +443,7 @@ impl Workspace {
             let awaited = std::mem::take(&mut nodes.awaited);
             // What changed before the failure must reach the kernel, too. It
             // hears of it from another thread, so not under the guard.
-            record(kernel, &invalidations, &awaited);
+            self.record(kernel, &invalidations, &awaited);
             return Err(internal(nodes.blame(error)));
         }
         overlay.set_root_tree_id(asked.root.clone());
@@ -445,17 +461,19 @@ impl Workspace {
     /// lock held.
     ///
     /// Old content must not pass for new, so this does not return before the
-    /// kernel is done. What bounds the wait is jj-daemon: it gives the checkout
-    /// up after 120 s, reports the outcome as unknown and drops the stream, and
-    /// with that the wait ends. The new stream names the tree that is shown.
+    /// kernel is done, also if it refuses at first. What bounds the wait is
+    /// jj-daemon: it gives the checkout up after 120 s, reports the outcome as
+    /// unknown and drops the stream, and with that the wait ends. The new
+    /// stream names the tree that is shown.
     fn tell(&self, kernel: &dyn KernelCaches, published: Published, waits: &Waits<'_>) {
         let limit = waits.reads_may_take;
         let Published {
             invalidations,
             awaited,
         } = published;
-        record(kernel, &invalidations, &awaited);
-        if !holds_up(kernel, waits, Some(limit)) {
+        let record = || self.record(kernel, &invalidations, &awaited);
+        record();
+        if holds_up(kernel, waits, Some(limit), &record).is_none() {
             return;
         }
         let ended = self.end_waits(&invalidations);
@@ -465,14 +483,70 @@ impl Workspace {
                  checkout for {limit:?}"
             );
         }
-        if !holds_up(kernel, waits, Some(limit)) {
+        let Some(late) = holds_up(kernel, waits, Some(limit), &record) else {
             return;
-        }
+        };
+        let refused = late.refused.map(|ino| self.path_of(ino));
         tracing::error!(
             "the workspace is at its new tree, but the kernel still has old content; the reads of \
-             these files had held it up: {ended:?}"
+             these files had held it up: {ended:?}; it last refused to forget: {refused:?}"
         );
-        holds_up(kernel, waits, None);
+        holds_up(kernel, waits, None, &record);
+    }
+
+    /// For the log.
+    fn path_of(&self, ino: InodeId) -> String {
+        let directory = |ino: InodeId| {
+            let classifier = self.states.overlay()?.classifier();
+            classifier.dir_path(INodeNo::from(ino))
+        };
+        let path = match self.states.node(ino) {
+            Some(Node::File(file)) => file
+                .place()
+                .ok()
+                .and_then(|(dir, name)| Some(join_path(&directory(dir)?, &name))),
+            _ => directory(ino),
+        };
+        path.unwrap_or_else(|| format!("inode {ino}"))
+    }
+
+    /// The same for changes that nobody can be waiting for.
+    pub(super) fn tell_later(&self, kernel: &dyn KernelCaches, what: &Invalidations) {
+        self.record(kernel, what, &BTreeSet::new());
+    }
+
+    /// Records all that the kernel has to forget. What waits for a running
+    /// request comes last, so that it holds up nothing else.
+    fn record(&self, kernel: &dyn KernelCaches, what: &Invalidations, awaited: &BTreeSet<INodeNo>) {
+        let changed = what.inodes.union(&what.attributes);
+        let changed: Vec<_> = changed
+            .map(|ino| {
+                let parents = self.states.parents(InodeId::from(*ino));
+                let parents: Vec<_> = parents.into_iter().map(INodeNo::from).collect();
+                let waits = std::iter::once(ino).chain(&parents);
+                let last = waits.into_iter().any(|ino| awaited.contains(ino));
+                (*ino, parents, last)
+            })
+            .collect();
+        for last in [false, true] {
+            for (parent, name) in &what.entries {
+                if awaited.contains(parent) == last {
+                    kernel.entry(InodeId::from(*parent), name);
+                }
+            }
+            let now = || changed.iter().filter(|(.., late)| *late == last);
+            let parents: BTreeSet<_> = now().flat_map(|(_, parents, _)| parents).collect();
+            for parent in parents {
+                kernel.lookups(InodeId::from(*parent));
+            }
+            for (ino, ..) in now() {
+                if what.inodes.contains(ino) {
+                    kernel.inode(InodeId::from(*ino));
+                } else {
+                    kernel.attributes(InodeId::from(*ino));
+                }
+            }
+        }
     }
 
     /// Ends the requests that wait for content that a checkout replaced.
@@ -496,55 +570,48 @@ impl Workspace {
     }
 }
 
+/// The kernel is not done yet.
+struct Late {
+    /// The inode of what it refused last, if that is why.
+    refused: Option<InodeId>,
+}
+
 /// Waits for the kernel, but not longer than `limit`, and not once nobody waits
 /// for the answer: jj-daemon's next stream attaches only after this checkout.
-/// Returns whether the kernel is late and the answer still awaited.
-fn holds_up(kernel: &dyn KernelCaches, waits: &Waits<'_>, limit: Option<Duration>) -> bool {
+/// `None` once the kernel is done, or nobody waits.
+///
+/// What the kernel refuses to forget it still has. So `record` tells it all of
+/// it again, after a pause, for as long as it takes.
+fn holds_up(
+    kernel: &dyn KernelCaches,
+    waits: &Waits<'_>,
+    limit: Option<Duration>,
+    record: &dyn Fn(),
+) -> Option<Late> {
     let start = Instant::now();
+    let mut pause = FIRST_PAUSE;
     loop {
         let left = limit.map(|limit| limit.saturating_sub(start.elapsed()));
         let next = left.map_or(STREAM_IS_ASKED_EVERY, |left| {
             left.min(STREAM_IS_ASKED_EVERY)
         });
-        if !is_late(&kernel.flush(next)) || !(waits.is_awaited)() {
-            return false;
+        let refused = match kernel.flush(next) {
+            Ok(()) => return None,
+            Err(error) if error.kind() == VfsErrorKind::DeadlineExceeded => None,
+            Err(error) => {
+                let refused = kernel.refused();
+                tracing::debug!("the kernel refused to forget {refused:?}: {error}");
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(STREAM_IS_ASKED_EVERY);
+                record();
+                refused
+            }
+        };
+        if !(waits.is_awaited)() {
+            return None;
         }
         if limit.is_some_and(|limit| start.elapsed() >= limit) {
-            return true;
-        }
-    }
-}
-
-/// Whether the kernel is not done yet. An invalidation that it refused is in
-/// the log and counts as done, as in the default jjfsd.
-fn is_late(flushed: &VfsResult<()>) -> bool {
-    let error = flushed.as_ref().err();
-    error.is_some_and(|error| error.kind() == VfsErrorKind::DeadlineExceeded)
-}
-
-/// The same for changes that nobody can be waiting for.
-pub(super) fn tell(kernel: &dyn KernelCaches, what: &Invalidations) {
-    record(kernel, what, &BTreeSet::new());
-}
-
-/// Records all that the kernel has to forget. What waits for a running request
-/// comes last, so that it holds up nothing else.
-fn record(kernel: &dyn KernelCaches, what: &Invalidations, awaited: &BTreeSet<INodeNo>) {
-    for last in [false, true] {
-        for (parent, name) in &what.entries {
-            if awaited.contains(parent) == last {
-                kernel.entry(InodeId::from(*parent), name);
-            }
-        }
-        for ino in &what.inodes {
-            if awaited.contains(ino) == last {
-                kernel.inode(InodeId::from(*ino));
-            }
-        }
-        for ino in what.attributes.difference(&what.inodes) {
-            if awaited.contains(ino) == last {
-                kernel.attributes(InodeId::from(*ino));
-            }
+            return Some(Late { refused });
         }
     }
 }

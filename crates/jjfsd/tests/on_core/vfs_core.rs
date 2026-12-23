@@ -148,6 +148,13 @@ impl KernelCaches for Caches {
         self.0.send();
         Ok(())
     }
+
+    // The stand-in for the kernel looks nothing up on its own.
+    fn lookups(&self, _: InodeId) {}
+
+    fn refused(&self) -> Option<InodeId> {
+        None
+    }
 }
 
 /// What the kernel would hold: each answer with an entry gave it a reference.

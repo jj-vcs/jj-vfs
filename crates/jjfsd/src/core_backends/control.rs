@@ -28,7 +28,6 @@ use std::time::Duration;
 use super::checkout::KernelCaches;
 use super::checkout::READS_MAY_TAKE;
 use super::checkout::Waits;
-use super::checkout::tell;
 use super::start::LOOK_MAY_TAKE;
 use super::workspace::Workspace;
 use crate::cas::TreeId;
@@ -147,7 +146,8 @@ impl ControlHandler for WorkspaceControl {
     fn snapshot(&self) -> Result<SnapshotOutcome, ControlFailure> {
         let outcome = self.workspace.snapshot();
         // Names that it split off a file are inodes of their own now.
-        tell(&*self.kernel, &self.overlay.take_invalidations());
+        let split = self.overlay.take_invalidations();
+        self.workspace.tell_later(&*self.kernel, &split);
         outcome.map_err(|error| ControlFailure::Internal(error.to_string()))
     }
 

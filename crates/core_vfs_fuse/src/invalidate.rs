@@ -152,7 +152,7 @@ struct Queue {
     delivered: u64,
     /// The number of the last delivery that was refused, and why. Earlier ones
     /// need no memory: whoever has not heard of them has not heard of this one.
-    refused: Option<(u64, VfsError)>,
+    refused: Option<(u64, InodeId, VfsError)>,
 }
 
 struct Shared {
@@ -270,7 +270,7 @@ impl Invalidator {
         let refused = queue.refused.clone();
         drop(queue);
         self.told.fetch_max(reached, Ordering::SeqCst);
-        if let Some((number, error)) = refused
+        if let Some((number, _, error)) = refused
             && number > told
         {
             return Err(error);
@@ -281,6 +281,12 @@ impl Invalidator {
             ));
         }
         Ok(())
+    }
+
+    /// The inode of the last invalidation that the kernel refused; for a name
+    /// its directory.
+    pub fn refused(&self) -> Option<InodeId> {
+        self.queue().refused.as_ref().map(|(_, ino, _)| *ino)
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
@@ -384,7 +390,11 @@ impl Invalidator {
                 }
                 Err(error) => {
                     tracing::warn!(?next, %error, "the kernel refused a cache invalidation");
-                    queue.refused = Some((queue.delivered, error));
+                    let (Invalidation::Entry(ino, _)
+                    | Invalidation::Lookups(ino)
+                    | Invalidation::Attributes(ino)
+                    | Invalidation::Inode(ino)) = next;
+                    queue.refused = Some((queue.delivered, ino, error));
                 }
             }
             self.shared.changed.notify_all();

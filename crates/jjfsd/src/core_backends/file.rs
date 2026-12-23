@@ -743,6 +743,11 @@ impl FileState {
         Ok(())
     }
 
+    /// The directory it is in, and its name there.
+    pub(super) fn place(&self) -> VfsResult<(InodeId, String)> {
+        Ok(self.lock()?.place.clone())
+    }
+
     pub(super) fn unlink(&self) -> VfsResult<()> {
         self.lock()?.unlinked = true;
         Ok(())

@@ -341,6 +341,7 @@ pub fn checkout_keeping(
             recording: false,
             kept: HashSet::new(),
             mode_changes: Vec::new(),
+            moves: Vec::new(),
             kept_at: HashSet::new(),
             trees: HashMap::new(),
             uploads: HashMap::new(),
@@ -369,7 +370,7 @@ pub fn checkout_keeping(
         if recorded.is_ok() {
             // The modes of the files about to be retired, on disk before any
             // is (a write that fails stays in memory; see `mode_store`).
-            overlay.modes().checkout(&merge.mode_changes);
+            overlay.modes().checkout(&merge.mode_changes, &merge.moves);
         }
         merge.recording = false;
         merge.apply = true;
@@ -601,6 +602,10 @@ struct Merge<'l, 'a, 'c> {
     /// The modes of the files the apply pass will retire with a kept mode,
     /// collected by the recording pass and written before the apply pass.
     mode_changes: Vec<crate::mode_store::FileMode>,
+    /// Directories nobody listed that the checkout shows at a new path with
+    /// the tree they had, as `(from, to)`: their files have no nodes to carry
+    /// their modes, so the records below `from` are copied below `to`.
+    moves: Vec<(String, String)>,
     /// Tree paths where the apply pass kept a change or an entry and did not
     /// look further: while there is any, the clean-time store keeps all its
     /// moved-away paths (see `CleanTimes::placed_again`).
@@ -692,6 +697,15 @@ impl Merge<'_, '_, '_> {
         // read again; its cached failure must not stop the checkout halfway.
         let failed = directory.read_failed();
         let unread = directory.not_hydrated().cloned();
+        if self.recording
+            && let (Some(tree_id), Some(state)) = (new_tree, &unread)
+            && state.origin_path != path
+            && state.tree_id == *tree_id
+        {
+            self.moves
+                .push((state.origin_path.clone(), path.to_owned()));
+        }
+        let directory = self.directory(ino)?;
         if failed || unread.is_some() {
             if let Some(tree_id) = new_tree
                 && (failed

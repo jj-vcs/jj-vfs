@@ -23,8 +23,8 @@
 //!   set-id and sticky bits, as the overlay index does for ignored files, and
 //!   has an execute bit exactly when the record's executable bit is set.
 //! * Writers: a chmod of a clean file (refused if its write fails), and a
-//!   checkout, before its apply pass, for the files it retires with a kept
-//!   mode. A snapshot writes nothing.
+//!   checkout, before its apply pass, for the files it retires with a kept mode
+//!   and the directories it moves unread. A snapshot writes nothing.
 //! * Every write rewrites the whole file: `modes.tmp`, `sync_all`, rename over
 //!   `modes`, sync of the directory. The file on disk is always a whole old or
 //!   whole new version; nothing is appended, cut or repaired.
@@ -362,12 +362,39 @@ impl ModeStore {
         }
     }
 
-    /// Writes what a checkout keeps, before it changes anything: each of
-    /// `files` with its mode, the default included. Never fails: a failed
-    /// write leaves the changes in memory for the next write.
-    pub fn checkout(&self, files: &[FileMode]) {
+    /// Writes what a checkout keeps, before it changes anything: `files`
+    /// (each file's mode, the default included) and `moves`, directories
+    /// moved before anyone listed them, as `(from, to)`: the records below
+    /// `to` become those below `from`, read before this write. Never fails: a
+    /// failed write leaves the changes in memory for the next write.
+    pub fn checkout(&self, files: &[FileMode], moves: &[(String, String)]) {
         let inner = &mut *self.lock();
+        let mut moved = Vec::new();
+        for (from, to) in moves {
+            let prefix = format!("{from}/");
+            for (name, record) in inner.records.range(prefix.clone()..) {
+                let Some(rel) = name.strip_prefix(&prefix) else {
+                    break;
+                };
+                moved.push((format!("{to}/{rel}"), record.clone()));
+            }
+        }
         let mut changed = false;
+        for (_, to) in moves {
+            let prefix = format!("{to}/");
+            let below: Vec<String> = inner
+                .records
+                .range(prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&prefix))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in below {
+                changed |= inner.records.remove(&name).is_some();
+            }
+        }
+        for (name, record) in moved {
+            changed |= inner.records.insert(name, record.clone()).as_ref() != Some(&record);
+        }
         for file in files {
             changed |= put(
                 &mut inner.records,
@@ -549,7 +576,7 @@ mod tests {
             errno: libc::ENOSPC,
             ..Default::default()
         });
-        store.checkout(&[file("k", 1, 0o600)]);
+        store.checkout(&[file("k", 1, 0o600)], &[]);
         assert_eq!(store.get("k", &id(1), false), Some(0o600));
         assert!(bytes(&dir).is_empty());
         // A chmod to an unchanged record still writes while behind.
@@ -558,6 +585,34 @@ mod tests {
             ModeStore::open(dir.path()).unwrap().get("k", &id(1), false),
             Some(0o600)
         );
+    }
+
+    #[test]
+    fn a_move_replaces_the_records_below_the_target_with_those_read_before_the_write() {
+        let (_dir, store) = store();
+        store.checkout(
+            &[
+                file("a/k", 1, 0o600),
+                file("b/k", 2, 0o640),
+                file("b/old", 3, 0o600),
+                file("ab/k", 4, 0o600),
+            ],
+            &[],
+        );
+        // An exchange of `a` and `b`.
+        store.checkout(
+            &[],
+            &[
+                ("a".to_owned(), "b".to_owned()),
+                ("b".to_owned(), "a".to_owned()),
+            ],
+        );
+        assert_eq!(store.get("b/k", &id(1), false), Some(0o600));
+        assert_eq!(store.get("a/k", &id(2), false), Some(0o640));
+        assert_eq!(store.get("a/old", &id(3), false), Some(0o600));
+        assert_eq!(store.get("b/old", &id(3), false), None);
+        // A sibling with a common prefix is not below `a`.
+        assert_eq!(store.get("ab/k", &id(4), false), Some(0o600));
     }
 
     #[test]
@@ -642,9 +697,9 @@ mod tests {
             errno: libc::ENOSPC,
             ..Default::default()
         });
-        store.checkout(&[file("k", 1, 0o600)]);
+        store.checkout(&[file("k", 1, 0o600)], &[]);
         assert!(bytes(&dir).is_empty());
-        store.checkout(&[]);
+        store.checkout(&[], &[]);
         assert_eq!(
             ModeStore::open(dir.path()).unwrap().get("k", &id(1), false),
             Some(0o600)

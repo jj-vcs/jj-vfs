@@ -45,7 +45,7 @@ use crate::subject::mounted_source;
 use crate::writable::command;
 use crate::writing::kill;
 
-const SOON: Duration = Duration::from_secs(20);
+pub const SOON: Duration = Duration::from_secs(20);
 
 /// Status 3: changes are left behind.
 const CHANGES_LEFT: Option<i32> = Some(3);
@@ -64,7 +64,7 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn until_detached(place: &Place) {
+pub fn until_detached(place: &Place) {
     until("the mount stays in the tree", || {
         mounted_source(&place.mount()).is_none()
     });

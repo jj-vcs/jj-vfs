@@ -20,11 +20,12 @@
 //!    directories are read, with no lock held. If one cannot be, the snapshot
 //!    fails.
 //! 2. **The walk** (see [`crate::snapshot`]) has the workspace for itself and
-//!    waits for nothing but the disk. If it needs a rule file or a tree that is
-//!    not here, it stops, and begins again once that is fetched. It pins the
-//!    bytes of each changed file, so that a write that comes after it changes
-//!    neither the pin nor what the snapshot says. Such a write has a later
-//!    generation, which the checkout of this snapshot keeps.
+//!    waits for nothing but the disk. If it needs something that is not here,
+//!    it stops, and begins again once that is fetched: a rule file, a tree, the
+//!    content of a file of the tree that is ignored at its new name. It pins
+//!    the bytes of each changed file, so that a write that comes after it
+//!    changes neither the pin nor what the snapshot says. Such a write has a
+//!    later generation, which the checkout of this snapshot keeps.
 //! 3. **The upload** holds no lock. Its deadlines are those of the
 //!    [`CasClient`], one for each file. A cancel ends it where it waits.
 //!
@@ -40,13 +41,16 @@
 use std::sync::Arc;
 
 use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use tokio_util::sync::CancellationToken;
 
 use super::answers::Answers;
 use super::answers::Missed;
+use super::change::Prepared;
 use super::locked::LockedNodes;
+use super::workspace::RequestSource;
 use super::workspace::Workspace;
 use crate::control::SnapshotOutcome;
 use crate::overlay::Overlay;
@@ -84,6 +88,8 @@ impl Workspace {
         let cancelled = CancellationToken::new();
         let source = self.source.for_request(&cancelled);
         let mut answers = Answers::default();
+        // The walk finds them for as long as they are held.
+        let mut contents = Vec::new();
         // Each round fetches something new, or learns that it cannot.
         let taken = loop {
             let walked = self.walk_for_snapshot(overlay, &answers);
@@ -93,13 +99,44 @@ impl Workspace {
                 Walked::Taken(taken) => break taken,
                 Walked::Missed(missed) => missed,
             };
-            let fetched = answers.fetch_missed(missed, overlay, &source);
-            fetched.inspect_err(|_| overlay.reannounce())?;
+            let fetched = self.fetch_missed(missed, &mut answers, overlay, &source);
+            contents.extend(fetched.inspect_err(|_| overlay.reannounce())?);
+            overlay.test_point("snapshot:fetched");
         };
         overlay.test_point("snapshot:walked");
         taken.write_manifest(overlay);
         let uploaded = source.wait(taken.upload(&*source.cas, &source.workspace));
         taken.finish(overlay, uploaded.and_then(|uploaded| uploaded))
+    }
+
+    /// Fetches what a walk has missed, called with no lock held. The next walk
+    /// finds the contents for as long as the result is held. Fails only if the
+    /// request was cancelled: what cannot be fetched is in `answers`, too.
+    pub(super) fn fetch_missed(
+        &self,
+        mut missed: Missed,
+        answers: &mut Answers,
+        overlay: &Overlay,
+        source: &RequestSource<'_>,
+    ) -> VfsResult<Vec<Arc<Prepared>>> {
+        let files = std::mem::take(&mut missed.contents);
+        answers.fetch_missed(missed, overlay, source)?;
+        let mut contents = Vec::new();
+        for ino in files {
+            if answers.has_failed() {
+                answers.note_unread(ino);
+                continue;
+            }
+            match self.fetch_kept(ino, overlay, source) {
+                Ok(content) => contents.extend(content),
+                Err(error) if error.kind() == VfsErrorKind::Cancelled => return Err(error),
+                Err(error) => {
+                    tracing::warn!("a file at an ignored name stays a change: {error}");
+                    answers.note_unread(ino);
+                }
+            }
+        }
+        Ok(contents)
     }
 
     /// Fails if something here cannot be read. The changes count as announced
@@ -118,7 +155,7 @@ impl Workspace {
         overlay.compact_index();
         let taken = take(&mut nodes, overlay, start, |nodes| {
             reads.check()?;
-            let missed = || VfsError::unavailable("a rule file or a tree is not here");
+            let missed = || VfsError::unavailable("a rule file, a tree or a content is not here");
             (!nodes.missed()).then_some(()).ok_or_else(missed)
         });
         match taken {

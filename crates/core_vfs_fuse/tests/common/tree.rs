@@ -17,6 +17,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -24,6 +25,8 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -127,10 +130,16 @@ pub struct State {
     pub held_attributes: HashSet<InodeId>,
     /// Opens of these directories wait.
     pub held_directories: HashSet<InodeId>,
+    /// Listings of these directories wait.
+    pub held_listings: HashSet<InodeId>,
+    /// The targets of all symlinks wait.
+    pub holds_targets: bool,
     /// Opens of these files block their caller.
     pub held_opens: HashSet<InodeId>,
     /// The end of the connection comes too late for what is held: it succeeds.
     pub cancels_nothing: bool,
+    /// Every held answer says how to cancel it, and it alone.
+    pub cancels_each: bool,
     /// The handles that are open now, `true` for a directory, and how many were
     /// opened in all.
     pub open: Vec<(bool, InodeId, FileHandle)>,
@@ -146,6 +155,8 @@ pub struct State {
     /// How often the end of the connection was announced.
     pub ended: usize,
     pub calls: Vec<(&'static str, OpContext)>,
+    /// The references that the kernel gave back.
+    pub forgotten: HashMap<InodeId, u64>,
 }
 
 struct Shared {
@@ -201,6 +212,8 @@ impl HeldFs {
             state.held_names.clear();
             state.held_attributes.clear();
             state.held_directories.clear();
+            state.held_listings.clear();
+            state.holds_targets = false;
             state.held_opens.clear();
         });
     }
@@ -264,14 +277,21 @@ impl HeldFs {
             fs: self.clone(),
             started: false,
         };
-        Answer::pending(wait, move || {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let is_cancelled = cancelled.clone();
+        let answer = Answer::pending(wait, move || {
             offer.started = true;
             let shared = offer.fs.0.clone();
             offer.fs.update(|state| state.started += 1);
             let (state, timeout) = shared
                 .changed
-                .wait_timeout_while(offer.fs.state(), PATIENCE, |state| held(state))
+                .wait_timeout_while(offer.fs.state(), PATIENCE, |state| {
+                    held(state) && !is_cancelled.load(Ordering::SeqCst)
+                })
                 .unwrap();
+            if is_cancelled.load(Ordering::SeqCst) {
+                return Err(VfsError::from_errno(libc::ECANCELED));
+            }
             if timeout.timed_out() {
                 return Err(VfsError::from_errno(libc::ETIMEDOUT));
             }
@@ -280,7 +300,16 @@ impl HeldFs {
             }
             drop(state);
             run(&shared.tree.core)
-        })
+        });
+        match answer {
+            Answer::Pending(pending) if self.state().cancels_each => {
+                let fs = self.clone();
+                Answer::Pending(pending.cancelled_by(move || {
+                    fs.update(|_| cancelled.store(true, Ordering::SeqCst));
+                }))
+            }
+            answer => answer,
+        }
     }
 }
 
@@ -318,7 +347,13 @@ impl ReadOperations for HeldFs {
     }
 
     fn readlink(&self, op: &OpContext, ino: InodeId) -> Answer<OsString> {
-        ReadOperations::readlink(self.call("readlink", op), op, ino)
+        self.call("readlink", op);
+        let op = *op;
+        self.hold(
+            Wait::Short,
+            |state| state.holds_targets,
+            move |core| core.readlink(&op, ino),
+        )
     }
 
     fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<FileHandle> {
@@ -380,11 +415,21 @@ impl ReadOperations for HeldFs {
         fh: FileHandle,
         offset: u64,
     ) -> Answer<Vec<DirectoryEntry>> {
-        ReadOperations::readdir(self.call("readdir", op), op, ino, fh, offset)
+        self.call("readdir", op);
+        let op = *op;
+        self.hold(
+            Wait::Listing,
+            move |state| state.held_listings.contains(&ino),
+            move |core| ReadOperations::readdir(core, &op, ino, fh, offset).wait(),
+        )
     }
 
     fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
         self.released(true, ino, fh);
         ReadOperations::releasedir(self.call("releasedir", op), op, ino, fh)
+    }
+
+    fn forgotten(&self, ino: InodeId, references: u64) {
+        self.update(|state| *state.forgotten.entry(ino).or_default() += references);
     }
 }

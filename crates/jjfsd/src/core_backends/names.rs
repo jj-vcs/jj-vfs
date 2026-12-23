@@ -70,30 +70,30 @@ use crate::snapshot::join_path;
 
 /// The longest name that can be made, in bytes, as on Linux. The default jjfsd
 /// can't look up a longer one.
-const NAME_MAX: usize = 255;
+pub(super) const NAME_MAX: usize = 255;
 
 /// A name before it changes.
-struct Before<'a> {
+pub(super) struct Before<'a> {
     name: &'a OsStr,
-    text: &'a str,
+    pub(super) text: &'a str,
     /// Of the directory, in the mount.
-    dir_path: String,
+    pub(super) dir_path: String,
     /// Of the tree that the directory was read from, if any.
     base_path: Option<String>,
     /// What that tree has under the name.
-    base_kind: Option<FileType>,
+    pub(super) base_kind: Option<FileType>,
     /// What has the name now.
-    child: Option<(InodeId, FileType)>,
+    pub(super) child: Option<(InodeId, FileType)>,
 }
 
 impl Before<'_> {
     /// Its path in the tree, which is what times are stored for.
-    fn tree_path(&self) -> Option<String> {
+    pub(super) fn tree_path(&self) -> Option<String> {
         Some(join_path(self.base_path.as_ref()?, self.text))
     }
 
     /// Its path in the mount, which is what records are for.
-    fn path(&self) -> String {
+    pub(super) fn path(&self) -> String {
         join_path(&self.dir_path, self.text)
     }
 }
@@ -141,29 +141,35 @@ impl DirectoryBinding {
     }
 
     /// `EROFS` if there can be no changes.
-    fn changes(&self) -> VfsResult<(Arc<InodeStates>, Arc<Overlay>)> {
+    pub(super) fn changes(&self) -> VfsResult<(Arc<InodeStates>, Arc<Overlay>)> {
         let states = self.states()?;
         let overlay = states.overlay().cloned().ok_or_else(read_only)?;
         Ok((states, overlay))
     }
+}
 
+/// What a change of a name needs of its directory, whose inode is `ino`.
+impl DirectoryState {
     /// Looks at `name`, which is to change. Fails if the listing is not here.
-    fn before<'a>(&self, overlay: &Overlay, name: &'a OsStr) -> VfsResult<Before<'a>> {
-        check_name(name, self.ino() == InodeId::ROOT)?;
+    pub(super) fn before<'a>(
+        &self,
+        ino: InodeId,
+        overlay: &Overlay,
+        name: &'a OsStr,
+    ) -> VfsResult<Before<'a>> {
+        check_name(name, ino == InodeId::ROOT)?;
         let text = name
             .to_str()
             .ok_or_else(|| VfsError::invalid_argument("not UTF-8"))?;
         let classifier = overlay.classifier();
         // A directory that was removed has no place for a name.
         let gone = || VfsError::from_errno(libc::ENOENT);
-        let dir_path = classifier
-            .dir_path(INodeNo::from(self.ino()))
-            .ok_or_else(gone)?;
+        let dir_path = classifier.dir_path(INodeNo::from(ino)).ok_or_else(gone)?;
         let mut inner = self.lock()?;
         if inner.unlinked {
             return Err(gone());
         }
-        let children = self.children(&mut inner)?;
+        let children = inner.children(ino)?;
         let child = children.get(name).map(|child| (child.ino, child.kind));
         inner.capture_base(classifier);
         Ok(Before {
@@ -177,40 +183,92 @@ impl DirectoryBinding {
     }
 
     /// Whether the new entry is ignored. Fails if something is missing to tell.
-    fn is_ignored(
+    pub(super) fn is_ignored(
         &self,
+        ino: InodeId,
         states: &InodeStates,
         overlay: &Overlay,
         before: &Before<'_>,
         is_dir: bool,
     ) -> VfsResult<bool> {
-        let new = NewName {
-            dir: self.ino(),
-            base_path: before.base_path.as_deref(),
-            name: before.name,
-            is_dir,
-            base_kind: before.base_kind,
-        };
-        new.is_ignored(overlay, &states.answers()).ok_or_else(|| {
-            let missing = Missing::Answers {
-                name: before.name.to_owned(),
-                is_dir,
-            };
-            NotLocal::error(self.ino(), missing, &before.dir_path)
-        })
+        let new = before.new_name(ino, is_dir, None);
+        new.is_ignored(overlay, &states.answers())
+            .ok_or_else(|| before.lacks_answers(&new))
     }
 
+    /// `EXDEV` if the entry `moved`, a directory for `is_dir`, takes a name of
+    /// a file with others to where it would not be ignored.
+    pub(super) fn check_links(
+        &self,
+        ino: InodeId,
+        overlay: &Overlay,
+        states: &InodeStates,
+        before: &Before<'_>,
+        (moved, is_dir): (INodeNo, bool),
+    ) -> VfsResult<()> {
+        let new = before.new_name(ino, is_dir, Some(moved));
+        new.check_links(overlay, &states.answers())
+            .unwrap_or_else(|| Err(before.lacks_answers(&new)))
+    }
+
+    /// Lists `ino`, which the store has, under the free name `name`.
+    pub(super) fn list(
+        &self,
+        dir: InodeId,
+        name: &str,
+        ino: InodeId,
+        kind: FileType,
+    ) -> VfsResult<()> {
+        let mut inner = self.lock()?;
+        inner.children(dir)?.add(name.to_owned(), ino, kind);
+        Ok(())
+    }
+
+    /// Takes `name` out of the listing, if it is there.
+    pub(super) fn unlist(&self, dir: InodeId, name: &str) -> VfsResult<()> {
+        let mut inner = self.lock()?;
+        inner.children(dir)?.remove(name);
+        inner.table.forget_overlay_change(OsStr::new(name));
+        Ok(())
+    }
+}
+
+impl Before<'_> {
+    fn new_name(&self, dir: InodeId, is_dir: bool, moved: Option<INodeNo>) -> NewName<'_> {
+        NewName {
+            dir,
+            base_path: self.base_path.as_deref(),
+            name: self.name,
+            is_dir,
+            base_kind: self.base_kind,
+            moved,
+        }
+    }
+
+    fn lacks_answers(&self, new: &NewName<'_>) -> VfsError {
+        let missing = Missing::Answers {
+            name: self.name.to_owned(),
+            is_dir: new.is_dir,
+            moved: new.moved,
+        };
+        NotLocal::error(new.dir, missing, &self.dir_path)
+    }
+}
+
+impl DirectoryBinding {
     /// Looks whether `name` is free, and what a new entry there is.
     fn new_entry<'a>(&self, name: &'a OsStr, is_dir: bool) -> VfsResult<NewEntry<'a>> {
         let (states, overlay) = self.changes()?;
         if name.len() > NAME_MAX {
             return Err(VfsError::from_errno(libc::ENAMETOOLONG));
         }
-        let before = self.before(&overlay, name)?;
+        let before = self.state().before(self.ino(), &overlay, name)?;
         if before.child.is_some() {
             return Err(already_exists(name));
         }
-        let ignored = self.is_ignored(&states, &overlay, &before, is_dir)?;
+        let ignored = self
+            .state()
+            .is_ignored(self.ino(), &states, &overlay, &before, is_dir)?;
         let registration = states.reserve(self.ino())?;
         Ok(NewEntry {
             states,
@@ -257,7 +315,11 @@ impl DirectoryBinding {
         if name == GITIGNORE_NAME {
             file.attach_rules(classifier.cell_for(ino));
         }
-        let node = Node::File(Arc::new(FileState::local(file)));
+        let node = Node::File(Arc::new(FileState::local(
+            file,
+            self.ino(),
+            new.before.text,
+        )));
         self.show(new, node, entry, change)
     }
 
@@ -353,13 +415,10 @@ impl DirectoryBinding {
         }
         let ino = states.publish_local(self.ino(), registration, node)?;
         overlay.test_point("create:published");
-        {
-            let mut inner = self.lock()?;
-            let children = self.children(&mut inner)?;
-            children.add(before.text.to_owned(), ino, kind);
-        }
+        self.state().list(self.ino(), before.text, ino, kind)?;
         overlay.test_point("create:listed");
-        self.changed(&states, &overlay, &before, change, Some(kind))?;
+        self.state()
+            .changed(self.ino(), &states, &overlay, &before, (change, Some(kind)))?;
         Ok(ino)
     }
 
@@ -367,50 +426,62 @@ impl DirectoryBinding {
     /// if nothing has it.
     pub(super) fn remove(&self, name: &OsStr) -> VfsResult<Option<InodeId>> {
         let (states, overlay) = self.changes()?;
-        let before = self.before(&overlay, name)?;
+        let before = self.state().before(self.ino(), &overlay, name)?;
         let Some((child, kind)) = before.child else {
             return Ok(None);
         };
         overlay.test_point("remove:begin");
         let classifier = overlay.classifier();
         let (dir, ino) = (INodeNo::from(self.ino()), INodeNo::from(child));
-        {
-            let mut inner = self.lock()?;
-            self.children(&mut inner)?.remove(before.text);
-            inner.table.forget_overlay_change(name);
-        }
+        self.state().unlist(self.ino(), before.text)?;
         overlay.test_point("remove:listed");
         let ignored = classifier.is_ignored_node(ino);
         classifier.removed(ino, Some(dir), name, false);
         // The record of a changed file goes too: nothing may bring it back.
         classifier.name_replaced(dir, &before.name.to_owned(), ino, false, false);
-        if kind == FileType::Directory || !ignored || classifier.name_count(ino) == 0 {
-            match states.node(child) {
-                Some(Node::File(state)) => state.unlink()?,
-                Some(Node::Symlink(state)) => state.unlink()?,
-                Some(Node::Directory(state)) => state.unlink()?,
-                None => {}
-            }
-        }
+        unlinked(&states, &overlay, (child, kind), ignored)?;
         overlay.test_point("remove:recorded");
         // Of an ignored entry a snapshot could report nothing, unless the tree
         // has the name.
         let reported = before.base_kind.is_some() || !ignored;
         let change = reported.then(|| overlay.record_mutation());
-        overlay.add_orphan(ino);
-        self.changed(&states, &overlay, &before, change, None)?;
+        self.state()
+            .changed(self.ino(), &states, &overlay, &before, (change, None))?;
         Ok(Some(child))
     }
+}
 
+/// Notes that `child` has lost a name. Without another one it lives on only for
+/// who has it open.
+pub(super) fn unlinked(
+    states: &InodeStates,
+    overlay: &Overlay,
+    (child, kind): (InodeId, FileType),
+    ignored: bool,
+) -> VfsResult<()> {
+    let ino = INodeNo::from(child);
+    if kind == FileType::Directory || !ignored || overlay.classifier().name_count(ino) == 0 {
+        match states.node(child) {
+            Some(Node::File(state)) => state.unlink()?,
+            Some(Node::Symlink(state)) => state.unlink()?,
+            Some(Node::Directory(state)) => state.unlink()?,
+            None => {}
+        }
+    }
+    overlay.add_orphan(ino);
+    Ok(())
+}
+
+impl DirectoryState {
     /// Notes that the name has changed: what depends on it is up to date then.
     /// With a generation, it is a change that a snapshot has to report.
-    fn changed(
+    pub(super) fn changed(
         &self,
+        ino: InodeId,
         states: &InodeStates,
         overlay: &Overlay,
         before: &Before<'_>,
-        generation: Option<u64>,
-        now: Option<FileType>,
+        (generation, now): (Option<u64>, Option<FileType>),
     ) -> VfsResult<()> {
         let mut own_time = false;
         if let Some(generation) = generation {
@@ -434,10 +505,10 @@ impl DirectoryBinding {
         if before.name == GITIGNORE_NAME {
             let classifier = overlay.classifier();
             let mut inner = self.lock()?;
-            let file = self.children(&mut inner)?.get(before.name);
+            let file = inner.children(ino)?.get(before.name);
             let file = file.filter(|_| now == Some(FileType::RegularFile));
             let file = file.map(|child| INodeNo::from(child.ino));
-            classifier.set_dir_gitignore(INodeNo::from(self.ino()), file);
+            classifier.set_dir_gitignore(INodeNo::from(ino), file);
             classifier.mark_rules_changed();
         }
         Ok(())

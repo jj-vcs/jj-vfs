@@ -113,16 +113,10 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     let target = place.mount().join("target");
     assert_eq!(shown(&place), expected);
     let mut attempts = attempts(&place.mount());
-    attempts.extend([
-        (
-            "rename an ignored file",
-            fs::rename(target.join("out"), target.join("moved")),
-        ),
-        (
-            "fsync an ignored file",
-            fs::File::open(target.join("out")).and_then(|file| file.sync_all()),
-        ),
-    ]);
+    attempts.push((
+        "fsync an ignored file",
+        fs::File::open(target.join("out")).and_then(|file| file.sync_all()),
+    ));
     for (what, result) in attempts {
         if CHANGES_OF_A_FILE.contains(&what) {
             result.expect(what);
@@ -143,7 +137,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("refuses every rename"), "{log}");
+    assert!(log.contains("refuses every exchange"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop(ours);

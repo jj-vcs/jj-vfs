@@ -37,8 +37,9 @@
 //! * **Directories without a tree** are made here or by an earlier jjfsd, and
 //!   have their listing from the start. What an earlier jjfsd left in one that
 //!   has a tree is there when its listing first shows (see [`super::restore`]).
-//! * **Entries can be made and removed** (see [`super::names`]), and the mode
-//!   and the times set. Every other change fails with `EROFS`.
+//! * **Entries can be made and removed** (see [`super::names`]) and renamed
+//!   (see [`super::rename`]), and the mode and the times set. Every other
+//!   change fails with `EROFS`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -370,6 +371,17 @@ impl Children {
 }
 
 impl Inner {
+    /// The entries of this directory, whose inode is `ino`.
+    pub(super) fn children(&mut self, ino: InodeId) -> VfsResult<&mut Children> {
+        match &mut self.listing {
+            Listing::Loaded(children) => Ok(children),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => {
+                let path = self.tree.as_ref().map_or("", |tree| &tree.origin_path);
+                Err(NotLocal::error(ino, Missing::Listing, path))
+            }
+        }
+    }
+
     /// Notes what the tree has, before the first name changes. The listing has
     /// to be here.
     pub(super) fn capture_base(&mut self, classifier: &Classifier) {
@@ -575,7 +587,7 @@ impl DirectoryState {
     /// `ino`, on top of the `known`. Called with no lock held.
     pub(super) fn fetch_answers(
         &self,
-        (ino, name, is_dir): (InodeId, &OsStr, bool),
+        (ino, name, is_dir, moved): (InodeId, &OsStr, bool, Option<INodeNo>),
         known: Answers,
         overlay: &Overlay,
         source: &RequestSource<'_>,
@@ -591,6 +603,7 @@ impl DirectoryState {
             name,
             is_dir,
             base_kind,
+            moved,
         };
         known.fetch(&new, overlay, source)
     }
@@ -622,6 +635,26 @@ impl DirectoryState {
 
     pub(super) fn is_unlinked(&self) -> VfsResult<bool> {
         Ok(self.lock()?.unlinked)
+    }
+
+    /// What has `name` in this directory, whose inode is `ino`.
+    pub(super) fn find(
+        &self,
+        ino: InodeId,
+        name: &OsStr,
+    ) -> VfsResult<Option<(InodeId, FileType)>> {
+        let mut inner = self.lock()?;
+        let child = inner.children(ino)?.get(name);
+        Ok(child.map(|child| (child.ino, child.kind)))
+    }
+
+    /// Whether nothing is in it. One that nobody has listed is as in its tree,
+    /// and jj has no empty directories.
+    pub(super) fn is_known_empty(&self) -> VfsResult<bool> {
+        Ok(match &self.lock()?.listing {
+            Listing::Loaded(children) => children.entries.is_empty(),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => false,
+        })
     }
 
     /// The entry that the directory can be made from again, or `None`; as for a
@@ -795,7 +828,7 @@ impl DirectoryState {
         children.remove(name);
     }
 
-    fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
+    pub(super) fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
         self.inner.lock()
     }
 }
@@ -835,14 +868,12 @@ impl DirectoryBinding {
         self.state.lock()
     }
 
-    pub(super) fn children<'a>(&self, inner: &'a mut Inner) -> VfsResult<&'a mut Children> {
-        match &mut inner.listing {
-            Listing::Loaded(children) => Ok(children),
-            Listing::Cold | Listing::Failed(..) | Listing::Broken => {
-                let path = inner.tree.as_ref().map_or("", |tree| &tree.origin_path);
-                Err(NotLocal::error(self.ino(), Missing::Listing, path))
-            }
-        }
+    pub(super) fn state(&self) -> &DirectoryState {
+        &self.state
+    }
+
+    fn children<'a>(&self, inner: &'a mut Inner) -> VfsResult<&'a mut Children> {
+        inner.children(self.ino())
     }
 }
 
@@ -959,6 +990,8 @@ impl DirectoryBackend for DirectoryBinding {
         Ok(self.children(&mut *self.state.lock()?)?.entries.len() as u64)
     }
 
+    /// The core asks for it only after a rename has taken the name away, and
+    /// that has added it, too. A hard link is refused: its step is missing.
     fn add_child(
         &mut self,
         _context: &FsContext<'_>,
@@ -966,7 +999,11 @@ impl DirectoryBackend for DirectoryBinding {
         _inode_id: InodeId,
         _file_type: FileType,
     ) -> VfsResult<()> {
-        Err(read_only())
+        if self.is_renamed()? {
+            Ok(())
+        } else {
+            Err(read_only())
+        }
     }
 
     fn remove_child(
@@ -974,7 +1011,7 @@ impl DirectoryBackend for DirectoryBinding {
         _context: &FsContext<'_>,
         name: &OsStr,
     ) -> VfsResult<Option<InodeId>> {
-        self.change_names(|directory| directory.remove(name))
+        self.take_name(name)
     }
 
     fn mknod(&mut self, _context: &FsContext<'_>, name: &OsStr, mode: u32) -> VfsResult<InodeId> {

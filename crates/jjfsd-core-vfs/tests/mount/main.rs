@@ -42,6 +42,7 @@ mod faults;
 mod kernel_cache;
 mod naming;
 mod remote;
+mod renaming;
 mod retire;
 mod same_as_jjfsd;
 mod state_directory;

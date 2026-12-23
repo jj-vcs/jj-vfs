@@ -771,6 +771,12 @@ impl CleanTimes {
         self.forget_tree(path);
     }
 
+    /// Whether a rename moved what was at `path` away, so that no time is
+    /// recorded for it.
+    pub fn is_moved_away(&self, path: &str) -> bool {
+        self.inner().is_moved_away(path)
+    }
+
     /// Ends the `moved_away` of a checkout that succeeded: the nodes it
     /// visited have their current paths now. While the checkout kept any
     /// change (`kept` is not empty), every path stays. It does not descend

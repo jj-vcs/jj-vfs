@@ -540,6 +540,19 @@ impl Default for Classifier {
 /// Reads a clean `.gitignore` from jj-daemon; `None` when it cannot be read.
 pub type CleanReader<'a> = &'a dyn Fn(&FileId, &str) -> Option<Vec<u8>>;
 
+/// A rename that is about to be made: every check is done.
+pub(crate) struct RenamedEntry {
+    pub(crate) ino: INodeNo,
+    pub(crate) is_dir: bool,
+    /// The directory and the name there.
+    pub(crate) from: (INodeNo, OsString),
+    pub(crate) to: (INodeNo, OsString),
+    /// It is an overlay entry, and is ignored at its new name, too.
+    pub(crate) stays: bool,
+    /// What has the new name until then.
+    pub(crate) replaced: Option<INodeNo>,
+}
+
 impl Classifier {
     pub fn new() -> Self {
         Self {
@@ -2084,19 +2097,7 @@ impl Classifier {
             _ if replacing => {}
             path => Self::journal_del(&mut state, path),
         }
-        // A directory that stopped being an overlay entry kept its own record
-        // for the ignored entries below it; with the last of them gone, so is
-        // the record, or a restart brings the directory back as ignored.
-        let emptied = parent != INodeNo::ROOT
-            && !state.ignored.contains_key(&parent)
-            && state.kids.get(&parent).is_none_or(|kids| kids.is_empty());
-        if emptied
-            && let Some(dir_path) = Self::chain_to_root(&state, parent)
-                .and_then(|chain| chain.last().map(|(path, _)| path.clone()))
-            && Self::holds_record(&state, &dir_path)
-        {
-            Self::journal_rm(&mut state, Some(dir_path));
-        }
+        Self::forget_emptied(&mut state, parent);
         record_left
     }
 
@@ -2640,6 +2641,130 @@ impl Classifier {
         if let Some((other, aside)) = prepared.other {
             Self::journal_mv(&mut state, &aside, &prepared.new);
             Self::register_moving(&mut state, other, prepared.new.clone());
+        }
+    }
+
+    /// Makes the rename `entry`, checked by the caller, in one append to the
+    /// index before anything here changes. On an error everything is as before.
+    /// If only records go, nothing is refused: a full disk has room for that.
+    /// Returns the old path and the new one.
+    ///
+    /// The default jjfsd makes a rename in halves instead ([`Self::removed`],
+    /// [`Self::record_move`], [`Self::move_ignored`]).
+    pub(crate) fn rename(&self, entry: &RenamedEntry) -> io::Result<(String, String)> {
+        let RenamedEntry {
+            ino,
+            is_dir,
+            from,
+            to,
+            stays,
+            replaced,
+        } = entry;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let no_place = || io::Error::other("a directory has no known place");
+        let old = Self::child_path(state, from.0, &from.1).ok_or_else(no_place)?;
+        let new = Self::child_path(state, to.0, &to.1).ok_or_else(no_place)?;
+        let journal = state.journal.as_mut();
+        let journal = journal.ok_or_else(|| io::Error::other("there is no index"))?;
+        let is_ignored = state.ignored.contains_key(ino);
+        // jj has no directories: one that is no longer ignored needs its record
+        // only for what is in it.
+        let ends = is_ignored && *is_dir && !*stays && !journal.holds_below(&old);
+        if !ends && journal.holds_at_or_below(&old) {
+            journal.mv_ahead(&old, &new)?;
+            state.index_lines += 1;
+        } else {
+            let gone = [(ends, &old), (journal.holds(&new), &new)];
+            for (_, path) in gone.into_iter().filter(|(goes, _)| *goes) {
+                Self::journal_rm(state, Some(path.clone()));
+            }
+        }
+
+        let mut lost_a_kid = vec![from.0];
+        if let Some(target) = replaced {
+            if state.ignored.contains_key(target) {
+                Self::drop_name(state, *target, to);
+                lost_a_kid.push(to.0);
+            }
+            state.retained.retain(|_, (.., kept)| kept != target);
+            state.retained_links.retain(|_, (.., kept)| kept != target);
+        }
+        if is_ignored {
+            Self::drop_name(state, *ino, from);
+            if let Some(node) = state.ignored.get_mut(ino) {
+                node.names.push(to.clone());
+            }
+            state.kids.entry(to.0).or_default().insert(*ino);
+        }
+        if *is_dir {
+            state.dirs.entry(*ino).or_default().link = Some(to.clone());
+            // Everything below it has a new path.
+            state.chains.clear();
+            Self::move_retained_links(state, &old, &new);
+            let below = format!("{old}/");
+            for (path, ..) in state.retained.values_mut() {
+                if let Some(rest) = path.strip_prefix(&below) {
+                    *path = format!("{new}/{rest}");
+                }
+            }
+            if !is_ignored {
+                // What is in it may be ignored differently there.
+                Self::ask(state);
+            }
+        } else {
+            for (path, _, kept) in state.retained.values_mut() {
+                if kept == ino {
+                    path.clone_from(&new);
+                }
+            }
+            let mut links = state.retained_links.iter();
+            let link = links.find(|(_, (.., kept))| kept == ino);
+            if let Some(path) = link.map(|(path, _)| path.clone())
+                && let Some(kept) = state.retained_links.remove(&path)
+            {
+                state.retained_links.insert(new.clone(), kept);
+            }
+        }
+        for dir in lost_a_kid {
+            Self::forget_emptied(state, dir);
+        }
+        Self::settle_discards(state);
+        drop(guard);
+        if is_ignored && !*stays {
+            self.unmark(*ino);
+        }
+        Ok((old, new))
+    }
+
+    /// Takes the name `(dir, name)` from the overlay entry `ino`.
+    fn drop_name(state: &mut State, ino: INodeNo, (dir, name): &(INodeNo, OsString)) {
+        let Some(node) = state.ignored.get_mut(&ino) else {
+            return;
+        };
+        if let Some(index) = node.names.iter().position(|(d, n)| d == dir && n == name) {
+            node.names.remove(index);
+        }
+        if !node.has_name_in(*dir)
+            && let Some(kids) = state.kids.get_mut(dir)
+        {
+            kids.remove(&ino);
+        }
+    }
+
+    /// `dir` has lost an overlay entry. A directory that stopped being one
+    /// itself kept its record for those below it; with the last of them gone,
+    /// so is the record, or a restart brings the directory back as ignored.
+    fn forget_emptied(state: &mut State, dir: INodeNo) {
+        let emptied = dir != INodeNo::ROOT
+            && !state.ignored.contains_key(&dir)
+            && state.kids.get(&dir).is_none_or(|kids| kids.is_empty());
+        if emptied
+            && let Some(path) = Self::chain_to_root(state, dir)
+                .and_then(|chain| chain.last().map(|(path, _)| path.clone()))
+            && Self::holds_record(state, &path)
+        {
+            Self::journal_rm(state, Some(path));
         }
     }
 

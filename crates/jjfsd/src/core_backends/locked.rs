@@ -29,6 +29,7 @@
 //!   of one before it asks for the next.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -65,12 +66,18 @@ use crate::snapshot::join_path;
 
 /// The nodes of a workspace that nobody else changes meanwhile.
 pub(super) struct LockedNodes<'a> {
-    states: &'a Arc<InodeStates>,
-    overlay: &'a Overlay,
+    pub(super) states: &'a Arc<InodeStates>,
+    pub(super) overlay: &'a Overlay,
     /// What was fetched for this.
     answers: &'a Answers,
     /// What is in neither of them.
     missed: RefCell<Missed>,
+    /// The directory `.jj` in the root.
+    marker: Option<INodeNo>,
+    /// The files whose content a checkout lacks.
+    pub(super) lacks: Vec<InodeId>,
+    /// What got other content while somebody waited for the old.
+    pub(super) awaited: BTreeSet<INodeNo>,
     /// Keeps the node that was handed out last.
     current: Option<Node>,
     /// Where each node was found, for the errors.
@@ -91,6 +98,9 @@ impl<'a> LockedNodes<'a> {
             overlay,
             answers,
             missed: RefCell::default(),
+            marker: states.marker().map(INodeNo::from),
+            lacks: Vec::new(),
+            awaited: BTreeSet::new(),
             current: None,
             names: HashMap::new(),
             failed: None,
@@ -134,10 +144,27 @@ impl<'a> LockedNodes<'a> {
         }
     }
 
-    /// The node `ino`; `None` if the store does not have it.
-    fn node(&mut self, ino: INodeNo) -> VfsResult<Option<Node>> {
+    /// The node `ino`; `None` if the store does not have it, and for the
+    /// marker, which is nobody's change.
+    pub(super) fn node(&mut self, ino: INodeNo) -> VfsResult<Option<Node>> {
+        if self.marker == Some(ino) {
+            return Ok(None);
+        }
         let found = self.states.whole_node(InodeId::from(ino));
         self.noted(ino, found)
+    }
+
+    /// Nothing may be recorded any more for the path of the file or symlink
+    /// `ino` if it has lost its last name.
+    pub(super) fn detached(&mut self, ino: INodeNo) -> VfsResult<()> {
+        if !matches!(self.states.is_named(ino.into()), Some(Ok(false))) {
+            return Ok(());
+        }
+        match self.node(ino)? {
+            Some(Node::File(state)) => state.unlink(),
+            Some(Node::Symlink(state)) => state.unlink(),
+            Some(Node::Directory(_)) | None => Ok(()),
+        }
     }
 
     fn noted<T>(&mut self, ino: INodeNo, result: VfsResult<T>) -> VfsResult<T> {
@@ -208,9 +235,15 @@ impl Nodes for LockedNodes<'_> {
         symlink.map(Some)
     }
 
-    /// Only a link that the tree has can lack its target, and only a change of
-    /// its name would have the walk ask for it.
+    /// Fails if the target is not here. It always is: a rename has looked the
+    /// symlink up, and so has a checkout that is to keep it.
     fn load_target(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let known = self
+            .symlink(ino)?
+            .is_none_or(|symlink| symlink.target().is_some());
+        if known {
+            return Ok(());
+        }
         let missing = VfsError::unavailable("the target of a symlink is not known");
         self.noted(ino, Err(missing))
     }
@@ -219,8 +252,13 @@ impl Nodes for LockedNodes<'_> {
         self.states.is_in_store(InodeId::from(ino))
     }
 
-    fn register(&mut self, _parent: INodeNo, _name: &OsStr, ino: INodeNo) -> VfsResult<()> {
-        // What is not as in the tree is in the store from its start.
+    /// Only a checkout meets an entry that nobody has looked up yet.
+    fn register(&mut self, parent: INodeNo, name: &OsStr, ino: INodeNo) -> VfsResult<()> {
+        if !self.is_known(ino)
+            && let Some(Node::Directory(directory)) = self.node(parent)?
+        {
+            directory.make_child(self.states, self.overlay, parent.into(), name)?;
+        }
         let known = self.is_known(ino).then_some(());
         let known = known.ok_or_else(|| VfsError::internal("a changed node is gone"));
         self.noted(ino, known)
@@ -301,6 +339,9 @@ impl Reachable for LockedNodes<'_> {
 
     fn detach(&mut self, ino: INodeNo, parent: INodeNo) {
         self.states.remove_name(ino.into(), parent.into());
+        if let Err(error) = self.detached(ino) {
+            tracing::warn!("inode {ino} lost a name, but is broken: {error}");
+        }
     }
 
     fn unreached_file(&mut self, ino: INodeNo) -> Option<impl DerefMut<Target = LocalFile>> {

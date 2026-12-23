@@ -82,7 +82,7 @@ impl Files {
         let (signal, announced) = DirtySignal::new();
         let overlay = Overlay::new(state.path(), TreeId::new(vec![1]), signal).unwrap();
         let overlay = Arc::new(overlay);
-        let f = changed_fixture_by(clock, &overlay, |_| Vec::new());
+        let f = changed_fixture_by(clock, &overlay, None, |_| Vec::new());
         let ten = b"0123456789";
         let files = [
             f.tree_file(TOLD, ten, true),

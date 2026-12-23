@@ -108,8 +108,9 @@ read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
 directory. Files can change on it, and files, directories and symlinks can be
-made, removed, renamed and linked, and a snapshot reports that. It refuses every
-checkout. The target is a library that depends on neither fuser nor the legacy crate. Today it
+made, removed, renamed and linked. A snapshot reports that, and a checkout brings
+another tree. At the end it does not say what no snapshot has taken, and the kernel
+caches nothing. The target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
 
@@ -279,6 +280,16 @@ numbers, as after a restart of jjfsd. A number is never used for another file.
 What stays for each file seen is the record of its time, for at most a million
 files. The entry in its directory's listing stays as long as the directory.
 
+Two kinds of inode stay in memory after a checkout, although the kernel has
+forgotten them. That costs memory and loses nothing:
+
+* a file that was changed here once, also after a checkout has committed or
+  replaced the change
+* a directory that has shown its times and whose names a checkout changed. It
+  then shows a new `mtime` and `ctime` with the `atime` from before, as with the
+  default jjfsd. Only one time is stored, so the directory could not be made
+  again as it is.
+
 ### Typed access
 
 Each backend owns its state. [InodeStates](../crates/jjfsd/src/core_backends/inode_states.rs)
@@ -439,18 +450,25 @@ the outcome as unknown and jj-daemon drops the stream, while jjfsd has published
 the new tree and still waits for the kernel. When jjfsd attaches again it names
 the tree it serves, and jj-daemon settles the checkout from that.
 
-Since the fetch runs outside the core, the library can own a cancel token for
-each fetch. Checkout would fire the tokens of the files it replaces. The
-reads then end, the pages unlock and the invalidation goes through. Two
-questions are open:
+The backends for core_vfs bound the wait. A checkout there cancels the fetches
+of the content it replaces, and:
 
-* What does a cancelled read return? An error is visible to the program. A
-  new fetch of the replacement can stall in the same way.
-* Does the kernel's immediate retry of a failed page read lock the page again
-  before the invalidation gets it?
-
-Until a mounted test answers them, data invalidation waits for pending reads
-of that inode.
+* **A read that waits goes on with the new content.** That can stall in the same
+  way, so it does not end the wait by itself.
+* **After 30 s the requests in the way end with `EIO`.** Then the kernel can
+  drop the page, and jj-daemon gets the answer before it gives up. A write that
+  waits for the content of the file ends in the same way, before any of it was
+  accepted. jjfsd logs the path of each such file.
+* **For reads the error stands for a second.** Until then a read of that file that
+  needs jj-daemon fails with `EIO`, too. Otherwise the kernel's retry of the
+  failed page would lock it again. A write or a checkout that comes later asks
+  jj-daemon again.
+* **Files with a waiting request come last**, so the kernel hears of every other
+  change at once.
+* **If the kernel is still not done**, jjfsd does not say that the checkout is
+  finished, because the kernel may show old content. It logs an error and waits
+  until jj-daemon drops the stream. Then it attaches again and names its tree, as
+  above.
 
 #### When all workers wait
 

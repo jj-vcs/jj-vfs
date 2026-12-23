@@ -14,11 +14,12 @@
 
 //! The fake jj-daemon in a process of its own, so that a test can kill or
 //! freeze it as the kernel does. The process is this test binary, told to run
-//! [`the_process`] alone. It asks for a snapshot when its test does
-//! ([`RemoteDaemon::ask`]).
+//! [`the_process`] alone. It asks for a snapshot or a checkout when its test
+//! does ([`RemoteDaemon::ask`], [`RemoteDaemon::ask_to_drop_big_0`]).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
@@ -31,6 +32,7 @@ use rustix::process::Signal;
 use rustix::process::kill_process;
 use tempfile::TempDir;
 
+use crate::checkouts::checkout;
 use crate::fixture::Tree;
 use crate::snapshots::reported;
 use crate::snapshots::snapshot;
@@ -95,10 +97,24 @@ fn the_process() {
                 Ok(result) => format!("{:?}", reported(&server, &result)),
                 Err(error) => format!("error: {}", error.message),
             };
-            fs::write(directory.join("new-answer"), answer).unwrap();
-            fs::rename(directory.join("new-answer"), directory.join("answer")).unwrap();
+            reply(&directory, &answer);
+        }
+        if let Some(session) = &mut session
+            && fs::remove_file(directory.join("ask-to-drop")).is_ok()
+        {
+            let root = tree().without("big-0").load(&server.daemon.fake);
+            let answer = match checkout(&server, session, &root, Some(0), &["big-0"]) {
+                Ok(()) => "checked out".to_owned(),
+                Err(error) => format!("error: {}", error.message),
+            };
+            reply(&directory, &answer);
         }
     }
+}
+
+fn reply(directory: &Path, answer: &str) {
+    fs::write(directory.join("new-answer"), answer).unwrap();
+    fs::rename(directory.join("new-answer"), directory.join("answer")).unwrap();
 }
 
 pub struct RemoteDaemon {
@@ -169,6 +185,13 @@ impl RemoteDaemon {
     pub fn ask(&self) {
         let _ = fs::remove_file(self.dir.path().join("answer"));
         fs::write(self.dir.path().join("ask"), "").unwrap();
+    }
+
+    /// Makes it ask for a checkout to the same tree without `big-0`, whose file
+    /// is to stay. Every change is kept.
+    pub fn ask_to_drop_big_0(&self) {
+        let _ = fs::remove_file(self.dir.path().join("answer"));
+        fs::write(self.dir.path().join("ask-to-drop"), "").unwrap();
     }
 
     /// What came back: the files with their bytes, or the error.

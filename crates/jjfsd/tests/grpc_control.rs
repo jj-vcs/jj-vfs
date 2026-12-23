@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use grpc_common::Daemon;
 use grpc_common::Session;
@@ -853,6 +854,86 @@ async fn a_request_that_outlived_its_stream_is_void_and_the_next_one_waits() {
     assert!(second.silent_for(Duration::from_millis(200)).await);
     assert_eq!(rig.handler.log(), ["snapshot", "snapshot"]);
     assert!(!rig.handler.overlapped.load(Ordering::SeqCst));
+}
+
+/// A checkout that waits for what only its answer needs, for as long as
+/// somebody waits for that.
+struct WaitingHandler {
+    root: Mutex<Vec<u8>>,
+    awaited: AtomicBool,
+    waits: AtomicBool,
+}
+
+impl ControlHandler for WaitingHandler {
+    fn snapshot(&self) -> Result<SnapshotOutcome, ControlFailure> {
+        Ok(SnapshotOutcome {
+            snapshot_gen: 1,
+            base_root_tree_id: self.current_root(),
+            entries: vec![],
+        })
+    }
+
+    fn checkout(&self, root: &TreeId, _keep: Option<u64>) -> Result<(), ControlFailure> {
+        *self.root.lock().unwrap() = root.as_bytes().to_vec();
+        let start = Instant::now();
+        // The limit is for a loop that says nothing: the test fails then.
+        while self.waits.load(Ordering::SeqCst)
+            && self.awaited.load(Ordering::SeqCst)
+            && start.elapsed() < Duration::from_secs(20)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn current_root(&self) -> TreeId {
+        TreeId::new(self.root.lock().unwrap().clone())
+    }
+
+    fn has_dirty_entries(&self) -> bool {
+        false
+    }
+
+    fn answers_are_awaited(&self, awaited: bool) {
+        self.awaited.store(awaited, Ordering::SeqCst);
+    }
+}
+
+/// Otherwise it would hold back the attach for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkout_hears_that_its_stream_is_gone() {
+    let mut daemon = Daemon::start();
+    let client = GrpcCasClient::connect(&daemon.socket).await.unwrap();
+    let handler = Arc::new(WaitingHandler {
+        root: Mutex::new(b"root0".to_vec()),
+        awaited: AtomicBool::new(false),
+        waits: AtomicBool::new(true),
+    });
+    let (_signal, receiver) = DirtySignal::new();
+    let run = run_control_with(client.channel(), ws(), handler.clone(), receiver, fast());
+    let task = tokio::spawn(run);
+    let mut session = daemon.next_session().await;
+    expect_attach(session.next().await, b"root0");
+    session.send(checkout_request(1, b"root1", None));
+    // While the stream is there, it waits.
+    assert!(session.silent_for(Duration::from_millis(500)).await);
+    session.break_stream();
+    let mut session = daemon.next_session().await;
+    expect_attach(session.next().await, b"root1");
+    // The answers to the new stream are awaited again.
+    session.send(checkout_request(2, b"root2", None));
+    assert!(session.silent_for(Duration::from_millis(500)).await);
+    handler.waits.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        session.next().await.msg,
+        Some(FromClient::CheckoutDone(done)) if done.request_id == 2
+    ));
+    session.send(snapshot_request(3));
+    assert!(matches!(
+        session.next().await.msg,
+        Some(FromClient::SnapshotResult(result)) if result.request_id == 3
+    ));
+    task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

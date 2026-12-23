@@ -1,0 +1,960 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Checkouts on a `--writable` mount: what they show, that no write is lost
+//! when something goes wrong while one runs, and what happens to who uses a
+//! file that is replaced.
+
+use std::fs;
+use std::fs::File;
+use std::io::Read as _;
+use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
+
+use jjfsd_proto::v1alpha::CheckoutRequest;
+use jjfsd_proto::v1alpha::ControlError;
+use jjfsd_proto::v1alpha::ControlFromDaemon;
+use jjfsd_proto::v1alpha::SnapshotResult;
+use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use rustix::process::Pid;
+use rustix::process::Signal;
+use rustix::process::kill_process;
+
+use crate::fixture::Tree;
+use crate::fixture::workspace_tree;
+use crate::grpc_common::Session;
+use crate::naming::until_bytes_files;
+use crate::remote::RemoteDaemon;
+use crate::snapshots::PATIENCE;
+use crate::snapshots::attached;
+use crate::snapshots::reported;
+use crate::snapshots::snapshot;
+use crate::state_directory::lost;
+use crate::subject::Place;
+use crate::subject::Server;
+use crate::subject::Which;
+use crate::subject::can_mount;
+use crate::subject::end_default;
+use crate::subject::stop;
+use crate::subject::within;
+use crate::writable::command;
+use crate::writable::shown;
+use crate::writable::start;
+use crate::writing::kill;
+use crate::writing::open_to_write;
+
+/// Asks for a checkout and waits for the answer. As with jj-daemon, the tree is
+/// the one of the workspace once it is applied.
+pub fn checkout(
+    server: &Server,
+    session: &mut Session,
+    root: &[u8],
+    keep_after: Option<u64>,
+    keep_paths: &[&str],
+) -> Result<(), ControlError> {
+    ask(session, root, keep_after, keep_paths);
+    answer(server, session)?;
+    applied(server, root);
+    Ok(())
+}
+
+fn applied(server: &Server, root: &[u8]) {
+    server.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root.to_vec();
+}
+
+fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&str]) {
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 7,
+            root_tree_id: root.to_vec(),
+            keep_entries_after_gen: keep_after,
+            keep_paths: keep_paths.iter().map(|path| (*path).to_owned()).collect(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+}
+
+fn answer(server: &Server, session: &mut Session) -> Result<(), ControlError> {
+    server.runtime.block_on(async {
+        loop {
+            match session.next_within(PATIENCE).await.msg {
+                Some(FromJjfsd::CheckoutDone(_)) => return Ok(()),
+                Some(FromJjfsd::Error(error)) => return Err(error),
+                Some(FromJjfsd::Attach(_) | FromJjfsd::WorkspaceDirty(_)) => {}
+                other => panic!("no answer to a checkout: {other:?}"),
+            }
+        }
+    })
+}
+
+/// `tree` with what a snapshot reported: the commit that jj-daemon makes of it.
+fn with_changes(server: &Server, tree: &Tree, result: &SnapshotResult) -> Tree {
+    let mut tree = tree.clone();
+    for (path, (bytes, executable)) in reported(server, result) {
+        tree = tree.without(&path);
+        if let Some(target) = bytes.strip_prefix("-> ") {
+            tree = tree.symlink(&path, target);
+            continue;
+        }
+        tree = match (bytes.as_str(), executable) {
+            ("(deleted)", _) => tree,
+            (_, true) => tree.executable(&path, bytes),
+            (_, false) => tree.file(&path, bytes),
+        };
+    }
+    tree
+}
+
+fn start_which(which: Which, place: &Place, server: &Server) -> crate::jjfsd_guard::Jjfsd {
+    match which {
+        Which::Legacy => place.start(which, server),
+        Which::CoreVfs => start(place, server),
+    }
+}
+
+fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
+    match which {
+        Which::Legacy => end_default(jjfsd),
+        Which::CoreVfs => stop(jjfsd),
+    }
+}
+
+/// All that is on the mount, and what the next snapshot reports.
+fn seen(server: &Server, session: &mut Session, place: &Place) -> String {
+    let result = snapshot(server, session).unwrap();
+    let reported = reported(server, &result);
+    let names = shown(place).into_iter();
+    let names: Vec<_> = names
+        .map(|(name, mode, links, bytes)| {
+            let bytes = String::from_utf8_lossy(&bytes).into_owned();
+            // The socket is another one for each of the two.
+            let socket = server.daemon.socket.display().to_string();
+            let bytes = bytes.replace(&socket, "(socket)");
+            format!("{name} {mode:o} {links} {bytes:?}")
+        })
+        .collect();
+    format!("{names:#?}\n{reported:#?}")
+}
+
+/// Changes, snapshots and checkouts. Returns what was seen after each step.
+fn a_session_of_work(which: Which) -> Vec<(&'static str, String)> {
+    let base = workspace_tree()
+        .file("kind", "a file")
+        .file("tree/x", "x")
+        .file("deep/er/f", "deep")
+        .file("untracked", "to keep")
+        .symlink("link", "a.txt");
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let jjfsd = start_which(which, &place, &server);
+    let mut session = attached(&mut server);
+    let at = |name: &str| place.mount().join(name);
+    let mut steps = Vec::new();
+
+    // Some of it was looked at, and one file is open.
+    let open = File::options().read(true).write(true).open(at("a.txt"));
+    let open = open.unwrap();
+    let mut before = String::new();
+    (&open).read_to_string(&mut before).unwrap();
+    fs::read(at("deep/er/f")).unwrap();
+    fs::write(at("src/lib.rs"), "one").unwrap();
+    fs::write(at("made"), "made").unwrap();
+    fs::remove_file(at("tree/x")).unwrap();
+    let root = base.load(&server.daemon.fake);
+    let refused = checkout(&server, &mut session, &root, None, &[]).unwrap_err();
+    steps.push(("refused", format!("{:?}", refused.code())));
+
+    let first = snapshot(&server, &mut session).unwrap();
+    let committed = with_changes(&server, &base, &first);
+    fs::write(at("src/lib.rs"), "two").unwrap();
+    fs::write(at("later"), "later").unwrap();
+    let root = committed.load(&server.daemon.fake);
+    checkout(&server, &mut session, &root, Some(first.snapshot_gen), &[]).unwrap();
+    steps.push(("after the commit", seen(&server, &mut session, &place)));
+
+    let second = snapshot(&server, &mut session).unwrap();
+    let committed = with_changes(&server, &committed, &second);
+    let other = committed
+        .without("kind")
+        .file("kind/now", "a directory")
+        .without("tree")
+        .without("link")
+        .symlink("link", "src/lib.rs")
+        .without("a.txt")
+        .executable("a.txt", "ALPHA, longer")
+        .without("deep")
+        .without("untracked")
+        .file("new/dir/f", "new");
+    let root = other.load(&server.daemon.fake);
+    let keep = Some(second.snapshot_gen);
+    checkout(&server, &mut session, &root, keep, &["untracked"]).unwrap();
+    let mut now = [0; 13];
+    let length = open.read_at(&mut now, 0).unwrap();
+    steps.push(("open", String::from_utf8_lossy(&now[..length]).into_owned()));
+    steps.push(("another commit", seen(&server, &mut session, &place)));
+
+    // The program with the open file goes on with the new content.
+    open.write_all_at(b"!", 0).unwrap();
+    drop(open);
+    steps.push(("written after it", seen(&server, &mut session, &place)));
+    let third = snapshot(&server, &mut session).unwrap();
+    let last = with_changes(&server, &other, &third);
+    let root = last.load(&server.daemon.fake);
+    let keep = Some(third.snapshot_gen);
+    checkout(&server, &mut session, &root, keep, &[]).unwrap();
+    end_which(which, jjfsd);
+    let jjfsd = start_which(which, &place, &server);
+    let mut session = attached(&mut server);
+    steps.push(("after a restart", seen(&server, &mut session, &place)));
+    let root = base.load(&server.daemon.fake);
+    checkout(&server, &mut session, &root, None, &[]).unwrap();
+    steps.push(("back", seen(&server, &mut session, &place)));
+    end_which(which, jjfsd);
+    steps
+}
+
+#[test]
+fn checkouts_show_the_same_as_with_the_default_jjfsd() {
+    if !can_mount() {
+        return;
+    }
+    let (ours, legacy) = std::thread::scope(|scope| {
+        let ours = scope.spawn(|| a_session_of_work(Which::CoreVfs));
+        let legacy = scope.spawn(|| a_session_of_work(Which::Legacy));
+        (ours.join().unwrap(), legacy.join().unwrap())
+    });
+    assert_eq!(ours.len(), legacy.len());
+    for ((step, ours), (_, legacy)) in ours.iter().zip(&legacy) {
+        assert!(ours == legacy, "{step}\nours: {ours}\nlegacy: {legacy}");
+    }
+    assert_eq!(ours[2], ("open", "ALPHA, longer".to_owned()));
+    assert!(ours[4].1.contains("!LPHA, longer"), "{}", ours[4].1);
+}
+
+/// Renames after a snapshot, which its checkout must keep: of changed, new and
+/// unchanged files, over another one, of a symlink and of a directory.
+fn a_session_of_renames(which: Which) -> Vec<(&'static str, String)> {
+    let base = workspace_tree().file("deep/er/f", "deep");
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let jjfsd = start_which(which, &place, &server);
+    let mut session = attached(&mut server);
+    let at = |name: &str| place.mount().join(name);
+    let rename = |from: &str, to: &str| fs::rename(at(from), at(to)).unwrap();
+    let mut steps = Vec::new();
+    fs::write(at("src/lib.rs"), "one").unwrap();
+    for name in ["made", "over"] {
+        fs::write(at(name), name).unwrap();
+    }
+    std::os::unix::fs::symlink("a.txt", at("pointer")).unwrap();
+    let first = snapshot(&server, &mut session).unwrap();
+
+    rename("src/lib.rs", "moved.rs");
+    rename("made", "src/made");
+    rename("over", "a.txt");
+    rename("pointer", "src/pointer");
+    rename("deep", "shallow");
+    fs::write(at("shallow/er/f"), "changed").unwrap();
+    steps.push(("renamed", seen(&server, &mut session, &place)));
+    let committed = with_changes(&server, &base, &first);
+    let root = committed.load(&server.daemon.fake);
+    checkout(&server, &mut session, &root, Some(first.snapshot_gen), &[]).unwrap();
+    steps.push(("after the commit", seen(&server, &mut session, &place)));
+
+    let root = base.load(&server.daemon.fake);
+    let refused = checkout(&server, &mut session, &root, None, &[]).unwrap_err();
+    steps.push(("refused", format!("{:?}", refused.code())));
+    // The renames are committed too, and go.
+    let taken = snapshot(&server, &mut session).unwrap();
+    let keep = Some(taken.snapshot_gen);
+    checkout(&server, &mut session, &root, keep, &[]).unwrap();
+    steps.push(("back", seen(&server, &mut session, &place)));
+    end_which(which, jjfsd);
+    steps
+}
+
+#[test]
+fn checkouts_after_renames_show_the_same_as_with_the_default_jjfsd() {
+    if !can_mount() {
+        return;
+    }
+    let (ours, legacy) = std::thread::scope(|scope| {
+        let ours = scope.spawn(|| a_session_of_renames(Which::CoreVfs));
+        let legacy = scope.spawn(|| a_session_of_renames(Which::Legacy));
+        (ours.join().unwrap(), legacy.join().unwrap())
+    });
+    assert_eq!(ours.len(), legacy.len());
+    for ((step, ours), (_, legacy)) in ours.iter().zip(&legacy) {
+        assert!(ours == legacy, "{step}\nours: {ours}\nlegacy: {legacy}");
+    }
+    assert!(ours[1].1.contains("\"moved.rs\""), "{}", ours[1].1);
+}
+
+/// Each writer counts up in a file of its own while `jj` commits all the time.
+#[test]
+fn writes_during_snapshots_and_checkouts_are_never_lost() {
+    if !can_mount() {
+        return;
+    }
+    const WRITERS: usize = 9;
+    let names: Vec<_> = (0..WRITERS).map(|n| format!("d{n}/f")).collect();
+    let mut tree = names
+        .iter()
+        .fold(Tree::new(), |tree, name| tree.file(name, "00000000"));
+    let mut server = Server::new(&tree);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let written: Arc<Vec<AtomicU64>> = Arc::new((0..WRITERS).map(|_| 0.into()).collect());
+    let over = Arc::new(AtomicBool::new(false));
+    let count_in = |bytes: &[u8]| -> u64 { std::str::from_utf8(bytes).unwrap().parse().unwrap() };
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|n| {
+            let path = place.mount().join(&names[n]);
+            let (written, over) = (written.clone(), over.clone());
+            std::thread::spawn(move || {
+                // A third keeps the file open all the time, and a third saves
+                // as editors do: a new file takes the place of the old one.
+                let kept = (n % 3 == 0).then(|| open_to_write(&path).unwrap());
+                let saves = (n % 3 == 1).then(|| path.with_extension("new"));
+                for count in 1.. {
+                    if over.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let bytes = format!("{count:08}");
+                    match (&kept, &saves) {
+                        (Some(kept), _) => kept.write_all_at(bytes.as_bytes(), 0).unwrap(),
+                        (None, Some(new)) => {
+                            fs::write(new, bytes).unwrap();
+                            fs::rename(new, &path).unwrap();
+                        }
+                        (None, None) => {
+                            let file = open_to_write(&path).unwrap();
+                            file.write_all_at(bytes.as_bytes(), 0).unwrap();
+                        }
+                    }
+                    written[n].store(count, Ordering::SeqCst);
+                    // Read back from the mount: nothing older may come.
+                    let seen = fs::read(&path).unwrap();
+                    assert_eq!(seen, format!("{count:08}").as_bytes(), "writer {n}");
+                }
+            })
+        })
+        .collect();
+    let mut slowest = Duration::ZERO;
+    let rounds = 30;
+    for round in 0..rounds {
+        let result = snapshot(&server, &mut session).unwrap();
+        tree = with_changes(&server, &tree, &result);
+        let root = tree.load(&server.daemon.fake);
+        let asked = Instant::now();
+        let keep = Some(result.snapshot_gen);
+        let done = checkout(&server, &mut session, &root, keep, &[]);
+        done.unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+        slowest = slowest.max(asked.elapsed());
+    }
+    over.store(true, Ordering::SeqCst);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let last: Vec<_> = written.iter().map(|n| n.load(Ordering::SeqCst)).collect();
+    eprintln!("MEASURED {last:?} writes during {rounds} checkouts, the slowest took {slowest:?}");
+    assert!(last.iter().all(|count| *count > rounds), "{last:?}");
+    let on_the_mount = |place: &Place| -> Vec<u64> {
+        let read = |name: &String| count_in(&fs::read(place.mount().join(name)).unwrap());
+        names.iter().map(read).collect()
+    };
+    assert_eq!(on_the_mount(&place), last);
+    kill(ours);
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    assert_eq!(on_the_mount(&place), last);
+    let result = snapshot(&server, &mut session).unwrap();
+    let all = with_changes(&server, &tree, &result);
+    let root = all.load(&server.daemon.fake);
+    let keep = Some(result.snapshot_gen);
+    checkout(&server, &mut session, &root, keep, &[]).unwrap();
+    assert_eq!(on_the_mount(&place), last);
+    assert!(snapshot(&server, &mut session).unwrap().entries.is_empty());
+    stop(ours);
+}
+
+/// Frozen and killed while jj-daemon holds a tree back, and killed at any other
+/// time. What no snapshot has seen is there each time.
+#[test]
+fn a_jjfsd_that_is_frozen_or_killed_during_a_checkout_loses_nothing() {
+    if !can_mount() {
+        return;
+    }
+    let mut server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let mut ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let path = place.mount().join("a.txt");
+    let trees: Vec<_> = (0..20)
+        .map(|n| {
+            let tree = workspace_tree().file("n", format!("{n}"));
+            tree.without("src").file("src/lib.rs", format!("lib {n}"))
+        })
+        .collect();
+    let n_shown = |place: &Place| fs::read_to_string(place.mount().join("src/lib.rs")).unwrap();
+    fs::write(&path, "0").unwrap();
+    n_shown(&place);
+
+    let root = trees[0].load(&server.daemon.fake);
+    let held = server.daemon.fake.tree_reply.arm();
+    ask(&session, &root, Some(0), &[]);
+    let release = held.recv_timeout(PATIENCE).unwrap();
+    // The mount goes on.
+    fs::write(&path, "meanwhile").unwrap();
+    let process = Pid::from_child(&ours);
+    kill_process(process, Signal::STOP).unwrap();
+    drop(release);
+    std::thread::sleep(Duration::from_millis(300));
+    kill_process(process, Signal::CONT).unwrap();
+    answer(&server, &mut session).unwrap();
+    applied(&server, &root);
+    assert_eq!(n_shown(&place), "lib 0");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "meanwhile");
+
+    let mut moved = 0;
+    for (n, tree) in trees.iter().enumerate().skip(1) {
+        let root = tree.load(&server.daemon.fake);
+        fs::write(&path, format!("change {n}")).unwrap();
+        let held = (n == 1).then(|| server.daemon.fake.tree_reply.arm());
+        ask(&session, &root, Some(0), &[]);
+        let release = held.map(|held| held.recv_timeout(PATIENCE).unwrap());
+        // From before it began to after it ended.
+        std::thread::sleep(Duration::from_micros(700 * n as u64));
+        kill(ours);
+        drop(release);
+        // jj-daemon has either tree: it does not know how the checkout ended.
+        if n % 2 == 0 {
+            applied(&server, &root);
+            moved = n;
+        }
+        ours = start(&place, &server);
+        session = attached(&mut server);
+        assert_eq!(n_shown(&place), format!("lib {moved}"), "{n}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("change {n}"));
+        let result = snapshot(&server, &mut session).unwrap();
+        let files = reported(&server, &result);
+        assert_eq!(files["a.txt"].0, format!("change {n}"));
+        assert_eq!(files.len(), 1, "{files:?}");
+    }
+    stop(ours);
+}
+
+/// A checkout that keeps an unread file needs its content.
+#[test]
+fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
+    if !can_mount() {
+        return;
+    }
+    let mut daemon = RemoteDaemon::start(Some(Duration::from_millis(20)));
+    let place = Place::new();
+    let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
+    let ours = place.start_command(Which::CoreVfs, command.arg("--writable"));
+    let (path, big) = (place.mount().join("a.txt"), place.mount().join("big-0"));
+    fs::write(&path, "one").unwrap();
+
+    daemon.ask_to_drop_big_0();
+    std::thread::sleep(Duration::from_millis(700));
+    daemon.kill();
+    fs::write(&path, "two").unwrap();
+    daemon.start_again();
+    // Nothing has changed, but for what was written.
+    assert_eq!(fs::metadata(&big).unwrap().len(), crate::remote::BIG as u64);
+    daemon.ask();
+    let after = daemon.answer();
+    assert_eq!(after, r#"{"a.txt": ("two", false)}"#);
+
+    daemon.ask_to_drop_big_0();
+    std::thread::sleep(Duration::from_millis(700));
+    daemon.freeze();
+    let (write, file) = (Instant::now(), path.clone());
+    let (written, _) = within(PATIENCE, move || fs::write(file, "three"));
+    written.unwrap();
+    let write = write.elapsed();
+    std::thread::sleep(Duration::from_secs(3));
+    daemon.thaw();
+    assert_eq!(daemon.answer(), "checked out");
+    eprintln!("MEASURED a write with jj-daemon frozen during a checkout: {write:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "three");
+    assert!(fs::read(&big).unwrap() == crate::remote::big(0));
+    daemon.ask();
+    let after = daemon.answer();
+    assert!(after.contains(r#""a.txt": ("three", false)"#), "{after}");
+    stop(ours);
+}
+
+/// Reads and a write of replaced files wait for a jj-daemon that sends nothing.
+/// They end, the checkout is answered, and everything else goes on meanwhile.
+#[test]
+fn requests_that_wait_for_replaced_content_hold_a_checkout_up_only_so_long() {
+    if !can_mount() {
+        return;
+    }
+    const READERS: usize = 6;
+    let limit = Duration::from_secs(2);
+    let (mut old, mut new) = (Tree::new(), Tree::new());
+    for n in 0..READERS {
+        old = old.file(&format!("f{n}"), format!("old {n}"));
+        new = new.file(&format!("f{n}"), format!("new {n}"));
+    }
+    old = old.file("written", "old text").file("zz", "z old");
+    new = new.file("written", "new text").file("zz", "z new");
+    let mut server = Server::new(&old);
+    let root = new.load(&server.daemon.fake);
+    let place = Place::new();
+    let mut command = command(&place, &server);
+    command.arg("--reads-may-hold-a-checkout=2");
+    let ours = place.start_command(Which::CoreVfs, &mut command);
+    let mut session = attached(&mut server);
+    let at = |name: &str| place.mount().join(name);
+    let zz = File::open(at("zz")).unwrap();
+    let mut seen = [0; 5];
+    zz.read_exact_at(&mut seen, 0).unwrap();
+    let fake = server.daemon.fake.clone();
+    *fake.read_stall_after.lock().unwrap() = Some(0);
+    let (done, ended) = mpsc::channel();
+    for n in 0..READERS {
+        let (path, done) = (at(&format!("f{n}")), done.clone());
+        std::thread::spawn(move || done.send(fs::read(path).map(drop)));
+    }
+    let written = at("written");
+    std::thread::spawn(move || {
+        let file = open_to_write(written)?;
+        let result = file.write_all_at(b"LOST", 0);
+        done.send(result).ok();
+        std::io::Result::Ok(())
+    });
+    let deadline = Instant::now() + PATIENCE;
+    let calls = || {
+        let seen = fake.seen();
+        seen.iter()
+            .filter(|call| call.starts_with("read_file"))
+            .count()
+    };
+    while calls() < READERS + 2 {
+        assert!(Instant::now() < deadline, "{:?}", fake.seen());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let asked = Instant::now();
+    ask(&session, &root, None, &[]);
+    // The kernel hears of the others first, so they show the new tree long
+    // before the answer.
+    let (names, _) = within(PATIENCE, {
+        let mount = place.mount();
+        move || fs::read_dir(mount).unwrap().count()
+    });
+    assert!(names >= READERS + 2);
+    answer(&server, &mut session).unwrap();
+    let took = asked.elapsed();
+    applied(&server, &root);
+    eprintln!("MEASURED a checkout with {READERS} reads and a write in the way: {took:?}");
+    assert!(took >= limit, "{took:?}");
+    // Not the 10 s after which a silent jj-daemon ends them.
+    assert!(took < limit + Duration::from_secs(6), "{took:?}");
+    for _ in 0..=READERS {
+        let error = ended.recv_timeout(PATIENCE).unwrap().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+    let log = place.log();
+    for name in ["\"f0\"", "\"f5\"", "\"written\""] {
+        let named = |line: &str| line.contains("held up a checkout") && line.contains(name);
+        assert!(log.lines().any(named), "{name} in {log}");
+    }
+    *fake.read_stall_after.lock().unwrap() = None;
+    // The errors stand for a second.
+    std::thread::sleep(Duration::from_millis(1200));
+    zz.read_exact_at(&mut seen, 0).unwrap();
+    assert_eq!(&seen, b"z new");
+    for n in 0..READERS {
+        let text = fs::read_to_string(at(&format!("f{n}"))).unwrap();
+        assert_eq!(text, format!("new {n}"));
+    }
+    assert_eq!(fs::read_to_string(at("written")).unwrap(), "new text");
+    assert!(snapshot(&server, &mut session).unwrap().entries.is_empty());
+    let file = open_to_write(at("written")).unwrap();
+    file.write_all_at(b"KEPT", 0).unwrap();
+    let after = snapshot(&server, &mut session).unwrap();
+    assert_eq!(reported(&server, &after)["written"].0, "KEPTtext");
+    stop(ours);
+}
+
+/// Runs in a mount namespace of its own, where the state directory is on a disk
+/// of 1 MiB. `$1` is that directory, `$2` the mount, `$3` where it meets the
+/// test, the rest starts jjfsd.
+const FULL_DISK: &str = r#"
+set -u
+state=$1; mount=$2; meet=$3; shift 3
+fail() { echo "FAILED: $*"; kill -9 $pid; exit 1; }
+meet() {
+    touch "$meet/$1"
+    for _ in $(seq 900); do [ -e "$meet/$1-done" ] && return; sleep 0.1; done
+    fail "the test does not go on after $1"
+}
+mkdir -p "$state"; mount -t tmpfs -o size=1m tmpfs "$state" || exit 77
+"$@" & pid=$!
+for _ in $(seq 300); do mountpoint -q "$mount" && break; sleep 0.1; done
+mountpoint -q "$mount" || fail "no mount"
+printf new > "$mount/a.txt" || fail "a write with room"
+dd if=/dev/zero bs=4k count=1000 of="$mount/src/lib.rs" conv=notrunc 2> "$meet/dd" && fail "it is not full"
+grep -q "No space left" "$meet/dd" || fail "$(cat "$meet/dd")"
+meet full
+[ "$(cat "$mount/a.txt")" = new ] || fail "a.txt after the refused checkout"
+[ "$(head -c 4 "$mount/kept")" = KEPT ] || fail "the file to keep after the refused checkout"
+meet refused
+[ "$(cat "$mount/a.txt")" = new ] || fail "a.txt after the checkout"
+[ "$(cat "$mount/other")" = other ] || fail "the new file"
+kill -9 $pid; wait $pid 2> /dev/null; umount -l "$mount"
+echo DONE
+"#;
+
+/// To keep a file it needs a copy, for which there is no room. Without that it
+/// works, and gives room.
+#[test]
+fn a_full_disk_refuses_a_checkout_that_needs_room_and_loses_nothing() {
+    if !can_mount() {
+        return;
+    }
+    let mut kept = b"KEPT".to_vec();
+    kept.resize(300 << 10, b'.');
+    let base = workspace_tree().file("kept", kept);
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let meet = tempfile::tempdir().unwrap();
+    let jjfsd = command(&place, &server);
+    let mut namespace = std::process::Command::new("unshare");
+    namespace
+        .args([
+            "-rm",
+            "--propagation",
+            "slave",
+            "bash",
+            "-c",
+            FULL_DISK,
+            "-",
+        ])
+        .args([place.state(), place.mount(), meet.path().to_owned()])
+        .arg(jjfsd.get_program())
+        .args(jjfsd.get_args())
+        .env("RUST_LOG", "info");
+    let script = std::thread::spawn(move || within(PATIENCE * 2, move || namespace.output()));
+    let wait_for = |step: &str| -> bool {
+        while !meet.path().join(step).exists() {
+            if script.is_finished() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    let go_on = |step: &str| fs::write(meet.path().join(format!("{step}-done")), "").unwrap();
+    if !wait_for("full") {
+        let output = script.join().unwrap().0.unwrap();
+        eprintln!("skipped, or failed: {output:?}");
+        assert!(std::env::var_os("JJ_VFS_REQUIRE_E2E").is_none());
+        return;
+    }
+    let mut session = attached(&mut server);
+    let taken = snapshot(&server, &mut session).unwrap();
+    let committed = with_changes(&server, &base, &taken);
+    let next = committed.without("kept").file("other", "other");
+    let root = next.load(&server.daemon.fake);
+    let keep = Some(taken.snapshot_gen);
+    let refused = checkout(&server, &mut session, &root, keep, &["kept"]).unwrap_err();
+    eprintln!("a checkout on a full disk: {}", refused.message);
+    let again = snapshot(&server, &mut session).unwrap();
+    assert_eq!(reported(&server, &again), reported(&server, &taken));
+    go_on("full");
+    assert!(wait_for("refused"), "{:?}", script.join().unwrap().0);
+    checkout(&server, &mut session, &root, keep, &[]).unwrap();
+    assert!(snapshot(&server, &mut session).unwrap().entries.is_empty());
+    go_on("refused");
+    let output = script.join().unwrap().0.unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("DONE"), "{output:?}");
+}
+
+/// Of an entry that another tree replaces nothing old is seen, not in a file
+/// that is open either.
+#[test]
+fn an_open_file_shows_the_new_content_and_a_removed_one_the_old() {
+    if !can_mount() {
+        return;
+    }
+    let base = workspace_tree().file("dir/gone", "gone");
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let open = |name: &str| {
+        let options = File::options()
+            .read(true)
+            .write(true)
+            .open(place.mount().join(name));
+        options.unwrap()
+    };
+    let text = |file: &File| -> String {
+        let mut bytes = [0; 100];
+        let length = file.read_at(&mut bytes, 0).unwrap();
+        String::from_utf8_lossy(&bytes[..length]).into_owned()
+    };
+    let (changed, gone) = (open("a.txt"), open("dir/gone"));
+    assert_eq!(
+        (text(&changed), text(&gone)),
+        ("alpha".into(), "gone".into())
+    );
+    let next = base
+        .without("dir")
+        .without("a.txt")
+        .file("a.txt", "another alpha");
+    let root = next.load(&server.daemon.fake);
+    checkout(&server, &mut session, &root, None, &[]).unwrap();
+    assert_eq!(text(&changed), "another alpha");
+    assert_eq!(changed.metadata().unwrap().len(), 13);
+    assert_eq!(text(&gone), "gone");
+    assert!(!place.mount().join("dir").exists());
+    // Written on, it does not come back.
+    gone.write_all_at(b"GONE", 0).unwrap();
+    changed.write_all_at(b"ANOTHER", 0).unwrap();
+    assert_eq!(text(&gone), "GONE");
+    let result = snapshot(&server, &mut session).unwrap();
+    let files = reported(&server, &result);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files["a.txt"].0, "ANOTHER alpha");
+    drop(gone);
+    kill(ours);
+    let ours = start(&place, &server);
+    let names = |path: &Path| fs::read_dir(path).unwrap().count();
+    assert!(
+        !place.mount().join("dir").exists(),
+        "{}",
+        names(&place.mount())
+    );
+    stop(ours);
+}
+
+/// With a stop only what somebody still needs is set aside. These files were
+/// removed for good, one by a program and two by a checkout.
+#[test]
+fn the_bytes_of_what_a_checkout_removed_are_deleted() {
+    if !can_mount() {
+        return;
+    }
+    let base = workspace_tree();
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let at = |name: &str| place.mount().join(name);
+    for name in ["temporary", "closed", "open"] {
+        fs::write(at(name), name).unwrap();
+    }
+    fs::remove_file(at("temporary")).unwrap();
+    let taken = snapshot(&server, &mut session).unwrap();
+    let mut open = File::open(at("open")).unwrap();
+    let root = base.load(&server.daemon.fake);
+    let keep = Some(taken.snapshot_gen);
+    checkout(&server, &mut session, &root, keep, &[]).unwrap();
+    assert!(!at("closed").exists() && !at("open").exists());
+    until_bytes_files(&place, 1);
+    let mut text = String::new();
+    open.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "open");
+    drop(open);
+    until_bytes_files(&place, 0);
+    stop(ours);
+    let ours = start(&place, &server);
+    assert!(lost(&place.state()).is_empty());
+    stop(ours);
+}
+
+/// The kernel guesses where an append goes from the size it knows, and keeps
+/// each page that it fills there.
+#[test]
+fn an_append_after_a_checkout_is_read_back_where_it_is() {
+    if !can_mount() {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let base = Tree::new().file("f", vec![b'o'; PAGE]);
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let path = place.mount().join("f");
+    let mut options = File::options();
+    let mut file = options.read(true).append(true).open(&path).unwrap();
+    let read = |file: &File| -> Vec<u8> {
+        let mut bytes = vec![0; 4 * PAGE];
+        let length = file.read_at(&mut bytes, 0).unwrap();
+        bytes.truncate(length);
+        bytes
+    };
+    assert_eq!(read(&file), vec![b'o'; PAGE]);
+    let root = Tree::new().file("f", vec![b'n'; 2 * PAGE]);
+    let root = root.load(&server.daemon.fake);
+    checkout(&server, &mut session, &root, None, &[]).unwrap();
+    // No stat in between, which would tell the kernel the size.
+    file.write_all(&[b'+'; PAGE]).unwrap();
+    let mut expected = vec![b'n'; 2 * PAGE];
+    expected.extend([b'+'; PAGE]);
+    // The kernel hears of it from another thread.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read(&file) != expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        read(&file) == expected,
+        "the kernel shows an append elsewhere"
+    );
+    assert!(fs::read(&path).unwrap() == expected);
+    drop(file);
+    stop(ours);
+}
+
+/// A read of `a.txt` that waits for jj-daemon, and a checkout that waits for
+/// that read. A write that is done meanwhile must be there afterwards.
+struct HeldUp {
+    server: Server,
+    place: Place,
+    ours: crate::jjfsd_guard::Jjfsd,
+    session: Session,
+    root: Vec<u8>,
+    read: mpsc::Receiver<std::io::Result<String>>,
+}
+
+fn held_up() -> HeldUp {
+    let base = Tree::new().file("a.txt", "alpha").file("b.txt", "beta");
+    let mut server = Server::new(&base);
+    let next = Tree::new().file("a.txt", "another").file("b.txt", "beta");
+    let root = next.load(&server.daemon.fake);
+    let place = Place::new();
+    // The limit is the 30 s of the program.
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    fs::read(place.mount().join("b.txt")).unwrap();
+    let fake = server.daemon.fake.clone();
+    *fake.read_stall_after.lock().unwrap() = Some(0);
+    let (done, read) = mpsc::channel();
+    let path = place.mount().join("a.txt");
+    std::thread::spawn(move || done.send(fs::read_to_string(path)));
+    let deadline = Instant::now() + PATIENCE;
+    let waits = |call: &String| call.starts_with("read_file") && call.contains("a.txt");
+    while !fake.seen().iter().any(waits) {
+        assert!(Instant::now() < deadline, "{:?}", fake.seen());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ask(&session, &root, None, &[]);
+    let answered = server.runtime.block_on(async {
+        let answer = async {
+            loop {
+                match session.next_within(PATIENCE).await.msg {
+                    Some(FromJjfsd::Attach(_) | FromJjfsd::WorkspaceDirty(_)) => {}
+                    answer => return answer,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), answer).await
+    });
+    assert!(answered.is_err(), "{answered:?}");
+    fs::write(place.mount().join("b.txt"), "meanwhile").unwrap();
+    HeldUp {
+        server,
+        place,
+        ours,
+        session,
+        root,
+        read,
+    }
+}
+
+/// jj-daemon gives the checkout up long before the limit. It learns from the
+/// next stream, which must not wait for the read, that the tree is the new one.
+#[test]
+fn a_new_stream_does_not_wait_for_a_checkout_that_is_held_up() {
+    if !can_mount() {
+        return;
+    }
+    let mut held = held_up();
+    held.session.break_stream();
+    let broken = Instant::now();
+    let runtime = held.server.runtime.handle().clone();
+    let sessions = &mut held.server.daemon.sessions;
+    let mut session = runtime.block_on(async {
+        let next = tokio::time::timeout(PATIENCE, sessions.recv());
+        next.await.unwrap().unwrap()
+    });
+    let attach = runtime.block_on(session.next_within(PATIENCE));
+    let took = broken.elapsed();
+    let Some(FromJjfsd::Attach(attach)) = attach.msg else {
+        panic!("no attach: {attach:?}");
+    };
+    assert_eq!(attach.root_tree_id, held.root);
+    eprintln!("MEASURED the attach after a stream broke in a checkout: {took:?}");
+    // The read ends by itself after the 10 s that jj-daemon may be silent.
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    held.read.try_recv().unwrap_err();
+    applied(&held.server, &held.root);
+    let result = snapshot(&held.server, &mut session).unwrap();
+    let files = reported(&held.server, &result);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files["b.txt"].0, "meanwhile");
+    *held.server.daemon.fake.read_stall_after.lock().unwrap() = None;
+    drop(held.read.recv_timeout(PATIENCE).unwrap());
+    let path = held.place.mount().join("a.txt");
+    let deadline = Instant::now() + PATIENCE;
+    while fs::read_to_string(&path).ok().as_deref() != Some("another") {
+        assert!(Instant::now() < deadline, "the new content does not come");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop(held.ours);
+}
+
+#[test]
+fn a_stop_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
+    if !can_mount() {
+        return;
+    }
+    let mut held = held_up();
+    let asked = Instant::now();
+    stop(held.ours);
+    eprintln!("MEASURED a stop in a checkout: {:?}", asked.elapsed());
+    held.read.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    *held.server.daemon.fake.read_stall_after.lock().unwrap() = None;
+    applied(&held.server, &held.root);
+    let ours = start(&held.place, &held.server);
+    let mut session = attached(&mut held.server);
+    let text = |name: &str| fs::read_to_string(held.place.mount().join(name)).unwrap();
+    assert_eq!(text("a.txt"), "another");
+    assert_eq!(text("b.txt"), "meanwhile");
+    let result = snapshot(&held.server, &mut session).unwrap();
+    let files = reported(&held.server, &result);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files["b.txt"].0, "meanwhile");
+    stop(ours);
+}

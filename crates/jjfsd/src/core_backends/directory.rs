@@ -98,8 +98,11 @@ use crate::nodes::DirectoryNode;
 use crate::overlay::Overlay;
 use crate::tree_pages::read_whole_tree;
 
+mod checkout;
 #[cfg(test)]
 mod tests;
+
+pub(super) use checkout::Placed;
 
 /// The handle of every directory: none keeps anything for one.
 pub(super) const DIRECTORY_HANDLE: FileHandle = FileHandle::new(0);
@@ -522,6 +525,11 @@ impl DirectoryState {
         };
         inner.table.record(name.to_owned(), change);
         Ok(())
+    }
+
+    /// `None` also if a panic left this broken, which whoever reads it hears.
+    pub(super) fn marker(&self) -> Option<InodeId> {
+        self.lock().ok()?.marker
     }
 
     /// Lists the inode `marker` as `.jj`, whatever the tree has there.

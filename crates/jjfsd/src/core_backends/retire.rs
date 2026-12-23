@@ -506,7 +506,7 @@ impl Workspace {
         else {
             return Ok(());
         };
-        if !above.makes(ino, &tree)? {
+        if !above.makes(ino, &tree)? || self.states.lacks_time(&tree) {
             return Ok(());
         }
         let number = self.states.evict(ino, parent)?;

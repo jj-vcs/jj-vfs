@@ -363,6 +363,14 @@ impl InodeStates {
         self.register(ino).or_else(|_taken| self.reserve(parent))
     }
 
+    /// The directory `.jj`, if the root shows one.
+    pub(super) fn marker(&self) -> Option<InodeId> {
+        match self.node(InodeId::ROOT) {
+            Some(Node::Directory(root)) => root.marker(),
+            _ => None,
+        }
+    }
+
     /// The same for a snapshot, which must not take a node for another that
     /// could not be read: `None` only if the store has no such inode.
     pub(super) fn whole_node(&self, ino: InodeId) -> VfsResult<Option<Node>> {
@@ -515,8 +523,9 @@ impl InodeStates {
     /// it: two requests may both store it. Appends to a file, so call it with
     /// no lock held. A time that is lost costs a rebuild, never a write.
     ///
-    /// What was renamed has no path to store it for. As the time is then not
-    /// stored, the inode stays in memory.
+    /// What was renamed has no path to store it for. Its time is kept in memory
+    /// until a checkout, or, if that can't be, the inode is
+    /// ([`Self::lacks_time`]).
     pub(super) fn record_time(&self, ino: InodeId) -> VfsResult<()> {
         let Some(times) = self.times() else {
             return Ok(());
@@ -524,7 +533,7 @@ impl InodeStates {
         match self.node(ino) {
             Some(Node::File(state)) => {
                 if let Some((file, time)) = state.time_to_record()?
-                    && !times.is_moved_away(&file.origin_path)
+                    && times.takes(&file.origin_path)
                 {
                     if let Some(overlay) = self.overlay() {
                         overlay.test_point("time:shown");
@@ -539,7 +548,7 @@ impl InodeStates {
             }
             Some(Node::Symlink(state)) => {
                 if let Some((symlink, time)) = state.time_to_record()?
-                    && !times.is_moved_away(&symlink.origin_path)
+                    && times.takes(&symlink.origin_path)
                 {
                     times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
                     if !state.time_recorded(time)? {
@@ -549,7 +558,7 @@ impl InodeStates {
             }
             Some(Node::Directory(state)) => {
                 if let Some((tree, time)) = state.time_to_record()?
-                    && !times.is_moved_away(&tree.origin_path)
+                    && times.takes(&tree.origin_path)
                 {
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
                     if !state.time_recorded(&tree, time)? {
@@ -563,11 +572,18 @@ impl InodeStates {
     }
 
     /// Forgets the times stored for `path` and all below it, which a rename
-    /// took from there. What moved can store none for its old path any more.
+    /// took from there. For what moved they are kept in memory.
     pub(super) fn forget_moved_times(&self, path: &str) {
         if let Some(times) = self.times() {
-            times.forget_moved_tree(path);
+            times.keep_moved_tree(path);
         }
+    }
+
+    /// Whether the time that a node made from `tree` shows would be lost with
+    /// it: what is elsewhere now has nothing stored.
+    pub(super) fn lacks_time(&self, tree: &TreeNode) -> bool {
+        let times = self.times();
+        times.is_some_and(|times| times.lacks_moved(tree.origin_path()))
     }
 
     /// Forgets the time stored for `path`.

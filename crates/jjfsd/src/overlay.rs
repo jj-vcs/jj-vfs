@@ -1406,17 +1406,23 @@ impl Overlay {
     /// for them come back.
     pub fn restore_waiting(&self, claimed: Vec<ClaimedWaiting>) {
         for waiting in claimed {
-            if let Some((aside, file)) = &waiting.aside
-                && let Err(error) = fs::rename(aside, file)
-            {
-                tracing::error!(
-                    "cannot put {} back from {}: {error}",
-                    file.display(),
-                    aside.display()
-                );
+            let kept = self.classifier.hold_deletions();
+            if let Some((aside, file)) = &waiting.aside {
+                // Until the record is back, any change would delete it.
+                self.classifier.cancel_discard(file);
+                if let Err(error) = fs::rename(aside, file) {
+                    tracing::error!(
+                        "cannot put {} back from {}: {error}",
+                        file.display(),
+                        aside.display()
+                    );
+                }
             }
+            self.test_point("waiting:bytes-back");
             self.classifier
                 .restore_record(&waiting.path, &waiting.entry);
+            // The record keeps the bytes now.
+            drop(kept);
             self.deferred_links
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2639,6 +2645,16 @@ impl Overlay {
     /// Takes every recorded upload, for a checkout.
     pub fn take_uploads(&self) -> HashMap<INodeNo, (u64, FileId)> {
         std::mem::take(&mut self.state().uploads)
+    }
+
+    /// Every queued orphan.
+    pub fn orphans(&self) -> Vec<INodeNo> {
+        self.state().orphans.iter().copied().collect()
+    }
+
+    /// Takes `ino` out of the queue: the caller cleans up after it.
+    pub fn drop_orphan(&self, ino: INodeNo) {
+        self.state().orphans.remove(&ino);
     }
 
     /// Takes every queued orphan; the caller re-queues those still open.

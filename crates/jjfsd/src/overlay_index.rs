@@ -316,6 +316,26 @@ pub struct Journal {
     /// Runs once that many more appends have reached the file (test hook).
     #[cfg(feature = "test-hooks")]
     after_appends: Option<(usize, Box<dyn FnOnce() + Send>)>,
+    #[cfg(feature = "test-hooks")]
+    before_sync: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+}
+
+/// The index with lines that may not be on the disk yet.
+pub struct Unsynced {
+    file: fs::File,
+    #[cfg(feature = "test-hooks")]
+    before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+}
+
+impl Unsynced {
+    /// Waits for the disk.
+    pub fn sync(self) -> io::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(then) = self.before {
+            then()?;
+        }
+        self.file.sync_all()
+    }
 }
 
 impl Journal {
@@ -363,6 +383,8 @@ impl Journal {
             fail_reopen: false,
             #[cfg(feature = "test-hooks")]
             after_appends: None,
+            #[cfg(feature = "test-hooks")]
+            before_sync: None,
         })
     }
 
@@ -411,6 +433,30 @@ impl Journal {
             self.syncs_made += 1;
         }
         self.file.sync_all()
+    }
+
+    /// The same, but leaves the wait for the disk to the caller, who does not
+    /// need the journal for it: a rewrite that replaces the file meanwhile
+    /// syncs the new one itself.
+    pub fn sync_later(&mut self) -> io::Result<Unsynced> {
+        self.repair()?;
+        let file = self.file.try_clone()?;
+        #[cfg(feature = "test-hooks")]
+        {
+            self.syncs_made += 1;
+        }
+        Ok(Unsynced {
+            file,
+            #[cfg(feature = "test-hooks")]
+            before: self.before_sync.take(),
+        })
+    }
+
+    /// Runs `then` where the next [`Unsynced`] would wait for the disk. Its
+    /// error is that of the sync.
+    #[cfg(feature = "test-hooks")]
+    pub fn before_sync(&mut self, then: Box<dyn FnOnce() -> io::Result<()> + Send>) {
+        self.before_sync = Some(then);
     }
 
     /// How many appends were tried so far.

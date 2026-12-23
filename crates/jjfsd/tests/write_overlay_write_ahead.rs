@@ -692,6 +692,91 @@ fn an_exchange_refused_on_a_full_disk_puts_both_names_back() {
     );
 }
 
+/// A name that waits to be linked gives way to a new entry, which then fails:
+/// its bytes and its record come back. Meanwhile another inode lets go of the
+/// same bytes: they are deleted before they come back, or not at all.
+#[test]
+fn bytes_that_come_back_are_not_deleted() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let state = tempfile::tempdir().unwrap();
+    let (signal, _receiver) = jjfsd::control::DirtySignal::new();
+    let (_cas, root) = write_support_dirs::fixture_with_rules("*.o\n");
+    let overlay = jjfsd::overlay::Overlay::new(state.path(), root, signal).unwrap();
+    let bytes = overlay.new_ignored_path();
+    std::fs::write(&bytes, b"bytes").unwrap();
+    let entry = jjfsd::overlay_index::Persist {
+        kind: jjfsd::overlay_index::PersistKind::File { executable: false },
+        data: bytes.file_name().unwrap().to_str().unwrap().to_owned(),
+        perm: None,
+    };
+    let classifier = overlay.classifier();
+    classifier.restore_record("x.o", &entry);
+    overlay.defer_link("", "x.o".to_owned(), entry);
+    let claimed = overlay.claim_waiting("", "x.o");
+    assert!(!bytes.exists(), "set aside");
+    let (arrived, arrives) = mpsc::channel();
+    let (go_on, goes_on) = mpsc::channel::<()>();
+    classifier.before_delete(Box::new(move || {
+        arrived.send(()).unwrap();
+        // The other thread may have to wait for this one.
+        let _ = goes_on.recv_timeout(Duration::from_secs(1));
+    }));
+    std::thread::scope(|scope| {
+        scope.spawn(|| classifier.discard_bytes(bytes.clone()));
+        arrives.recv_timeout(Duration::from_secs(20)).unwrap();
+        overlay.restore_waiting(claimed);
+        let _ = go_on.send(());
+    });
+    assert_eq!(std::fs::read(&bytes).unwrap(), b"bytes");
+}
+
+/// The same, but the deletion of the bytes already waits for a full disk, and
+/// another request writes the index just when they are back.
+#[test]
+fn bytes_that_come_back_are_not_deleted_by_a_waiting_discard() {
+    let state = tempfile::tempdir().unwrap();
+    let (signal, _receiver) = jjfsd::control::DirtySignal::new();
+    let (_cas, root) = write_support_dirs::fixture_with_rules("*.o\n");
+    let overlay = jjfsd::overlay::Overlay::new(state.path(), root, signal).unwrap();
+    let overlay = std::sync::Arc::new(overlay);
+    let bytes = overlay.new_ignored_path();
+    std::fs::write(&bytes, b"bytes").unwrap();
+    let entry = jjfsd::overlay_index::Persist {
+        kind: jjfsd::overlay_index::PersistKind::File { executable: false },
+        data: bytes.file_name().unwrap().to_str().unwrap().to_owned(),
+        perm: None,
+    };
+    let classifier = overlay.classifier();
+    classifier.restore_record("x.o", &entry);
+    overlay.defer_link("", "x.o".to_owned(), entry.clone());
+    classifier.fail_index_appends(1000, false);
+    classifier.forget_path("other");
+    assert!(classifier.index_unwritten());
+    classifier.discard_bytes(bytes.clone());
+    let claimed = overlay.claim_waiting("", "x.o");
+    assert!(!bytes.exists(), "set aside");
+    // The disk has room again.
+    classifier.fail_index_appends(0, false);
+    let settled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hooked, seen) = (overlay.clone(), settled.clone());
+    overlay.set_test_hook(Some(std::sync::Arc::new(move |point: &str| {
+        if point == "waiting:bytes-back" {
+            let other = hooked.clone();
+            let settle = move || other.classifier().try_repair_index().unwrap();
+            std::thread::spawn(settle).join().unwrap();
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    overlay.restore_waiting(claimed);
+    // The hook holds the overlay.
+    overlay.set_test_hook(None);
+    assert!(settled.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(classifier.is_last_record("x.o", &entry));
+    assert_eq!(std::fs::read(&bytes).ok().as_deref(), Some(&b"bytes"[..]));
+}
+
 /// `fsync` of an ignored file makes its name and its record durable too: the
 /// bytes file's entry lives in `overlay/data` and its record in the index, so
 /// both are synced, and the index first has its queued lines written. A

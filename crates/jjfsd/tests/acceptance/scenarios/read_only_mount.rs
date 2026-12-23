@@ -25,9 +25,10 @@
 //! every later read of the file, also in place of an unsaved write that the
 //! protocol says stays readable. jjfsd still has the right bytes, and
 //! snapshots them; it is the kernel's page cache that keeps the others, and
-//! jjfsd does not drop them. Linux up to 7.1 drops them itself and 7.3 does
-//! not. So from 7.3 on the check has to fail, and is reported as FIXED when it
-//! does not; before, it is marked only where they show.
+//! jjfsd does not drop them. Some kernels drop them themselves (Linux 7.1
+//! does, 7.3 does not), so the scenario asks this one (`kernel`). Where it
+//! keeps them the check has to fail, and is reported as FIXED when it does not;
+//! elsewhere it is marked only where they show.
 //!
 //! An extended attribute is no change this file system can hold at all: where
 //! a writable mount refuses the call, the read-only one may refuse it alike.
@@ -55,6 +56,7 @@ use crate::harness;
 use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
+use crate::kernel;
 use crate::observe;
 use crate::subject::Change;
 use crate::subject::Subject;
@@ -70,18 +72,6 @@ fn setxattr(path: &Path) -> Option<i32> {
         b"x",
         XattrFlags::empty(),
     ))
-}
-
-/// Whether this Linux is known to keep the bytes of a refused write: 7.3.8 and
-/// 7.3.10 were seen to.
-fn kernel_keeps_refused_bytes() -> bool {
-    let release = fs::read_to_string("/proc/sys/kernel/osrelease").expect("the kernel's version");
-    let mut numbers = release.split(|c: char| !c.is_ascii_digit());
-    let mut next = || -> u32 {
-        let number = numbers.next().and_then(|number| number.parse().ok());
-        number.unwrap_or_else(|| panic!("a kernel version: {release:?}"))
-    };
-    (next(), next()) >= (7, 3)
 }
 
 #[test]
@@ -196,7 +186,7 @@ fn read_only_mount() {
             }
         }
         let readable = || check!(shown.is_empty(), "refused bytes are shown in {shown:?}");
-        if shown.is_empty() && !kernel_keeps_refused_bytes() {
+        if shown.is_empty() && !kernel::keeps_refused_bytes() {
             readable();
         } else {
             harness::expect_red_for(

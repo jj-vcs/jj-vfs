@@ -83,7 +83,7 @@ use jjfsd::core_backends::CommittedTree;
 use jjfsd::core_backends::READS_MAY_TAKE;
 use jjfsd::core_backends::Workspace;
 use jjfsd::core_backends::WorkspaceControl;
-use jjfsd::marker::MarkerConfig;
+use jjfsd::marker_tree::MarkerConfig;
 use jjfsd::overlay::Overlay;
 use jjfsd::read_only_control::ReadOnlyControl;
 use jjfsd::read_only_state::ReadOnlyState;

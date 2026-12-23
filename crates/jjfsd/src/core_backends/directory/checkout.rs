@@ -410,7 +410,7 @@ mod tests {
 
     use super::*;
     use crate::cas::TreeId;
-    use crate::marker::MARKER_NAME;
+    use crate::marker_tree::MARKER_NAME;
 
     /// As at the first listing: whatever the new tree has under its name.
     #[test]

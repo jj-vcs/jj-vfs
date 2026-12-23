@@ -95,8 +95,8 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
-use core_vfs_reimpl::error::VfsError;
-use core_vfs_reimpl::error::VfsResult;
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::INodeNo;
 
@@ -246,7 +246,7 @@ pub(crate) fn may_fetch(context: &FsContext<'_>) -> bool {
 }
 
 /// The dirty state of one served workspace. jjfsd registers it in
-/// core_vfs_reimpl's `Extensions` as `Arc<Overlay>`, next to the `CasClient`.
+/// core_vfs's `Extensions` as `Arc<Overlay>`, next to the `CasClient`.
 pub struct Overlay {
     state: Mutex<OverlayState>,
     signal: DirtySignal,

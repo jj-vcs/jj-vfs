@@ -77,7 +77,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 
-use core_vfs_reimpl::error::VfsError;
+use core_vfs::core_vfs::error::VfsError;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::INodeNo;
 use jj_lib::gitignore::GitIgnoreError;
@@ -3672,11 +3672,11 @@ impl Drop for Classifier {
 /// where the tree has a file or symlink. For a new directory any entry counts:
 /// stock jj tests a directory against the rules whatever is tracked, and the
 /// entries below it are classified on their own either way.
-pub fn tracks_new(base_kind: Option<core_vfs_reimpl::types::FileType>, is_dir: bool) -> bool {
+pub fn tracks_new(base_kind: Option<core_vfs::core_vfs::types::FileType>, is_dir: bool) -> bool {
     match base_kind {
         None => false,
         Some(_) if is_dir => true,
-        Some(kind) => kind != core_vfs_reimpl::types::FileType::Directory,
+        Some(kind) => kind != core_vfs::core_vfs::types::FileType::Directory,
     }
 }
 

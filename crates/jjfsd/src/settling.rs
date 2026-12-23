@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_vfs_reimpl::error::VfsResult;
+use core_vfs::core_vfs::error::VfsResult;
 
 use crate::cas::TreeId;
 use crate::control::DirtySignal;
@@ -615,9 +615,9 @@ async fn count_changes(handler: &Arc<dyn CountsChanges>) -> Option<ChangesLeft> 
 
 #[cfg(test)]
 mod tests {
-    use core_vfs_reimpl::clock::RealClock;
-    use core_vfs_reimpl::error::VfsError;
-    use core_vfs_reimpl::user_context::UserContext;
+    use core_vfs::core_vfs::clock::RealClock;
+    use core_vfs::core_vfs::error::VfsError;
+    use core_vfs::core_vfs::user_context::UserContext;
     use core_vfs_reimpl::vfs_core::VfsCore;
 
     use super::*;

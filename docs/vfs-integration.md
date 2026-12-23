@@ -88,7 +88,9 @@ flowchart TD
   operation semantics. It has no dependency on jjfsd.
 * **core_vfs_fuse** owns the session, kernel replies, lookup accounting,
   platform flags, cache invalidation and backing registrations. Its tests
-  must mount a fixture with no jj dependencies.
+  must mount a fixture with no jj dependencies. `Session::unmount` consumes the
+  session. When it fails it can't be tried again: the mount is served until
+  the process exits, and then a dead mount is left.
 * **jjfsd** owns production backends, object access, classification, staging,
   snapshots and checkout. Each binary crate selects its adapter and owns shutdown.
   A non-FUSE caller should use the same library to exercise a workspace.
@@ -102,13 +104,14 @@ exactly one, so a build cannot select both or neither by mistake. The
 read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. The target
 is a library that depends on neither fuser nor the legacy crate. Today it
-depends on both, so review alone keeps a candidate off the legacy code.
+depends on both, and the shared start-up code returns the legacy error type. So
+review alone keeps a candidate off the legacy code.
 
 | Crate | Contents |
 | --- | --- |
-| Legacy binary | Command line, telemetry, signals, session wiring, and the legacy bindings of the backends |
+| Legacy binary | Session wiring, what a stop settles, and the legacy bindings of the backends |
 | Candidate binary | The same wiring with core_vfs_fuse |
-| jjfsd library | Shared state logic, object access, control handlers and the core_vfs bindings of the backends |
+| jjfsd library | The [start-up](../crates/jjfsd/src/startup.rs) that both share: command line, telemetry, connection to jj-daemon, state directory and signals. Also state logic, object access, control handlers and the core_vfs bindings of the backends |
 
 This moves the current [main.rs](../crates/jjfsd/src/main.rs) and the legacy
 bindings, with their tests, out of the library's package. Do it in a change of
@@ -325,12 +328,23 @@ both binaries share nests them in that order: the classifier writes the index
 under its own lock, so that both say the same. Never take one against it.
 Never reenter the core from an
 observer or under a state lock. Drop all guards before waiting on
-kernel notifications. Stop serving after an inode panic and recover from
-persisted state. Check cancellation in the adapter before publication.
+kernel notifications. Check cancellation in the adapter before publication.
 Once publication starts, complete it even if the caller disconnects.
 fuser 0.19 does not pass on the kernel's interrupts. Until it does, only the
 end of the connection cancels, and the request of a killed program runs until
 its answer.
+
+### After a panic
+
+The transport catches a panic in a request, logs it and answers `EIO`. The
+worker goes on. If the panic came under an inode lock of core_vfs, that lock
+stays poisoned: every request that needs this inode gets `EIO` and one more log
+line, until a restart. For a directory that includes every lookup in it. All
+other inodes go on. In the legacy binary a panic under the store lock fails the
+whole mount in this way.
+
+**Open:** what happens with writes. A change can lock several inodes, and a panic
+then poisons all of them. A snapshot must not skip a file that it can't read.
 
 ### A stalled object read
 
@@ -359,7 +373,14 @@ two, so one stalled call can stop the whole mount at any worker count.
 
 Linux locks the page that a pending read fills. A checkout that replaces the
 file must invalidate that page, so it waits for the read. This holds for any
-implementation, and `jj edit` waits with it, up to the fetch deadline.
+implementation, and `jj edit` waits with it.
+
+A fetch that gets no data fails after 10 s, or after two or three times that
+when it first waited for its turn. A slow one that moves may take 2 min or
+more, longer than jj-daemon waits for a checkout (120 s). Then `jj edit` reports
+the outcome as unknown and jj-daemon drops the stream, while jjfsd has published
+the new tree and still waits for the kernel. When jjfsd attaches again it names
+the tree it serves, and jj-daemon settles the checkout from that.
 
 Since the fetch runs outside the core, the library can own a cancel token for
 each fetch. Checkout would fire the tokens of the files it replaces. The
@@ -394,7 +415,7 @@ with one worker and with eight.
 | Held call | Expected before it is released |
 | --- | --- |
 | One content read | With a free worker, a lookup, a listing, `fstat` of the same file and a checkout of another file finish |
-| One content read, then a checkout of that file | The checkout finishes once the read ends, at the latest at the fetch deadline, and the old bytes never show as the new file. Run it on a mount: a test that calls the dispatcher skips the kernel's page lock |
+| One content read, then a checkout of that file | The old bytes never show as the new file. For now the checkout finishes once the read ends. The [target](vfs-contracts.md#slow-fetches) is that it finishes without waiting for the fetch. Run it on a mount: a test that calls the dispatcher skips the kernel's page lock |
 | As many content reads as there are workers | A lookup finishes, once replies no longer hold a worker. Before that, it finishes when one read ends |
 | `ReadTree` or `StatFile` of one directory | Requests elsewhere finish |
 | The tree read of a checkout, outside the guard | Requests finish and see the old tree |
@@ -426,6 +447,8 @@ progress, so a frozen store fails the checkout and frees the guard.
 the number of fetches has no limit. jj-daemon waits 2 min for a checkout, then
 drops the stream and reports the outcome as unknown. A shorter limit in jjfsd
 would have to fail the checkout. Measure the held time on a slow link first.
+Also open is the order in which a checkout changes the state directory, and what
+a restart finds after each step.
 
 Each request sees one side of that transition. Two requests can straddle it.
 
@@ -440,7 +463,8 @@ acknowledging checkout. Include negative cache entries. Treat `can_cache` as
 permission. Start with zero entry and attribute lifetimes and disable data
 caching where coherence cannot be proved. Every `stat` and path lookup then
 reaches jjfsd. Measure that cost on a mount. Fail closed on a missed required
-invalidation and reconcile before serving cached data again.
+invalidation and reconcile before serving cached data again. What requests get
+until then is open.
 
 ### A write during snapshot
 
@@ -481,7 +505,7 @@ A later lookup must fetch the new tree without a full walk at checkout.
 
 A rename must be all or nothing. When it fails, every name, parent link and
 byte stays as it was. After a crash, a restart shows the whole old state or
-the whole new state. The
+the whole new state of ignored names. The
 [failed overwrite scenario](vfs-contracts.md#failed-overwrite-scenario) is the
 acceptance test. Legacy is not the reference, because it loses names on a
 crash. Expect a comparison with it to differ here.
@@ -496,19 +520,39 @@ crash. Expect a comparison with it to differ here.
   which edits to expect. Write one record inside the first callback that
   changes a name. An error there refuses the rename with nothing changed.
   Nothing after it may fail. If something does, stop the workspace and
-  recover from the record.
+  recover from the record. What requests get then, and the exit status, are
+  open.
+* **Cost:** the record is written with the exclusive guard and the inode locks
+  held, so the whole mount waits for that write at every change of an ignored
+  name. The inode store asks its callers to drop inode locks before blocking
+  journal I/O. One appended line has no sync. An exchange replaces the index
+  file and syncs the file and its directory. Measure both on a slow disk.
 * **What the core could offer:** a prepare step that knows both names and can
   fail, then a commit that cannot, with a rollback in between.
 
 | Case | Evidence |
 | --- | --- |
 | Rename, exchange, create, link and unlink of ignored entries | Proven with a test-only prototype on the unchanged core and the existing index format. It fails every step, cuts the record at every byte and kills the process at every step. An exchange has no record type, so it replaces the index file. See the [tests](../crates/jjfsd/tests/core_namespace_contract.rs) |
-| Tracked entries | Whole in memory. Not crash-safe: no record exists, so a restart shows the old names |
+| Tracked entries | Whole in memory. Not crash-safe: no record exists, so a restart shows the old names. This comes [after the migration](#sync-and-durability) |
 | Moves between tracked and ignored names, and tracked directories with ignored children | Not proven |
 | `mkdir`, `rmdir` and `symlink` | Not proven |
 | Real mounts and power loss | Not proven. The index is not synced after each record |
 
-Keep writes on legacy until each row that a mount offers is proven.
+Keep writes on legacy until each row that a mount offers is proven, except the
+crash safety of tracked entries.
+
+The prototype refuses with `EXDEV` what one index record can't describe:
+
+* a rename or an exchange over an existing name, if one of the two is ignored
+  and the other is tracked, in both directions;
+* a move of a directory with entries of the other kind below it.
+
+Today's jjfsd does these renames. It gives `EXDEV` only when a hard-linked
+ignored name, alone or in a directory, would move to a name that is not
+ignored or to `.gitignore`. `mv` copies after `EXDEV`. An editor or build tool
+that saves by renaming an ignored temporary file over a tracked one may just
+fail. Whether the candidate may refuse them is open. If it does, list each as an
+expected difference in the comparison of the two binaries.
 
 ### Sync and durability
 
@@ -516,7 +560,17 @@ Separate process recovery, machine-crash durability and repository history.
 Today a restart moves staged bytes of tracked files to a `lost-*` directory,
 where the user [recovers them by hand](../crates/jjfsd/src/manifest.rs). The
 target keeps the edit at its path. `lost-*` stays as the last resort for bytes
-that no record explains. A successful sync must cover the required local records for that operation.
+that no record explains. An older jjfsd on the same state still moves the edits
+to `lost-*`.
+
+The migration does not cover renames and deletions of tracked files. Their crash
+safety comes after it. No record gives the current path: `origins` has the path
+at creation, and the manifest the changes that the last snapshot walk saw. So
+after a crash such a file is back at its old name with the committed content,
+and the edit is in `lost-*`. Covering this needs a new record. How to tell bytes
+torn by a power loss from an edit is open for every file.
+
+A successful sync must cover the required local records for that operation.
 Only jj-daemon commits the resulting workspace changes.
 
 The target sends the same observer event for file and directory sync.
@@ -572,5 +626,11 @@ Two changes end the migration, one right after the other:
 2. **Deletion:** core_vfs_reimpl and the backends written for it are deleted.
    Tests that guard behavior we keep are ported first.
 
-There is no waiting period between them. To go back, deploy an older commit
-or revert both. Benchmarks compare the two implementations by commit.
+The switch has two gates. The Rollback row [above](#evidence-for-switching-dispatchers)
+has passed: after a stop and after a crash with unsaved changes, the old and the
+new binary each reopen a copy of the state that the other wrote. And
+[retiring an inode](#retiring-an-inode) is proven on a mount.
+
+There is no waiting period between the two changes. To go back, deploy an older
+commit or revert both. That is safe only because of the first gate. Benchmarks
+compare the two implementations by commit.

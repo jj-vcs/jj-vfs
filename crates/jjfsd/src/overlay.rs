@@ -2625,6 +2625,16 @@ impl Overlay {
         std::mem::take(&mut self.state().uploads)
     }
 
+    /// Every queued orphan.
+    pub fn orphans(&self) -> Vec<INodeNo> {
+        self.state().orphans.iter().copied().collect()
+    }
+
+    /// Takes `ino` out of the queue: the caller cleans up after it.
+    pub fn drop_orphan(&self, ino: INodeNo) {
+        self.state().orphans.remove(&ino);
+    }
+
     /// Takes every queued orphan; the caller re-queues those still open.
     pub fn take_orphans(&self) -> Vec<INodeNo> {
         std::mem::take(&mut self.state().orphans)

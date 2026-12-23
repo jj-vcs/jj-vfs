@@ -313,7 +313,7 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
     }
 
     let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
-    let (mounted, session_over) = MountedWorkspace::new(workspace);
+    let (mounted, session_over) = MountedWorkspace::new(workspace.clone());
     let session = match *state {
         State::ReadOnly(_) => Session::mount(
             Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),
@@ -349,7 +349,7 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
         );
     }
 
-    let result = runtime.block_on(async {
+    let (ended, result) = runtime.block_on(async {
         let (exit, gone) = tokio::select! {
             // It says so once nothing is mounted at our path.
             exit = wait_for_exit(&mount, &mut control, &mut signals) => {
@@ -375,22 +375,29 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
                 (true, Err(error))
             }
         };
-        finish(
-            session,
-            unmount.then_some(args.shutdown_wait),
-            gone,
-            &mount,
-            &mut signals,
-        )
-        .await
-        .and(result)
+        let limit = unmount.then_some(args.shutdown_wait);
+        let ended = finish(session, limit, gone, &mount, &mut signals).await;
+        (ended, result)
     });
     // What the end of the overlay would do, which never comes, see above.
     if let State::Writable(overlay) = &*state {
+        if let Ok(Ended::MountGone) = ended {
+            workspace.mount_gone();
+        } else {
+            workspace.log_removed();
+        }
         overlay.repair_index_at_shutdown();
         overlay.clean_times().sync();
     }
-    result
+    ended.and(result)
+}
+
+/// How a session came to its end without an error.
+enum Ended {
+    /// The kernel has let go of the mount and asks for nothing any more.
+    MountGone,
+    /// Programs still use the mount.
+    CutShort,
 }
 
 /// How long to wait for the mount to leave the tree, which is quick, when the
@@ -418,7 +425,7 @@ async fn finish(
     gone: bool,
     mount: &Path,
     signals: &mut Signals,
-) -> VfsResult<()> {
+) -> VfsResult<Ended> {
     let (done, mut finished) = oneshot::channel();
     let (unmounted, detached) = oneshot::channel();
     // A thread of its own, not one of the runtime: it can block for hours, and
@@ -451,7 +458,8 @@ async fn finish(
         // The helper refused, or did not do what it said. This process goes
         // all the same, and with it every answer.
         Ok(Err(TransportError::Unmount(error))) => Err(left().with_source(error)),
-        Ok(result) => Result::map_err(result, transport_error),
+        Ok(Err(error)) => Err(transport_error(error)),
+        Ok(Ok(())) => Ok(Ended::MountGone),
         Err(_) => Err(VfsError::internal("the unmount thread died")),
     };
     let out_of_time = async {
@@ -481,7 +489,7 @@ async fn finish(
         () = tokio::time::sleep(DETACH_WAIT) => return Err(left()),
     }
     tracing::warn!("{why}; programs that still use the mount lose their files");
-    Ok(())
+    Ok(Ended::CutShort)
 }
 
 fn transport_error(error: TransportError) -> VfsError {

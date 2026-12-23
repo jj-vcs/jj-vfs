@@ -88,6 +88,7 @@ use core_vfs_fuse::SessionConfig;
 use core_vfs_fuse::Statfs;
 use core_vfs_fuse::StatfsReply;
 use core_vfs_fuse::WriteReply;
+use core_vfs_fuse::Writer;
 
 use crate::error::VfsResult;
 use crate::filesystem::FileAttr;
@@ -573,11 +574,11 @@ impl Operations for FilesystemOperations {
         handle: core::FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
         reply: WriteReply,
     ) {
         let (user, node, handle) = (caller.user, ino(node), fh(handle));
-        let result = if flags.contains(libc::O_APPEND) {
+        let result = if writer.appends() {
             self.fs.append(user, node, handle, offset, data)
         } else {
             self.fs.write(user, node, handle, offset, data)

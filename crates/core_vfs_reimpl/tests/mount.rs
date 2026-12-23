@@ -808,6 +808,10 @@ struct Offering {
     /// Whether `backing_file` returns the file; off, it only counts the call.
     offer_file: std::sync::atomic::AtomicBool,
     reads: ReadGauge,
+    /// The operation that fails with `ENOSYS`.
+    fails: std::sync::Mutex<Option<&'static str>>,
+    /// The operations that can fail, as they arrived.
+    asked: std::sync::Mutex<Vec<&'static str>>,
 }
 
 /// Counts `read` calls and how many ran at the same time.
@@ -839,6 +843,26 @@ macro_rules! delegate {
     };
 }
 
+/// The same for what [`Offering::fails`] can name.
+macro_rules! delegate_unless_failing {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> $ret {
+            self.asked(stringify!($name))?;
+            self.core.$name($($arg),*)
+        })*
+    };
+}
+
+impl Offering {
+    fn asked(&self, op: &'static str) -> core_vfs_reimpl::error::VfsResult<()> {
+        self.asked.lock().unwrap().push(op);
+        if *self.fails.lock().unwrap() == Some(op) {
+            return Err(core_vfs_reimpl::error::VfsError::from_errno(libc::ENOSYS));
+        }
+        Ok(())
+    }
+}
+
 impl Filesystem for Offering {
     delegate! {
         init() -> core_vfs_reimpl::error::VfsResult<()>;
@@ -863,6 +887,25 @@ impl Filesystem for Offering {
             -> core_vfs_reimpl::error::VfsResult<()>;
         rmdir(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr)
             -> core_vfs_reimpl::error::VfsResult<()>;
+        write(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
+        append(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
+        release(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        readdir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
+            offset: u64, callback: &mut core_vfs_reimpl::backends::ReaddirCallback<'_>)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        releasedir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        set_notifier(notifier: Arc<dyn core_vfs_reimpl::filesystem::InvalidationNotifier>) -> ();
+        notify_inval_entry(parent: INodeNo, name: &std::ffi::OsStr)
+            -> core_vfs_reimpl::error::VfsResult<()>;
+        notify_inval_inode(ino: INodeNo) -> core_vfs_reimpl::error::VfsResult<()>;
+        create_context(user: UserContext) -> core_vfs_reimpl::fs_context::FsContext<'_>;
+    }
+
+    delegate_unless_failing! {
         rename(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, new_parent: INodeNo,
             new_name: &std::ffi::OsStr, flags: core_vfs_reimpl::types::RenameFlags)
             -> core_vfs_reimpl::error::VfsResult<()>;
@@ -873,32 +916,16 @@ impl Filesystem for Offering {
         create(user: UserContext, parent: INodeNo, name: &std::ffi::OsStr, mode: u32, umask: u32,
             flags: OpenFlags) -> core_vfs_reimpl::error::VfsResult<(
                 core_vfs_reimpl::filesystem::FileAttr, core_vfs_reimpl::filesystem::Opened)>;
-        write(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
-            offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
-        append(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
-            offset: u64, data: &[u8]) -> core_vfs_reimpl::error::VfsResult<u32>;
         flush(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
-            -> core_vfs_reimpl::error::VfsResult<()>;
-        release(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
             -> core_vfs_reimpl::error::VfsResult<()>;
         fsync(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
             datasync: bool) -> core_vfs_reimpl::error::VfsResult<()>;
         opendir(user: UserContext, ino: INodeNo, flags: OpenFlags)
             -> core_vfs_reimpl::error::VfsResult<core_vfs_reimpl::filesystem::Opened>;
-        readdir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
-            offset: u64, callback: &mut core_vfs_reimpl::backends::ReaddirCallback<'_>)
-            -> core_vfs_reimpl::error::VfsResult<()>;
-        releasedir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle)
-            -> core_vfs_reimpl::error::VfsResult<()>;
         fallocate(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
             offset: u64, length: u64, mode: i32) -> core_vfs_reimpl::error::VfsResult<()>;
         fsyncdir(user: UserContext, ino: INodeNo, fh: core_vfs_reimpl::types::FileHandle,
             datasync: bool) -> core_vfs_reimpl::error::VfsResult<()>;
-        set_notifier(notifier: Arc<dyn core_vfs_reimpl::filesystem::InvalidationNotifier>) -> ();
-        notify_inval_entry(parent: INodeNo, name: &std::ffi::OsStr)
-            -> core_vfs_reimpl::error::VfsResult<()>;
-        notify_inval_inode(ino: INodeNo) -> core_vfs_reimpl::error::VfsResult<()>;
-        create_context(user: UserContext) -> core_vfs_reimpl::fs_context::FsContext<'_>;
     }
 
     fn notifier(&self) -> Option<Arc<dyn core_vfs_reimpl::filesystem::InvalidationNotifier>> {
@@ -970,6 +997,8 @@ fn mount_offering(m: &mut Mounted) -> Option<(Arc<Offering>, MountSession, std::
         readlinks: Default::default(),
         offer_file: std::sync::atomic::AtomicBool::new(true),
         reads: ReadGauge::default(),
+        fails: Default::default(),
+        asked: Default::default(),
     });
     let mnt = m._tempdir.path().join("mnt2");
     fs::create_dir(&mnt).unwrap();
@@ -1224,6 +1253,8 @@ fn the_parts_of_a_direct_read_arrive_one_at_a_time() {
             delay: std::time::Duration::from_millis(50),
             ..ReadGauge::default()
         },
+        fails: Default::default(),
+        asked: Default::default(),
     });
     let config = AdapterConfig {
         n_threads: 4,
@@ -1337,4 +1368,64 @@ fn the_kernel_gets_the_configured_background_limit() {
     let path = format!("/sys/fs/fuse/connections/{connection}/max_background");
     assert_eq!(fs::read_to_string(path).unwrap().trim(), "64");
     m.unmount();
+}
+
+/// A file system below may answer `ENOSYS`, say the disk of the state
+/// directory. The kernel would remember it for the whole mount and not send the
+/// operation again: an `fsync` would then succeed for everybody.
+#[test]
+fn an_enosys_fails_one_request_and_the_next_one_arrives() {
+    let Some(mut m) = Mounted::new(AdapterConfig::default()) else {
+        return;
+    };
+    fs::write(m.mnt.join("f"), b"text").unwrap();
+    let Some((offering, session, mnt)) = mount_offering(&mut m) else {
+        return;
+    };
+    let path = |name: &str| mnt.join(name);
+    let file = fs::OpenOptions::new().write(true).open(path("f")).unwrap();
+    let directory = fs::File::open(&mnt).unwrap();
+    let run = |op: &str| match op {
+        "fsync" => file.sync_all(),
+        "fsyncdir" => directory.sync_all(),
+        "open" => fs::File::open(path("f")).map(drop),
+        "opendir" => fs::File::open(&mnt).map(drop),
+        "create" => fs::File::create_new(path("new")).map(drop),
+        "link" => fs::hard_link(path("f"), path("linked")),
+        // A `close` has no result here, but the next one shows whether it
+        // arrives.
+        "flush" => file.try_clone().map(drop),
+        _ => unreachable!(),
+    };
+    let mut wrong = Vec::new();
+    for (op, expected) in [
+        ("fsync", Some(libc::EIO)),
+        ("fsyncdir", Some(libc::EIO)),
+        ("flush", None),
+        ("open", Some(libc::EIO)),
+        ("opendir", Some(libc::EIO)),
+        ("create", Some(libc::EOPNOTSUPP)),
+        ("link", Some(libc::EOPNOTSUPP)),
+    ] {
+        *offering.fails.lock().unwrap() = Some(op);
+        let failed = run(op).err().map(raw_errno);
+        *offering.fails.lock().unwrap() = None;
+        offering.asked.lock().unwrap().clear();
+        let again = run(op).map_err(raw_errno);
+        let arrived = offering.asked.lock().unwrap().contains(&op);
+        // The tree has no hard links, and says so with another errno.
+        let expected_again = if op == "link" {
+            Err(libc::EPERM)
+        } else {
+            Ok(())
+        };
+        if (failed, again, arrived) != (expected, expected_again, true) {
+            wrong.push(format!(
+                "{op}: {failed:?}, then {again:?}, arrived: {arrived}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    drop((file, directory));
+    session.unmount().unwrap();
 }

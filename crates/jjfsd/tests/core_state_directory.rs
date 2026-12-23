@@ -132,7 +132,8 @@ impl Target {
     fn write(&self, path: &str, offset: u64, data: &[u8]) {
         let (ws, op, ino) = (&self.workspace, &self.op, self.ino(path));
         let fh = ws.open(op, ino, OpenFlags::new(libc::O_WRONLY)).unwrap().fh;
-        let written = wait(ws.write(op, ino, fh, offset, data)).unwrap();
+        let flags = OpenFlags::new(libc::O_RDWR);
+        let written = wait(ws.write(op, ino, fh, offset, data, flags)).unwrap();
         assert_eq!(written as usize, data.len());
         ws.release(op, ino, fh).unwrap();
     }

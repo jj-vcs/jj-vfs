@@ -910,7 +910,8 @@ fn a_changed_file_that_a_checkout_takes_back_leaves_the_index() {
     let ino = staged.publish(&f.op.user);
     let fh = f.workspace.open(&f.op, ino, OpenFlags::new(libc::O_RDWR));
     let fh = fh.unwrap().fh;
-    let write = f.workspace.write(&f.op, ino, fh, 0, b"J");
+    let flags = OpenFlags::new(libc::O_RDWR);
+    let write = f.workspace.write(&f.op, ino, fh, 0, b"J", flags);
     write.wait().unwrap();
     let index = || std::fs::read_to_string(state.path().join("overlay/index")).unwrap();
     let lines = index().lines().count();

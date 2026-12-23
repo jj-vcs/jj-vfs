@@ -150,11 +150,23 @@ struct Open {
 impl Open {
     fn start_write(&self, offset: u64, data: &[u8]) -> Reply<u32> {
         let (ws, op) = (&self.f.workspace, &self.f.op);
-        ws.write(op, self.ino, self.fh, offset, data)
+        let flags = OpenFlags::new(libc::O_RDWR);
+        ws.write(op, self.ino, self.fh, offset, data, flags)
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> VfsResult<u32> {
         self.start_write(offset, data).wait()
+    }
+
+    /// With an offset that is no longer the end, if it ever was.
+    fn start_append(&self, data: &[u8]) -> Reply<u32> {
+        let (ws, op) = (&self.f.workspace, &self.f.op);
+        let flags = OpenFlags::new(libc::O_WRONLY | libc::O_APPEND);
+        ws.write(op, self.ino, self.fh, 1, data, flags)
+    }
+
+    fn append(&self, data: &[u8]) -> VfsResult<u32> {
+        self.start_append(data).wait()
     }
 
     fn start_set(&self, changes: AttrChanges) -> Reply<BackendAttr> {
@@ -341,7 +353,7 @@ fn a_file_is_emptied_without_jj_daemon() {
     let (ws, op) = (&files.f.workspace, &files.f.op);
     let flags = OpenFlags::new(libc::O_WRONLY | libc::O_TRUNC);
     let fh = ws.open(op, told, flags).unwrap().fh;
-    assert_eq!(ready(ws.write(op, told, fh, 0, b"new")).unwrap(), 3);
+    assert_eq!(ready(ws.write(op, told, fh, 0, b"new", flags)).unwrap(), 3);
     assert_eq!(files.open_ino(told).read(), b"new");
 }
 
@@ -737,4 +749,92 @@ async fn a_copy_tells_which_side_failed() {
     let copied = super::copy(&from, &descriptor(b""), 5).await;
     assert!(matches!(copied, Err(super::CopyFailed::To(_))));
     assert!(super::copy(&from, &to, 5).await.is_ok());
+}
+
+#[test]
+fn an_append_goes_to_the_end_of_the_file() {
+    for name in [TOLD, UNTOLD] {
+        let files = Files::new();
+        let file = files.open(name);
+        assert_eq!(file.append(b"").unwrap(), 0);
+        assert!(!file.is_changed(), "{name}");
+        assert_eq!(file.append(b"ab").unwrap(), 2);
+        assert_eq!(file.read(), b"0123456789ab", "{name}");
+        file.write(14, b"x").unwrap();
+        file.append(b"cd").unwrap();
+        assert_eq!(file.read(), b"0123456789ab\0\0xcd", "{name}");
+        file.truncate(1).unwrap();
+        file.append(b"e").unwrap();
+        assert_eq!(file.read(), b"0e", "{name}");
+        // No offset means that by accident.
+        for offset in [i64::MAX as u64, u64::MAX] {
+            let error = file.write(offset, b"x").unwrap_err();
+            assert_eq!(error.errno(), libc::EFBIG);
+        }
+        assert_eq!(file.read(), b"0e", "{name}");
+    }
+}
+
+/// The end is that of the moment it is written, not of the request.
+#[test]
+fn an_append_that_had_to_wait_finds_the_new_end() {
+    let files = Files::new();
+    let (file, other) = (files.open(TOLD), files.open(TOLD));
+    // It has to wait, and goes on only once the others are done.
+    let append = pending(file.start_append(b"|appended"));
+    other.truncate(0).unwrap();
+    other.write(0, b"other").unwrap();
+    assert_eq!(soon(&start(append)).unwrap(), 9);
+    assert_eq!(file.read(), b"other|appended");
+}
+
+/// Then it no longer needs the old bytes, and starts at 0.
+#[test]
+fn an_append_waits_no_longer_once_the_file_is_cut() {
+    let files = Files::new();
+    let (file, other) = (files.open(TOLD), files.open(TOLD));
+    let hold = files.f.daemon.hold(|_, _| true);
+    let append = start(pending(file.start_append(b"|appended")));
+    hold.wait_for(1);
+    other.truncate(0).unwrap();
+    assert_eq!(soon(&append).unwrap(), 9);
+    drop(hold);
+    assert_eq!(file.read(), b"|appended");
+}
+
+/// Beside writes in place, which must not move the end either.
+#[test]
+fn appends_at_the_same_time_keep_every_record() {
+    const THREADS: usize = 8;
+    const RECORDS: usize = 100;
+    let files = Files::new();
+    let first = files.open(TOLD);
+    let begin = std::sync::Barrier::new(THREADS + 1);
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let (begin, file) = (&begin, files.open(TOLD));
+            scope.spawn(move || {
+                begin.wait();
+                for record in 0..RECORDS {
+                    let record = format!("{thread}:{record:03}|");
+                    assert_eq!(file.append(record.as_bytes()).unwrap(), 6);
+                }
+            });
+        }
+        begin.wait();
+        for _ in 0..RECORDS {
+            first.write(0, b"in place!!").unwrap();
+        }
+    });
+    let read = String::from_utf8(first.read()).unwrap();
+    let mut records: Vec<_> = read
+        .strip_prefix("in place!!")
+        .unwrap()
+        .split_terminator('|')
+        .collect();
+    assert_eq!(records.len(), THREADS * RECORDS);
+    // Those of one thread are in order.
+    records.sort_by_key(|record| record.split_once(':').unwrap().0);
+    let expected = (0..THREADS).flat_map(|t| (0..RECORDS).map(move |r| format!("{t}:{r:03}")));
+    assert!(records.into_iter().eq(expected));
 }

@@ -173,9 +173,10 @@ impl WriteOperations for MountedWorkspace {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _flags: OpenFlags,
+        flags: OpenFlags,
     ) -> Answer<u32> {
-        answer(self.workspace.write(op, ino, fh, offset, data), identity)
+        let written = self.workspace.write(op, ino, fh, offset, data, flags);
+        answer(written, identity)
     }
 
     fn setattr(

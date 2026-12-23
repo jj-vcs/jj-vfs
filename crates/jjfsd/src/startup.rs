@@ -1,0 +1,336 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! What every jjfsd binary does around its mount: tracing, the checks of the
+//! command line, the connection to jj-daemon, the state directory, the wait for
+//! the first `Settings`, signals, and the wait for the end.
+//!
+//! * **No dispatcher here.** Each binary mounts with one of its own and decides
+//!   itself what a stop has to settle first.
+//! * **Order:** [`validate_workspace`], [`Places::resolve`], [`connect`], then
+//!   [`create_private_dir`]: a jj-daemon that refuses us leaves no directory
+//!   behind. Then [`Signals::install`], the `Control` stream,
+//!   [`wait_for_first_settings`], and only then the mount.
+//! * **Nothing is mounted before the settings:** the mount would serve a tree
+//!   that jj-daemon, and the ignore rules, may not yet agree with.
+//! * **Waits:** the first settings are bounded by the deadlines of the
+//!   `Control` stream (see [`crate::control::ControlOptions`]), and a signal
+//!   ends that wait. An unmount from outside is noticed within 500 ms.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use core_vfs::core_vfs::user_context::UserContext;
+use core_vfs_reimpl::error::VfsError;
+use core_vfs_reimpl::error::VfsResult;
+use tokio::signal::unix::Signal;
+use tokio::signal::unix::SignalKind;
+
+use crate::cas::CasClient;
+use crate::cas::TreeId;
+use crate::cas::WorkspaceRef;
+use crate::cas_grpc::GrpcCasClient;
+use crate::cli::Args;
+use crate::overlay::create_state_dir;
+use crate::settings::SettingsHandle;
+use crate::telemetry::TracerGuard;
+
+/// The protocol major version this jjfsd speaks.
+const PROTOCOL_MAJOR: u32 = 1;
+
+/// Sends log lines to stderr, as `RUST_LOG` says, and spans to an OTLP
+/// collector only if `OTEL_EXPORTER_OTLP_ENDPOINT` is set (see
+/// [`crate::telemetry`]). The guard sends the last spans when it is dropped: do
+/// that at the end of `main`, once the runtime has shut down.
+#[must_use = "dropping it ends the export of spans"]
+pub fn init_tracing() -> Option<TracerGuard> {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let (otlp, spans) = crate::telemetry::otlp_layer().unzip();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(tracing_subscriber::EnvFilter::from_default_env()),
+        )
+        .with(otlp)
+        .init();
+    spans
+}
+
+/// The paths a jjfsd works with, checked.
+pub struct Places {
+    /// jj-daemon's socket, absolute.
+    pub socket: PathBuf,
+    /// The empty directory to mount on. Resolved, so it matches the path in
+    /// `/proc/self/mountinfo`.
+    pub mount: PathBuf,
+    /// Need not exist yet.
+    pub state_dir: PathBuf,
+}
+
+impl Places {
+    pub fn resolve(args: &Args) -> VfsResult<Self> {
+        let socket = std::path::absolute(&args.daemon_socket).map_err(|error| {
+            VfsError::invalid_argument("bad --daemon-socket").with_source(error)
+        })?;
+        let mount = std::fs::canonicalize(&args.mount).map_err(|error| {
+            VfsError::invalid_argument(format!("bad --mount {}", args.mount.display()))
+                .with_source(error)
+        })?;
+        let mount_is_empty = std::fs::read_dir(&mount)
+            .map_err(|error| {
+                VfsError::invalid_argument(format!("cannot read --mount {}", mount.display()))
+                    .with_source(error)
+            })?
+            .next()
+            .is_none();
+        if !mount_is_empty {
+            return Err(VfsError::invalid_argument(format!(
+                "--mount {} is not empty",
+                mount.display()
+            )));
+        }
+        let state_dir = match &args.state_dir {
+            Some(dir) => dir.clone(),
+            None => default_state_dir(&args.workspace)?,
+        };
+        Ok(Self {
+            socket,
+            mount,
+            state_dir,
+        })
+    }
+}
+
+/// jj-daemon, connected, and the tree it serves for the workspace.
+pub struct Connected {
+    pub channel: tonic::transport::Channel,
+    pub cas: Arc<dyn CasClient>,
+    pub root_tree_id: TreeId,
+}
+
+/// Connects to jj-daemon and asks for the root tree of `workspace`. Fails if it
+/// speaks another major version or does not serve the workspace.
+pub async fn connect(socket: &Path, workspace: &WorkspaceRef) -> VfsResult<Connected> {
+    let grpc = GrpcCasClient::connect(socket).await?;
+    let channel = grpc.channel();
+    let cas: Arc<dyn CasClient> = Arc::new(grpc);
+    let hello = cas.hello().await?;
+    if hello.major != PROTOCOL_MAJOR {
+        return Err(VfsError::failed_precondition(format!(
+            "jj-daemon speaks protocol major version {}, jjfsd speaks {PROTOCOL_MAJOR}",
+            hello.major
+        )));
+    }
+    let root_tree_id = cas
+        .workspace_info(workspace)
+        .await?
+        .map(|info| info.root_tree_id)
+        .ok_or_else(|| {
+            VfsError::not_found_with_message(format!(
+                "jj-daemon does not serve workspace {workspace}"
+            ))
+        })?;
+    Ok(Connected {
+        channel,
+        cas,
+        root_tree_id,
+    })
+}
+
+/// `$XDG_STATE_HOME/jjfsd/<repository_id>/<workspace_name>`, falling back to
+/// `~/.local/state`.
+fn default_state_dir(workspace: &WorkspaceRef) -> VfsResult<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                VfsError::failed_precondition("neither XDG_STATE_HOME nor HOME is set")
+            })?;
+            PathBuf::from(home).join(".local/state")
+        }
+    };
+    Ok(base
+        .join("jjfsd")
+        .join(&workspace.repository_id)
+        .join(&workspace.workspace_name))
+}
+
+/// Whether `mountpoint` is listed in `/proc/self/mountinfo`.
+fn is_mounted(mountpoint: &Path) -> bool {
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    // mountinfo escapes space, tab, newline and backslash as octal.
+    let wanted = mountpoint
+        .to_string_lossy()
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012");
+    mountinfo
+        .lines()
+        .any(|line| line.split(' ').nth(4) == Some(wanted.as_str()))
+}
+
+/// A repository id or workspace name becomes a path component of the state
+/// directory, so it must not climb out of it.
+pub fn validate_workspace(workspace: &WorkspaceRef) -> VfsResult<()> {
+    for (what, part) in [
+        ("repository id", &workspace.repository_id),
+        ("workspace name", &workspace.workspace_name),
+    ] {
+        if part.is_empty() || part.contains('/') || part == "." || part == ".." {
+            return Err(VfsError::invalid_argument(format!(
+                "invalid {what} {part:?} in --workspace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dir` and its missing parents with mode 0700 (`create_state_dir`).
+/// An existing `dir` must be ours, and is tightened to 0700.
+pub fn create_private_dir(dir: &Path) -> VfsResult<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let failed = |what: &str, error: std::io::Error| {
+        VfsError::internal(format!("{what} {}", dir.display())).with_source(error)
+    };
+    create_state_dir(dir).map_err(|error| failed("cannot create", error))?;
+    let metadata = std::fs::metadata(dir).map_err(|error| failed("cannot stat", error))?;
+    if metadata.uid() != rustix::process::getuid().as_raw() {
+        return Err(VfsError::failed_precondition(format!(
+            "state directory {} is not owned by the current user",
+            dir.display()
+        )));
+    }
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| failed("cannot chmod", error))?;
+    }
+    Ok(())
+}
+
+/// Who owns every file of the mount: the user who runs this jjfsd.
+pub fn mount_owner() -> UserContext {
+    UserContext::new(
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    )
+}
+
+/// The termination signals jjfsd handles: SIGINT, SIGTERM, SIGHUP, SIGQUIT.
+pub struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+    hangup: Signal,
+    quit: Signal,
+}
+
+impl Signals {
+    /// Installs the handlers; call within the runtime.
+    pub fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::signal;
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+
+    /// Waits for the next of them.
+    pub async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+            _ = self.quit.recv() => {}
+        }
+    }
+}
+
+/// How the wait for the first `Settings` ended.
+pub enum Started {
+    Settings,
+    Signal,
+    Failed(VfsError),
+}
+
+/// Waits until the `Control` stream has stored its first `Settings`, a
+/// termination signal, or the end of the `Control` task, which at startup is
+/// the error of a failed attach.
+pub async fn wait_for_first_settings(
+    settings: &SettingsHandle,
+    control: &mut tokio::task::JoinHandle<VfsResult<()>>,
+    signals: &mut Signals,
+) -> Started {
+    let mut changes = settings.subscribe();
+    tokio::select! {
+        () = signals.recv() => Started::Signal,
+        arrived = changes.wait_for(Option::is_some) => match arrived {
+            Ok(_) => Started::Settings,
+            Err(_) => Started::Failed(VfsError::internal("the settings handle closed")),
+        },
+        ended = &mut *control => Started::Failed(match ended {
+            Ok(Err(error)) => error,
+            Ok(Ok(())) => VfsError::unavailable("the Control stream ended before the settings"),
+            Err(error) => VfsError::internal("the Control task died").with_source(error),
+        }),
+    }
+}
+
+/// Why the daemon stops serving.
+pub enum Exit {
+    /// SIGINT, SIGTERM, SIGHUP or SIGQUIT.
+    Signal,
+    /// Someone unmounted from outside.
+    Unmounted,
+    /// `run_control` ended (jj-daemon refused the workspace) or died.
+    ControlEnded(VfsError),
+}
+
+/// Waits for a termination signal, an unmount from outside (`mount` is no
+/// longer a mount point), or the end of the `Control` stream task.
+pub async fn wait_for_exit(
+    mount: &Path,
+    control: &mut tokio::task::JoinHandle<VfsResult<()>>,
+    signals: &mut Signals,
+) -> Exit {
+    let mut poll = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            () = signals.recv() => return Exit::Signal,
+            ended = &mut *control => {
+                return Exit::ControlEnded(match ended {
+                    Ok(Ok(())) => VfsError::unavailable("the Control stream ended"),
+                    Ok(Err(error)) => error,
+                    Err(error) => VfsError::internal("the Control task died").with_source(error),
+                });
+            }
+            _ = poll.tick() => {
+                if !is_mounted(mount) {
+                    return Exit::Unmounted;
+                }
+            }
+        }
+    }
+}

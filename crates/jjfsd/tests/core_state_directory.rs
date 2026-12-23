@@ -1351,3 +1351,63 @@ fn a_removed_directory_that_comes_back_does_not_show_its_old_time() {
     let next = Target::start(&cas, &root, left.path());
     assert!(time(&next, next.ino("empty")) > shown);
 }
+
+#[test]
+fn the_mode_of_a_directory_changes_and_an_ignored_one_keeps_it() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let attr = |target: &Target, path: &str| {
+        let attr = wait(target.workspace.getattr(&target.op, target.ino(path)));
+        attr.unwrap().attr
+    };
+    target.mkdir("src/new", 0o755).unwrap();
+    target.create("src/new/x", b"");
+    let generation = target.generation();
+    // All bits, also those that the core drops.
+    let modes = [
+        ("", 0o700),
+        ("src", 0o2775),
+        ("src/new", 0o1777),
+        ("target", 0o2700),
+        ("target/debug", 0o1777),
+    ];
+    for (path, mode) in modes {
+        let before = attr(&target, path);
+        std::thread::sleep(Duration::from_millis(5));
+        target.chmod(path, mode);
+        let now = attr(&target, path);
+        assert_eq!(now.perm, mode, "{path}");
+        assert_eq!(now.mtime, before.mtime, "{path}");
+        assert!(now.ctime > before.ctime, "{path}");
+    }
+    // jj records no mode of a directory.
+    assert_eq!(target.generation(), generation);
+
+    let killed = copy(state.path());
+    let shown = same_in_both(&cas, &root, killed.path());
+    assert_eq!(shown["target"].1, 0o2700);
+    assert_eq!(shown["target/debug"].1, 0o1777);
+    assert_eq!((shown["src"].1, shown["src/new"].1), (0o755, 0o755));
+
+    let changes = AttrChanges {
+        perm: Some(0o711),
+        ..Default::default()
+    };
+    let chmod = |path: &str| {
+        let ino = target.ino(path);
+        wait(target.workspace.setattr(&target.op, ino, None, changes))
+    };
+    target.overlay.short_index_appends(1);
+    assert_eq!(errno(chmod("target")), libc::ENOSPC);
+    target.overlay.short_index_appends(0);
+    assert_eq!(attr(&target, "target").perm, 0o2700);
+    target.overlay.set_test_hook(Some(Arc::new(|point| {
+        assert!(point != "chmod:recorded", "on purpose");
+    })));
+    assert_eq!(errno(chmod("target")), libc::EIO);
+    target.overlay.set_test_hook(None);
+    assert_eq!(attr(&target, "target").perm, 0o2700);
+    assert_eq!(errno(chmod("target/debug")), libc::EROFS);
+    let shown = same_in_both(&cas, &root, state.path());
+    assert_eq!(shown["target"].1, 0o711);
+}

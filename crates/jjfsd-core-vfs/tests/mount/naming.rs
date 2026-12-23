@@ -23,6 +23,7 @@ use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -71,6 +72,7 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
         assert_eq!(fs::read(at(name))?, b"another");
         Ok(())
     };
+    let chmod = |name: &str, mode| fs::set_permissions(at(name), fs::Permissions::from_mode(mode));
     let private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
     let fifo = Command::new("mkfifo").arg(at("fifo")).output().unwrap();
     assert!(!fifo.status.success());
@@ -110,6 +112,11 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
         ("mkdir below", fs::create_dir(at("dir/below"))),
         ("a file in it", fs::write(at("dir/below/x"), "x")),
         ("mkdir, private", private(&at("target/private"))),
+        ("chmod of a directory", chmod("src", 0o700)),
+        ("chmod of a new directory", chmod("dir", 0o1777)),
+        ("chmod of an ignored one", chmod("target/private", 0o2750)),
+        ("chmod of the root", chmod("", 0o750)),
+        ("chmod of .jj", chmod(".jj", 0o700)),
         ("mkdir over a directory", fs::create_dir(at("src"))),
         ("mkdir over a file", fs::create_dir(at("a.txt"))),
         ("mkdir over a new file", fs::create_dir(at("src/run"))),

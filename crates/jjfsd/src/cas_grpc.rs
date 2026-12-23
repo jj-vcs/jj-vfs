@@ -342,7 +342,7 @@ impl GrpcCasClient {
     async fn call<T>(&self, call: impl Future<Output = Result<T, Status>>) -> VfsResult<T> {
         match tokio::time::timeout(self.timeout, call).await {
             Ok(result) => result.map_err(|status| status_to_vfs_error(&status)),
-            Err(_) => Err(deadline_error()),
+            Err(_) => Err(deadline_error().with_source(Silent)),
         }
     }
 }
@@ -387,7 +387,7 @@ impl GrpcCasClient {
                 ),
             );
             let Ok(frame) = frame.await else {
-                return Ok(Err(deadline_error()));
+                return Ok(Err(deadline_error().with_source(Silent)));
             };
             let (response, fds) = frame?;
             let mut fds = fds.into_iter();
@@ -439,6 +439,27 @@ async fn within<T>(
         .await
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
+
+/// The source of the error of a fetch during which jj-daemon sent nothing for a
+/// whole call deadline. After any other error, a missed [`fetch_deadline`] or a
+/// `DEADLINE_EXCEEDED` that jj-daemon answered with included, it is there.
+#[derive(Clone, Copy, Debug)]
+pub struct Silent;
+
+impl Silent {
+    /// Whether that is why a fetch failed with `error`.
+    pub fn caused(error: &VfsError) -> bool {
+        error.source_arc().is_some_and(|source| source.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("jj-daemon sent nothing for a whole call deadline")
+    }
+}
+
+impl std::error::Error for Silent {}
 
 fn deadline_error() -> VfsError {
     VfsError::new(VfsErrorKind::DeadlineExceeded, "jj-daemon call timed out").with_errno(libc::EIO)
@@ -669,7 +690,7 @@ impl CasClient for GrpcCasClient {
             let mut data = Vec::new();
             loop {
                 let chunk = match tokio::time::timeout(self.timeout, stream.message()).await {
-                    Err(_) => return Err(deadline_error()),
+                    Err(_) => return Err(deadline_error().with_source(Silent)),
                     Ok(Err(status)) => return Err(status_to_vfs_error(&status)),
                     Ok(Ok(None)) => return Ok(data),
                     Ok(Ok(Some(chunk))) => chunk.data,
@@ -711,7 +732,8 @@ impl CasClient for GrpcCasClient {
             fetch_deadline(self.timeout, Some(size)),
             self.handoff(workspace, repo_path, file_id),
         );
-        match handoff.await.unwrap_or_else(|_| Ok(Err(deadline_error()))) {
+        let handoff = handoff.await.unwrap_or_else(|_| Ok(Err(deadline_error())));
+        match handoff {
             Ok(result) => result,
             Err(error) => {
                 tracing::debug!(

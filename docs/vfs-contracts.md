@@ -104,9 +104,9 @@ per 64 KiB of the file, or after 1 h when the size is unknown.
 
 | Request during a slow fetch | Guarantee with a free worker |
 | --- | --- |
-| On another file or directory | It completes |
+| On another file or directory | It completes. A download may wait for its turn |
 | `fstat` or a cached read of the same file | It completes |
-| A second read that needs the same bytes | It waits for its own fetch, within the same deadline |
+| A second read that needs the same bytes | It waits for the fetch that is under way and uses the result, or fails as that did |
 | Checkout of another path | It completes |
 | Checkout of the file being read | Open. It should complete without waiting for the fetch, but waits today, see below |
 
@@ -114,13 +114,28 @@ When every worker waits for a fetch, no new request starts until one fetch
 ends. One slow read does this with one worker, eight do it with eight. The
 deadlines above bound the wait. Test both settings.
 
+The backends for core_vfs download one file once, however many programs read
+it. At most 8 files up to 512 KiB and 8 larger ones are downloaded at a time,
+and at most 6 of the larger ones may have more than 16 MiB. The next ones wait
+for their turn. So when jj-daemon stands still, a read there fails after two
+deadlines, one for its turn and one for its download, and some reads of huge
+files after three. The [Workspace](../crates/jjfsd/src/core_backends/workspace.rs)
+states the exact bounds.
+
+If 16 or more reads of one size class wait for objects that jj-daemon sends
+nothing for, and no other download of that class moves, the reads queued behind
+them fail with `EIO` after two call deadlines, although their own objects may be
+available. jjfsd can't tell a few stuck objects from a dead link: jj-daemon is
+silent in both cases.
+
 * **Core gap:** `VfsCore::read` keeps the inode locked while the backend
   reads. A fetch there blocks `fstat`, a second reader and a checkout of
   that file.
 * **Consumer approach:** fetch before calling the core, with no core lock
-  held. Take the lock again and use the bytes if the file still has the same
-  object ID, origin path and size. Otherwise discard them.
-* **Evidence:** still to be proven. Two questions are open. Linux keeps the
+  held. Take the lock again and use the bytes if the content was not replaced
+  meanwhile. Otherwise discard them.
+* **Evidence:** the first two rows hold in [tests without a mount](../crates/jjfsd/src/core_backends/file/tests.rs).
+  For a checkout, two questions are open. Linux keeps the
   page of a pending read locked, so a checkout that invalidates it waits for
   the read, whatever the core does. A checkout also needs a way to cancel
   the fetch.
@@ -163,6 +178,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [FileBackend](../crates/core_vfs/src/core_vfs/backends/file_backend.rs)
   * [InMemoryFile in in_memory_file.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_file.rs)
   * [StaticFile in static_file.rs](../crates/core_vfs/src/core_vfs/backends/static_file.rs)
+  * [FileBinding in file.rs](../crates/jjfsd/src/core_backends/file.rs)
 * [FsObserver](../crates/core_vfs/src/core_vfs/fs_observer.rs)
   * No production implementor yet.
 * [InodeIdAllocator](../crates/core_vfs/src/core_vfs/inode_id_allocator.rs)
@@ -170,6 +186,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [SequentialInodeIdAllocator in inode_id_allocator.rs](../crates/core_vfs/src/core_vfs/inode_id_allocator.rs)
 * [SymlinkBackend](../crates/core_vfs/src/core_vfs/backends/symlink_backend.rs)
   * [InMemorySymlink in in_memory_symlink.rs](../crates/core_vfs/src/core_vfs/backends/in_memory_symlink.rs)
+  * [SymlinkBinding in symlink.rs](../crates/jjfsd/src/core_backends/symlink.rs)
 * [VfsResultExt](../crates/core_vfs/src/core_vfs/error.rs)
   * [Result in error.rs](../crates/core_vfs/src/core_vfs/error.rs)
   * Blanket implementation for Result with an error convertible to VfsError.
@@ -178,8 +195,7 @@ The external fuser trait and the local Filesystem trait have separate rows.
 
 * [BackingFiles](../crates/core_vfs_fuse/src/passthrough.rs)
   * [FilesystemOperations in fuser_adapter.rs](../crates/core_vfs_reimpl/src/fuser_adapter.rs)
-* [Clock](../crates/core_vfs_reimpl/src/clock.rs)
-  * [RealClock in clock.rs](../crates/core_vfs_reimpl/src/clock.rs)
+* [Clock](../crates/core_vfs_reimpl/src/clock.rs), the one of the target core
 * [DirectoryBackend](../crates/core_vfs_reimpl/src/backends/directory_backend.rs)
   * [HydratingDirectoryBackend in hydrating_directory_backend.rs](../crates/core_vfs_reimpl/src/hydrating_directory_backend.rs)
   * [VirtualDirectory in virtual_dir.rs](../crates/core_vfs_reimpl/src/virtual_dir.rs)
@@ -307,6 +323,7 @@ can be a short outage. It must never cause a permanent failure.
 | Failed fetch | Today | Target |
 | --- | --- | --- |
 | File content | Every read that needs a fetch fails for 1 s with the same error, then the next one fetches again | The same |
+| Size, symlink target, or content of the wrong length | Not remembered. The next call asks again | The same |
 | Tree, `Unavailable` or `DeadlineExceeded` | Fails for 1 s, then the next call fetches again | The same |
 | Tree, any other kind | Fails until a checkout updates the directory or jjfsd restarts | Fails for 1 s, then the next call fetches again |
 

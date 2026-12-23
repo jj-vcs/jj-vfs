@@ -30,10 +30,14 @@
 //!   jjfsd may call it while jj-daemon waits on a `SnapshotResult`.
 //! * **Versioning:** [`check_compatible`] decides whether a peer's `Hello` is
 //!   accepted. Only the major version matters.
+//! * **Content socket:** [`content`] frames the messages jj-daemon and jjfsd
+//!   exchange outside gRPC, to hand over a descriptor of a cached file.
 //! * **Building:** needs no `protoc`. Regenerating does: run
 //!   `JJFSD_PROTO_REGENERATE=1 cargo test -p jjfsd-proto`.
 
 use tonic::Status;
+
+pub mod content;
 
 /// Generated messages and stubs of package `jjfsd.v1alpha`.
 pub mod v1alpha {

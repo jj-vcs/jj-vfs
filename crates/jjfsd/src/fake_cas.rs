@@ -64,6 +64,8 @@ pub enum Rpc {
     WriteFile,
     ReadSymlink,
     WriteSymlink,
+    /// A handoff on the content socket; only with [`FakeCas::serve_content`].
+    OpenContent,
 }
 
 /// One logged call. `workspace` and `repo_path` are `None` for RPCs that
@@ -87,6 +89,7 @@ pub struct CallCounts {
     pub write_file: u64,
     pub read_symlink: u64,
     pub write_symlink: u64,
+    pub open_content: u64,
     /// Bytes all `ReadFile` calls returned; not a call, so not in `total`.
     pub read_file_bytes: u64,
 }
@@ -101,6 +104,7 @@ impl CallCounts {
             + self.write_file
             + self.read_symlink
             + self.write_symlink
+            + self.open_content
     }
 }
 
@@ -159,7 +163,12 @@ struct State {
     read_file_extra: Vec<u8>,
     /// `(offset, length)` of every answered `ReadFile`, in order.
     read_ranges: Vec<(u64, Option<u64>)>,
+    /// What `open_content` answers for a file's content, if set.
+    serve_content: Option<ServeContent>,
 }
+
+/// See [`FakeCas::serve_content`].
+pub type ServeContent = Box<dyn Fn(&[u8]) -> Option<std::fs::File> + Send + Sync>;
 
 /// In-memory content store implementing [`CasClient`].
 pub struct FakeCas {
@@ -187,6 +196,7 @@ impl FakeCas {
                 read_file_cap: None,
                 read_file_extra: Vec::new(),
                 read_ranges: Vec::new(),
+                serve_content: None,
             }),
         }
     }
@@ -256,6 +266,13 @@ impl FakeCas {
         self.state().read_file_extra = extra.to_vec();
     }
 
+    /// Makes `open_content` count and log its calls, and answer what `serve`
+    /// returns for the file's content. Without it, `open_content` answers
+    /// `None` and is not counted, as a jj-daemon without a content socket.
+    pub fn serve_content(&self, serve: ServeContent) {
+        self.state().serve_content = Some(serve);
+    }
+
     /// Makes every later call to `rpc` fail with `error` (still counted and
     /// logged) until [`Self::clear_error`].
     pub fn inject_error(&self, rpc: Rpc, error: VfsError) {
@@ -294,6 +311,7 @@ impl FakeCas {
             Rpc::WriteFile => &mut calls.write_file,
             Rpc::ReadSymlink => &mut calls.read_symlink,
             Rpc::WriteSymlink => &mut calls.write_symlink,
+            Rpc::OpenContent => &mut calls.open_content,
         } += 1;
         state.log.push(CallRecord {
             rpc,
@@ -394,6 +412,27 @@ impl CasClient for FakeCas {
         state.calls.read_file_bytes += bytes.len() as u64;
         state.read_ranges.push((offset, length));
         Ok(bytes)
+    }
+
+    async fn open_content(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        _size: u64,
+    ) -> VfsResult<Option<std::fs::File>> {
+        if self.state().serve_content.is_none() {
+            return Ok(None);
+        }
+        // An injected error stands for content jj-daemon could not fetch.
+        let state = self.begin(Rpc::OpenContent, Some(workspace), Some(repo_path))?;
+        let Ok(content) = state.files.get(file_id.as_bytes(), "file") else {
+            return Ok(None);
+        };
+        Ok(state
+            .serve_content
+            .as_ref()
+            .and_then(|serve| serve(content)))
     }
 
     async fn write_file(

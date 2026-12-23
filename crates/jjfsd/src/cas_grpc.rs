@@ -37,6 +37,18 @@
 //!   retry them: `Unavailable` for `UNAVAILABLE` and for any status tonic built
 //!   from a local transport error (a broken connection, whatever its code),
 //!   `DeadlineExceeded` for a deadline, `Internal` for the rest.
+//! * `open_content` makes one handoff on the content socket (see the proto): it
+//!   connects to jj-daemon's socket path, symlinks resolved, with `.content`
+//!   appended, with the same trust checks, and gives each frame the call
+//!   deadline (a `pending` reply restarts it) and the whole handoff the
+//!   [`fetch_deadline`] of the file's size. The content could not be fetched,
+//!   and `ReadFile` would wait for it again, on an `error` reply, which fails
+//!   with the errno `ReadFile` gives its status, and on a missed deadline of a
+//!   reply or of the handoff, which fails with errno `EIO`. A reply with a
+//!   descriptor other than `file`, `file` without exactly one, a descriptor
+//!   whose length is not the reply's size, or any other failure closes the
+//!   connection and gives `None`, as `use_read_file` does: the caller reads
+//!   with `ReadFile`.
 //! * Sets `max_decoding_message_size` to `jjfsd_proto::MAX_MESSAGE_BYTES`.
 //! * `read_tree` sends `page_size` and the token through and fails with
 //!   `Internal` (EIO) on an entry name that is not one path component;
@@ -68,6 +80,7 @@ use hyper_util::rt::TokioIo;
 use jjfsd_proto::MAX_CHUNK_BYTES;
 use jjfsd_proto::MAX_MESSAGE_BYTES;
 use jjfsd_proto::PROTOCOL_VERSION;
+use jjfsd_proto::content;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
 use opentelemetry::context::FutureExt as _;
@@ -214,6 +227,9 @@ fn euid() -> u32 {
 /// A [`crate::cas::CasClient`] that talks to jj-daemon.
 pub struct GrpcCasClient {
     channel: Channel,
+    /// jj-daemon's socket as given: the content socket is derived from it on
+    /// every handoff, so a moved jj-daemon is found as on a reconnect.
+    socket: PathBuf,
     timeout: Duration,
     /// Data bytes every `write_file` has queued on its request stream.
     queued_upload_bytes: Arc<AtomicU64>,
@@ -229,11 +245,12 @@ impl GrpcCasClient {
     /// Like [`Self::connect`], with another per-call deadline (for tests).
     pub async fn connect_with_timeout(socket: &Path, timeout: Duration) -> VfsResult<Self> {
         let socket: PathBuf = socket.to_owned();
+        let connector_socket = socket.clone();
         // The URI is ignored: the connector always dials the socket.
         let endpoint = Endpoint::try_from("http://[::]:50051")
             .map_err(|err| VfsError::eio(format!("bad endpoint: {err}")))?;
         let connecting = endpoint.connect_with_connector(tower::service_fn(move |_: Uri| {
-            let socket = socket.clone();
+            let socket = connector_socket.clone();
             async move { Ok::<_, std::io::Error>(TokioIo::new(connect_trusted(&socket).await?)) }
         }));
         let channel = tokio::time::timeout(timeout, connecting)
@@ -253,6 +270,7 @@ impl GrpcCasClient {
             })?;
         let client = Self {
             channel,
+            socket,
             timeout,
             queued_upload_bytes: Arc::default(),
         };
@@ -302,6 +320,96 @@ impl GrpcCasClient {
             Err(_) => Err(deadline_error()),
         }
     }
+}
+
+impl GrpcCasClient {
+    /// One handoff on the content socket (see the proto). `Ok(Ok(None))`
+    /// when jj-daemon answers `use_read_file`; `Ok(Err)` when it answers
+    /// `error` (with the errno of its status), sends nothing for a whole
+    /// call deadline after the request, or the handoff deadline passes
+    /// (`EIO`).
+    async fn handoff(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        size: u64,
+    ) -> std::io::Result<VfsResult<Option<std::fs::File>>> {
+        use jjfsd_proto::v1alpha::open_content_response::Reply;
+
+        let socket = content::socket_path(&std::fs::canonicalize(&self.socket)?);
+        let stream = within(self.timeout, connect_trusted(&socket)).await?;
+        let request = v1alpha::OpenContentRequest {
+            workspace: proto_workspace(workspace),
+            repo_path: repo_path.to_owned(),
+            file_id: file_id.as_bytes().to_vec(),
+        };
+        within(self.timeout, content::write_frame(&stream, &request, None)).await?;
+        let replies = async {
+            loop {
+                // Each frame has the deadline: a `pending` restarts it.
+                // jj-daemon sends one within a tick of any progress, so
+                // silence for a whole deadline is a download that doesn't
+                // move, which `ReadFile` would fail on too.
+                let frame = tokio::time::timeout(
+                    self.timeout,
+                    content::read_frame::<v1alpha::OpenContentResponse>(
+                        &stream,
+                        content::MAX_RESPONSE_BYTES,
+                        1,
+                    ),
+                );
+                let Ok(frame) = frame.await else {
+                    return Ok(Err(deadline_error()));
+                };
+                let (response, fds) = frame?;
+                let mut fds = fds.into_iter();
+                match (response.reply, fds.next(), fds.next()) {
+                    (Some(Reply::Pending(_)), None, None) => {}
+                    (Some(Reply::UseReadFile(_)), None, None) => return Ok(Ok(None)),
+                    (Some(Reply::Error(error)), None, None) => {
+                        let status = Status::new(Code::from(error.code), error.message);
+                        return Ok(Err(status_to_vfs_error(&status)));
+                    }
+                    (Some(Reply::File(reply)), Some(fd), None) => {
+                        let file = std::fs::File::from(fd);
+                        let length = file.metadata()?.len();
+                        if length != reply.size {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "a descriptor of {length} bytes for a file of {}",
+                                    reply.size
+                                ),
+                            ));
+                        }
+                        return Ok(Ok(Some(file)));
+                    }
+                    // The extra descriptors close when `fds` drops.
+                    (reply, first, second) => {
+                        let count = usize::from(first.is_some()) + usize::from(second.is_some());
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("a reply {reply:?} with {count} or more descriptors"),
+                        ));
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(fetch_deadline(self.timeout, Some(size)), replies)
+            .await
+            .unwrap_or_else(|_| Ok(Err(deadline_error())))
+    }
+}
+
+/// `io` under `timeout`; a missed deadline is `TimedOut`.
+async fn within<T>(
+    timeout: Duration,
+    io: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(timeout, io)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 fn deadline_error() -> VfsError {
@@ -551,6 +659,24 @@ impl CasClient for GrpcCasClient {
         tokio::time::timeout(fetch_deadline(self.timeout, size), fetch)
             .await
             .unwrap_or_else(|_| Err(deadline_error()))
+    }
+
+    async fn open_content(
+        &self,
+        workspace: &WorkspaceRef,
+        repo_path: &str,
+        file_id: &FileId,
+        size: u64,
+    ) -> VfsResult<Option<std::fs::File>> {
+        match self.handoff(workspace, repo_path, file_id, size).await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::debug!(
+                    "no descriptor of {repo_path} on jj-daemon's content socket: {error}"
+                );
+                Ok(None)
+            }
+        }
     }
 
     async fn write_file(

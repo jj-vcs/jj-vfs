@@ -31,6 +31,7 @@ use core_vfs::core_vfs::types::FileType;
 
 use super::Missing;
 use super::NotLocal;
+use super::directory::Times;
 use super::inode_states::Registration;
 use super::order::NodeGuard;
 use super::order::NodeState;
@@ -63,8 +64,8 @@ enum Body {
 
 struct Inner {
     body: Body,
-    /// Every time field: the clock at the first `getattr`, then fixed.
-    time: Option<SystemTime>,
+    /// The clock at the first `getattr`, until a change sets them.
+    times: Option<Times>,
     /// The time that is stored for after a restart.
     recorded: Option<SystemTime>,
     /// It has lost its name.
@@ -89,7 +90,7 @@ impl SymlinkState {
                 "symlink",
                 Inner {
                     body,
-                    time,
+                    times: time.map(Times::all),
                     recorded: time,
                     unlinked: false,
                 },
@@ -130,7 +131,8 @@ impl SymlinkState {
     /// [`Self::time_recorded`] once it is.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeSymlink, SystemTime)>> {
         let inner = self.lock()?;
-        let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
+        let time = inner.times.map(|times| times.mtime);
+        let Some(time) = time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
         Ok(match &inner.body {
@@ -186,27 +188,42 @@ impl SymlinkBackend for SymlinkBinding {
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
         let mut inner = self.state.lock()?;
         let size = self.target(&inner)?.len() as u64;
-        let time = *inner.time.get_or_insert_with(|| context.clock.now());
+        let now = || Times::all(context.clock.now());
+        let times = *inner.times.get_or_insert_with(now);
         Ok(BackendAttr {
             size,
             blksize: 4096,
-            atime: time,
-            mtime: time,
-            ctime: time,
+            atime: times.atime,
+            mtime: times.mtime,
+            ctime: times.ctime,
             perm: 0o777,
             kind: FileType::Symlink,
         })
     }
 
+    /// Sets the times, for as long as this jjfsd serves the symlink. It has no
+    /// mode of its own, and jj records neither.
     fn setattr(
         &mut self,
-        _context: &FsContext<'_>,
+        context: &FsContext<'_>,
         _size: Option<u64>,
-        _atime: Option<SystemTime>,
-        _mtime: Option<SystemTime>,
-        _ctime: Option<SystemTime>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
         _perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        Err(read_only())
+        let states = self.registration.states();
+        if states.is_none_or(|states| states.overlay().is_none()) {
+            return Err(read_only());
+        }
+        {
+            let mut inner = self.state.lock()?;
+            let now = context.clock.now();
+            let times = inner.times.get_or_insert_with(|| Times::all(now));
+            times.atime = atime.unwrap_or(times.atime);
+            times.mtime = mtime.unwrap_or(times.mtime);
+            times.ctime = ctime.unwrap_or(now);
+        }
+        self.getattr(context)
     }
 }

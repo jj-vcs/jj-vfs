@@ -544,6 +544,20 @@ impl Workspace {
         self.serve(move |workspace| workspace.change(|core| core.mknod(&op, parent, &name, mode)))
     }
 
+    /// Makes the symlink `name` in `parent`. `EINVAL` if `target` is not UTF-8.
+    pub fn symlink(
+        self: &Arc<Self>,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        target: &OsStr,
+    ) -> Reply<EntryResult> {
+        let (op, name, target) = (*op, OsString::from(name), OsString::from(target));
+        self.serve(move |workspace| {
+            workspace.change(|core| core.symlink(&op, parent, &name, &target))
+        })
+    }
+
     /// Makes the empty directory `name` in `parent`.
     pub fn mkdir(
         self: &Arc<Self>,

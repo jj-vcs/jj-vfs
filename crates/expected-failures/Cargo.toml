@@ -1,0 +1,11 @@
+[package]
+name = "expected-failures"
+description = "A #[test] for running a file of tests a second time, with a list of those that fail there"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+doctest = false

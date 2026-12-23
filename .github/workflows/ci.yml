@@ -81,7 +81,9 @@ jobs:
       # to /tmp itself beyond 40 bytes).
       - name: Make a temporary directory for the tests
         id: fuse-tmp
-        run: echo "dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)" >> "$GITHUB_OUTPUT"
+        run: |
+          dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Run Tests
         env:
@@ -211,7 +213,9 @@ jobs:
 
       - name: Make a temporary directory for the tests
         id: fuse-tmp
-        run: echo "dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)" >> "$GITHUB_OUTPUT"
+        run: |
+          dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Run the conformance test
         env:

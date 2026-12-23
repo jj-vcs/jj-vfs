@@ -21,13 +21,23 @@ export LC_ALL=C
 # The table to read; a test of this script can name another.
 table=${FUSE_MOUNTS_TABLE:-/proc/mounts}
 
+# $1 escaped as /proc/mounts escapes a mountpoint: a backslash, space, tab or
+# newline is \NNN, its octal code.
+escape() {
+  local path=${1//\\/\\134}
+  path=${path// /\\040}
+  path=${path//$'\t'/\\011}
+  printf '%s' "${path//$'\n'/\\012}"
+}
+
 # The mountpoints of the FUSE file systems under $1: type fuse, fuse.<name>
 # or fuseblk, but not fusectl, the control file system at
 # /sys/fs/fuse/connections. A mountpoint stays escaped as in /proc/mounts (a
-# space is \040).
+# space is \040). The directory goes to awk through the environment, which,
+# unlike -v, doesn't read escapes in it.
 mounts() {
-  awk -v dir="$1" '
-    BEGIN { sub(/\/+$/, "", dir) }
+  FUSE_MOUNTS_DIR=$(escape "$1") awk '
+    BEGIN { dir = ENVIRON["FUSE_MOUNTS_DIR"]; sub(/\/+$/, "", dir) }
     $3 ~ /^fuse(\.|blk$|$)/ && index($2 "/", dir "/") == 1 { print $2 }
   ' "$table" | sort -u
 }

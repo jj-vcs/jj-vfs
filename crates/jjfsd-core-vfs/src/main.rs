@@ -27,9 +27,10 @@
 //!   leave the tree of `@` alone. A checkout to another tree is refused (see
 //!   [`ReadOnlyControl`]).
 //! * **The kernel keeps what it read:** names, attributes, symlink targets and
-//!   pages, so reading again costs no request. That is right without a single
-//!   invalidation because the mount shows one tree from its start to its end.
-//!   Errors are never kept.
+//!   pages, so reading again costs no request. A mount for reading only shows
+//!   one tree from its start to its end, so nothing has to be invalidated. With
+//!   `--writable` whatever changes something that the kernel did not ask for
+//!   says so (see [`kernel`] and [`mounted`]). Errors are never kept.
 //! * **The end:** a signal, an unmount from outside, an abort of the FUSE
 //!   connection, or the end of the `Control` stream. The mount leaves the tree
 //!   at once. Programs that still use it are served until the last one lets go,
@@ -38,13 +39,13 @@
 //! * **Exit status:** 0 after a stop, 1 after an error, 2 for a bad command
 //!   line. With `--writable` also `jjfsd`'s 3: changes are left behind.
 //! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
-//!   jjfsd left in the state directory, too, and the kernel caches nothing.
-//!   Files can change, and files, directories and symlinks can be made,
-//!   removed, renamed and linked. A snapshot reports that, and a checkout
-//!   brings another tree (see [`WorkspaceControl`]). The end gives jj-daemon
-//!   time to take the changes, waits for the programs without a limit, and says
-//!   what is left (see [`WritableStop`]). While jj-daemon has another version
-//!   of jj-lib, it takes no changes. Unfinished are the caches.
+//!   jjfsd left in the state directory, too. Files can change, and files,
+//!   directories and symlinks can be made, removed, renamed and linked. A
+//!   snapshot reports that, and a checkout brings another tree (see
+//!   [`WorkspaceControl`]). The end gives jj-daemon time to take the changes,
+//!   waits for the programs without a limit, and says what is left (see
+//!   [`WritableStop`]). While jj-daemon has another version of jj-lib, the
+//!   mount takes no changes. Unfinished: not every acceptance test passes yet.
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod kernel;
@@ -380,9 +381,9 @@ fn serve(
             &invalidator,
         ),
         State::Writable(_) => Session::mount(
-            Arc::new(ReadWrite::new(mounted, WAIT_LIMITS)),
+            Arc::new(ReadWrite::invalidated(mounted, WAIT_LIMITS)),
             &mount,
-            &SessionConfig::with_long_waits(NAME, workers),
+            &SessionConfig::invalidated(NAME, workers),
             &invalidator,
         ),
     };
@@ -400,10 +401,7 @@ fn serve(
         if writable.is_some() { "read-write" } else { "read-only" }
     );
     if writable.is_some() {
-        tracing::warn!(
-            "--writable is unfinished: the kernel caches nothing, so files cannot be read while \
-             jj-daemon is away"
-        );
+        tracing::warn!("--writable is unfinished: not every acceptance test passes with it yet");
     }
 
     let (exit, gone) = runtime.block_on(async {

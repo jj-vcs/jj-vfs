@@ -61,6 +61,7 @@ use super::inode_states::Registration;
 use super::read_only;
 use super::symlink::SymlinkState;
 use crate::classify::GITIGNORE_NAME;
+use crate::classify::OVERLAY_GENERATION;
 use crate::classify::index_error;
 use crate::local_file::LocalFile;
 use crate::name_rules::EntryChange;
@@ -346,8 +347,9 @@ impl DirectoryBinding {
         };
         recorded.map_err(|error| index_error(&error))?;
         new.overlay.test_point("symlink:recorded");
-        let node = Node::Symlink(Arc::new(SymlinkState::local(target.to_owned())));
         let change = (!new.ignored).then(|| new.overlay.record_mutation());
+        let state = SymlinkState::local(target.to_owned(), change.unwrap_or(OVERLAY_GENERATION));
+        let node = Node::Symlink(Arc::new(state));
         self.show(new, node, entry, change)
     }
 

@@ -677,6 +677,50 @@ impl Both<'_> {
     }
 }
 
+/// Where nothing has the name yet. Otherwise the core and the kernel look first
+/// what is there.
+#[test]
+fn nothing_gets_the_name_of_the_marker_on_a_read_only_mount() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let (root, _) = read_support::fixture(&env.cas);
+    let old = legacy_core(&env, root.clone());
+    let new = Target::with_root(&env, root);
+    let (ws, op) = (&new.workspace, &new.op);
+    let (file, marker): (&OsStr, &OsStr) = ("a.txt".as_ref(), ".jj".as_ref());
+    let theirs = old.lookup(user(), LegacyIno::ROOT, file).unwrap().ino;
+    let LookupResult::Found(ours) = wait(ws.lookup(op, InodeId::ROOT, file)).unwrap() else {
+        panic!("the file is not there");
+    };
+    let link = (
+        errno(wait(ws.link(op, ours.attr.ino, InodeId::ROOT, marker))),
+        errno(old.link(user(), theirs, LegacyIno::ROOT, marker)),
+    );
+    let (flags, old_flags) = (
+        core_vfs::core_vfs::types::RenameFlags::empty(),
+        core_vfs_reimpl::types::RenameFlags::new(0),
+    );
+    let rename = (
+        errno(wait(ws.rename(
+            op,
+            InodeId::ROOT,
+            file,
+            InodeId::ROOT,
+            marker,
+            flags,
+        ))),
+        errno(old.rename(
+            user(),
+            LegacyIno::ROOT,
+            file,
+            LegacyIno::ROOT,
+            marker,
+            old_flags,
+        )),
+    );
+    let refused = (Some(libc::EPERM), Some(libc::EPERM));
+    assert_eq!([link, rename], [refused, refused]);
+}
+
 /// Whole attributes of every node, listings with their dot entries, a name
 /// that is absent, and every change that is refused.
 #[test]

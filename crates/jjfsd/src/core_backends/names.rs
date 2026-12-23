@@ -386,6 +386,8 @@ impl DirectoryBinding {
     /// is ignored, too. The core has looked whether the name is free, and has
     /// the locks of both.
     pub(super) fn link(&self, name: &OsStr, child: InodeId, kind: FileType) -> VfsResult<()> {
+        // First, so that it is the same without changes.
+        check_name(name, self.ino() == InodeId::ROOT)?;
         let (states, overlay) = self.changes()?;
         if name.len() > NAME_MAX {
             return Err(VfsError::from_errno(libc::ENAMETOOLONG));

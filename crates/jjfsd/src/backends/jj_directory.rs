@@ -64,15 +64,8 @@ use crate::classify::take_next_class;
 use crate::marker::MARKER_NAME;
 use crate::marker::MarkerConfig;
 use crate::marker::marker_directory;
+pub use crate::nodes::JjNotHydrated;
 use crate::overlay::Overlay;
-
-/// What an unhydrated directory remembers: where its tree is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JjNotHydrated {
-    /// The directory's path in the committed tree, passed to `read_tree`.
-    pub origin_path: String,
-    pub tree_id: TreeId,
-}
 
 /// Reads the tree into a `VirtualDirectory`. It takes the `CasClient` and
 /// the `WorkspaceRef` from the context's extensions (see `cas`). A named

@@ -37,6 +37,7 @@ use super::MountId;
 use super::OwnMount;
 use super::Ran;
 use super::UNIQUE_ID;
+use super::Whereabouts;
 use super::helpers;
 use super::places;
 use super::run_one_helper;
@@ -155,6 +156,17 @@ fn a_connection_ends_with_the_one_who_serves_it() {
 /// Whether our mount, made at `/ours`, is hidden: `lines` are the paths that
 /// have its numbers, and `elsewhere` is what a look at another path says.
 fn hidden(lines: &[&str], top: Option<MountId>, elsewhere: impl Fn() -> io::Result<bool>) -> bool {
+    let (device, connection) = connection();
+    drop(device);
+    look_elsewhere(lines, top, connection, elsewhere) == Whereabouts::Hidden
+}
+
+fn look_elsewhere(
+    lines: &[&str],
+    top: Option<MountId>,
+    connection: Connection,
+    elsewhere: impl Fn() -> io::Result<bool>,
+) -> Whereabouts {
     let mounts: String = lines
         .iter()
         .map(|path| format!("132 42 0:95 / {path} rw - fuse x rw\n"))
@@ -162,10 +174,9 @@ fn hidden(lines: &[&str], top: Option<MountId>, elsewhere: impl Fn() -> io::Resu
     let ours = OwnMount {
         path: "/ours".into(),
         id: OURS,
-        // Not asked: these numbers tell mounts apart.
-        connection: connection().1,
+        connection,
     };
-    ours.is_hidden(mounts.as_bytes(), top, |path| {
+    ours.elsewhere(mounts.as_bytes(), top, |path| {
         assert_ne!(path, Path::new("/ours"), "that one is covered");
         elsewhere()
     })
@@ -199,6 +210,25 @@ fn a_mount_elsewhere_that_cannot_be_looked_at_is_not_ours() {
     for errno in [libc::EACCES, libc::ENOENT] {
         let elsewhere = || Err(io::Error::from_raw_os_error(errno));
         assert!(!hidden(&["/a"], None, elsewhere), "{errno}");
+    }
+}
+
+/// Its numbers are ours alone while our connection lives. After that nobody can
+/// tell whose it is, and that is not the same as gone.
+#[test]
+fn a_mount_elsewhere_that_cannot_be_looked_at_is_ours_or_unknown() {
+    for errno in [libc::EACCES, libc::ENOENT] {
+        let look = |lines: &[&str], connection| {
+            let elsewhere = || Err(io::Error::from_raw_os_error(errno));
+            look_elsewhere(lines, None, connection, elsewhere)
+        };
+        let (device, connection) = connection();
+        assert_eq!(look(&["/a"], connection.clone()), Whereabouts::Hidden);
+        assert_eq!(look(&[], connection.clone()), Whereabouts::Gone);
+        drop(device);
+        assert_eq!(look(&["/a"], connection.clone()), Whereabouts::Unknown);
+        // It is known that this one is ours.
+        assert_eq!(look(&["/a", "/ours"], connection), Whereabouts::Hidden);
     }
 }
 

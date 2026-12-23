@@ -50,6 +50,7 @@ use common::config;
 use common::fusermount;
 use common::mount_entry;
 use common::read_direct;
+use core_vfs_fuse::Detached;
 use core_vfs_fuse::Session;
 use core_vfs_fuse::TransportError;
 
@@ -321,17 +322,54 @@ fn a_detach_says_that_the_mount_is_gone_while_it_is_in_use() {
         done.send((gone, session)).unwrap();
     });
     let (gone, mut session) = detached.recv_timeout(PATIENCE).unwrap();
-    assert!(gone.unwrap());
+    assert_eq!(gone.unwrap(), Detached::Gone);
     assert_eq!(mount_entry(&at.path), None);
 
     let (_second, other) = mount(&at);
     let theirs = mount_entry(&at.path);
-    assert!(session.detach().unwrap(), "ours is still gone");
+    assert_eq!(session.detach().unwrap(), Detached::Gone, "still");
     drop(user);
     end(session, Session::join).unwrap();
     assert_eq!(mount_entry(&at.path), theirs);
     assert_eq!(read_direct(&at.path.join("file")).unwrap(), b"hello");
     end(other, Session::unmount).unwrap();
+}
+
+/// Ours is in the tree, but at a place that nobody can look at. While it lives
+/// its numbers are ours alone, so it is not taken for gone, nor waited for.
+#[test]
+fn a_live_mount_that_cannot_be_looked_at_is_not_gone() {
+    if !can_mount() {
+        return;
+    }
+    let _alone = alone();
+    let at = MountPoint::new();
+    if at.owner.0 != 0 {
+        return in_a_namespace("a_live_mount_that_cannot_be_looked_at_is_not_gone");
+    }
+    let parent = at.path.join("..").canonicalize().unwrap();
+    let moved = parent.with_extension("moved");
+    let empty = MountPoint::new();
+    let (_fs, mut session) = mount(&at);
+    fs::rename(&parent, &moved).unwrap();
+    let cover = Command::new("mount")
+        .arg("--bind")
+        .args([&empty.path, &moved])
+        .status();
+    assert!(cover.unwrap().success());
+    let hidden = session.detach();
+    let uncovered = Command::new("umount").arg(&moved).status();
+    assert!(uncovered.unwrap().success());
+    fs::rename(&moved, &parent).unwrap();
+    assert!(
+        matches!(&hidden, Err(TransportError::LeftBehind { .. })),
+        "{hidden:?}"
+    );
+    // The session goes on, and one that can be seen can be unmounted.
+    assert_eq!(read_direct(&at.path.join("file")).unwrap(), b"hello");
+    assert_eq!(session.detach().unwrap(), Detached::Gone);
+    end(session, Session::join).unwrap();
+    assert_eq!(mount_entry(&at.path), None);
 }
 
 /// Stops a session whose mount is gone, and whose numbers went to a mount of

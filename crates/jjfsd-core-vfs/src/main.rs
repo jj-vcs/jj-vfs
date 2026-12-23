@@ -48,6 +48,7 @@ use clap::FromArgMatches as _;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::vfs_core::VfsCore;
+use core_vfs_fuse::Detached;
 use core_vfs_fuse::Invalidator;
 use core_vfs_fuse::ReadOnly;
 use core_vfs_fuse::Session;
@@ -347,7 +348,7 @@ async fn finish(
     signals: &mut Signals,
 ) -> VfsResult<()> {
     let (done, mut finished) = oneshot::channel();
-    let (left_the_tree, detached) = oneshot::channel();
+    let (unmounted, detached) = oneshot::channel();
     // A thread of its own, not one of the runtime: it can block for hours, and
     // the runtime must not wait for it at the end.
     std::thread::Builder::new()
@@ -355,11 +356,14 @@ async fn finish(
         .spawn(move || {
             let detached = if limit.is_some() {
                 session.detach()
+            } else if gone {
+                Ok(Detached::Gone)
             } else {
-                Ok(gone)
+                Ok(Detached::Dead)
             };
-            if let Ok(true) = detached {
-                let _ = left_the_tree.send(());
+            // A dead one is still to be removed, by `join`.
+            if let Ok(detached @ (Detached::Gone | Detached::Unknown)) = detached {
+                let _ = unmounted.send(detached);
             }
             // Nobody listens once the wait was cut short.
             let _ = done.send(detached.and_then(|_| session.join()));
@@ -399,7 +403,9 @@ async fn finish(
     tokio::select! {
         biased;
         result = &mut finished => return ended(result),
-        Ok(()) = detached => {}
+        Ok(detached) = detached => if detached == Detached::Unknown {
+            tracing::warn!("cannot tell whether the mount has left the tree");
+        },
         () = tokio::time::sleep(DETACH_WAIT) => return Err(left()),
     }
     tracing::warn!("{why}; programs that still use the mount lose their files");

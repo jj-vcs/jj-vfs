@@ -209,7 +209,7 @@ fn rustix_unlink(path: &Path) -> io::Result<()> {
     rustix::fs::unlink(path).map_err(io::Error::from)
 }
 
-fn kill(mut jjfsd: Jjfsd) {
+pub fn kill(mut jjfsd: Jjfsd) {
     jjfsd.kill().unwrap();
 }
 

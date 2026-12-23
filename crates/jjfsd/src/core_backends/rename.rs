@@ -34,6 +34,8 @@
 //!   or not at all. That is `EXDEV`, but the default jjfsd does it.
 //! * **Hard links:** a name moves only to where it is ignored, too. Everything
 //!   else is `EXDEV`, and `mv` copies.
+//! * **Reserved names:** what is not ignored gets none (see
+//!   [`check_reserved`]).
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -53,6 +55,7 @@ use super::inode_states::Node;
 use super::names::Before;
 use super::names::NAME_MAX;
 use super::names::unlinked;
+use crate::classify::Classifier;
 use crate::classify::GITIGNORE_NAME;
 use crate::classify::RenamedEntry;
 use crate::classify::index_error;
@@ -138,6 +141,16 @@ impl InodeStates {
     fn is_renaming(&self) -> Option<bool> {
         self.renaming().as_ref().map(|renaming| renaming.done)
     }
+}
+
+/// `EXDEV` if something that is not ignored, and stays that wherever it goes,
+/// would get a reserved name: jj-daemon refuses a snapshot that reports one,
+/// with all other changes in it. `mv` makes a copy then, which is ignored.
+fn check_reserved(classifier: &Classifier, ignored: bool, to: &Before<'_>) -> VfsResult<()> {
+    if ignored || !classifier.is_reserved(&to.path()) {
+        return Ok(());
+    }
+    Err(errno(libc::EXDEV))
 }
 
 /// The rules of the directory `dir` do not count while this is held, as its
@@ -228,6 +241,7 @@ impl DirectoryBinding {
         let ino = INodeNo::from(moved);
         target_dir.check_links(to.0, &overlay, &states, &new, (ino, is_dir))?;
         let was_ignored = classifier.is_ignored_node(ino);
+        check_reserved(classifier, was_ignored, &new)?;
         let stays = was_ignored && {
             // As the default one, which has taken both names away by now.
             let _source = WithoutRules::of(&overlay, from.0, &from.1);
@@ -328,7 +342,9 @@ impl DirectoryBinding {
             let is_dir = entries[at].1 == FileType::Directory;
             let ino = INodeNo::from(entries[at].0);
             dirs[there].check_links(dir, overlay, states, before, (ino, is_dir))?;
-            stay[at] = classifier.is_ignored_node(ino) && {
+            let was_ignored = classifier.is_ignored_node(ino);
+            check_reserved(classifier, was_ignored, before)?;
+            stay[at] = was_ignored && {
                 // As the default one, which has taken both names away by now.
                 let _rules = places
                     .each_ref()

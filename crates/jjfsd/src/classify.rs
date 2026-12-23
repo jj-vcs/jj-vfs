@@ -389,7 +389,13 @@ struct BaseRules {
     known: bool,
 }
 
+/// The names that jj records at no depth, for a file, a directory or a symlink:
+/// jj-daemon refuses a snapshot with one of them in a path.
+const RESERVED_NAMES: [&str; 2] = [".git", ".jj"];
+
 struct State {
+    /// See [`Classifier::ignore_reserved_names`].
+    ignores_reserved: bool,
     base: BaseRules,
     base_version: u64,
     dirs: HashMap<INodeNo, DirInfo>,
@@ -557,6 +563,7 @@ impl Classifier {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State {
+                ignores_reserved: false,
                 // No excludes until the first `Settings`, and "not ignored" is
                 // a doubt until then, so nothing is promoted on a guess.
                 // jjfsd mounts only after them, so a real start never runs
@@ -610,6 +617,18 @@ impl Classifier {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// From now on everything at or below a [reserved name](RESERVED_NAMES) is
+    /// ignored, whatever the rules and the tree say. Without this a snapshot
+    /// reports it, and jj-daemon refuses that snapshot.
+    pub fn ignore_reserved_names(&self) {
+        self.state().ignores_reserved = true;
+    }
+
+    /// Whether `path` is ignored because of [`Self::ignore_reserved_names`].
+    pub fn is_reserved(&self, path: &str) -> bool {
+        path.split('/').any(|name| RESERVED_NAMES.contains(&name)) && self.state().ignores_reserved
     }
 
     /// Sets the rules that apply before every `.gitignore` (the excludes of
@@ -3125,8 +3144,16 @@ impl Classifier {
             let Some(path) = Self::chain_to_root(&state, dir) else {
                 return Verdict::Doubt;
             };
+            let dir_path = path.last().map_or("", |(path, _)| path.as_str());
+            if state.ignores_reserved
+                && dir_path
+                    .split('/')
+                    .chain([name])
+                    .any(|part| RESERVED_NAMES.contains(&part))
+            {
+                return Verdict::Ignored;
+            }
             if let Some(chain) = Self::cached(&state, dir, &path) {
-                let dir_path = path.last().map_or("", |(path, _)| path.as_str());
                 return Self::trusted(
                     Self::answer(&chain, dir_path, name, is_dir),
                     state.base.known,
@@ -3327,6 +3354,13 @@ impl Classifier {
         reader: CleanReader<'_>,
         tracked: &dyn Fn(&str) -> Option<bool>,
     ) -> bool {
+        let tracked = &|path: &str| {
+            if self.is_reserved(path) {
+                Some(false)
+            } else {
+                tracked(path)
+            }
+        };
         let asked = self.state().asked;
         let mut work: Vec<INodeNo> = {
             let mut state = self.state();

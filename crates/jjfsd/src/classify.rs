@@ -2690,42 +2690,7 @@ impl Classifier {
             state.retained.retain(|_, (.., kept)| kept != target);
             state.retained_links.retain(|_, (.., kept)| kept != target);
         }
-        if is_ignored {
-            Self::drop_name(state, *ino, from);
-            if let Some(node) = state.ignored.get_mut(ino) {
-                node.names.push(to.clone());
-            }
-            state.kids.entry(to.0).or_default().insert(*ino);
-        }
-        if *is_dir {
-            state.dirs.entry(*ino).or_default().link = Some(to.clone());
-            // Everything below it has a new path.
-            state.chains.clear();
-            Self::move_retained_links(state, &old, &new);
-            let below = format!("{old}/");
-            for (path, ..) in state.retained.values_mut() {
-                if let Some(rest) = path.strip_prefix(&below) {
-                    *path = format!("{new}/{rest}");
-                }
-            }
-            if !is_ignored {
-                // What is in it may be ignored differently there.
-                Self::ask(state);
-            }
-        } else {
-            for (path, _, kept) in state.retained.values_mut() {
-                if kept == ino {
-                    path.clone_from(&new);
-                }
-            }
-            let mut links = state.retained_links.iter();
-            let link = links.find(|(_, (.., kept))| kept == ino);
-            if let Some(path) = link.map(|(path, _)| path.clone())
-                && let Some(kept) = state.retained_links.remove(&path)
-            {
-                state.retained_links.insert(new.clone(), kept);
-            }
-        }
+        Self::relocate(state, &[(entry, &old, &new)]);
         for dir in lost_a_kid {
             Self::forget_emptied(state, dir);
         }
@@ -2735,6 +2700,114 @@ impl Classifier {
             self.unmark(*ino);
         }
         Ok((old, new))
+    }
+
+    /// Makes `one` and `other` change places, as [`Self::rename`] makes a
+    /// rename: `other` comes from where `one` goes, and the other way round.
+    /// Returns the path that `one` had, and the one that it has now.
+    ///
+    /// The append has up to three lines. One of the two is set aside in
+    /// between, under a path that names both places. So a start that finds only
+    /// the first line or two puts everything back, or finishes the exchange.
+    pub(crate) fn exchange(
+        &self,
+        one: &RenamedEntry,
+        other: &RenamedEntry,
+    ) -> io::Result<(String, String)> {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let no_place = || io::Error::other("a directory has no known place");
+        let old = Self::child_path(state, one.from.0, &one.from.1).ok_or_else(no_place)?;
+        let new = Self::child_path(state, one.to.0, &one.to.1).ok_or_else(no_place)?;
+        let journal = state.journal.as_mut();
+        let journal = journal.ok_or_else(|| io::Error::other("there is no index"))?;
+        // As in a rename.
+        let ends = [(one, &old, &new), (other, &new, &old)].map(|(entry, from, to)| {
+            let ends = state.ignored.contains_key(&entry.ino) && entry.is_dir && !entry.stays;
+            (ends && !journal.holds_below(from)).then(|| to.clone())
+        });
+        let mv = |from: &str, to: &str| Change::Mv(from.to_owned(), to.to_owned());
+        let lines = match [&old, &new].map(|path| journal.holds_at_or_below(path)) {
+            [true, true] => {
+                let aside = aside_path(one.ino.as_u64(), &old, Some(&new));
+                vec![mv(&old, &aside), mv(&new, &old), mv(&aside, &new)]
+            }
+            [true, false] => vec![mv(&old, &new)],
+            [false, true] => vec![mv(&new, &old)],
+            [false, false] => Vec::new(),
+        };
+        if !lines.is_empty() {
+            journal.changes_ahead(&lines)?;
+            state.index_lines += lines.len();
+        }
+        for path in ends.into_iter().flatten() {
+            Self::journal_rm(state, Some(path));
+        }
+
+        let entries = [one, other];
+        let leave = entries.map(|entry| state.ignored.contains_key(&entry.ino) && !entry.stays);
+        Self::relocate(state, &[(one, &old, &new), (other, &new, &old)]);
+        for dir in [one.from.0, one.to.0] {
+            Self::forget_emptied(state, dir);
+        }
+        Self::settle_discards(state);
+        drop(guard);
+        for (entry, _) in entries.iter().zip(leave).filter(|(_, leaves)| *leaves) {
+            self.unmark(entry.ino);
+        }
+        Ok((old, new))
+    }
+
+    /// Gives each entry its new name here, all at once. Its old path and its
+    /// new one are with it.
+    fn relocate(state: &mut State, moves: &[(&RenamedEntry, &str, &str)]) {
+        let is_ignored =
+            |state: &State, entry: &RenamedEntry| state.ignored.contains_key(&entry.ino);
+        for (entry, ..) in moves {
+            if is_ignored(state, entry) {
+                Self::drop_name(state, entry.ino, &entry.from);
+            }
+        }
+        let mut asks = false;
+        for (entry, ..) in moves {
+            let to = &entry.to;
+            if let Some(node) = state.ignored.get_mut(&entry.ino) {
+                node.names.push(to.clone());
+                state.kids.entry(to.0).or_default().insert(entry.ino);
+            }
+            if entry.is_dir {
+                state.dirs.entry(entry.ino).or_default().link = Some(to.clone());
+                // Everything below it has a new path.
+                state.chains.clear();
+                asks |= !is_ignored(state, entry);
+            }
+        }
+        // Where the changed file or symlink `kept`, which was at `path`, is
+        // now.
+        let moved = |path: &str, kept: INodeNo| {
+            moves.iter().find_map(|(entry, old, new)| {
+                if !entry.is_dir {
+                    return (kept == entry.ino).then(|| (*new).to_owned());
+                }
+                let rest = path.strip_prefix(old)?.strip_prefix('/')?;
+                Some(format!("{new}/{rest}"))
+            })
+        };
+        for (path, _, kept) in state.retained.values_mut() {
+            if let Some(there) = moved(path, *kept) {
+                *path = there;
+            }
+        }
+        if !state.retained_links.is_empty() {
+            let links = std::mem::take(&mut state.retained_links).into_iter();
+            state.retained_links = links
+                .map(|(path, link)| (moved(&path, link.2).unwrap_or(path), link))
+                .collect();
+        }
+        if asks {
+            // What is in it may be ignored differently there.
+            Self::ask(state);
+        }
     }
 
     /// Takes the name `(dir, name)` from the overlay entry `ino`.

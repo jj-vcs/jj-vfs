@@ -108,7 +108,7 @@ read-only candidate refuses a checkout to another tree, and does not start on
 a state directory with unsaved changes or ignored files. Its hidden
 `--writable` is unfinished: it does start there and serves what is in the
 directory. Files can change on it, and files, directories and symlinks can be
-made, removed and renamed. It refuses every exchange, link, snapshot and
+made, removed and renamed. It refuses every hard link, snapshot and
 checkout. The target is a library that depends on neither fuser nor the legacy crate. Today it
 depends on both, and the shared start-up code returns the legacy error type. So
 review alone keeps a candidate off the legacy code.
@@ -581,8 +581,8 @@ crash. Expect a comparison with it to differ here.
 * **Cost:** the record is written with the exclusive guard and the inode locks
   held, so the whole mount waits for that write at every change of an ignored
   name. The inode store asks its callers to drop inode locks before blocking
-  journal I/O. One appended line has no sync. An exchange replaces the index
-  file and syncs the file and its directory. Measure both on a slow disk.
+  journal I/O. One appended line has no sync. An exchange is one append of up
+  to three lines. Measure both on a slow disk.
 * **What the core could offer:** a prepare step that knows both names and can
   fail, then a commit that cannot, with a rollback in between.
 
@@ -606,8 +606,16 @@ The prototype refuses with `EXDEV` what one index record can't describe:
 The candidate makes these renames, as today's jjfsd does. Every new or changed
 file has a record there, so one index line describes them too. Both give `EXDEV`
 only when a hard-linked ignored name, alone or in a directory, would move to a
-name that is not ignored or to `.gitignore`. `mv` copies after `EXDEV`. An
-exchange is still refused.
+name that is not ignored or to `.gitignore`. `mv` copies after `EXDEV`.
+
+The candidate also gives `EXDEV` for an exchange of something as in the tree
+with something new or changed. Only one of them has a record. So after a crash
+the other one would be there twice, or not at all. Today's jjfsd makes this
+exchange. Few programs exchange names, and they have to handle `EXDEV`.
+
+An exchange can put a directory at a name where the tree has a file. After a
+crash the file of the tree is back there, and what was in the directory is in
+`lost-*`, as with today's jjfsd.
 
 ### Expected differences
 

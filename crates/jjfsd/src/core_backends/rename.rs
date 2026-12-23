@@ -60,6 +60,7 @@ use crate::classify::GITIGNORE_NAME;
 use crate::classify::RenamedEntry;
 use crate::classify::index_error;
 use crate::name_rules::already_exists;
+use crate::name_rules::check_name;
 use crate::overlay::Overlay;
 
 /// The rename that the core is asked for.
@@ -200,7 +201,7 @@ impl DirectoryBinding {
 
     /// Makes the rename that is announced. Returns the inode that moved.
     fn rename(&self) -> VfsResult<InodeId> {
-        let (states, overlay) = self.changes()?;
+        let states = self.states()?;
         let gone = || VfsError::internal("no rename is announced");
         let (from, to, exchange) = {
             let renaming = states.renaming();
@@ -211,6 +212,11 @@ impl DirectoryBinding {
                 renaming.exchange,
             )
         };
+        // First, so that it is the same without changes.
+        for (dir, name) in [&from, &to] {
+            check_name(name, *dir == InodeId::ROOT)?;
+        }
+        let (_, overlay) = self.changes()?;
         if exchange {
             return Self::exchange(&states, &overlay, [from, to]);
         }

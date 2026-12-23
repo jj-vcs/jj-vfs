@@ -108,6 +108,7 @@ use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
 use crate::read_only::WriteGate;
+use crate::settling::CountsChanges;
 use crate::snapshot::ChangesLeft;
 use crate::snapshot::count_and_record_changes;
 use crate::snapshot::has_changes;
@@ -174,6 +175,12 @@ impl JjControlHandler {
             self.overlay.mark_clean(generation);
         }
         Ok(left)
+    }
+}
+
+impl CountsChanges for JjControlHandler {
+    fn changes_left(&self) -> VfsResult<ChangesLeft> {
+        JjControlHandler::changes_left(self)
     }
 }
 

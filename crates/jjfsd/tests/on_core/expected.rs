@@ -44,8 +44,9 @@ impl std::fmt::Display for Why {
     }
 }
 
-const STAGING: Why = ByHand("the bytes are in `overlay/data`, not in `staging`");
-const ORIGINS: Why = ByHand("the index has the path of every file, so there is no `origins`");
+const STAGING: Why = ByHand("the bytes are in `overlay/data`, not in `staging`. See `records`");
+const ORIGINS: Why =
+    ByHand("the index has the path of every file, so there is no `origins`. See `records`");
 const SERVED_AGAIN: Why = Documented(
     "a new file that no snapshot has taken is served again after a crash, so an exchange that is \
      complete but for its last line is completed",
@@ -124,7 +125,7 @@ const SYMLINK_ORIGINS: Why = ByHand(
 const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     (
         "write_directories::a_renamed_file_is_not_an_orphan",
-        ByHand("deletes bytes with the inode store"),
+        ByHand("deletes bytes with the inode store. See `records`"),
     ),
     (
         "write_directories::an_unlinked_open_file_keeps_its_staging_file_until_released",
@@ -145,7 +146,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_manifest::a_path_with_a_tab_is_escaped", ORIGINS),
     (
         "write_manifest::a_snapshot_writes_every_change_with_its_staging_file",
-        Fault("the manifest names `staging/<file>`, but the bytes are in `overlay/data/<file>`"),
+        ORIGINS,
     ),
     (
         "write_manifest::a_walk_that_finds_nothing_forgets_the_paths",
@@ -153,7 +154,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ),
     (
         "write_manifest::counting_what_a_stop_leaves_behind_writes_the_manifest",
-        Fault("the manifest names `staging/<file>`, but the bytes are in `overlay/data/<file>`"),
+        ORIGINS,
     ),
     (
         "write_manifest::every_staging_file_notes_what_it_was_made_for",

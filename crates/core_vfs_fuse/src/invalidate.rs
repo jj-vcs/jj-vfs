@@ -113,6 +113,8 @@ enum Invalidation {
     /// Nothing to forget: a wait for the lookups in this directory.
     Lookups(InodeId),
     Attributes(InodeId),
+    /// Attributes, and so many bytes of data from an offset on.
+    Data(InodeId, i64, i64),
     /// Attributes and data. For a directory, its cached listing.
     Inode(InodeId),
 }
@@ -234,6 +236,22 @@ impl Invalidator {
     /// its entries.
     pub fn inode(&self, ino: InodeId) {
         self.record(Invalidation::Inode(ino));
+    }
+
+    /// The same for `len` bytes of the data from `offset` on, and the rest of
+    /// their pages. The kernel first writes back what programs have stored in
+    /// what it forgets through a mapping. So this leaves alone what they have
+    /// stored elsewhere in the file.
+    pub fn data(&self, ino: InodeId, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        match (i64::try_from(offset), i64::try_from(len)) {
+            (Ok(from), Ok(len)) if from.checked_add(len).is_some() => {
+                self.record(Invalidation::Data(ino, from, len));
+            }
+            _ => self.inode(ino),
+        }
     }
 
     /// Waits until the kernel took everything recorded before this call.
@@ -375,6 +393,7 @@ impl Invalidator {
                 Invalidation::Entry(parent, name) => target.entry(*parent, name),
                 Invalidation::Lookups(parent) => target.entry(*parent, OsStr::new(NO_NAME)),
                 Invalidation::Attributes(ino) => target.inode(*ino, -1, 0),
+                Invalidation::Data(ino, offset, len) => target.inode(*ino, *offset, *len),
                 Invalidation::Inode(ino) => target.inode(*ino, 0, -1),
             };
             queue = self.queue();
@@ -393,6 +412,7 @@ impl Invalidator {
                     let (Invalidation::Entry(ino, _)
                     | Invalidation::Lookups(ino)
                     | Invalidation::Attributes(ino)
+                    | Invalidation::Data(ino, ..)
                     | Invalidation::Inode(ino)) = next;
                     queue.refused = Some((queue.delivered, ino, error));
                 }

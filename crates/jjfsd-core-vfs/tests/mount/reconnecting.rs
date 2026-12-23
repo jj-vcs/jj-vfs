@@ -22,22 +22,32 @@ use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use jjfsd_proto::v1alpha::ControlAttach;
 use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
 
+use crate::checkouts::checkout;
+use crate::checkouts::with_changes;
 use crate::fixture::Tree;
+use crate::grpc_common::Session;
 use crate::grpc_common::SettingsReply;
 use crate::jjfsd_guard::Jjfsd;
 use crate::snapshots::attached;
+use crate::snapshots::excluding;
+use crate::snapshots::reported;
+use crate::snapshots::snapshot;
 use crate::stopping::SOON;
 use crate::stopping::until_detached;
 use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
+use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::exit_within;
 use crate::subject::mounted_source;
 use crate::subject::stop_and_hear_of;
+use crate::subject::stop_with;
 use crate::writable::attach_announces;
+use crate::writable::command;
 use crate::writable::start;
 use crate::writing::kill;
 
@@ -201,4 +211,147 @@ fn a_write_after_it_decided_to_end_is_refused_or_told_of() {
             }
         }
     }
+}
+
+async fn attach(session: &mut Session) -> ControlAttach {
+    match session.next().await.msg {
+        Some(FromJjfsd::Attach(attach)) => attach,
+        other => panic!("no attach: {other:?}"),
+    }
+}
+
+/// Waits for the announcement of a change, and returns whether it says that
+/// jjfsd is stopping.
+async fn announced(session: &mut Session) -> bool {
+    match session.next().await.msg {
+        Some(FromJjfsd::WorkspaceDirty(dirty)) => dirty.stopping,
+        other => panic!("no announcement: {other:?}"),
+    }
+}
+
+/// jj-daemon has the snapshot, but the stream breaks before the checkout that
+/// follows. A write comes in between. jj-daemon goes on with the checkout on
+/// the new stream if the attach shows that jjfsd still has all it reported.
+#[test]
+fn a_checkout_can_follow_a_snapshot_on_the_next_stream() {
+    if !can_mount() {
+        return;
+    }
+    let base = Tree::new().file("a.txt", "alpha").file("b.txt", "beta");
+    let mut server = Server::new(&base);
+    let root = base.load(&server.daemon.fake);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let first = server.runtime.block_on(attach(&mut session));
+    assert_eq!(first.root_tree_id, root);
+    fs::write(place.mount().join("a.txt"), "edited").unwrap();
+    let result = snapshot(&server, &mut session).unwrap();
+    assert_eq!(reported(&server, &result).len(), 1);
+
+    session.break_stream();
+    fs::write(place.mount().join("b.txt"), "later").unwrap();
+    let mut session = server.runtime.block_on(server.daemon.next_session());
+    let again = server.runtime.block_on(attach(&mut session));
+    assert_eq!(again, first);
+    assert_eq!(again.capabilities, ["checkout.keep_paths"]);
+    assert!(!server.runtime.block_on(announced(&mut session)));
+
+    let next = with_changes(&server, &base, &result).load(&server.daemon.fake);
+    let keep_after = Some(result.snapshot_gen);
+    checkout(&server, &mut session, &next, keep_after, &[]).unwrap();
+    let text = |name: &str| fs::read_to_string(place.mount().join(name)).unwrap();
+    assert_eq!(text("a.txt"), "edited");
+    assert_eq!(text("b.txt"), "later");
+    let result = snapshot(&server, &mut session).unwrap();
+    assert_eq!(result.base_root_tree_id, next);
+    let left = reported(&server, &result);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left["b.txt"].0, "later");
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+}
+
+/// There was nothing to save at the signal, so the stop waits only for a
+/// program that uses the unmounted files. That one writes after jj-daemon went.
+#[test]
+fn a_write_during_a_stop_is_saved_if_jj_daemon_comes_back() {
+    if !can_mount() {
+        return;
+    }
+    let base = Tree::new().file("a.txt", "alpha");
+    for comes_back in [true, false] {
+        let mut server = Server::new(&base);
+        let place = Place::new();
+        let mut command = command(&place, &server);
+        command.args(["--shutdown-wait", "20"]);
+        let mut ours = place.start_command(Which::CoreVfs, &mut command);
+        attached(&mut server);
+        let dir = fs::File::open(place.mount()).unwrap();
+        ours.sigterm();
+        until_detached(&place);
+        server.daemon.stop();
+        let late = format!("/proc/self/fd/{}/late.txt", dir.as_raw_fd());
+        if !comes_back {
+            // Until it has noticed.
+            std::thread::sleep(Duration::from_secs(1));
+            fs::write(late, "late").unwrap();
+            drop(dir);
+            let status = exit_within(&mut ours, SOON);
+            let log = place.log();
+            assert_eq!(status.code(), Some(3), "{log}");
+            let said = log.matches("unmounting with 1 change ").count();
+            assert_eq!(said, 1, "{log}");
+            server.daemon.restart();
+            let ours = start(&place, &server);
+            let late = fs::read_to_string(place.mount().join("late.txt"));
+            assert_eq!(late.unwrap(), "late");
+            kill(ours);
+            continue;
+        }
+        server.daemon.restart();
+        let mut session = server.runtime.block_on(server.daemon.next_session());
+        server.runtime.block_on(attach(&mut session));
+        fs::write(late, "late").unwrap();
+        assert!(server.runtime.block_on(announced(&mut session)));
+        drop(dir);
+        let result = snapshot(&server, &mut session).unwrap();
+        assert_eq!(reported(&server, &result)["late.txt"].0, "late");
+        let next = with_changes(&server, &base, &result).load(&server.daemon.fake);
+        let keep_after = Some(result.snapshot_gen);
+        checkout(&server, &mut session, &next, keep_after, &[]).unwrap();
+        let status = exit_within(&mut ours, SOON);
+        assert_eq!(status.code(), Some(0), "{}", place.log());
+    }
+}
+
+/// While jj-daemon was away, the user changed the excludes, which alone ignored
+/// a new file. The default jjfsd announces nothing then.
+#[test]
+fn a_file_that_new_excludes_do_not_ignore_is_announced() {
+    if !can_mount() {
+        return;
+    }
+    let mut server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let settings = |server: &Server, rules: &str| {
+        *server.daemon.fake.settings_default.lock().unwrap() = Some(excluding(rules));
+    };
+    settings(&server, "my.*\n");
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    server.runtime.block_on(attach(&mut session));
+    fs::write(place.mount().join("my.secret"), "key").unwrap();
+    let silent = server
+        .runtime
+        .block_on(async { session.silent_for(Duration::from_secs(1)).await });
+    assert!(silent, "an ignored file");
+
+    settings(&server, "*.other\n");
+    session.break_stream();
+    let mut session = server.runtime.block_on(server.daemon.next_session());
+    server.runtime.block_on(attach(&mut session));
+    server.runtime.block_on(announced(&mut session));
+    let result = snapshot(&server, &mut session).unwrap();
+    assert_eq!(reported(&server, &result)["my.secret"].0, "key");
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }

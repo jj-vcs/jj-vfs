@@ -55,14 +55,18 @@
 //!   huge file waits for `n / 6 + 1` other huge ones before it joins the queue
 //!   of the large ones. Reads of one file come one after the other, and without
 //!   a descriptor each window is a download of its own.
-//! * **When the connection has ended,** [`Workspace::cancel_pending`] ends
-//!   every wait. A cancelled fetch leaves no failure standing and keeps
-//!   nothing.
+//! * **Three things end a wait early.** [`Pending::canceller`] ends one answer:
+//!   the session that asked is over. A replacement of the content ends its
+//!   fetches, and the operation goes on with the new content.
+//!   [`Workspace::cancel_pending`] ends all, at the end of the process. A
+//!   cancelled fetch leaves no failure standing and keeps nothing, and the next
+//!   request that waited for it fetches again.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::future::Future;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -141,6 +145,21 @@ pub struct ObjectSource {
     cancelled: CancellationToken,
 }
 
+/// The [`ObjectSource`] for one request.
+pub(super) struct RequestSource<'a> {
+    source: &'a ObjectSource,
+    /// Fires once nobody waits for this answer any more.
+    cancelled: &'a CancellationToken,
+}
+
+impl Deref for RequestSource<'_> {
+    type Target = ObjectSource;
+
+    fn deref(&self) -> &ObjectSource {
+        self.source
+    }
+}
+
 impl ObjectSource {
     pub fn new(
         cas: Arc<dyn CasClient>,
@@ -158,35 +177,65 @@ impl ObjectSource {
         }
     }
 
+    /// For the fetches of one request, which `cancelled` ends.
+    pub(super) fn for_request<'a>(&'a self, cancelled: &'a CancellationToken) -> RequestSource<'a> {
+        RequestSource {
+            source: self,
+            cancelled,
+        }
+    }
+}
+
+impl RequestSource<'_> {
     /// Waits for `fetch`, called with no lock held. Every call to jj-daemon has
     /// its deadline in the [`CasClient`]. There is no limit here: each fetch
     /// blocks the thread of its caller, and what it brings is small. Content
     /// takes a turn besides.
     ///
-    /// [`Workspace::cancel_pending`] drops the fetch where it waits. So a fetch
-    /// changes no state itself: its caller does, with what it returns. The
-    /// error says that, and nothing else, so the caller must pass it on, also
+    /// `None` once `replaced` fires: the node has other content now. The caller
+    /// looks again.
+    ///
+    /// A cancel, too, drops the fetch where it waits. So a fetch changes no
+    /// state itself: its caller does, with what it returns. The error says that
+    /// it was cancelled, and nothing else, so the caller must pass it on, also
     /// if another request has brought meanwhile what this one was for.
-    pub(super) fn fetch<T>(&self, fetch: impl Future<Output = T>) -> VfsResult<T> {
+    pub(super) fn fetch<T>(
+        &self,
+        replaced: &CancellationToken,
+        fetch: impl Future<Output = T>,
+    ) -> VfsResult<Option<T>> {
+        self.wait(replaced.run_until_cancelled(fetch))
+    }
+
+    /// The same for what no replacement ends.
+    pub(super) fn wait<T>(&self, wait: impl Future<Output = T>) -> VfsResult<T> {
         HeldLock::check_none();
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
+                () = self.source.cancelled.cancelled() => Err(cancelled()),
                 () = self.cancelled.cancelled() => Err(cancelled()),
-                fetched = fetch => Ok(fetched),
+                done = wait => Ok(done),
             }
         })
     }
 
+    fn check(&self) -> VfsResult<()> {
+        if self.source.cancelled.is_cancelled() || self.cancelled.is_cancelled() {
+            return Err(cancelled());
+        }
+        Ok(())
+    }
+
     /// Waits until no other request holds `fetching`, called with no lock held.
     /// Who holds it fetches; dropping the guard lets the next one go on, after
-    /// a panic too.
-    /// [`Workspace::cancel_pending`] ends this wait and the fetch it waits for.
+    /// a panic or a cancel too. No token of the content is needed: a
+    /// replacement ends the fetch that this waits for.
     pub(super) fn alone<'a>(
         &self,
         fetching: &'a tokio::sync::Mutex<()>,
     ) -> VfsResult<tokio::sync::MutexGuard<'a, ()>> {
-        self.fetch(fetching.lock())
+        self.wait(fetching.lock())
     }
 }
 
@@ -204,6 +253,8 @@ pub enum Reply<T> {
 pub struct Pending<T> {
     kind: PendingKind,
     run: Box<dyn FnOnce() -> VfsResult<T> + Send>,
+    /// Fires once nobody waits for it any more.
+    cancelled: CancellationToken,
 }
 
 /// What a [`Pending`] may wait for, all the way to its answer, as long as the
@@ -243,9 +294,16 @@ impl<T> Pending<T> {
         self.kind
     }
 
+    /// Ends this answer, and no other, with the kind `Cancelled`: where it
+    /// waits, or at once if it runs later.
+    pub fn canceller(&self) -> impl FnOnce() + Send + 'static {
+        let cancelled = self.cancelled.clone();
+        move || cancelled.cancel()
+    }
+
     /// Fetches what is missing and answers. Blocks for as long as jj-daemon
-    /// takes, or until [`Workspace::cancel_pending`], so it must not run in
-    /// async code nor under a lock.
+    /// takes, or until a cancel, so it must not run in async code nor under a
+    /// lock.
     pub fn run(self) -> VfsResult<T> {
         (self.run)()
     }
@@ -495,9 +553,9 @@ impl Workspace {
     /// it waits, and every one that is run later at once. Nothing takes it
     /// back.
     ///
-    /// For the moment when nobody can receive an answer any more: the
-    /// connection has ended. Not for an unmount, after which programs with an
-    /// open file are still served.
+    /// For the end of the process. The end of one session is no reason:
+    /// [`Pending::canceller`] ends what that asked for, and jjfsd's own work
+    /// goes on.
     pub fn cancel_pending(&self) {
         self.source.cancelled.cancel();
     }
@@ -523,9 +581,12 @@ impl Workspace {
             Step::Done(result) => Reply::Ready(result),
             Step::Fetch(fetch) => {
                 let workspace = Arc::clone(self);
+                let cancelled = CancellationToken::new();
+                let request = cancelled.clone();
                 Reply::Pending(Pending {
                     kind: kind(&fetch),
-                    run: Box::new(move || workspace.finish(&call, handle, fetch)),
+                    cancelled,
+                    run: Box::new(move || workspace.finish(&call, handle, fetch, &request)),
                 })
             }
         }
@@ -536,23 +597,21 @@ impl Workspace {
         call: &impl Fn(&Self) -> VfsResult<T>,
         handle: Option<(InodeId, FileHandle)>,
         mut fetch: Fetch,
+        cancelled: &CancellationToken,
     ) -> VfsResult<T> {
+        let source = self.source.for_request(cancelled);
         let mut held = Held::new();
         let wanted = || handle.is_none_or(|(ino, fh)| self.is_open(ino, fh));
         for _ in 0..TRIES {
             // Here too: what was missing may have come from another operation.
-            if self.source.cancelled.is_cancelled() {
-                return Err(cancelled());
-            }
+            source.check()?;
             match fetch {
-                Fetch::Size(state) => state.fetch_size(&self.source)?,
-                Fetch::Target(state) => state.fetch_target(&self.source)?,
+                Fetch::Size(state) => state.fetch_size(&source)?,
+                Fetch::Target(state) => state.fetch_target(&source)?,
                 Fetch::Listing(ino, state) => {
-                    state.load(ino, &self.states, &self.source, &self.guard)?;
+                    state.load(ino, &self.states, &source, &self.guard)?;
                 }
-                Fetch::Content(state, plan) => {
-                    held = state.fetch_content(plan, &self.source, wanted)?
-                }
+                Fetch::Content(state, plan) => held = state.fetch_content(plan, &source, wanted)?,
             }
             match self.step(call, &mut held) {
                 Step::Done(result) => return result,
@@ -626,7 +685,7 @@ fn content_kind(fetch: &Fetch) -> PendingKind {
 }
 
 fn cancelled() -> VfsError {
-    VfsError::cancelled("the connection has ended").with_errno(libc::EIO)
+    VfsError::cancelled("nobody waits for the answer any more").with_errno(libc::EIO)
 }
 
 fn gave_up() -> VfsError {

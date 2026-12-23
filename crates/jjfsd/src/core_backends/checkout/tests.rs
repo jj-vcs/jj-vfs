@@ -363,6 +363,39 @@ fn a_name_that_becomes_another_kind_is_another_inode() {
     assert!(files.snapshot().unwrap().entries.is_empty());
 }
 
+/// A lookup asks for the size of the file that had the name, and that fails.
+#[test]
+fn a_name_that_moved_on_does_not_keep_the_error_of_the_old_inode() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(Files::start_with(dir.path(), |cas| {
+        let mut unsized_file = file(cas, "untold", b"old");
+        if let TreeEntryKind::File { size, .. } = &mut unsized_file.kind {
+            *size = None;
+        }
+        vec![unsized_file]
+    }));
+    let cas = files.cas();
+    cas.inject_error(Rpc::StatFile, VfsError::eio("no size"));
+    let hold = files.f.daemon.hold(|rpc, _| rpc == Rpc::StatFile);
+    let (sender, looked_up) = mpsc::channel();
+    let asked = files.clone();
+    std::thread::spawn(move || {
+        let (ws, op) = (&asked.f.workspace, &asked.f.op);
+        let _ = sender.send(ws.lookup(op, InodeId::ROOT, "untold".as_ref()).wait());
+    });
+    hold.wait_for(1);
+    let inside = files.tree(&[("x", "x")], &[]);
+    let root = cas.insert_tree(vec![TreeEntry {
+        name: "untold".to_owned(),
+        kind: TreeEntryKind::Tree { tree_id: inside },
+    }]);
+    files.checkout(&root, None).unwrap();
+    drop(hold);
+    // It began before the checkout, so it may still have the old error.
+    let _ = looked_up.recv_timeout(SOON).expect("it still waits");
+    assert_eq!(files.content("untold/x"), "x");
+}
+
 #[test]
 fn a_broken_entry_fails_the_checkout_and_is_named() {
     let dir = tempfile::tempdir().unwrap();

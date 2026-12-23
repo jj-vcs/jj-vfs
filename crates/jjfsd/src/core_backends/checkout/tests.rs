@@ -135,6 +135,32 @@ impl KernelCaches for Kernel {
     }
 }
 
+impl KernelCaches for Arc<Kernel> {
+    fn entry(&self, parent: InodeId, name: &OsStr) {
+        (**self).entry(parent, name);
+    }
+
+    fn lookups(&self, parent: InodeId) {
+        (**self).lookups(parent);
+    }
+
+    fn attributes(&self, ino: InodeId) {
+        (**self).attributes(ino);
+    }
+
+    fn inode(&self, ino: InodeId) {
+        (**self).inode(ino);
+    }
+
+    fn refused(&self) -> Option<InodeId> {
+        (**self).refused()
+    }
+
+    fn flush(&self, limit: Duration) -> VfsResult<()> {
+        (**self).flush(limit)
+    }
+}
+
 const NO_LIMIT: Waits<'static> = Waits {
     reads_may_take: Duration::from_millis(20),
     is_awaited: &|| true,

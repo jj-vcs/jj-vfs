@@ -31,6 +31,7 @@ use super::checkout::Waits;
 use super::start::LOOK_MAY_TAKE;
 use super::workspace::Workspace;
 use crate::cas::TreeId;
+use crate::checkout::Invalidations;
 use crate::control::ControlFailure;
 use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
@@ -38,13 +39,22 @@ use crate::overlay::Overlay;
 use crate::settings::Settings;
 use crate::settling::NextStart;
 
+/// How long a snapshot that gave a name of a hard link a file of its own waits
+/// for the kernel to hear of it. Then it fails, and the next one waits again.
+const SPLITS_MAY_TAKE: Duration = Duration::from_secs(5);
+
 /// The [`ControlHandler`] of a mount with `--writable`.
 pub struct WorkspaceControl {
     workspace: Arc<Workspace>,
     overlay: Arc<Overlay>,
     kernel: Box<dyn KernelCaches>,
+    /// What the kernel has not heard of yet for sure. Only one snapshot runs at
+    /// a time, so its lock is held while that waits.
+    split: Mutex<Invalidations>,
     /// See [`READS_MAY_TAKE`].
     reads_may_take: Duration,
+    /// See [`SPLITS_MAY_TAKE`].
+    splits_may_take: Duration,
     /// Whether jj-daemon still waits for the answer to the running request.
     is_awaited: AtomicBool,
     look: Arc<Mutex<Look>>,
@@ -98,7 +108,9 @@ impl WorkspaceControl {
             workspace,
             overlay,
             kernel,
+            split: Mutex::default(),
             reads_may_take: READS_MAY_TAKE,
+            splits_may_take: SPLITS_MAY_TAKE,
             is_awaited: AtomicBool::new(true),
             look: Arc::default(),
         }
@@ -140,14 +152,29 @@ impl WorkspaceControl {
         self.reads_may_take = limit;
         self
     }
+
+    /// Has a snapshot wait another time for the kernel.
+    #[must_use]
+    pub fn with_splits_that_take(mut self, limit: Duration) -> Self {
+        self.splits_may_take = limit;
+        self
+    }
 }
 
 impl ControlHandler for WorkspaceControl {
     fn snapshot(&self) -> Result<SnapshotOutcome, ControlFailure> {
         let outcome = self.workspace.snapshot();
         // Names that it split off a file are inodes of their own now.
-        let split = self.overlay.take_invalidations();
-        self.workspace.tell_later(&*self.kernel, &split);
+        let mut split = self.split.lock().unwrap_or_else(PoisonError::into_inner);
+        split.merge(self.overlay.take_invalidations());
+        let told = self
+            .workspace
+            .tell_split(&*self.kernel, &split, self.splits_may_take);
+        // Kept after a failure, for the next one: that has nothing to split.
+        let outcome = outcome.and_then(|outcome| told.map(|()| outcome));
+        if outcome.is_ok() {
+            *split = Invalidations::default();
+        }
         outcome.map_err(|error| ControlFailure::Internal(error.to_string()))
     }
 

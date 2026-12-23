@@ -22,8 +22,9 @@
 //! * **What the kernel forgets** may leave memory (see
 //!   [`Workspace::forgotten`]).
 //! * **What the kernel gets wrong** it has to forget. It keeps what it knows
-//!   from its own requests, but it does not know that a change was made whose
-//!   answer is an error.
+//!   from its own requests, but it does not know where an append ended if the
+//!   file had another size, nor that a change was made whose answer is an
+//!   error.
 //! * **The end of the connection** cancels each answer that the session waits
 //!   for (see [`Pending::canceller`]), and nothing else that uses the
 //!   workspace. The session drops the file system when it is over, and that
@@ -353,7 +354,16 @@ impl WriteOperations for MountedWorkspace {
         flags: OpenFlags,
     ) -> Answer<u32> {
         let written = self.workspace.write(op, ino, fh, offset, data, flags);
-        answer(written, identity)
+        let (workspace, kernel) = (self.workspace.clone(), self.kernel.clone());
+        answer_and(written, identity, move |written| {
+            // The kernel has the data at the end that it knew.
+            if flags.contains(libc::O_APPEND)
+                && let Ok(written) = written
+                && workspace.written_to(ino) != Some(offset + u64::from(*written))
+            {
+                kernel.inode(ino);
+            }
+        })
     }
 
     fn setattr(
@@ -582,6 +592,29 @@ mod tests {
         fs.unlink(op, root, name("a")).wait().unwrap();
         let gone = fs.unlink(op, root, name("a")).wait();
         assert_eq!(gone.unwrap_err().errno(), libc::ENOENT);
+        assert_eq!(files.told.take(), Vec::<String>::new());
+    }
+
+    /// The kernel puts an append at the end that it knows, which an earlier
+    /// checkout may have moved.
+    #[test]
+    fn an_append_that_lands_elsewhere_makes_the_kernel_read_again() {
+        let files = Files::new(false);
+        let (fs, [a, _]) = (&files.mounted, files.inodes);
+        let flags = OpenFlags::new(libc::O_RDWR | libc::O_APPEND);
+        let fh = fs.open(&op(), a, flags).unwrap();
+        let append = |offset: u64| {
+            let written = fs.write(&op(), a, fh, offset, b"more", flags).wait();
+            assert_eq!(written.unwrap(), 4);
+            files.told.take()
+        };
+        assert_eq!(append(4), Vec::<String>::new());
+        assert_eq!(append(4), [format!("inode {a}")]);
+        assert_eq!(append(12), Vec::<String>::new());
+        assert_eq!(append(100), [format!("inode {a}")]);
+        let plain = OpenFlags::new(libc::O_RDWR);
+        let written = fs.write(&op(), a, fh, 0, b"T", plain).wait();
+        assert_eq!(written.unwrap(), 1);
         assert_eq!(files.told.take(), Vec::<String>::new());
     }
 

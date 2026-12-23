@@ -973,6 +973,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 if file.generation() == Some(OVERLAY_GENERATION) {
                     return Ok(false);
                 }
+                drop(file);
                 let dest = overlay.new_ignored_path();
                 self.nodes.copy_for_overlay(child, &dest)?;
                 Prepared::File(dest)
@@ -983,13 +984,14 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 if symlink.generation() == Some(OVERLAY_GENERATION) {
                     return Ok(false);
                 }
+                drop(symlink);
                 self.nodes.load_target(child)?;
                 let target = self
                     .nodes
                     .symlink(child)?
-                    .and_then(|symlink| symlink.target())
+                    .and_then(|symlink| symlink.target().map(str::to_owned))
                     .ok_or_else(|| VfsError::internal("symlink target not loaded"))?;
-                Prepared::Symlink(target.to_owned())
+                Prepared::Symlink(target)
             };
             self.prepared.insert(child, prepared);
             return Ok(true);
@@ -1006,12 +1008,13 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                     return Err(VfsError::internal("a kept file is gone"));
                 };
                 let executable = file.executable();
+                drop(file);
                 let data = dest
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let perm = self.nodes.become_overlay(child, dest)?;
-                if let Some(file) = self.nodes.file(child)? {
+                if let Some(mut file) = self.nodes.file(child)? {
                     file.own_bytes_by(overlay.classifier_handle());
                 }
                 Persist {
@@ -1021,7 +1024,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 }
             }
             Prepared::Symlink(target) => {
-                let Some(symlink) = self.nodes.symlink(child)? else {
+                let Some(mut symlink) = self.nodes.symlink(child)? else {
                     return Err(VfsError::internal("a kept symlink is gone"));
                 };
                 symlink.become_overlay();
@@ -1091,7 +1094,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 let apply = self.apply;
                 let upload = self.uploads.get(&ino).cloned();
                 let overlay = self.overlay;
-                let Some(file) = self.nodes.file(ino)? else {
+                let Some(mut file) = self.nodes.file(ino)? else {
                     return Ok(Outcome::Replace);
                 };
                 // A file the kernel may have written to since its snapshot
@@ -1132,9 +1135,10 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                         as_uploaded = uploaded == *file_id;
                         file.note_upload(uploaded);
                     }
+                    drop(file);
                     self.nodes
                         .retire(ino, file_id.clone(), path.to_owned(), *executable, *size)?;
-                    if let Some(file) = self.nodes.file(ino)? {
+                    if let Some(mut file) = self.nodes.file(ino)? {
                         file.persist_time(overlay.clean_times());
                     }
                     if as_uploaded {
@@ -1280,7 +1284,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
     /// Drops the staging files of a node the workspace no longer reaches,
     /// and of everything below it. Open files keep theirs until closed.
     fn discard_subtree(&mut self, ino: INodeNo) -> VfsResult<()> {
-        if let Some(file) = self.nodes.file(ino)? {
+        if let Some(mut file) = self.nodes.file(ino)? {
             // The checkout removes it, not the user: a lent data file is
             // set aside by the orphan cleanup, not deleted.
             file.set_removed_by_checkout();
@@ -1295,7 +1299,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 continue;
             }
             if !self.nodes.is_open(child)?
-                && let Some(file) = self.nodes.file(child)?
+                && let Some(mut file) = self.nodes.file(child)?
             {
                 file.discard_staging();
             } else {

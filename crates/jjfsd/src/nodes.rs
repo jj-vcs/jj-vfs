@@ -23,7 +23,9 @@
 //! * **Locks** are the implementation's: whoever hands out a `Nodes` holds
 //!   whatever keeps the workspace still for as long as it lives.
 //!   `backends::locked` implements it over the store of `core_vfs_reimpl` with
-//!   every inode locked.
+//!   every inode locked. A file, a symlink or the changes of a directory are
+//!   handed out as whatever derefs to them, so each may be behind a lock of its
+//!   own. The caller lets go of one before it asks for the next.
 //! * **Waiting:** [`Nodes::listing`] and [`Nodes::rule_file`] may answer
 //!   `None`, "not known". The walk is in doubt then, and what is in doubt stays
 //!   as it is and is reported, never hidden. So an implementation that must not
@@ -36,6 +38,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::ops::DerefMut;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,13 +85,16 @@ pub trait Nodes {
     fn children(&mut self, ino: INodeNo) -> VfsResult<Vec<(OsString, INodeNo, FileType)>>;
 
     /// The recorded changes of the directory `ino`.
-    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<&mut ChangeTable>>;
+    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = ChangeTable>>>;
 
     /// The file `ino`; `None` if it is something else.
-    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<&mut LocalFile>>;
+    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = LocalFile>>>;
 
     /// The symlink `ino`; `None` if it is something else.
-    fn symlink(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjSymlinkState>>;
+    fn symlink(
+        &mut self,
+        ino: INodeNo,
+    ) -> VfsResult<Option<impl DerefMut<Target = JjSymlinkState>>>;
 
     /// Reads the target of the symlink `ino` if the tree did not inline it.
     fn load_target(&mut self, ino: INodeNo) -> VfsResult<()>;

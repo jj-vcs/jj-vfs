@@ -221,6 +221,8 @@ fn content_of(contents: &BTreeMap<FileId, Vec<u8>>, file: &LocalFile) -> VfsResu
         .ok_or_else(|| VfsError::unavailable("no content"))
 }
 
+// Nothing here has a lock, so the tests get plain references.
+#[allow(refining_impl_trait)]
 impl Nodes for Memory {
     fn directory(&mut self, ino: INodeNo) -> VfsResult<Option<DirectoryNode>> {
         Ok(match self.nodes.get(&ino) {

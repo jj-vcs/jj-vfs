@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::ops::DerefMut;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,15 +132,18 @@ impl Nodes for LockedNodes<'_, '_, '_> {
             .unwrap_or_default())
     }
 
-    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<&mut ChangeTable>> {
+    fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = ChangeTable>>> {
         Ok(jj_directory(self.locked, ino)?.map(JjDirectory::table_mut))
     }
 
-    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<&mut LocalFile>> {
+    fn file(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = LocalFile>>> {
         Ok(self.jj_file(ino)?.map(JjFile::local_mut))
     }
 
-    fn symlink(&mut self, ino: INodeNo) -> VfsResult<Option<&mut JjSymlinkState>> {
+    fn symlink(
+        &mut self,
+        ino: INodeNo,
+    ) -> VfsResult<Option<impl DerefMut<Target = JjSymlinkState>>> {
         Ok(self.jj_symlink(ino)?.map(JjSymlink::state_mut))
     }
 

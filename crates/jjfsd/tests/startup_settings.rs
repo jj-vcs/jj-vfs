@@ -17,10 +17,10 @@
 //! writes when a re-attach fails to bring them. The mount tests are skipped
 //! (with a notice) when FUSE is unavailable, unless `JJ_VFS_REQUIRE_E2E=1`.
 
+#[path = "grpc_common/mod.rs"]
 mod grpc_common;
 #[path = "jjfsd_guard/mod.rs"]
 mod jjfsd_guard;
-mod read_support;
 
 use std::fs;
 use std::io::Read as _;
@@ -41,6 +41,31 @@ use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
+
+/// The binary under test. The crate of the other one runs this file, too, and
+/// then it is that one, as a writable mount.
+fn jjfsd() -> Command {
+    let ours = option_env!("CARGO_BIN_EXE_jjfsd");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    match (ours, other) {
+        (Some(ours), _) => Command::new(ours),
+        (None, Some(other)) => {
+            let mut command = Command::new(other);
+            command.arg("--writable");
+            command
+        }
+        (None, None) => panic!("cargo builds one of the two"),
+    }
+}
+
+/// What the binary under test says of a stop with unsaved changes: the default
+/// jjfsd moves them to `lost-*`, and the other one shows them again.
+const AFTER_A_STOP: &str = if option_env!("CARGO_BIN_EXE_jjfsd").is_some() {
+    "Stopping jjfsd before that snapshot moves the unsaved changes to lost-*"
+} else {
+    "Stopping jjfsd before that snapshot leaves them behind: the next start shows new and edited \
+     files again, but renames and deletions of files that jj has may be undone"
+};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -84,7 +109,7 @@ fn start_daemon(runtime: &tokio::runtime::Runtime) -> Daemon {
 
 fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
     Jjfsd::spawn(
-        Command::new(env!("CARGO_BIN_EXE_jjfsd"))
+        jjfsd()
             .arg("--daemon-socket")
             .arg(socket)
             .args(["--workspace", "repo/ws", "--mount"])
@@ -394,7 +419,7 @@ fn a_version_mismatch_on_reattach_with_unsaved_writes_keeps_the_mount_read_only(
             "start the jj-daemon that matches this jjfsd",
             "let it take the snapshot",
             "stop jjfsd and then jj-daemon",
-            "Stopping jjfsd before that snapshot moves the unsaved changes to lost-*",
+            AFTER_A_STOP,
         ],
         MountAfter::ReadOnly,
     );

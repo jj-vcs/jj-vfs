@@ -29,6 +29,7 @@ use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::fs_context::FsContext;
 use core_vfs::core_vfs::types::BackendAttr;
 use core_vfs::core_vfs::types::FileType;
+use core_vfs::core_vfs::types::InodeId;
 
 use super::Missing;
 use super::NotLocal;
@@ -65,7 +66,11 @@ struct Inner {
     recorded: Option<SystemTime>,
     /// It has lost its name.
     unlinked: bool,
+    /// The directory it is in and its name there, for one that no tree has.
+    place: Option<Place>,
 }
+
+pub(super) type Place = (InodeId, String);
 
 impl Inner {
     /// The entry of the tree that this is; `None` for one that no tree has.
@@ -98,16 +103,21 @@ impl SymlinkState {
             origin_path,
             target,
         };
-        Self::with(symlink, time)
+        Self::with(symlink, time, None)
     }
 
     /// A symlink that no tree has, made by the change `generation`. It shows
     /// the clock, as one that was just made.
-    pub(super) fn local(target: String, generation: u64) -> Self {
-        Self::with(JjSymlinkState::Local { target, generation }, None)
+    pub(super) fn local(target: String, generation: u64, place: Place) -> Self {
+        Self::new_at(place, JjSymlinkState::Local { target, generation }, None)
     }
 
-    pub(super) fn with(symlink: JjSymlinkState, time: Option<SystemTime>) -> Self {
+    /// One that no tree has at `place`. `time` as in [`Self::new`].
+    pub(super) fn new_at(place: Place, symlink: JjSymlinkState, time: Option<SystemTime>) -> Self {
+        Self::with(symlink, time, Some(place))
+    }
+
+    fn with(symlink: JjSymlinkState, time: Option<SystemTime>, place: Option<Place>) -> Self {
         Self {
             inner: NodeState::new(
                 "symlink",
@@ -116,6 +126,7 @@ impl SymlinkState {
                     times: time.map(Times::all),
                     recorded: time,
                     unlinked: false,
+                    place,
                 },
             ),
         }
@@ -162,6 +173,8 @@ impl SymlinkState {
             times,
             recorded,
             unlinked,
+            // Who asks looks whether the directory has it from the tree.
+            place: _,
         } = &*inner;
         let same = !unlinked && *times == recorded.map(Times::all);
         Ok(inner.tree().filter(|_| same))
@@ -181,7 +194,8 @@ impl SymlinkState {
         let Some(time) = time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
-        let tree = inner.tree().filter(|_| !inner.unlinked);
+        let tree = inner.tree();
+        let tree = tree.filter(|_| !inner.unlinked && inner.place.is_none());
         Ok(tree.map(|tree| (tree, time)))
     }
 
@@ -191,6 +205,41 @@ impl SymlinkState {
         let mut inner = self.lock()?;
         inner.recorded = Some(time);
         Ok(!inner.unlinked)
+    }
+
+    /// A rename gave it the name `name` in `dir`, and takes what is stored of
+    /// it along. A restart brings one of a tree back where it was.
+    pub(super) fn set_place(&self, dir: InodeId, name: &str) -> VfsResult<()> {
+        if let Some(place) = &mut self.lock()?.place {
+            *place = (dir, name.to_owned());
+        }
+        Ok(())
+    }
+
+    /// As [`Self::time_to_record`], for one that no tree has, with its place
+    /// and its target.
+    pub(super) fn new_to_record(&self) -> VfsResult<Option<(Place, String, SystemTime)>> {
+        let inner = self.lock()?;
+        let time = inner.times.map(|times| times.mtime);
+        let time = time.filter(|time| inner.recorded != Some(*time) && !inner.unlinked);
+        let target = match &inner.symlink {
+            JjSymlinkState::Clean { target, .. } => target.clone(),
+            JjSymlinkState::Local { target, .. } => Some(target.clone()),
+        };
+        let new = inner.place.clone().zip(target).zip(time);
+        Ok(new.map(|((place, target), time)| (place, target, time)))
+    }
+
+    /// `time` is stored now for `place`. Returns whether it still may be.
+    pub(super) fn new_recorded(&self, place: &Place, time: SystemTime) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        let same = inner.place.as_ref() == Some(place)
+            && inner.times.is_some_and(|times| times.mtime == time)
+            && !inner.unlinked;
+        if same {
+            inner.recorded = Some(time);
+        }
+        Ok(same)
     }
 
     fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {

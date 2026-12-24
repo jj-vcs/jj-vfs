@@ -640,7 +640,16 @@ impl Workspace {
     ) -> Reply<EntryResult> {
         let search = Search::new(self);
         self.serve(move |workspace| {
-            workspace.change(|core| call(core).inspect(|entry| search.give(entry)))
+            let made = workspace.change(|core| call(core).inspect(|entry| search.give(entry)))?;
+            // The answer shows its time, and the kernel need not ask for it
+            // again. A new directory comes back only with something in it, and
+            // that gives it another time.
+            if made.attr.kind == FileType::Symlink
+                && let Err(error) = workspace.states.record_time(made.attr.ino)
+            {
+                tracing::warn!("a new symlink may show another time after a restart: {error}");
+            }
+            Ok(made)
         })
     }
 

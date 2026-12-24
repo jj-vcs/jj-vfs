@@ -366,7 +366,8 @@ impl Nodes for LockedNodes<'_> {
                 };
                 let recorded = classifier.record_changed_link(&path, &entry, new);
                 recorded.map_err(|error| index_error(&error))?;
-                Node::Symlink(Arc::new(SymlinkState::with(symlink, None)))
+                let place = (dir, name.to_string_lossy().into_owned());
+                Node::Symlink(Arc::new(SymlinkState::new_at(place, symlink, None)))
             }
         };
         overlay.test_point("split:recorded");

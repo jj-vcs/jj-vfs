@@ -58,6 +58,7 @@ use core_vfs::core_vfs::inode_store::InodeStore;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::user_context::UserContext;
+use core_vfs_reimpl::types::INodeNo;
 
 use super::answers::Answers;
 use super::directory::Children;
@@ -68,14 +69,19 @@ use super::file::FileBinding;
 use super::file::FileState;
 use super::file::TreeFile;
 use super::marker::marker_inodes;
+use super::order::Held;
+use super::order::Rank;
 use super::rename::Renaming;
 use super::retire::give_back_room;
 use super::symlink::SymlinkBinding;
 use super::symlink::SymlinkState;
 use super::symlink::TreeSymlink;
 use crate::clean_times::CleanTimes;
+use crate::clean_times::NewDirectory;
+use crate::clean_times::NewEntries;
 use crate::marker_tree::MarkerConfig;
 use crate::overlay::Overlay;
+use crate::snapshot::join_path;
 
 #[cfg(test)]
 mod tests;
@@ -94,6 +100,22 @@ pub struct InodeStates {
     /// looks whether somebody uses them by now.
     made_unasked: Mutex<Vec<InodeId>>,
     entries: Mutex<HashMap<InodeId, Entry>>,
+    /// See [`Kept`]. It guards nothing in memory.
+    kept: Mutex<()>,
+}
+
+/// The right to change what is kept of new entries, which is stored by path.
+/// Who has it reads the path and the state of an entry, and writes both before
+/// anybody else does: nobody stores a mode that is not the last one, or for a
+/// path that has another entry by then. A rename has it from before it is
+/// recorded until the entries are kept at their new paths.
+///
+/// It is held over appends to one file, and never while something waits for
+/// jj-daemon, for a request or for the lock of an inode.
+pub(super) struct Kept<'a> {
+    states: &'a InodeStates,
+    _turn: MutexGuard<'a, ()>,
+    _held: Held,
 }
 
 /// Where the changes made here are.
@@ -227,6 +249,7 @@ impl InodeStates {
             renaming: Mutex::default(),
             made_unasked: Mutex::default(),
             entries: Mutex::default(),
+            kept: Mutex::default(),
         })
     }
 
@@ -249,6 +272,7 @@ impl InodeStates {
             renaming: Mutex::default(),
             made_unasked: Mutex::default(),
             entries: Mutex::default(),
+            kept: Mutex::default(),
         })
     }
 
@@ -563,7 +587,9 @@ impl InodeStates {
                 }
             }
             Some(Node::Symlink(state)) => {
-                if let Some((symlink, time)) = state.time_to_record()?
+                if state.new_to_record()?.is_some() {
+                    self.kept().symlink(&state)?;
+                } else if let Some((symlink, time)) = state.time_to_record()?
                     && times.takes(&symlink.origin_path)
                 {
                     times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
@@ -573,7 +599,13 @@ impl InodeStates {
                 }
             }
             Some(Node::Directory(state)) => {
-                if let Some((tree, time)) = state.time_to_record()?
+                if state.new_to_record()?.is_some() {
+                    // Not for an ignored one: a look need not wait there for a
+                    // rename that writes.
+                    if self.path_of_new(ino).is_some() {
+                        self.kept().directory(ino, &state)?;
+                    }
+                } else if let Some((tree, time)) = state.time_to_record()?
                     && times.takes(&tree.origin_path)
                 {
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
@@ -586,6 +618,33 @@ impl InodeStates {
             None => {}
         }
         Ok(())
+    }
+
+    fn path_of(&self, (dir, name): &(InodeId, String)) -> Option<String> {
+        let dir = self.overlay()?.classifier().dir_path(INodeNo::from(*dir))?;
+        Some(join_path(&dir, name))
+    }
+
+    /// The path of the directory `ino`, for what is kept of a new one. `None`
+    /// for one that is ignored: the index has its mode, and nothing its time.
+    fn path_of_new(&self, ino: InodeId) -> Option<String> {
+        let classifier = self.overlay()?.classifier();
+        let ino = INodeNo::from(ino);
+        let is_ignored = classifier.is_ignored_node(ino);
+        classifier.dir_path(ino).filter(|_| !is_ignored)
+    }
+
+    /// Waits for whoever changes what is kept of new entries.
+    pub(super) fn kept(&self) -> Kept<'_> {
+        let held = Held::take(Rank::Kept);
+        // A panic can have left one entry without a mode or time, which is what
+        // a full disk does, too.
+        let turn = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        Kept {
+            states: self,
+            _turn: turn,
+            _held: held,
+        }
     }
 
     /// Forgets the times stored for `path` and all below it, which a rename
@@ -627,7 +686,7 @@ impl InodeStates {
         names: impl Iterator<Item = &'a String>,
     ) {
         if let Some(times) = self.times() {
-            times.retain_children(path, &names.cloned().collect());
+            times.retain_children_and_new(path, &names.cloned().collect());
         }
     }
 
@@ -689,6 +748,109 @@ fn taken(ino: InodeId) -> VfsError {
 pub(super) struct Registration {
     states: Weak<InodeStates>,
     ino: InodeId,
+}
+
+impl Kept<'_> {
+    /// Keeps the time of the symlink `state`, if no tree has it.
+    fn symlink(&self, state: &SymlinkState) -> VfsResult<()> {
+        let Some((place, target, time)) = state.new_to_record()? else {
+            return Ok(());
+        };
+        let (Some(path), Some(times)) = (self.states.path_of(&place), self.states.times()) else {
+            return Ok(());
+        };
+        times.put_new_symlink(&path, &target, time);
+        if !state.new_recorded(&place, time)? {
+            // It has another time by now, or is gone.
+            times.forget_new(&path);
+        }
+        Ok(())
+    }
+
+    /// Keeps the mode and the time of the directory `ino`, if no tree has it
+    /// and it is not ignored.
+    fn directory(&self, ino: InodeId, state: &DirectoryState) -> VfsResult<()> {
+        match self.states.path_of_new(ino) {
+            Some(path) => self.directory_at(&path, state),
+            None => Ok(()),
+        }
+    }
+
+    fn directory_at(&self, path: &str, state: &DirectoryState) -> VfsResult<()> {
+        let (Some(kept), Some(times)) = (state.new_to_record()?, self.states.times()) else {
+            return Ok(());
+        };
+        if let Some(overlay) = self.states.overlay() {
+            overlay.test_point("mode:taken");
+        }
+        times.put_new_directory(path, kept);
+        if !state.new_recorded(kept)? {
+            // A change came in between, and the time may be from before it.
+            self.mode(path, state.mode()?);
+            state.time_forgotten()?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the mode of the new directory `path`, whose time is not known any
+    /// more or not yet.
+    pub(super) fn mode(&self, path: &str, mode: u16) {
+        if let Some(times) = self.states.times() {
+            times.put_new_directory(path, NewDirectory { mode, time: None });
+        }
+    }
+
+    /// Keeps the mode of the directory `ino`, which was just made.
+    pub(super) fn made(&self, ino: InodeId, mode: u16) {
+        if let Some(path) = self.states.path_of_new(ino) {
+            self.mode(&path, mode);
+        }
+    }
+
+    /// Keeps the modes of the directory `ino` and of those in it, which were
+    /// ignored until a rename.
+    pub(super) fn directories_from(&self, ino: InodeId) -> VfsResult<()> {
+        let mut left = vec![ino];
+        while let Some(ino) = left.pop() {
+            let Some(Node::Directory(state)) = self.states.node(ino) else {
+                continue;
+            };
+            let Some(directories) = state.new_directories()? else {
+                continue;
+            };
+            left.extend(directories);
+            // Those below count as ignored until somebody looks again.
+            let dir = INodeNo::from(ino);
+            let overlay = self.states.overlay();
+            // The kernel may go on showing the time without asking.
+            if let Some(path) = overlay.and_then(|overlay| overlay.classifier().dir_path(dir)) {
+                self.directory_at(&path, &state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets what is kept at `path` and below it: its name has changed.
+    pub(super) fn forget_tree(&self, path: &str) {
+        if let Some(times) = self.states.times() {
+            times.forget_new_tree(path);
+        }
+    }
+
+    /// Takes what is kept at `path` and below it. Without [`Self::put`], a
+    /// restart shows the mode 0755 there.
+    pub(super) fn take(&self, path: &str) -> Option<NewEntries> {
+        let entries = self.states.times()?.new_entries_at(path);
+        self.forget_tree(path);
+        Some(entries)
+    }
+
+    /// Keeps what was taken at `path` or at another one, which has it now.
+    pub(super) fn put(&self, path: &str, entries: Option<&NewEntries>) {
+        if let (Some(times), Some(entries)) = (self.states.times(), entries) {
+            times.put_new_entries(path, entries);
+        }
+    }
 }
 
 impl Registration {

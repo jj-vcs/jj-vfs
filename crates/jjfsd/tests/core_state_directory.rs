@@ -360,6 +360,17 @@ fn make_ignored_files(side: &dyn Side) {
 /// Shows the same as the default jjfsd on a copy of the state directory, and
 /// leaves it so that the default one still does.
 fn same_in_both(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> Shown {
+    same_in_both_but(cas, root, state, |_| ())
+}
+
+/// As [`same_in_both`], but the default jjfsd shows what `differ` makes of what
+/// ours shows.
+fn same_in_both_but(
+    cas: &Arc<FakeCas>,
+    root: &TreeId,
+    state: &Path,
+    differ: impl Fn(&mut Shown),
+) -> Shown {
     // One copy for both: a workspace that still runs on `state` deletes the
     // bytes of removed files at any time.
     let dir = copy(state);
@@ -367,10 +378,12 @@ fn same_in_both(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> Shown {
     let (shown, set_aside) = shown_by_ours(cas, root, dir.path());
 
     let legacy = Mount::over(cas.clone(), root.clone(), untouched);
-    assert_eq!(shown, show_legacy(&legacy));
+    let mut expected = shown.clone();
+    differ(&mut expected);
+    assert_eq!(expected, show_legacy(&legacy));
     assert_eq!(set_aside, lost(legacy.env.state_dir.path()));
     let after = Mount::over(cas.clone(), root.clone(), dir);
-    assert_eq!(show_legacy(&after), shown);
+    assert_eq!(show_legacy(&after), expected);
     shown
 }
 
@@ -1515,10 +1528,16 @@ fn the_mode_of_a_directory_changes_and_an_ignored_one_keeps_it() {
         assert_eq!(target.generation(), generation);
 
         let killed = copy(state.path());
-        let shown = same_in_both(&cas, &root, killed.path());
+        // The default jjfsd does not know the mode that ours keeps of a new
+        // one.
+        let without_mode = |shown: &mut Shown| {
+            assert_eq!(shown["src/new"].1, 0o1777);
+            shown.get_mut("src/new").unwrap().1 = 0o755;
+        };
+        let shown = same_in_both_but(&cas, &root, killed.path(), without_mode);
         assert_eq!(shown["target"].1, 0o2700);
         assert_eq!(shown["target/debug"].1, 0o1777);
-        assert_eq!((shown["src"].1, shown["src/new"].1), (0o755, 0o755));
+        assert_eq!((shown["src"].1, shown["src/new"].1), (0o755, 0o1777));
 
         let changes = AttrChanges {
             perm: Some(0o711),
@@ -1539,7 +1558,7 @@ fn the_mode_of_a_directory_changes_and_an_ignored_one_keeps_it() {
         target.overlay.set_test_hook(None);
         assert_eq!(attr(&target, "target").perm, 0o2700);
         assert_eq!(errno(chmod("target/debug")), libc::EROFS);
-        let shown = same_in_both(&cas, &root, state.path());
+        let shown = same_in_both_but(&cas, &root, state.path(), without_mode);
         assert_eq!(shown["target"].1, 0o711);
     }
 }

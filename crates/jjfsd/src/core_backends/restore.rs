@@ -48,10 +48,13 @@ use super::inode_states::Node;
 use super::inode_states::Registration;
 use super::symlink::SymlinkState;
 use crate::classify::OVERLAY_GENERATION;
+use crate::clean_times::DEFAULT_MODE;
+use crate::clean_times::NewDirectory;
 use crate::local_file::LocalFile;
 use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::Restored;
 use crate::name_rules::restored;
+use crate::nodes::JjSymlinkState;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
@@ -60,8 +63,11 @@ use crate::snapshot::join_path;
 #[cfg(test)]
 pub(super) mod tests;
 
-/// What directories show that no tree and no record describes.
-const DIRECTORY_MODE: u16 = 0o755;
+/// What directories show of which nothing is kept.
+const DEFAULT: NewDirectory = NewDirectory {
+    mode: DEFAULT_MODE,
+    time: None,
+};
 
 /// A directory whose entries come back.
 struct Place<'a> {
@@ -120,7 +126,9 @@ impl Place<'_> {
                     let registration = self.states.reserve(self.ino)?;
                     let ino = INodeNo::from(registration.ino());
                     classifier.link_dir(ino, INodeNo::from(self.ino), OsString::from(&name));
-                    self.add_directory(name, path, DIRECTORY_MODE, registration, children)?;
+                    let kept = self.overlay.clean_times().new_directory(&path);
+                    let kept = kept.unwrap_or(DEFAULT);
+                    self.add_directory(name, path, kept, registration, children)?;
                 }
             }
         }
@@ -173,12 +181,22 @@ impl Place<'_> {
                 (FileType::RegularFile, Node::File(state))
             }
             PersistKind::Symlink => {
-                let state = Arc::new(SymlinkState::local(entry.data, OVERLAY_GENERATION));
+                let time = self.overlay.clean_times().new_symlink(&path, &entry.data);
+                let symlink = JjSymlinkState::Local {
+                    target: entry.data,
+                    generation: OVERLAY_GENERATION,
+                };
+                let place = (self.ino, name.clone());
+                let state = Arc::new(SymlinkState::new_at(place, symlink, time));
                 (FileType::Symlink, Node::Symlink(state))
             }
             PersistKind::Dir => {
-                let mode = entry.perm.unwrap_or(DIRECTORY_MODE);
-                return self.add_directory(name, path, mode, registration, children);
+                // Its record can be from before a rename that made it visible.
+                let mode = entry.perm.unwrap_or(DEFAULT.mode);
+                let kept = self.overlay.clean_times().new_directory(&path);
+                let kept = kept.filter(|kept| kept.mode == mode);
+                let kept = kept.unwrap_or(NewDirectory { mode, time: None });
+                return self.add_directory(name, path, kept, registration, children);
             }
         };
         let ino = self.states.publish_local(self.ino, registration, node)?;
@@ -192,7 +210,7 @@ impl Place<'_> {
         &self,
         name: String,
         path: String,
-        mode: u16,
+        kept: NewDirectory,
         registration: Registration,
         children: &mut Children,
     ) -> VfsResult<()> {
@@ -204,7 +222,7 @@ impl Place<'_> {
         };
         below.restore(&mut entries)?;
         self.states.bind_rules(below.ino, None, &mut entries)?;
-        let node = Node::Directory(Arc::new(DirectoryState::local(entries, mode)));
+        let node = Node::Directory(Arc::new(DirectoryState::restored(entries, kept)));
         let ino = self.states.publish_local(self.ino, registration, node)?;
         children.add(name, ino, FileType::Directory);
         Ok(())

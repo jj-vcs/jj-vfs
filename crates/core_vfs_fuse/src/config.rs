@@ -165,3 +165,7 @@ pub struct KernelOptions {
     /// kernel's default.
     pub max_background: Option<NonZeroU16>,
 }
+
+#[cfg(test)]
+#[path = "tests/config_test.rs"]
+mod config_test;

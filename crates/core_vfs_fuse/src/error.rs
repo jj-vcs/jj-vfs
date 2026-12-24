@@ -78,6 +78,10 @@ pub fn reply_errno(op: &str, error: &VfsError) -> Errno {
             // A read-only file system, and a file or directory in use.
             | libc::EROFS
             | libc::EBUSY
+            // What a program has to deal with: `mv` copies after an `EXDEV`.
+            | libc::EXDEV
+            | libc::ENAMETOOLONG
+            | libc::EFBIG
             | libc::ELOOP
             | libc::ENOSYS
             | libc::EOPNOTSUPP
@@ -89,3 +93,7 @@ pub fn reply_errno(op: &str, error: &VfsError) -> Errno {
     }
     Errno::from_i32(errno)
 }
+
+#[cfg(test)]
+#[path = "tests/error_test.rs"]
+mod error_test;

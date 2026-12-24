@@ -197,7 +197,7 @@ fn namespace_listing() {
                 .keys()
                 .any(|path| path.starts_with(".jj")),
             false,
-            "a walk of user files does not see the marker"
+            "the harness: its walk of user files leaves out the marker"
         );
         // A directory's link count of 1 is legacy characterization.
         if legacy {

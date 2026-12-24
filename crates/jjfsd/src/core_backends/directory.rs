@@ -90,6 +90,7 @@ use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::classify::Classifier;
 use crate::classify::GITIGNORE_NAME;
+use crate::clean_times::NewDirectory;
 use crate::content::FAILURE_HOLD;
 use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::ChangeTable;
@@ -219,6 +220,20 @@ impl Inner {
     fn shows_all_after_restart(&self) -> bool {
         let mut names = self.table.changes().keys();
         names.all(|name| self.kept_ignored.contains(name))
+    }
+
+    /// What a restart needs of a directory that no tree has. `None` for another
+    /// one.
+    fn new_to_keep(&self) -> Option<NewDirectory> {
+        let (None, Listing::Loaded(children)) = (&self.tree, &self.listing) else {
+            return None;
+        };
+        let time = self.times.filter(|_| !self.changing);
+        let kept = NewDirectory {
+            mode: self.mode,
+            time: time.map(|times| (children.entries.len(), times.mtime)),
+        };
+        (!self.unlinked).then_some(kept)
     }
 
     /// Whether a restart shows the entries that `times` belong to.
@@ -452,6 +467,14 @@ impl DirectoryState {
     /// made.
     pub(super) fn local(children: Children, mode: u16) -> Self {
         Self::with(None, Listing::Loaded(children), None, mode)
+    }
+
+    /// One that no tree has and that an earlier jjfsd has shown.
+    pub(super) fn restored(children: Children, kept: NewDirectory) -> Self {
+        let entries = children.entries.len();
+        let time = kept.time.filter(|(before, _)| *before == entries);
+        let time = time.map(|(_, time)| time);
+        Self::with(None, Listing::Loaded(children), time, kept.mode)
     }
 
     fn with(
@@ -954,6 +977,40 @@ impl DirectoryState {
             && inner.may_store_time();
         if same {
             inner.recorded = Some(time);
+        }
+        Ok(same)
+    }
+
+    pub(super) fn mode(&self) -> VfsResult<u16> {
+        Ok(self.lock()?.mode)
+    }
+
+    /// The directories in one that no tree has. `None` for another one.
+    pub(super) fn new_directories(&self) -> VfsResult<Option<Vec<InodeId>>> {
+        let inner = self.lock()?;
+        let (None, Listing::Loaded(children)) = (&inner.tree, &inner.listing) else {
+            return Ok(None);
+        };
+        let children = children.entries.values();
+        let directories = children.filter(|child| child.kind == FileType::Directory);
+        Ok(Some(directories.map(|child| child.ino).collect()))
+    }
+
+    /// As [`Self::time_to_record`], for a directory that no tree has. All its
+    /// entries come back after a restart but empty directories.
+    pub(super) fn new_to_record(&self) -> VfsResult<Option<NewDirectory>> {
+        let inner = self.lock()?;
+        let is_stored =
+            |kept: &NewDirectory| kept.time.is_some_and(|it| inner.recorded == Some(it.1));
+        Ok(inner.new_to_keep().filter(|kept| !is_stored(kept)))
+    }
+
+    /// `kept` is stored now. Returns whether it still may be.
+    pub(super) fn new_recorded(&self, kept: NewDirectory) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        let same = inner.new_to_keep() == Some(kept);
+        if same {
+            inner.recorded = kept.time.map(|(_, time)| time);
         }
         Ok(same)
     }

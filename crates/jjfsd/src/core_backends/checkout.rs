@@ -816,6 +816,10 @@ impl MergeNodes for LockedNodes<'_> {
             (Some(tree_id), Some(time)) => times.put_directory(path, tree_id, time),
             _ => times.forget(path),
         }
+        if new_tree.is_none() {
+            // It stays as a change, so a restart brings it back.
+            self.states.record_time(ino.into())?;
+        }
         Ok(())
     }
 

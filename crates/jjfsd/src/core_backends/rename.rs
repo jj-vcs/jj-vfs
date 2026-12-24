@@ -265,6 +265,10 @@ impl DirectoryBinding {
         overlay.test_point("rename:begin");
         source_dir.begin_change(&states, &old)?;
         target_dir.begin_change(&states, &new)?;
+        // Before the index: a kill may lose a mode, but not leave a name with
+        // that of the entry it had before.
+        let kept = states.kept();
+        let [moved_new, replaced_new] = [&old, &new].map(|before| kept.take(&before.path()));
         let replaced = new.child.map(|(target, kind)| {
             let ino = INodeNo::from(target);
             (target, kind, classifier.is_ignored_node(ino))
@@ -277,17 +281,21 @@ impl DirectoryBinding {
             stays,
             replaced: replaced.map(|(target, ..)| target.into()),
         };
-        overlay
-            .note_renamed(&entry)
-            .map_err(|error| index_error(&error))?;
+        if let Err(error) = overlay.note_renamed(&entry) {
+            kept.put(&old.path(), moved_new.as_ref());
+            kept.put(&new.path(), replaced_new.as_ref());
+            return Err(index_error(&error));
+        }
         overlay.test_point("rename:recorded");
 
         // The state in memory.
         source_dir.unlist(from.0, old.text)?;
         target_dir.unlist(to.0, new.text)?;
         target_dir.list(to.0, new.text, moved, kind)?;
-        if let Node::File(file) = &node {
-            file.set_place(to.0, new.text)?;
+        match &node {
+            Node::File(file) => file.set_place(to.0, new.text)?,
+            Node::Symlink(symlink) => symlink.set_place(to.0, new.text)?,
+            Node::Directory(_) => {}
         }
         if let Some((target, kind, was_ignored)) = replaced {
             unlinked(&states, &overlay, (target, kind), was_ignored)?;
@@ -306,6 +314,11 @@ impl DirectoryBinding {
         source_dir.changed(from.0, &states, &overlay, &old, (change(leaves), None))?;
         let arrived = (change(arrives), Some(kind));
         target_dir.changed(to.0, &states, &overlay, &new, arrived)?;
+        kept.put(&new.path(), moved_new.as_ref());
+        if is_dir && was_ignored && !stays {
+            kept.directories_from(moved)?;
+        }
+        drop(kept);
         states.rename_is_done();
         overlay.test_point("rename:moved");
         Ok(moved)
@@ -398,8 +411,15 @@ impl DirectoryBinding {
             stays: stay[at],
             replaced: None,
         });
-        let recorded = overlay.note_exchanged(&one, &other);
-        recorded.map_err(|error| index_error(&error))?;
+        // As in a rename.
+        let kept = states.kept();
+        let new = paths.each_ref().map(|path| kept.take(path));
+        if let Err(error) = overlay.note_exchanged(&one, &other) {
+            for (path, new) in paths.iter().zip(&new) {
+                kept.put(path, new.as_ref());
+            }
+            return Err(index_error(&error));
+        }
         overlay.test_point("rename:recorded");
 
         // The state in memory.
@@ -409,8 +429,10 @@ impl DirectoryBinding {
         for (at, there) in [(0, 1), (1, 0)] {
             let (dir, name, (ino, kind)) = (places[there].0, befores[there].text, entries[at]);
             dirs[there].list(dir, name, ino, kind)?;
-            if let Node::File(file) = &nodes[at] {
-                file.set_place(dir, name)?;
+            match &nodes[at] {
+                Node::File(file) => file.set_place(dir, name)?,
+                Node::Symlink(symlink) => symlink.set_place(dir, name)?,
+                Node::Directory(_) => {}
             }
         }
         for before in befores.iter().filter(|before| before.base_kind.is_some()) {
@@ -426,6 +448,13 @@ impl DirectoryBinding {
             let now = (change, Some(entries[there].1));
             dirs[at].changed(places[at].0, states, overlay, before, now)?;
         }
+        for (at, there) in [(0, 1), (1, 0)] {
+            kept.put(&paths[there], new[at].as_ref());
+            if ignored[at] && !stay[at] && entries[at].1 == FileType::Directory {
+                kept.directories_from(entries[at].0)?;
+            }
+        }
+        drop(kept);
         states.rename_is_done();
         overlay.test_point("rename:moved");
         Ok(entries[0].0)

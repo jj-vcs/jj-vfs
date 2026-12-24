@@ -220,17 +220,22 @@ impl DirectoryState {
     /// change with a time from before it. The next look stores one again, so
     /// that of many changes only the first after a look writes here.
     pub(super) fn begin_change(&self, states: &InodeStates, before: &Before<'_>) -> VfsResult<()> {
-        let is_stored = {
+        // Nobody stores one for the same directory meanwhile.
+        let kept = before.base_path.is_none().then(|| states.kept());
+        let (is_stored, mode) = {
             let mut inner = self.lock()?;
             inner.changing = true;
-            inner.recorded.take().is_some()
+            (inner.recorded.take().is_some(), inner.mode)
         };
         // Or by a look that has not noted it here yet.
-        let has_time = |path: &str| states.times().is_some_and(|times| times.has(path));
-        if let Some(path) = &before.base_path
-            && (is_stored || has_time(path))
-        {
-            states.forget_time(path);
+        let is_stored =
+            |path: &str| is_stored || states.times().is_some_and(|times| times.has(path));
+        match (&before.base_path, kept) {
+            (Some(path), _) if is_stored(path) => states.forget_time(path),
+            (None, Some(kept)) if is_stored(&before.dir_path) => {
+                kept.mode(&before.dir_path, mode);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -372,7 +377,9 @@ impl DirectoryBinding {
         recorded.map_err(|error| index_error(&error))?;
         new.overlay.test_point("symlink:recorded");
         let change = (!new.ignored).then(|| new.overlay.record_mutation());
-        let state = SymlinkState::local(target.to_owned(), change.unwrap_or(OVERLAY_GENERATION));
+        let generation = change.unwrap_or(OVERLAY_GENERATION);
+        let place = (self.ino(), new.before.text.to_owned());
+        let state = SymlinkState::local(target.to_owned(), generation, place);
         let node = Node::Symlink(Arc::new(state));
         self.show(new, node, entry, change)
     }
@@ -402,7 +409,11 @@ impl DirectoryBinding {
         new.states.bind_rules(ino, None, &mut children)?;
         let node = Node::Directory(Arc::new(DirectoryState::local(children, perm)));
         let change = (!new.ignored).then(|| new.overlay.record_mutation());
-        self.show(new, node, entry, change)
+        let states = Arc::clone(&new.states);
+        let ino = self.show(new, node, entry, change)?;
+        // Before the answer: what is made in it brings it back.
+        states.kept().made(ino, perm);
+        Ok(ino)
     }
 
     /// Gives the ignored file or symlink `child` the further name `name`, which
@@ -436,6 +447,7 @@ impl DirectoryBinding {
         classifier.add_link(ino, dir, owned);
         self.state().list(self.ino(), before.text, child, kind)?;
         overlay.test_point("link:listed");
+        states.kept().forget_tree(&before.path());
         // A snapshot could report nothing of it: the name is ignored.
         self.state()
             .changed(self.ino(), &states, &overlay, &before, (None, Some(kind)))
@@ -450,7 +462,12 @@ impl DirectoryBinding {
         recorded.map_err(|error| index_error(&error))?;
         overlay.test_point("chmod:recorded");
         classifier.set_perm(ino, perm);
-        self.lock()?.mode = perm;
+        let mut inner = self.lock()?;
+        inner.mode = perm;
+        if inner.tree.is_none() {
+            // That of a new one is kept with its time, before the answer.
+            inner.recorded = None;
+        }
         Ok(())
     }
 
@@ -483,6 +500,7 @@ impl DirectoryBinding {
         overlay.test_point("create:published");
         self.state().list(self.ino(), before.text, ino, kind)?;
         overlay.test_point("create:listed");
+        states.kept().forget_tree(&before.path());
         self.state()
             .changed(self.ino(), &states, &overlay, &before, (change, Some(kind)))?;
         Ok(ino)
@@ -508,6 +526,7 @@ impl DirectoryBinding {
         classifier.name_replaced(dir, &before.name.to_owned(), ino, false, false);
         unlinked(&states, &overlay, (child, kind), ignored)?;
         overlay.test_point("remove:recorded");
+        states.kept().forget_tree(&before.path());
         // Of an ignored entry a snapshot could report nothing, unless the tree
         // has the name.
         let reported = before.base_kind.is_some() || !ignored;
@@ -540,7 +559,8 @@ pub(super) fn unlinked(
 }
 
 impl DirectoryState {
-    /// Notes that the name has changed: what depends on it is up to date then.
+    /// Notes that the name has changed: what depends on it is up to date then,
+    /// but for what is kept of a new entry (see [`super::inode_states::Kept`]).
     /// With a generation, it is a change that a snapshot has to report.
     pub(super) fn changed(
         &self,

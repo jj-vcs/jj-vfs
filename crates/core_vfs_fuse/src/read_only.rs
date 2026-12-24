@@ -56,6 +56,7 @@ use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::VfsCore;
 
+use crate::error::without_enosys;
 use crate::handles::Handles;
 use crate::handles::Opened;
 use crate::operations::AttrChanges;
@@ -148,10 +149,11 @@ pub trait ReadOperations: Send + Sync + 'static {
     fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()>;
 
     /// The connection has ended, so nobody can receive an answer any more. Must
-    /// cancel every [`Pending`] that still runs: the session waits for them
-    /// after this. One that starts later must fail at once. Called once for
-    /// each session, however it ends, and not at an unmount, after which
-    /// programs that still use the mount are served.
+    /// cancel every [`Pending`] that still runs, except those that say how to
+    /// cancel them (see [`Pending::cancelled_by`]) and are cancelled already:
+    /// the session waits for all of them after this. One that starts later must
+    /// fail at once. Called once for each session, however it ends, and not at
+    /// an unmount, after which programs that still use the mount are served.
     ///
     /// The threads that serve requests have ended by then. So this cannot
     /// cancel a call that blocks one of them.
@@ -281,7 +283,15 @@ impl<F: ReadOperations> ReadOnly<F> {
         }
     }
 
-    fn opening(
+    pub(crate) fn fs(&self) -> &F {
+        &self.fs
+    }
+
+    pub(crate) fn handles(&self) -> Arc<Handles> {
+        Arc::clone(&self.handles)
+    }
+
+    pub(crate) fn opening(
         &self,
         caller: &OpContext,
         directory: bool,
@@ -299,7 +309,7 @@ impl<F: ReadOperations> ReadOnly<F> {
     }
 
     /// Sends `answer`, from another thread if it has to wait.
-    fn send<T: 'static, R: Send + 'static>(
+    pub(crate) fn send<T: 'static, R: Send + 'static>(
         &self,
         answer: Answer<T>,
         reply: R,
@@ -307,29 +317,40 @@ impl<F: ReadOperations> ReadOnly<F> {
     ) {
         match answer {
             Answer::Ready(result) => send(reply, result),
-            Answer::Pending(pending) => {
+            Answer::Pending(mut pending) => {
                 let waiters = match pending.kind() {
                     Wait::Short => &self.short,
                     Wait::Listing => &self.listing,
                     Wait::SmallContent => &self.small_content,
                     Wait::LargeContent => &self.large_content,
                 };
-                waiters.submit(move || send(reply, pending.run()));
+                let cancel = pending.take_cancel();
+                waiters.submit(move || send(reply, pending.run()), cancel);
             }
         }
     }
 }
 
-fn read_only() -> VfsError {
+pub(crate) fn read_only() -> VfsError {
     VfsError::from_errno(libc::EROFS)
 }
 
-fn changes(flags: OpenFlags) -> bool {
+pub(crate) fn changes(flags: OpenFlags) -> bool {
     let flags = flags.bits();
     flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
 }
 
-fn send_empty(reply: EmptyReply, result: VfsResult<()>) {
+/// Totals for a file system that does not know its sizes: `df` shows none.
+pub(crate) fn no_totals() -> Statfs {
+    Statfs {
+        bsize: 4096,
+        frsize: 4096,
+        namelen: 255,
+        ..Statfs::default()
+    }
+}
+
+pub(crate) fn send_empty(reply: EmptyReply, result: VfsResult<()>) {
     match result {
         Ok(()) => reply.ok(),
         Err(error) => reply.error(&error),
@@ -337,7 +358,7 @@ fn send_empty(reply: EmptyReply, result: VfsResult<()>) {
 }
 
 /// An open that has no answer yet.
-struct Opening {
+pub(crate) struct Opening {
     reply: OpenReply,
     /// Whether the kernel may keep the pages of a file after its last close.
     keep: bool,
@@ -348,8 +369,8 @@ struct Opening {
 }
 
 impl Opening {
-    fn send(self, result: VfsResult<FileHandle>) {
-        match result {
+    pub(crate) fn send(self, result: VfsResult<FileHandle>) {
+        match without_enosys(result, libc::EIO) {
             Ok(fh) => {
                 let opened = Opened {
                     directory: self.directory,
@@ -541,14 +562,8 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
         reply.ok();
     }
 
-    /// Sizes are not known here, and `df` shows none.
     fn statfs(&self, _caller: &OpContext, _ino: InodeId, reply: StatfsReply) {
-        reply.statfs(&Statfs {
-            bsize: 4096,
-            frsize: 4096,
-            namelen: 255,
-            ..Statfs::default()
-        });
+        reply.statfs(&no_totals());
     }
 
     fn setattr(

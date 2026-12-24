@@ -31,12 +31,14 @@
 //! * **Session workers never wait here.** They only put an answer into the
 //!   queue, so requests that can be answered at once go on.
 //! * **At the end** of the connection, what has not started is dropped, and
-//!   with it its reply. What runs is the file system's to cancel (see
+//!   with it its reply. What runs is cancelled, by itself (see
+//!   [`Pending::cancelled_by`]) or by the file system (see
 //!   [`ReadOperations::connection_ended`]), and is waited for. An unmount alone
 //!   ends nothing: programs that still use the mount get their answers.
 //!
 //! [`ReadOperations::connection_ended`]: crate::ReadOperations::connection_ended
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroUsize;
@@ -88,6 +90,7 @@ impl<T> Answer<T> {
         Self::Pending(Pending {
             wait,
             run: Box::new(run),
+            cancel: None,
         })
     }
 
@@ -106,10 +109,10 @@ impl<T> Answer<T> {
 ///   connection lives, and a program that was killed in a read may not be gone
 ///   before its answer: the kernel waits for it, and the session for the
 ///   kernel.
-/// * **It must end soon after [`ReadOperations::connection_ended`]**, which is
-///   there to cancel it. The end of a session waits for every answer that has
-///   started, without a limit. One may start at that very moment, and must fail
-///   at once then.
+/// * **It must end soon after the connection does.** [`Self::cancelled_by`] or
+///   [`ReadOperations::connection_ended`] is there to cancel it. The end of a
+///   session waits for every answer that has started, without a limit. One may
+///   start at that very moment, and must fail at once then.
 /// * It may never run: an answer is dropped if the connection ends first. So it
 ///   must not hold anything that only running it would settle.
 ///
@@ -118,9 +121,27 @@ impl<T> Answer<T> {
 pub struct Pending<T> {
     wait: Wait,
     run: Box<dyn FnOnce() -> VfsResult<T> + Send>,
+    cancel: Option<Cancel>,
 }
 
 impl<T> Pending<T> {
+    /// Calls `cancel` if the connection ends while this answer runs, and only
+    /// then. So a file system that outlives the connection can give up this one
+    /// wait and keep the others: its own work, and what other transports ask.
+    ///
+    /// It is called at most once, from another thread, and possibly just before
+    /// `run` begins or after it ended. It must not block.
+    pub fn cancelled_by(self, cancel: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cancel: Some(Box::new(cancel)),
+            ..self
+        }
+    }
+
+    pub(crate) fn take_cancel(&mut self) -> Option<Cancel> {
+        self.cancel.take()
+    }
+
     /// Waits and answers. Blocks, so not for async code nor under a lock.
     pub fn run(self) -> VfsResult<T> {
         (self.run)()
@@ -133,6 +154,8 @@ impl<T> Pending<T> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+pub(crate) type Cancel = Box<dyn FnOnce() + Send>;
+
 fn start_thread(work: Job) -> io::Result<()> {
     std::thread::Builder::new()
         .name("fuse-waiter".to_owned())
@@ -142,7 +165,11 @@ fn start_thread(work: Job) -> io::Result<()> {
 
 #[derive(Default)]
 struct Queue {
-    waiting: VecDeque<Job>,
+    waiting: VecDeque<(Job, Option<Cancel>)>,
+    /// How to cancel the jobs that run, by the number of the job.
+    running: HashMap<u64, Cancel>,
+    /// The number of the next job that starts.
+    next: u64,
     threads: usize,
     /// Threads that wait for a job.
     idle: usize,
@@ -168,12 +195,22 @@ impl Shared {
         let _serving = Serving::start();
         let mut queue = self.queue();
         loop {
-            if let Some(job) = queue.waiting.pop_front() {
+            if let Some((job, cancel)) = queue.waiting.pop_front() {
+                // Under the same lock, so `close` finds the job in one place or
+                // the other.
+                let number = queue.next;
+                queue.next += 1;
+                if let Some(cancel) = cancel {
+                    queue.running.insert(number, cancel);
+                }
                 drop(queue);
                 if catch_unwind(AssertUnwindSafe(job)).is_err() {
                     // Its reply was dropped, which failed the request.
                     tracing::error!("an operation panicked while it waited");
                 }
+                let cancel = self.queue().running.remove(&number);
+                // It may own anything, so it is not dropped under the lock.
+                drop(cancel);
                 queue = self.queue();
             } else if queue.closed {
                 queue.threads -= 1;
@@ -206,7 +243,9 @@ impl Waiters {
 
     /// Runs `job` on a thread of its own, as soon as one is free. Drops it if
     /// the session has ended.
-    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) {
+    ///
+    /// `cancel` is called if the session ends while `job` runs.
+    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static, cancel: Option<Cancel>) {
         {
             let mut queue = self.0.queue();
             if queue.closed {
@@ -214,7 +253,7 @@ impl Waiters {
                 drop(queue);
                 return;
             }
-            queue.waiting.push_back(Box::new(job));
+            queue.waiting.push_back((Box::new(job), cancel));
             if queue.waiting.len() <= queue.idle || queue.threads == self.0.limit {
                 self.0.changed.notify_one();
                 return;
@@ -235,14 +274,21 @@ impl Waiters {
         }
     }
 
-    /// Drops what has not started, now and from now on.
+    /// Drops what has not started, now and from now on, and cancels what runs.
     pub(crate) fn close(&self) {
         let mut queue = self.0.queue();
         queue.closed = true;
         let given_up = std::mem::take(&mut queue.waiting);
+        let running = std::mem::take(&mut queue.running);
         self.0.changed.notify_all();
         drop(queue);
         drop(given_up);
+        for cancel in running.into_values() {
+            // Each on its own: one that panics must not keep the others.
+            if catch_unwind(AssertUnwindSafe(cancel)).is_err() {
+                tracing::error!("the cancel of an operation panicked");
+            }
+        }
     }
 }
 

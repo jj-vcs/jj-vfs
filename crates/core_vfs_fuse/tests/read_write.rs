@@ -15,6 +15,9 @@
 //! The writable adapter on a mount: what reaches the file system, what is
 //! refused without it, and how a change ends that panics or is cut off.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 #[path = "common/tree.rs"]
 mod tree;
@@ -39,6 +42,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -876,15 +880,23 @@ fn a_change_that_panics_fails_and_nothing_else_does() {
     for waits in [false, true] {
         for op in ["write", "create", "mkdir", "unlink"] {
             fs.update(|watch| watch.panics = Some((op, waits)));
-            let failed = match op {
-                "write" => {
-                    let file = OpenOptions::new().write(true).open(&path).unwrap();
-                    file.write_all_at(b"x", 0)
-                }
-                "create" => File::create(&new).map(drop),
-                "mkdir" => fs::create_dir(&new),
-                _ => fs::remove_file(&path),
-            };
+            let (answer, answered) = mpsc::channel();
+            let (path, new) = (path.clone(), new.clone());
+            // On its own thread: without an answer it would hang for good.
+            std::thread::spawn(move || {
+                let failed = match op {
+                    "write" => {
+                        let file = OpenOptions::new().write(true).open(&path).unwrap();
+                        file.write_all_at(b"x", 0)
+                    }
+                    "create" => File::create(&new).map(drop),
+                    "mkdir" => fs::create_dir(&new),
+                    _ => fs::remove_file(&path),
+                };
+                let _ = answer.send(failed);
+            });
+            let failed = answered.recv_timeout(PATIENCE);
+            let failed = failed.unwrap_or_else(|_| panic!("no answer: {op}, waits: {waits}"));
             assert_eq!(errno(failed), libc::EIO, "{op}, waits: {waits}");
         }
     }
@@ -907,6 +919,30 @@ fn a_change_that_panics_fails_and_nothing_else_does() {
     session.unmount().unwrap();
     let state = fs.fs.state();
     assert_eq!((state.open.len(), state.wrong_releases), (0, 0));
+}
+
+/// `create` hands the kernel one reference, and it comes back in `forgotten`:
+/// no path lookup follows the create here, so it is the only one.
+#[test]
+fn a_created_file_is_forgotten_with_the_reference_of_its_create() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let (session, fs, invalidator) = mount(&at, |_| {});
+    let file = File::create(at.path.join("new")).unwrap();
+    let ino = InodeId::new(file.metadata().unwrap().ino());
+    let found = fs.fs.calls("lookup");
+    invalidator.entry(ROOT, OsStr::new("new"));
+    invalidator.flush(PATIENCE).unwrap();
+    drop(file);
+    fs.wait("the kernel to forget it", |watch| {
+        watch.forgotten.contains_key(&ino)
+    });
+    // The lookup before the create found nothing, and none came after it.
+    assert_eq!(fs.fs.calls("lookup"), found);
+    assert_eq!(fs.watch().forgotten[&ino], 1);
+    session.unmount().unwrap();
 }
 
 /// A change that never started is not made. One that runs is told, and only it:

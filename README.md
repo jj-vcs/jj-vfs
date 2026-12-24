@@ -3,7 +3,7 @@
 jj-vfs mounts a [jj](https://github.com/jj-vcs/jj) repository as a virtual
 filesystem (VFS) without cloning or writing the full working tree to disk
 upfront. Compilers, editors, build systems, and coding agents can access files
-through standard OS paths served by [jjfsd](crates/jjfsd/src/main.rs). Directories and file
+through standard OS paths served by [jjfsd](crates/jjfsd/src/bin/jjfsd/main.rs). Directories and file
 contents hydrate on demand from a local repository or from [jj-server](https://github.com/jj-vcs/jj-server).
 
 Unmodified tools can use jj-vfs to read and edit a mounted workspace like any

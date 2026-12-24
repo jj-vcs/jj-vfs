@@ -66,10 +66,10 @@ pub const IMPL_VAR: &str = "JJFSD_ACCEPTANCE_IMPL";
 /// the implementation asked for; scenarios do not change with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Implementation {
-    /// The implementation jjfsd is built with today, on `core_vfs_reimpl`.
+    /// That of `jjfsd-legacy`, on `core_vfs_reimpl`.
     /// The scenarios' expectations were recorded from it.
     Legacy,
-    /// The implementation on `core_vfs`. Its binary is not built here:
+    /// That of `jjfsd`, on `core_vfs`. Its binary is not built here:
     /// `JJFSD_ACCEPTANCE_BIN` has to name it.
     CoreVfs,
     /// The one on `core_vfs` that serves the committed tree. It refuses every

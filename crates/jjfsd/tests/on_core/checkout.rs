@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The `Control` handler of a mount: that of `jjfsd-core-vfs`, with uploads
+//! The `Control` handler of a mount: that of `jjfsd`, with uploads
 //! through the client that a test names.
 
 use std::sync::Arc;

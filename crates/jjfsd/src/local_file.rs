@@ -33,7 +33,8 @@
 //!   the kernel is held open, by the one who lends it.
 //! * **`fsync`** syncs the staging file, then the staging directory, then
 //!   `origins`, which names the path the staging file was made for. So the
-//!   bytes survive a crash, and the next start moves them to `lost-*`. This
+//!   bytes survive a crash, and the next start moves them to `lost-*` (of
+//!   jjfsd-legacy; the default jjfsd shows them at their path again). This
 //!   holds until a checkout retires the file: from then on the content is
 //!   jj-daemon's.
 

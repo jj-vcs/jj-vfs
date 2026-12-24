@@ -2296,6 +2296,7 @@ dependencies = [
  "async-trait",
  "clap",
  "core_vfs",
+ "core_vfs_fuse",
  "core_vfs_reimpl",
  "expected-failures",
  "foldhash 0.2.0",
@@ -2324,13 +2325,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "jjfsd-core-vfs"
+name = "jjfsd-legacy"
 version = "0.1.0"
 dependencies = [
  "clap",
- "core_vfs",
- "core_vfs_fuse",
  "core_vfs_reimpl",
+ "fuser",
  "futures",
  "hyper-util",
  "jjfsd",

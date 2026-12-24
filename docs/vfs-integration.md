@@ -31,11 +31,11 @@ The project does not change core_vfs. Where the core lacks a guarantee, this
 design names the gap, what jjfsd does about it, the evidence, and what the
 core could offer.
 
-The legacy binary uses core_vfs_reimpl and stays the default.
-The candidate binary uses core_vfs for the entire mount. Keep writable
-mounts on the default until every required operation passes. The
-candidate, [jjfsd-core-vfs](../crates/jjfsd-core-vfs/src/main.rs), takes
-changes too, and mounts read-only with `--read-only`. Extracting the adapter alone leaves
+`jjfsd` uses core_vfs for the entire mount. Its
+[entry point](../crates/jjfsd/src/bin/jjfsd/main.rs) takes changes, and mounts
+read-only with `--read-only`. The binary on core_vfs_reimpl, the default before,
+is [jjfsd-legacy](../crates/jjfsd-legacy/src/main.rs). Only tests use it, and it
+goes with core_vfs_reimpl. "Default" means it below. Extracting the adapter alone leaves
 the legacy store lock in place. Asking for core hooks first would commit
 maintainers to an API before a consumer demonstrates the need.
 
@@ -127,7 +127,7 @@ candidate off the legacy code.
 | Candidate binary | The same wiring with core_vfs_fuse |
 | jjfsd library | The [start-up](../crates/jjfsd/src/startup.rs) that both share: command line, telemetry, connection to jj-daemon, state directory and signals. Also state logic, object access, control handlers and the core_vfs bindings of the backends |
 
-This moves the current [main.rs](../crates/jjfsd/src/main.rs) and the legacy
+This moves the current [main.rs](../crates/jjfsd/src/bin/jjfsd/main.rs) and the legacy
 bindings, with their tests, out of the library's package. Do it in a change of
 its own that keeps the behavior and the name of the shipped binary. [The switch](#the-switch)
 says when the legacy crate goes.

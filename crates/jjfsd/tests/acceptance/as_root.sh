@@ -44,7 +44,7 @@ tests=${JJFSD_ACCEPTANCE_TESTS:-}
 if [ -z "$tests" ]; then
     # In a subshell, so that only cargo runs in the crate's directory.
     tests=$(cd "$(dirname "$0")/../.." &&
-        cargo test -p jjfsd --test acceptance --no-run --message-format=json |
+        cargo test -p jjfsd-legacy --test acceptance --no-run --message-format=json |
         jq -r 'select(.reason == "compiler-artifact" and .target.name == "acceptance")
                | .executable // empty' | tail -n 1)
 fi

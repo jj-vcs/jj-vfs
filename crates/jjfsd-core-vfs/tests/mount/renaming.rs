@@ -20,21 +20,28 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use rustix::fs::AtFlags;
 use rustix::fs::CWD;
 use rustix::fs::RenameFlags;
+use rustix::fs::StatxFlags;
 use rustix::fs::renameat_with;
+use rustix::fs::statx;
 
 use crate::checkouts::lines;
+use crate::checkouts::start_which;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::naming::until_bytes_files;
+use crate::snapshots::attached;
+use crate::snapshots::snapshot;
 use crate::state_directory::lost_bytes;
 use crate::subject::Left;
 use crate::subject::Place;
@@ -492,4 +499,76 @@ fn a_full_disk_refuses_a_rename_and_both_names_stay() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("DONE"), "{text}\n{errors}");
     eprintln!("MEASURED {text}");
+}
+
+/// The mtime and the ctime, as jjfsd has them and not as the kernel knows them.
+fn times(path: &Path) -> [(i64, u32); 2] {
+    let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_FORCE_SYNC;
+    let found = statx(CWD, path, flags, StatxFlags::BASIC_STATS).unwrap();
+    [found.stx_mtime, found.stx_ctime].map(|time| (time.tv_sec, time.tv_nsec))
+}
+
+/// Most Linux file systems give a renamed file a new ctime. Neither binary
+/// does, and the next snapshot does it only to a file that had a visible name
+/// meanwhile.
+#[test]
+fn what_is_ignored_keeps_its_times_over_a_rename_with_both() {
+    if !can_mount() {
+        return;
+    }
+    let (plain, exchange) = (RenameFlags::empty(), RenameFlags::EXCHANGE);
+    for which in [Which::Legacy, Which::CoreVfs] {
+        let mut server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let at = |name: &str| place.mount().join(name);
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        for dir in ["target", "target/sub"] {
+            fs::create_dir(at(dir)).unwrap();
+        }
+        for n in 0..6 {
+            fs::write(at(&format!("target/file{n}")), "text").unwrap();
+            symlink("to", at(&format!("target/link{n}"))).unwrap();
+            fs::create_dir(at(&format!("target/dir{n}"))).unwrap();
+        }
+
+        let mut last = Vec::new();
+        let mut rename = |from: &str, to: &str, flags: RenameFlags| {
+            let mut moved = vec![(from, to)];
+            if flags == exchange {
+                moved.push((to, from));
+            }
+            let before: Vec<_> = moved.iter().map(|(from, _)| times(&at(from))).collect();
+            // More than the kernel's clock is coarse.
+            std::thread::sleep(Duration::from_millis(30));
+            renameat_with(CWD, at(from), CWD, at(to), flags).unwrap();
+            for ((from, to), before) in moved.into_iter().zip(before) {
+                assert_eq!(times(&at(to)), before, "{which:?}: {from} -> {to}");
+                last.push((to.to_owned(), before));
+            }
+        };
+        for kind in ["file", "link", "dir"] {
+            let name = |n: usize| format!("target/{kind}{n}");
+            rename(&name(0), &format!("target/{kind}"), plain);
+            rename(&name(1), &format!("target/sub/{kind}"), plain);
+            rename(&name(2), &name(3), plain);
+            rename(&name(4), &name(5), exchange);
+            rename(&format!("target/{kind}"), &format!("visible-{kind}"), plain);
+            rename(&format!("visible-{kind}"), &name(0), plain);
+        }
+
+        std::thread::sleep(Duration::from_millis(30));
+        snapshot(&server, &mut session).unwrap();
+        // Of what was renamed twice, only the last name is there.
+        last.retain(|(name, _)| fs::symlink_metadata(at(name)).is_ok());
+        assert_eq!(last.len(), 3 * 5);
+        for (name, before) in last {
+            let now = times(&at(&name));
+            assert_eq!(now[0], before[0], "{which:?}: {name}");
+            let is_new = now[1] > before[1];
+            assert_eq!(is_new, name == "target/file0", "{which:?}: {name}");
+            assert!(is_new || now[1] == before[1], "{which:?}: {name}");
+        }
+        kill(jjfsd);
+    }
 }

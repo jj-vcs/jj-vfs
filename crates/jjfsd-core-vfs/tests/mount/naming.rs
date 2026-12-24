@@ -279,7 +279,7 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
     assert!(of("target/out").is_none());
 }
 
-/// A difference on purpose, which `docs/vfs-integration.md` lists.
+/// A difference on purpose, which `docs/jjfsd-differences.md` lists.
 #[test]
 fn what_no_snapshot_has_taken_is_served_again_after_a_kill() {
     if !can_mount() {

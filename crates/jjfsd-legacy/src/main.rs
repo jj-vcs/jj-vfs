@@ -86,6 +86,7 @@ use jjfsd::settling::CONTROL_ENDED;
 use jjfsd::settling::CountsChanges;
 use jjfsd::settling::EXIT_CHANGES_LEFT;
 use jjfsd::settling::NOT_ATTACHED;
+use jjfsd::settling::NextStart;
 use jjfsd::settling::Settle;
 use jjfsd::settling::Stopped;
 use jjfsd::settling::close_for_good;
@@ -176,13 +177,19 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     let attach_state = dirty_signal.clone();
     // Before the overlay computes how many files it may hold open.
     jjfsd::overlay::raise_open_file_limit();
-    let overlay =
-        Overlay::new(&state_dir, root_tree_id.clone(), dirty_signal).map_err(|error| {
-            VfsError::failed_precondition(format!(
-                "cannot use --state-dir {}: {error}",
-                state_dir.display()
-            ))
-        })?;
+    let overlay = Overlay::open_of(
+        &args.workspace,
+        &state_dir,
+        root_tree_id.clone(),
+        dirty_signal,
+        NextStart::MovesThem,
+    )
+    .map_err(|error| {
+        VfsError::failed_precondition(format!(
+            "cannot use --state-dir {}: {error}",
+            state_dir.display()
+        ))
+    })?;
     let overlay = Arc::new(overlay);
     let mut extensions = root_extensions(Arc::clone(&cas), args.workspace.clone(), Some(marker));
     extensions.insert(Arc::clone(&overlay));

@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The tests of the default jjfsd for what happens before jj-daemon's first
-//! settings arrive, with this binary as a writable mount.
+//! The conformance test of `jjfsd` against a real jj-daemon, with this binary.
 
-#[path = "../../jjfsd/tests/startup_settings.rs"]
-mod startup_settings;
+#[path = "../../jjfsd/tests/conformance.rs"]
+mod conformance;

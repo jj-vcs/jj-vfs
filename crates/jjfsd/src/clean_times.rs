@@ -52,12 +52,12 @@
 //!   synced). The store holds no user data: a lost or corrupt line costs a
 //!   rebuild, never a write.
 //! * New directories and symlinks, which no tree has, are kept here too, for
-//!   jjfsd-core-vfs, whose restart brings them back. Their paths are those in
-//!   the mount. The id says what they are: `new-directory:<mode in octal>`,
-//!   followed by `:<number of entries>` if the time counts, or
-//!   `new-symlink:<target>`. An id that a jjfsd does not know matches nothing,
-//!   so one that has no use for these lines reads past them. If the file is
-//!   lost, such a directory shows 0755 after a restart.
+//!   jjfsd, whose restart brings them back, unlike that of `jjfsd-legacy`.
+//!   Their paths are those in the mount. The id says what they are:
+//!   `new-directory:<mode in octal>`, followed by `:<number of entries>` if the
+//!   time counts, or `new-symlink:<target>`. An id that a jjfsd does not know
+//!   matches nothing, so one that has no use for these lines reads past them.
+//!   If the file is lost, such a directory shows 0755 after a restart.
 //! * Only the mtime is kept. After a restart the atime and the ctime show the
 //!   stored mtime too.
 //! * Bounded: at load the file is rewritten (temporary file and rename) when it

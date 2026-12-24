@@ -36,8 +36,8 @@ use crate::harness::Implementation;
 /// cargo built with the tests.
 pub const BIN_VAR: &str = "JJFSD_ACCEPTANCE_BIN";
 
-/// The binary cargo built with the tests.
-pub const BUILT: &str = env!("CARGO_BIN_EXE_jjfsd");
+/// The binary cargo built with the tests, `jjfsd-legacy`.
+pub const BUILT: &str = env!("CARGO_BIN_EXE_jjfsd-legacy");
 
 /// A jjfsd binary that proved which implementation it is.
 #[derive(Clone, Debug)]

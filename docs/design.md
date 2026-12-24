@@ -3,7 +3,7 @@
 ## Summary
 
 [jj-vfs](../README.md) mounts a [jj](https://github.com/jj-vcs/jj) repository as
-an on-demand virtual filesystem (VFS) served by [jjfsd](../src/main.rs) without
+an on-demand virtual filesystem (VFS) served by [jjfsd](../crates/jjfsd/src/bin/jjfsd/main.rs) without
 writing the full tree to disk. The target architecture splits OS filesystem
 state in jj-vfs from VCS logic and caching in jj-daemon, backed by a local
 repository or [jj-server](https://github.com/jj-vcs/jj-server).

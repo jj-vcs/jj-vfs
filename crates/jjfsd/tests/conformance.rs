@@ -128,6 +128,12 @@ const WORKSPACE_NAME: &str = "ws";
 /// Entries in `many/`: more than one page of anything a server may choose.
 const MANY: usize = 1500;
 
+/// The names in `order/files` and `order/dirs`, in byte order. In `order/dirs`
+/// the `a` is a directory. Git sorts that one like `a/`, after `a-b` and `a.b`.
+const ORDERED: [&str; 12] = [
+    "A", "B", "Z", "a", "a-b", "a.b", "a0", "aa", "b", "z", "\u{e9}", "\u{65e5}",
+];
+
 /// Size of `big.bin`: ten 1 MiB chunks plus a tail.
 const BIG: usize = 10 * 1024 * 1024 + 123;
 
@@ -209,6 +215,14 @@ fn fixture() -> BTreeMap<String, Node> {
     ]);
     for i in 0..MANY {
         nodes.insert(format!("many/f{i:04}"), file(format!("{i}\n").as_bytes()));
+    }
+    for name in ORDERED {
+        nodes.insert(format!("order/files/{name}"), file(b"in order\n"));
+        let path = match name {
+            "a" => "a/in".to_owned(),
+            other => other.to_owned(),
+        };
+        nodes.insert(format!("order/dirs/{path}"), file(b"in order\n"));
     }
     nodes
 }
@@ -656,6 +670,36 @@ async fn a_different_major_version_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+}
+
+/// jjfsd refuses a page whose names are not in byte order, so jj-daemon's
+/// order has to be that one, whatever order its backend stores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_sorts_by_the_bytes_of_the_names() {
+    let Some(daemon) = daemon_or_skip("read_tree_sorts_by_the_bytes_of_the_names") else {
+        return;
+    };
+    let client = GrpcCasClient::connect(&daemon.socket).await.unwrap();
+    let root = our_workspace(&client).await.root_tree_id;
+    let TreeEntryKind::Tree { tree_id: order } = entry_of(&client, &root, "order").await else {
+        panic!("order is not a tree");
+    };
+    let page = client.read_tree(&ws(), "order", &order, "", 0).await;
+    let dirs = page.unwrap().entries;
+    assert_eq!(dirs.len(), 2);
+    for dir in dirs {
+        let TreeEntryKind::Tree { tree_id } = &dir.kind else {
+            panic!("{} is not a tree", dir.name);
+        };
+        let path = format!("order/{}", dir.name);
+        let page = client.read_tree(&ws(), &path, tree_id, "", 0).await;
+        let entries = page.unwrap().entries;
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ORDERED, "{path}");
+        let a = entries.iter().find(|entry| entry.name == "a").unwrap();
+        let is_tree = matches!(a.kind, TreeEntryKind::Tree { .. });
+        assert_eq!(is_tree, dir.name == "dirs", "{path}");
+    }
 }
 
 /// jj-daemon does not page yet: it ignores `page_size` and returns every

@@ -147,8 +147,8 @@ impl Session {
             .spawn(move || {
                 // Ends cleanly at an unmount and at an abort of the
                 // connection (`ENODEV` or `ECONNABORTED`). If several threads
-                // fail, this is the error of the first in fuser's order; it
-                // drops the others.
+                // fail, this is the error of the first in fuser's order, unless
+                // one of them panicked; it drops the others.
                 let result = session.run();
                 drop(device);
                 drop(running);
@@ -263,7 +263,11 @@ impl Session {
             (None, Ok(Whereabouts::Hidden)) => Err(left_behind(crate::own_mount::hidden())),
             (None, Ok(_)) => Ok(Detached::Unknown),
             (None, Err(error)) => {
-                tracing::warn!(%error, "cannot look whether the mount is gone");
+                tracing::warn!(
+                    %error,
+                    "a mount may be left at {}; look at it before you remove it",
+                    mount.path().display()
+                );
                 Ok(Detached::Unknown)
             }
         }

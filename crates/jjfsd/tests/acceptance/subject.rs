@@ -1690,7 +1690,9 @@ fn workspace() -> WorkspaceRef {
 /// the mount itself would touch it (a dead mount fails, a hung one blocks).
 /// Fails only when the mount table cannot be read.
 pub(crate) fn mounted(mount: &Path) -> std::io::Result<bool> {
-    let table = fs::read_to_string("/proc/self/mountinfo")?;
+    // Any mount of the machine may have a path that is not UTF-8.
+    let table = fs::read("/proc/self/mountinfo")?;
+    let table = String::from_utf8_lossy(&table);
     let (Some(parent), Some(name)) = (mount.parent(), mount.file_name()) else {
         return Ok(false);
     };

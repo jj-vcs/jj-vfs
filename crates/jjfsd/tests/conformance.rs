@@ -1531,8 +1531,8 @@ fn mount_nodes(mount: &Path) -> BTreeMap<String, Node> {
 /// test's paths have nothing mountinfo escapes.
 fn is_mounted(mount: &Path) -> bool {
     let mount = mount.to_str().unwrap();
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .unwrap()
+    // Not a string: any mount of the machine may have a path that is not UTF-8.
+    String::from_utf8_lossy(&std::fs::read("/proc/self/mountinfo").unwrap())
         .lines()
         .any(|line| line.split(' ').nth(4) == Some(mount))
 }

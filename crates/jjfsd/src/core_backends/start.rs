@@ -226,6 +226,20 @@ impl Workspace {
         }
         None
     }
+
+    /// Whether there is certainly no change, after a look that returned
+    /// `asked`: nothing was written since, and no reason came for another look.
+    /// Then a stop has no ignored files to check either.
+    pub fn has_only_ignored_files(&self, asked: u64) -> bool {
+        let Ok(overlay) = self.changes_here() else {
+            return false;
+        };
+        // It waits for the changes that have begun, and holds up new ones.
+        let _alone = self.guard.exclusive();
+        !self.states.changes_ended()
+            && overlay.writes_retired()
+            && overlay.classifier().note_judged(asked)
+    }
 }
 
 impl Judge<'_> {

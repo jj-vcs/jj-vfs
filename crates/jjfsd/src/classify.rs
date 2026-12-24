@@ -805,6 +805,18 @@ impl Classifier {
         state.examined = state.decided;
     }
 
+    /// For whoever judged the records without a snapshot, and found that none
+    /// is a change, when [`Self::examinations_asked`] was `asked`. Returns
+    /// whether that still holds. If so, no examination is due any more.
+    pub fn note_judged(&self, asked: u64) -> bool {
+        let mut state = self.state();
+        let holds = state.asked == asked;
+        if holds {
+            state.examined = asked;
+        }
+        holds
+    }
+
     /// Whether a snapshot must re-evaluate the overlay entries first.
     pub fn reclassify_pending(&self) -> bool {
         self.state().reclassify

@@ -38,6 +38,7 @@ use crate::control::ControlHandler;
 use crate::control::SnapshotOutcome;
 use crate::overlay::Overlay;
 use crate::settings::Settings;
+use crate::settling::NextStart;
 
 /// The [`ControlHandler`] of a mount with `--writable`.
 pub struct WorkspaceControl {
@@ -184,7 +185,22 @@ impl ControlHandler for WorkspaceControl {
         self.overlay.root_tree_id()
     }
 
+    /// If not, the mount may end while jj-daemon can take no snapshot. So what
+    /// an earlier jjfsd left counts, unless the look has found no change in it:
+    /// only a snapshot would tell more.
+    ///
+    /// After a refusal of jj-daemon, a write that comes after this answer is
+    /// still taken. The stop tells of it with status 3, and the next start
+    /// shows it. To refuse it would lose what a program has stored through a
+    /// mapping, and no error would say so.
     fn has_dirty_entries(&self) -> bool {
+        let none_at = {
+            let look = locked(&self.look);
+            look.none_at.filter(|_| look.running == 0)
+        };
+        if none_at.is_some_and(|asked| self.workspace.has_only_ignored_files(asked)) {
+            return false;
+        }
         self.workspace.has_changes().unwrap_or_else(|error| {
             tracing::error!("cannot tell whether the workspace is dirty: {error}");
             // Announcing too often is harmless; missing a change is not.
@@ -203,6 +219,20 @@ impl ControlHandler for WorkspaceControl {
             self.overlay.keep_announced();
         }
         attaches_with_changes
+    }
+
+    fn unsaved_changes(&self) -> Option<usize> {
+        let left = self.workspace.changes_left();
+        let left = left.inspect_err(|error| tracing::warn!("cannot count the changes: {error}"));
+        left.ok().flatten().map(|left| left.count)
+    }
+
+    fn set_read_only(&self, read_only: bool) {
+        self.workspace.set_read_only(read_only);
+    }
+
+    fn at_the_next_start(&self) -> NextStart {
+        NextStart::ShowsThem
     }
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), ControlFailure> {

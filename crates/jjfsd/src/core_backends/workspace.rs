@@ -77,6 +77,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::OpendirResult;
@@ -364,6 +366,9 @@ pub struct Workspace {
     pub(super) source: ObjectSource,
     /// The inode of each open file handle.
     handles: Mutex<HashMap<FileHandle, InodeId>>,
+    /// Whether programs may change nothing: see [`Self::set_read_only`]. Read
+    /// with the guard, and written with it held alone.
+    is_read_only: AtomicBool,
     /// Between a backend that lacks something and the look for its node.
     #[cfg(test)]
     pub(super) seam: super::test_support::Seam,
@@ -450,6 +455,7 @@ impl Workspace {
             guard: WorkspaceGuard::default(),
             core: GuardedCore(core),
             states,
+            is_read_only: AtomicBool::new(false),
             uses: Uses::default(),
             source,
             handles: Mutex::default(),
@@ -777,7 +783,7 @@ impl Workspace {
         length: u64,
         mode: i32,
     ) -> VfsResult<()> {
-        self.shared(|core| {
+        self.change(|core| {
             self.check_open(ino, fh)?;
             core.fallocate(op, ino, fh, offset, length, mode)
         })
@@ -991,9 +997,7 @@ impl Workspace {
     /// was answered.
     fn change<T>(&self, call: impl FnOnce(&VfsCore) -> VfsResult<T>) -> VfsResult<T> {
         self.shared(|core| {
-            if self.states.changes_ended() {
-                return Err(super::read_only());
-            }
+            self.check_writable()?;
             let _watch = EndsChanges(&self.states);
             call(core)
         })
@@ -1002,11 +1006,29 @@ impl Workspace {
     /// The same while nobody else calls the core.
     fn change_alone<T>(&self, call: impl FnOnce(&VfsCore) -> VfsResult<T>) -> VfsResult<T> {
         let guard = self.guard.exclusive();
-        if self.states.changes_ended() {
-            return Err(super::read_only());
-        }
+        self.check_writable()?;
         let _watch = EndsChanges(&self.states);
         call(self.core.under(&guard))
+    }
+
+    fn check_writable(&self) -> VfsResult<()> {
+        if self.is_read_only.load(Ordering::SeqCst) || self.states.changes_ended() {
+            return Err(super::read_only());
+        }
+        Ok(())
+    }
+
+    /// Refuses every change of a program with `EROFS`, or takes them again: not
+    /// after a panic, which ended them for good. Blocks until the changes that
+    /// have begun are done, so whoever looks after it finds each one that was
+    /// answered. One that still waits for jj-daemon is refused when it goes on.
+    ///
+    /// What a program stores through a mapping gets no answer. The kernel hears
+    /// of the refusal when it writes that back, and only an `msync` or `fsync`
+    /// passes it on.
+    pub fn set_read_only(&self, read_only: bool) {
+        let _alone = self.guard.exclusive();
+        self.is_read_only.store(read_only, Ordering::SeqCst);
     }
 
     /// Calls the core together with others. `call` may not come back here.

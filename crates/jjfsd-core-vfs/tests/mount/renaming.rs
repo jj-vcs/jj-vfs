@@ -31,6 +31,7 @@ use rustix::fs::RenameFlags;
 use rustix::fs::renameat_with;
 
 use crate::checkouts::lines;
+use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::naming::until_bytes_files;
@@ -300,6 +301,34 @@ fn a_save_is_the_old_content_or_the_new_one_after_a_kill() {
         }
         stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
     }
+}
+
+/// A file that is not ignored, moved to an ignored name that is taken. No
+/// snapshot has seen either of them, so only the index knows whose bytes are
+/// whose.
+#[test]
+fn a_visible_file_over_an_ignored_one_is_there_after_a_kill() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file(".gitignore", "*.o\n"));
+    let place = Place::new();
+    let at = |name: &str| place.mount().join(name);
+    let ours = start(&place, &server);
+    fs::write(at("t.o"), "ignored").unwrap();
+    fs::write(at("v.txt"), "visible").unwrap();
+    fs::rename(at("v.txt"), at("t.o")).unwrap();
+    kill(ours);
+
+    let ours = start(&place, &server);
+    assert_eq!(fs::read(at("t.o")).unwrap(), b"visible");
+    assert!(!at("v.txt").exists());
+    // The kill can come before the replaced bytes are deleted. They are all
+    // that is set aside then.
+    for path in lost_bytes(&place.state()) {
+        assert_eq!(fs::read(&path).unwrap(), b"ignored", "{path:?}");
+    }
+    kill(ours);
 }
 
 /// The same, but surely in between: a path handle is a lookup without an open.

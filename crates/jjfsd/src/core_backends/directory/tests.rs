@@ -407,7 +407,8 @@ fn a_tree_that_was_replaced_holds_up_no_lookup() {
         tree_id: f.daemon.fake.insert_tree(vec![file(&f.daemon.fake, "new")]),
         origin_path: String::new(),
     });
-    let new = soon(&start(pending(f.look(ROOT, "new")))).unwrap();
+    // The old request may have read the new tree already.
+    let new = answer_soon(f.look(ROOT, "new")).unwrap();
     assert!(matches!(new, LookupResult::Found(_)));
     drop(hold);
     let old = soon(&old).unwrap();

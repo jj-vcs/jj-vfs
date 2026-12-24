@@ -258,12 +258,8 @@ fn a_checkout_is_not_done_while_the_kernel_refuses_and_ends_with_its_stream() {
         is_awaited: &|| late() && !warned(),
     };
     let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
-    let subscriber = tracing::Dispatch::new(subscriber.finish());
-    // With only one, a log line that another test's thread reaches first is off
-    // for the whole process: tracing asks only the subscriber of that thread.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let start = Instant::now();
-    tracing::dispatcher::with_default(&subscriber, || {
+    crate::telemetry::with_test_subscriber(subscriber.finish(), || {
         ws.checkout(&root, None, &[], &kernel, &waits).unwrap();
     });
     assert!(start.elapsed() < SOON, "it did not warn");

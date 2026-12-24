@@ -1563,3 +1563,30 @@ fn a_time_set_on_a_removed_file_that_showed_none_is_not_recorded_for_its_path() 
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// As `the_end_of_a_removed_file_leaves_the_time_of_the_file_that_took_its_path`,
+/// but a first checkout changes the held file in place, so it has no recorded
+/// time when it ends.
+#[test]
+fn the_end_of_a_removed_file_changed_in_place_leaves_the_time_of_the_new_one() {
+    let cas = Arc::new(FakeCas::new());
+    let one = cas.insert_tree(vec![file("a.txt", cas.insert_file(b"one"))]);
+    let two = cas.insert_tree(vec![file("a.txt", cas.insert_file(b"two"))]);
+    let empty = cas.insert_tree(vec![file("other", cas.insert_file(b"other"))]);
+    let m = Mount::new(cas.clone(), one);
+    mtime(&m, "a.txt");
+    let (ino, fh) = m.open_write("a.txt");
+    m.handler().checkout(&two, None).unwrap();
+    pause();
+    m.handler().checkout(&empty, None).unwrap();
+    m.handler().checkout(&two, None).unwrap();
+    let new = mtime(&m, "a.txt");
+    m.fs.release(owner(), ino, fh).unwrap();
+    pause();
+    let m = m.restart(two);
+    assert_eq!(
+        mtime(&m, "a.txt"),
+        new,
+        "the new file's time after a restart"
+    );
+}

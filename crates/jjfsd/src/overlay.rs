@@ -1970,8 +1970,28 @@ impl Overlay {
         BusyGuard(&self.busy)
     }
 
-    /// Rewrites the index when most of its lines are dead.
+    /// Whether [`Self::compact_index`] would rewrite the index because most of
+    /// its lines are dead.
+    pub fn mostly_dead_index(&self) -> bool {
+        let pending = {
+            let restored = self
+                .restored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            restored.values().map(Vec::len).sum::<usize>()
+        };
+        self.classifier.mostly_dead_index(pending)
+    }
+
+    /// Rewrites the index when most of its lines are dead, or when bytes wait
+    /// for a removal that it has no room for.
     pub fn compact_index(&self) {
+        self.compact_index_for(false);
+    }
+
+    /// The same. `bytes_wait`: not only the classifier has such bytes, but
+    /// the caller, too.
+    pub fn compact_index_for(&self, bytes_wait: bool) {
         if self.busy.load(Ordering::SeqCst) > 0 {
             return;
         }
@@ -2019,7 +2039,7 @@ impl Overlay {
                 pending.insert(path.clone(), entry.clone());
             }
         }
-        self.classifier.compact_index(pending);
+        self.classifier.compact_index(pending, bytes_wait);
     }
 
     /// An overlay on `root_tree_id` with its files under `state_dir`, which is

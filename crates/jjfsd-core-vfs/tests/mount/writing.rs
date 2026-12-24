@@ -116,7 +116,7 @@ fn change_files(mount: &Path) {
 }
 
 /// A tree with a place where the default jjfsd has made an ignored file.
-fn with_an_ignored_file(server: &Server) -> Place {
+pub fn with_an_ignored_file(server: &Server) -> Place {
     let place = Place::new();
     let legacy = place.start(Which::Legacy, server);
     fs::create_dir(place.mount().join("target")).unwrap();

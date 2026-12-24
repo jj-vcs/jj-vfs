@@ -29,16 +29,17 @@
 //!   below is read. If the inode has left the store since, the next lookup
 //!   makes a new one, under a new number. Not for the marker, which has no tree
 //!   entry to make it from.
-//! * **Offsets.** `.` has 1, `..` has 2, and the entry at place `n` of the
-//!   listing has `n + 3`. A `readdir` goes on with the entry after the offset
-//!   it is given. The listing never changes while this state has it, so none is
-//!   skipped or comes twice. Once names can come and go, an entry has to keep
-//!   its place: a new one goes to the end, and a removed one leaves a gap.
+//! * **Offsets.** `.` has 1, `..` has 2, and the entries follow. A `readdir`
+//!   goes on with the entry after the offset it is given. An entry keeps its
+//!   offset: a new one goes to the end, and a removed one leaves a gap. So none
+//!   is skipped or comes twice while others come and go.
 //! * **Directories without a tree** are made here or by an earlier jjfsd, and
 //!   have their listing from the start. What an earlier jjfsd left in one that
 //!   has a tree is there when its listing first shows (see [`super::restore`]).
-//! * Every change fails with `EROFS`.
+//! * **Files and symlinks can be removed** (see [`super::names`]). Every other
+//!   change fails with `EROFS`.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -79,8 +80,10 @@ use super::workspace::RequestSource;
 use crate::cas::TreeEntry;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
+use crate::classify::Classifier;
 use crate::content::FAILURE_HOLD;
 use crate::marker_tree::MARKER_NAME;
+use crate::name_rules::ChangeTable;
 use crate::tree_pages::read_whole_tree;
 
 #[cfg(test)]
@@ -139,24 +142,46 @@ pub struct DirectoryState {
     inner: NodeState<Inner>,
 }
 
-struct Inner {
+pub(super) struct Inner {
     /// `None`: no tree has it.
-    tree: Option<TreeDirectory>,
+    pub(super) tree: Option<TreeDirectory>,
     /// Counts the replacements of `tree`, as for a file.
     version: u64,
     /// The `.jj` of the root. No tree entry of that name shows there, with a
     /// marker or without.
     marker: Option<InodeId>,
     listing: Listing,
+    /// The names that changed since the tree was read.
+    pub(super) table: ChangeTable,
+    /// A change of a name panicked. The listing is as before it or as after it,
+    /// but what else depends on the name may not fit.
+    pub(super) half_changed: bool,
     /// Held by the one request that reads this tree.
     fetching: Arc<tokio::sync::Mutex<()>>,
     /// Fires when `tree` is replaced.
     replaced: CancellationToken,
-    /// Every time field: the clock at the first `getattr`, then fixed.
-    time: Option<SystemTime>,
-    /// The time that is stored for after a restart.
-    recorded: Option<SystemTime>,
+    /// The clock at the first `getattr`, until a change sets them.
+    times: Option<Times>,
+    /// The `mtime` that is stored for after a restart.
+    pub(super) recorded: Option<SystemTime>,
     mode: u16,
+}
+
+#[derive(Clone, Copy)]
+struct Times {
+    atime: SystemTime,
+    mtime: SystemTime,
+    ctime: SystemTime,
+}
+
+impl Times {
+    fn all(time: SystemTime) -> Self {
+        Self {
+            atime: time,
+            mtime: time,
+            ctime: time,
+        }
+    }
 }
 
 enum Listing {
@@ -168,18 +193,20 @@ enum Listing {
     Broken,
 }
 
-/// The entries of a directory, in the order they are listed in.
+/// The entries of a directory.
 #[derive(Default)]
 pub(super) struct Children {
-    entries: Vec<Child>,
-    /// The place of each name in `entries`.
-    places: HashMap<String, usize>,
+    /// By the offset that each is listed at.
+    entries: BTreeMap<u64, Child>,
+    offsets: HashMap<String, u64>,
 }
 
-struct Child {
+pub(super) struct Child {
     name: String,
-    ino: InodeId,
-    kind: FileType,
+    pub(super) ino: InodeId,
+    pub(super) kind: FileType,
+    /// What the tree has under the name.
+    in_tree: Option<FileType>,
     /// What the inode is made from; `None` for the marker, and for what is not
     /// as in the tree.
     entry: Option<TreeEntryKind>,
@@ -198,37 +225,31 @@ impl Children {
         entries: Vec<TreeEntry>,
     ) -> VfsResult<Self> {
         let mut children = Self {
-            entries: Vec::with_capacity(entries.len()),
-            places: HashMap::with_capacity(entries.len()),
+            entries: BTreeMap::new(),
+            offsets: HashMap::with_capacity(entries.len()),
         };
         if let Some(ino) = marker {
-            children.places.insert(MARKER_NAME.to_owned(), 0);
-            children.entries.push(Child {
-                name: MARKER_NAME.to_owned(),
-                ino,
-                kind: FileType::Directory,
-                entry: None,
-                reserved: None,
-            });
+            children.add(MARKER_NAME.to_owned(), ino, FileType::Directory);
         }
         for TreeEntry { name, kind } in entries {
             if parent == InodeId::ROOT && name == MARKER_NAME {
                 // The name is reserved, also when no marker shows.
                 continue;
             }
-            let place = children.entries.len();
-            if children.places.insert(name.clone(), place).is_some() {
+            if children.contains(&name) {
                 return Err(VfsError::eio(format!("a tree lists {name:?} twice")));
             }
             let registration = states.reserve(parent)?;
-            children.entries.push(Child {
+            let file_type = match kind {
+                TreeEntryKind::File { .. } => FileType::RegularFile,
+                TreeEntryKind::Symlink { .. } => FileType::Symlink,
+                TreeEntryKind::Tree { .. } => FileType::Directory,
+            };
+            children.push(Child {
                 name,
                 ino: registration.ino(),
-                kind: match kind {
-                    TreeEntryKind::File { .. } => FileType::RegularFile,
-                    TreeEntryKind::Symlink { .. } => FileType::Symlink,
-                    TreeEntryKind::Tree { .. } => FileType::Directory,
-                },
+                kind: file_type,
+                in_tree: Some(file_type),
                 entry: Some(kind),
                 reserved: Some(registration),
             });
@@ -238,25 +259,40 @@ impl Children {
 
     /// Whether anything has the name.
     pub(super) fn contains(&self, name: &str) -> bool {
-        self.places.contains_key(name)
+        self.offsets.contains_key(name)
+    }
+
+    /// Adds `child` at the end.
+    fn push(&mut self, child: Child) {
+        let last = self.entries.last_key_value().map_or(DOT_DOT, |(at, _)| *at);
+        // The last entry may go. Then the next one gets its offset: a listing
+        // that has got there has not seen the new one.
+        self.offsets.insert(child.name.clone(), last + 1);
+        self.entries.insert(last + 1, child);
     }
 
     /// What the tree has under `name`. Not the marker, whatever the tree has.
     pub(super) fn tree_kind(&self, name: &str) -> Option<FileType> {
-        let child = self.entries.get(*self.places.get(name)?)?;
+        let child = self.get(OsStr::new(name))?;
         child.entry.as_ref().map(|_| child.kind)
     }
 
     /// Adds the inode `ino`, which the store has, under a name that is free.
     pub(super) fn add(&mut self, name: String, ino: InodeId, kind: FileType) {
-        self.places.insert(name.clone(), self.entries.len());
-        self.entries.push(Child {
+        self.push(Child {
             name,
             ino,
             kind,
+            in_tree: None,
             entry: None,
             reserved: None,
         });
+    }
+
+    pub(super) fn remove(&mut self, name: &str) {
+        if let Some(offset) = self.offsets.remove(name) {
+            self.entries.remove(&offset);
+        }
     }
 
     /// Makes the tree entry `name` one of `kind` that is not as in the tree,
@@ -267,10 +303,29 @@ impl Children {
         child.reserved.take()
     }
 
+    pub(super) fn get(&self, name: &OsStr) -> Option<&Child> {
+        // Every name here is UTF-8.
+        self.entries.get(self.offsets.get(name.to_str()?)?)
+    }
+
     fn get_mut(&mut self, name: &OsStr) -> Option<&mut Child> {
-        // A name that is not UTF-8 is in no tree.
-        let place = *self.places.get(name.to_str()?)?;
-        self.entries.get_mut(place)
+        self.entries.get_mut(self.offsets.get(name.to_str()?)?)
+    }
+}
+
+impl Inner {
+    /// Notes what the tree has, before the first name changes. The listing has
+    /// to be here.
+    pub(super) fn capture_base(&mut self, classifier: &Classifier) {
+        if let Listing::Loaded(children) = &self.listing
+            && self.table.base_kinds().is_none()
+        {
+            let of_the_tree = children.entries.values().filter_map(|child| {
+                let name = OsString::from(&child.name);
+                Some((name, INodeNo::from(child.ino), child.in_tree?))
+            });
+            self.table.capture_base(of_the_tree, classifier);
+        }
     }
 }
 
@@ -292,17 +347,23 @@ impl DirectoryState {
         time: Option<SystemTime>,
         mode: u16,
     ) -> Self {
+        let table = match &tree {
+            Some(_) => ChangeTable::default(),
+            None => ChangeTable::without_base(),
+        };
         Self {
             inner: NodeState::new(
                 "directory",
                 Inner {
+                    table,
+                    half_changed: false,
                     tree,
                     version: 0,
                     marker: None,
                     listing,
                     fetching: Arc::default(),
                     replaced: CancellationToken::new(),
-                    time,
+                    times: time.map(Times::all),
                     recorded: time,
                     mode,
                 },
@@ -373,7 +434,7 @@ impl DirectoryState {
         // go back take the lock of the table.
         let loaded = read.and_then(|entries| Children::new(states, ino, marker, entries));
         if let Ok(children) = &loaded {
-            states.forget_other_times(&tree.origin_path, children.places.keys());
+            states.forget_other_times(&tree.origin_path, children.offsets.keys());
         }
         let error = match loaded {
             Ok(children) => return self.show(ino, version, children, states, guard),
@@ -433,31 +494,55 @@ impl DirectoryState {
         Ok(())
     }
 
+    /// Fails if a panic has left it half changed. To be asked before anything
+    /// is made of its names that lasts, like a snapshot. Reads don't need it.
+    pub fn check_whole(&self) -> VfsResult<()> {
+        if self.lock()?.half_changed {
+            return Err(VfsError::eio(
+                "a change of a name in this directory panicked",
+            ));
+        }
+        Ok(())
+    }
+
     /// Shows `time` instead of the clock at the first `getattr`, unless a time
     /// was stored or shown before. It is the same after a restart without being
     /// stored.
     pub(super) fn show_at_first(&self, time: SystemTime) -> VfsResult<()> {
         let mut inner = self.lock()?;
-        if inner.time.is_none() {
-            (inner.time, inner.recorded) = (Some(time), Some(time));
+        if inner.times.is_none() {
+            (inner.times, inner.recorded) = (Some(Times::all(time)), Some(time));
         }
         Ok(())
     }
 
     /// The time that is not stored yet, if any, and the entry it is for. Call
-    /// [`Self::time_recorded`] once it is.
+    /// [`Self::time_recorded`] once it is. None is stored once names have
+    /// changed: a restart may bring the listing of the tree back.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeDirectory, SystemTime)>> {
         let inner = self.lock()?;
-        let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
+        let time = inner.times.map(|times| times.mtime);
+        let Some(time) = time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
-        Ok(inner.tree.clone().map(|tree| (tree, time)))
+        let tree = inner.tree.clone();
+        let tree = tree.filter(|_| inner.table.changes().is_empty());
+        Ok(tree.map(|tree| (tree, time)))
     }
 
-    /// `time` is stored now.
-    pub(super) fn time_recorded(&self, time: SystemTime) -> VfsResult<()> {
-        self.lock()?.recorded = Some(time);
-        Ok(())
+    /// `time` is stored now for `stored`. Returns whether it still may be.
+    /// Otherwise the stored time must go again.
+    pub(super) fn time_recorded(
+        &self,
+        stored: &TreeDirectory,
+        time: SystemTime,
+    ) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        let same = inner.tree.as_ref() == Some(stored) && inner.table.changes().is_empty();
+        if same {
+            inner.recorded = Some(time);
+        }
+        Ok(same)
     }
 
     /// Gives a directory that was not listed another tree, as a checkout will.
@@ -471,7 +556,7 @@ impl DirectoryState {
         inner.fetching = Arc::default();
         std::mem::take(&mut inner.replaced).cancel();
         // Changed now, so never the time of the old one, stored or not.
-        (inner.time, inner.recorded) = (None, None);
+        (inner.times, inner.recorded) = (None, None);
     }
 
     fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
@@ -501,11 +586,20 @@ impl DirectoryBinding {
         }
     }
 
-    fn ino(&self) -> InodeId {
+    pub(super) fn ino(&self) -> InodeId {
         self.registration.ino()
     }
 
-    fn children<'a>(&self, inner: &'a mut Inner) -> VfsResult<&'a mut Children> {
+    pub(super) fn states(&self) -> VfsResult<Arc<InodeStates>> {
+        let gone = || VfsError::internal("the workspace is gone");
+        self.registration.states().ok_or_else(gone)
+    }
+
+    pub(super) fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
+        self.state.lock()
+    }
+
+    pub(super) fn children<'a>(&self, inner: &'a mut Inner) -> VfsResult<&'a mut Children> {
         match &mut inner.listing {
             Listing::Loaded(children) => Ok(children),
             Listing::Cold | Listing::Failed(..) | Listing::Broken => {
@@ -524,10 +618,7 @@ impl DirectoryBackend for DirectoryBinding {
     /// Makes the inode at the first lookup. The core holds the lock of this
     /// inode, so no other lookup sees the number before its inode is there.
     fn lookup(&mut self, _context: &FsContext<'_>, name: &OsStr) -> VfsResult<Option<InodeId>> {
-        let states = self
-            .registration
-            .states()
-            .ok_or_else(|| VfsError::internal("the workspace is gone"))?;
+        let states = self.states()?;
         let (listed, reserved) = {
             let mut inner = self.state.lock()?;
             // Needs no tree, so `jj` finds the workspace without jj-daemon.
@@ -577,7 +668,7 @@ impl DirectoryBackend for DirectoryBinding {
         child: InodeId,
     ) -> VfsResult<Option<OsString>> {
         let mut inner = self.state.lock()?;
-        let mut entries = self.children(&mut inner)?.entries.iter();
+        let mut entries = self.children(&mut inner)?.entries.values();
         let found = entries.find(|entry| entry.ino == child);
         Ok(found.map(|entry| OsString::from(&entry.name)))
     }
@@ -611,11 +702,8 @@ impl DirectoryBackend for DirectoryBinding {
                 return Ok(());
             }
         }
-        let first = usize::try_from(offset.saturating_sub(DOT_DOT)).unwrap_or(usize::MAX);
-        let rest = children.entries.iter().enumerate().skip(first);
-        for (place, child) in rest {
-            let at = DOT_DOT + 1 + place as u64;
-            if reply(child.ino, at, child.kind, OsStr::new(&child.name)) {
+        for (at, child) in children.entries.range(offset.saturating_add(1)..) {
+            if reply(child.ino, *at, child.kind, OsStr::new(&child.name)) {
                 return Ok(());
             }
         }
@@ -639,9 +727,9 @@ impl DirectoryBackend for DirectoryBinding {
     fn remove_child(
         &mut self,
         _context: &FsContext<'_>,
-        _name: &OsStr,
+        name: &OsStr,
     ) -> VfsResult<Option<InodeId>> {
-        Err(read_only())
+        self.change_names(|directory| directory.remove(name))
     }
 
     fn mknod(&mut self, _context: &FsContext<'_>, _name: &OsStr, _mode: u32) -> VfsResult<InodeId> {
@@ -664,27 +752,40 @@ impl DirectoryBackend for DirectoryBinding {
     /// Needs no tree: a stat of a directory never asks jj-daemon.
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {
         let mut inner = self.state.lock()?;
-        let time = *inner.time.get_or_insert_with(|| context.clock.now());
+        let now = || Times::all(context.clock.now());
+        let times = *inner.times.get_or_insert_with(now);
         Ok(BackendAttr {
             size: 0,
             blksize: 4096,
-            atime: time,
-            mtime: time,
-            ctime: time,
+            atime: times.atime,
+            mtime: times.mtime,
+            ctime: times.ctime,
             perm: inner.mode,
             kind: FileType::Directory,
         })
     }
 
+    /// The core sets the times after an entry came or went, which can't fail.
     fn setattr(
         &mut self,
-        _context: &FsContext<'_>,
-        _size: Option<u64>,
-        _atime: Option<SystemTime>,
-        _mtime: Option<SystemTime>,
-        _ctime: Option<SystemTime>,
-        _perm: Option<u16>,
+        context: &FsContext<'_>,
+        size: Option<u64>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        ctime: Option<SystemTime>,
+        perm: Option<u16>,
     ) -> VfsResult<BackendAttr> {
-        Err(read_only())
+        if self.states()?.overlay().is_none() || size.is_some() || perm.is_some() {
+            return Err(read_only());
+        }
+        {
+            let mut inner = self.state.lock()?;
+            let now = || Times::all(context.clock.now());
+            let times = inner.times.get_or_insert_with(now);
+            times.atime = atime.unwrap_or(times.atime);
+            times.mtime = mtime.unwrap_or(times.mtime);
+            times.ctime = ctime.unwrap_or(times.ctime);
+        }
+        self.getattr(context)
     }
 }

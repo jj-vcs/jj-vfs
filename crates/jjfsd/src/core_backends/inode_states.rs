@@ -48,6 +48,8 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
@@ -81,6 +83,8 @@ pub struct InodeStates {
     /// The times that nodes showed before a restart.
     times: Option<Arc<CleanTimes>>,
     changes: Option<Changes>,
+    /// A change has panicked.
+    changes_ended: AtomicBool,
     entries: Mutex<HashMap<InodeId, Entry>>,
 }
 
@@ -149,6 +153,7 @@ impl InodeStates {
             store,
             times,
             changes: None,
+            changes_ended: AtomicBool::new(false),
             entries: Mutex::default(),
         })
     }
@@ -164,6 +169,7 @@ impl InodeStates {
             store,
             times: None,
             changes: Some(Changes { overlay, owner }),
+            changes_ended: AtomicBool::new(false),
             entries: Mutex::default(),
         })
     }
@@ -176,6 +182,20 @@ impl InodeStates {
     /// Who owns the changes made here.
     pub(super) fn owner(&self) -> Option<UserContext> {
         self.changes.as_ref().map(|changes| changes.owner)
+    }
+
+    /// Lets no further change begin: one has panicked.
+    pub(super) fn end_changes(&self) {
+        if !self.changes_ended.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                "a change panicked: every further one is refused until jjfsd is started again; \
+                 what was written before is kept"
+            );
+        }
+    }
+
+    pub(super) fn changes_ended(&self) -> bool {
+        self.changes_ended.load(Ordering::SeqCst)
     }
 
     fn times(&self) -> Option<&CleanTimes> {
@@ -352,18 +372,36 @@ impl InodeStates {
             Some(Node::Symlink(state)) => {
                 if let Some((symlink, time)) = state.time_to_record()? {
                     times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
-                    state.time_recorded(time)?;
+                    if !state.time_recorded(time)? {
+                        times.forget(&symlink.origin_path);
+                    }
                 }
             }
             Some(Node::Directory(state)) => {
                 if let Some((tree, time)) = state.time_to_record()? {
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
-                    state.time_recorded(time)?;
+                    if !state.time_recorded(&tree, time)? {
+                        times.forget(&tree.origin_path);
+                    }
                 }
             }
             None => {}
         }
         Ok(())
+    }
+
+    /// Forgets the time stored for `path`.
+    pub(super) fn forget_time(&self, path: &str) {
+        if let Some(times) = self.times() {
+            times.forget(path);
+        }
+    }
+
+    /// Forgets the times stored for `path` and all below it.
+    pub(super) fn forget_times_below(&self, path: &str) {
+        if let Some(times) = self.times() {
+            times.forget_tree(path);
+        }
     }
 
     /// Forgets the stored times below the directory `path` of the names that
@@ -411,11 +449,15 @@ impl InodeStates {
         self.entries().len()
     }
 
-    /// Every change under the lock is one map operation, so a poisoned lock
-    /// guards a whole map.
     fn entries(&self) -> MutexGuard<'_, HashMap<InodeId, Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.entries)
     }
+}
+
+/// Every change under these locks is one operation of the table, so a poisoned
+/// lock guards a whole one.
+fn lock<T>(table: &Mutex<T>) -> MutexGuard<'_, T> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn taken(ino: InodeId) -> VfsError {

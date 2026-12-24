@@ -345,8 +345,8 @@ At the CI revision, `backend_status` in daemon/src/vfs/objects.rs sends
 length and `INTERNAL` for every other backend error. A corrupt object and a
 jj-server that refuses connections look the same to jjfsd. `UNAVAILABLE` comes
 from jj-daemon itself: a content download stalls, its content cache is missing
-or can't be opened, read or written, an upload gets no turn within 5 s or no
-thread, or jj-daemon is stopping.
+or can't be opened, read or written, an upload gets no turn, or no slot for a
+large one, within 5 s, or no thread, or jj-daemon is stopping.
 
 The split needs a change in the jj fork: `UNAVAILABLE` for an unreachable
 jj-server and for an object that may appear later, `DATA_LOSS` for a corrupt
@@ -381,7 +381,8 @@ A checkout that cannot fetch a retained subtree must fail before publication.
    and read returns `EIO`.
 3. A directory's tree is missing on an old jj-daemon, which reports
    `NOT_FOUND`. The object appears and jjfsd reconnects. The same tree ID is
-   served without a restart.
+   served without a restart. The default jjfsd needs a checkout first, also one
+   to the same tree: a reconnect is not enough.
 4. Both metadata and buffered reads report the failure. Buffered reads can
    hide the original errno.
 

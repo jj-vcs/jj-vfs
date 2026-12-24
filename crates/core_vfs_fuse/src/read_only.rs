@@ -390,13 +390,20 @@ pub(crate) fn changes(flags: OpenFlags) -> bool {
     flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
 }
 
-/// Totals for a file system that does not know its sizes: `df` shows none.
-pub(crate) fn no_totals() -> Statfs {
+/// Totals for a file system that does not know its sizes. It reports 4 TiB, all
+/// free, so that programs which look for room before they write do not refuse.
+pub(crate) fn plenty_of_room() -> Statfs {
+    const BLOCKS: u64 = 1 << 30;
+    const FILES: u64 = 1 << 32;
     Statfs {
+        blocks: BLOCKS,
+        bfree: BLOCKS,
+        bavail: BLOCKS,
+        files: FILES,
+        ffree: FILES,
         bsize: 4096,
-        frsize: 4096,
         namelen: 255,
-        ..Statfs::default()
+        frsize: 4096,
     }
 }
 
@@ -638,7 +645,7 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
     }
 
     fn statfs(&self, _caller: &OpContext, _ino: InodeId, reply: StatfsReply) {
-        reply.statfs(&no_totals());
+        reply.statfs(&plenty_of_room());
     }
 
     fn setattr(

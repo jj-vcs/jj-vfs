@@ -118,7 +118,6 @@ use crate::backends::jj_file::JjFile;
 use crate::backends::jj_file::JjFileState;
 use crate::backends::jj_symlink::JjSymlink;
 use crate::cas::CasClient;
-use crate::cas::NextPage;
 use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
@@ -921,20 +920,16 @@ impl JjDirectory {
                 tokens.current(),
                 0,
             ))?;
+            let more = tokens
+                .advance(&page)
+                .map_err(|bad| VfsError::eio(format!("ReadTree of {} {bad}", base.origin_path)))?;
             found.extend(
                 page.entries
                     .into_iter()
                     .filter(|entry| self.missing.contains(OsStr::new(&entry.name))),
             );
-            match tokens.advance(page.next_page_token) {
-                NextPage::Read => {}
-                NextPage::End => break,
-                NextPage::Repeated(token) => {
-                    return Err(VfsError::eio(format!(
-                        "ReadTree of {} repeated page token {token:?}",
-                        base.origin_path
-                    )));
-                }
+            if !more {
+                break;
             }
         }
         // The checkout saw every one of them in this very tree.

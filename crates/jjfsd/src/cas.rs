@@ -205,24 +205,43 @@ pub struct TreePage {
     pub next_page_token: Option<String>,
 }
 
-/// The page tokens of one tree listing. A server that hands one out twice
-/// would keep the reader going round for ever.
+/// The page tokens of one tree listing, and what the protocol promises of its
+/// pages. A server that hands out a token twice, or pages without an entry,
+/// could keep the reader going for ever, and one whose names go back lists
+/// something else than one whole tree. A listing that ends early, with no
+/// token for more, can't be told from a whole one.
 #[derive(Debug, Default)]
 pub(crate) struct PageTokens {
     current: String,
     seen: HashSet<String>,
+    /// The last name so far.
+    last: Option<String>,
 }
 
-/// What [`PageTokens::advance`] makes of a page's next token.
+/// Why the rest of a listing can't be had. Reads on after "ReadTree of `path`".
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) enum NextPage {
-    /// [`PageTokens::current`] names another page.
-    Read,
-    /// That was the last page.
-    End,
-    /// The server handed out this token before, so the rest of the listing
-    /// can't be had.
+pub(crate) enum BadPage {
+    /// The server handed out this token before.
     Repeated(String),
+    /// A page without entries that is not the last one.
+    Empty,
+    /// The first name of a page does not sort after the last one before it.
+    OutOfOrder { last: String, first: String },
+}
+
+impl std::fmt::Display for BadPage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Repeated(token) => write!(formatter, "repeated page token {token:?}"),
+            Self::Empty => write!(
+                formatter,
+                "gave a page without entries that is not the last"
+            ),
+            Self::OutOfOrder { last, first } => {
+                write!(formatter, "gave a page with {first:?} first after {last:?}")
+            }
+        }
+    }
 }
 
 impl PageTokens {
@@ -231,16 +250,33 @@ impl PageTokens {
         &self.current
     }
 
-    /// Goes on to the page `next`, the `next_page_token` of the page just read.
-    pub(crate) fn advance(&mut self, next: Option<String>) -> NextPage {
-        let Some(next) = next.filter(|next| !next.is_empty()) else {
-            return NextPage::End;
+    /// Goes on from `page`, the one just read. Returns whether
+    /// [`Self::current`] names another one.
+    pub(crate) fn advance(&mut self, page: &TreePage) -> Result<bool, BadPage> {
+        if let (Some(last), Some(first)) = (&self.last, page.entries.first())
+            && first.name <= *last
+        {
+            return Err(BadPage::OutOfOrder {
+                last: last.clone(),
+                first: first.name.clone(),
+            });
+        }
+        let Some(next) = page
+            .next_page_token
+            .as_ref()
+            .filter(|next| !next.is_empty())
+        else {
+            return Ok(false);
         };
         if !self.seen.insert(next.clone()) {
-            return NextPage::Repeated(next);
+            return Err(BadPage::Repeated(next.clone()));
         }
-        self.current = next;
-        NextPage::Read
+        let Some(last) = page.entries.last() else {
+            return Err(BadPage::Empty);
+        };
+        self.last = Some(last.name.clone());
+        self.current = next.clone();
+        Ok(true)
     }
 }
 

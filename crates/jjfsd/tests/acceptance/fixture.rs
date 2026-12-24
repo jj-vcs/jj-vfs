@@ -44,7 +44,7 @@ pub enum Entry {
 }
 
 /// A tree, by path. Parent directories are implied.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree {
     entries: BTreeMap<String, Entry>,
 }
@@ -88,10 +88,25 @@ impl Tree {
         self
     }
 
-    #[allow(dead_code)]
     pub fn empty_dir(mut self, path: &str) -> Self {
         self.entries.insert(path.to_owned(), Entry::EmptyDir);
         self
+    }
+
+    /// The entries below `path`, as a tree of their own: loading it gives
+    /// the id the fake serves for that directory.
+    pub fn subtree(&self, path: &str) -> Tree {
+        let below = format!("{path}/");
+        Tree {
+            entries: self
+                .entries
+                .iter()
+                .filter_map(|(name, entry)| {
+                    name.strip_prefix(&below)
+                        .map(|rest| (rest.to_owned(), entry.clone()))
+                })
+                .collect(),
+        }
     }
 
     /// Stores every object of the tree in `fake`; returns the root tree id.

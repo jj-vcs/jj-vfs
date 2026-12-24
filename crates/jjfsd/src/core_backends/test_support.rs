@@ -328,10 +328,18 @@ pub fn changed_fixture(
     overlay: &Arc<Overlay>,
     entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>,
 ) -> Fixture {
+    changed_fixture_by(Arc::new(RealClock), overlay, entries)
+}
+
+pub fn changed_fixture_by(
+    clock: Arc<dyn Clock>,
+    overlay: &Arc<Overlay>,
+    entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>,
+) -> Fixture {
     let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
     let owner = UserContext::new(1000, 1000);
     let states = InodeStates::with_changes(store.clone(), overlay.clone(), owner);
-    let f = over(Arc::new(RealClock), store, states);
+    let f = over(clock, store, states);
     let root = TreeDirectory {
         tree_id: f.daemon.fake.insert_tree(entries(&f.daemon.fake)),
         origin_path: String::new(),

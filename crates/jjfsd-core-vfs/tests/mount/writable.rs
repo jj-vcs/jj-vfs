@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! `--writable`, as far as it goes: the changes that an earlier jjfsd left are
-//! served, and each new one is refused.
+//! served, and each change of a name is refused. [`crate::writing`] has the
+//! changes of files.
 
 use std::fs;
 use std::io;
@@ -46,13 +47,13 @@ use crate::subject::expect_in_use;
 use crate::subject::mounted_source;
 use crate::subject::stop;
 
-fn command(place: &Place, server: &Server) -> Command {
+pub fn command(place: &Place, server: &Server) -> Command {
     let mut command = place.command(Which::CoreVfs, server);
     command.arg("--writable");
     command
 }
 
-fn start(place: &Place, server: &Server) -> Jjfsd {
+pub fn start(place: &Place, server: &Server) -> Jjfsd {
     place.start_command(Which::CoreVfs, &mut command(place, server))
 }
 
@@ -74,7 +75,7 @@ fn with_ignored_files(server: &Server) -> Place {
 }
 
 /// Every path below the mount, with its mode, link count, and bytes.
-fn shown(place: &Place) -> Vec<(String, u32, u64, Vec<u8>)> {
+pub fn shown(place: &Place) -> Vec<(String, u32, u64, Vec<u8>)> {
     let mount = place.mount();
     contents(&mount)
         .into_iter()
@@ -87,7 +88,7 @@ fn shown(place: &Place) -> Vec<(String, u32, u64, Vec<u8>)> {
 }
 
 #[test]
-fn ignored_files_are_served_and_every_change_is_refused() {
+fn ignored_files_are_served_and_every_change_of_a_name_is_refused() {
     if !can_mount() {
         return;
     }
@@ -111,15 +112,8 @@ fn ignored_files_are_served_and_every_change_is_refused() {
     let ours = start(&place, &server);
     let target = place.mount().join("target");
     assert_eq!(shown(&place), expected);
-    let write = |name: &str| {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(target.join(name))
-            .map(drop)
-    };
     let mut attempts = attempts(&place.mount());
     attempts.extend([
-        ("write to an ignored file", write("out")),
         ("create an ignored file", fs::write(target.join("new"), "")),
         (
             "unlink an ignored file",
@@ -135,6 +129,10 @@ fn ignored_files_are_served_and_every_change_is_refused() {
         ),
     ]);
     for (what, result) in attempts {
+        if CHANGES_OF_A_FILE.contains(&what) {
+            result.expect(what);
+            continue;
+        }
         let error: io::Error = result.expect_err(what);
         let expected = if what.ends_with(".jj") {
             libc::EACCES
@@ -143,9 +141,14 @@ fn ignored_files_are_served_and_every_change_is_refused() {
         };
         assert_eq!(error.raw_os_error(), Some(expected), "{what}");
     }
+    // The truncating open and the chmod among them.
+    let mut expected = expected;
+    let changed = expected.iter_mut().find(|(name, ..)| name == "a.txt");
+    let (_, mode, _, bytes) = changed.unwrap();
+    (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("refuses every new change"), "{log}");
+    assert!(log.contains("refuses every change of a name"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop(ours);
@@ -156,6 +159,16 @@ fn ignored_files_are_served_and_every_change_is_refused() {
     end_default(legacy);
     assert!(lost(&place.state()).is_empty());
 }
+
+/// Those of [`attempts`] that leave every name as it is.
+const CHANGES_OF_A_FILE: [&str; 6] = [
+    "write",
+    "read and write",
+    "append",
+    "truncating open",
+    "chmod",
+    "set times",
+];
 
 fn expect_in_use_by_writable(server: &Server, state: &Path) {
     let own = Place::new();

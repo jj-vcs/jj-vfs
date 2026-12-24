@@ -28,7 +28,11 @@
 //!   at most [`TRIES`] times.
 //! * **Nothing is left behind.** A [`Pending`] that is dropped has fetched and
 //!   changed nothing. The operations that can be pending change nothing that
-//!   shows, so calling one again is safe.
+//!   shows, or fail before they change anything if something is missing. So
+//!   calling one again is safe.
+//! * **Changes** of a file hold the guard with others: the lock of its inode
+//!   orders them. What the first one keeps of the content is fetched like a
+//!   read, but whole (see [`super::change`]).
 //! * **Handles** of files belong to one inode. The core looks at the number of
 //!   a handle alone, so a pair that does not belong together is refused here,
 //!   with `EBADF`. All directories have one constant handle, and a request with
@@ -71,6 +75,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::OpendirResult;
 use core_vfs::core_vfs::error::VfsError;
@@ -81,6 +86,7 @@ use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::OpenOutcome;
@@ -89,8 +95,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
+use super::change::ChangeFetch;
+use super::change::Prepared;
 use super::directory::DIRECTORY_HANDLE;
 use super::directory::DirectoryState;
+use super::file::AT_THE_END;
+use super::file::Came;
+use super::file::ChangePlan;
 use super::file::ContentFetch;
 use super::file::FileState;
 use super::file::Piece;
@@ -319,6 +330,19 @@ pub struct DirectoryEntry {
     pub name: OsString,
 }
 
+/// The changes of one `setattr`. `None` leaves a field as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttrChanges {
+    /// Permission bits (`mode & 0o7777`).
+    pub perm: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub size: Option<u64>,
+    pub atime: Option<TimeOrNow>,
+    pub mtime: Option<TimeOrNow>,
+    pub ctime: Option<SystemTime>,
+}
+
 /// A workspace that is served through one core.
 pub struct Workspace {
     guard: WorkspaceGuard,
@@ -343,11 +367,32 @@ enum Fetch {
     Size(Arc<FileState>),
     Target(Arc<SymlinkState>),
     Content(Arc<FileState>, ContentFetch),
+    Change(Arc<FileState>, ChangeFetch),
     Listing(InodeId, Arc<DirectoryState>),
 }
 
-/// What an operation has fetched and the core has not served yet.
-type Held = Vec<Arc<Piece>>;
+/// What an operation has fetched and the core has not used yet.
+#[derive(Default)]
+struct Held {
+    _pieces: Vec<Arc<Piece>>,
+    _prepared: Option<Arc<Prepared>>,
+}
+
+impl Held {
+    fn pieces(pieces: Vec<Arc<Piece>>) -> Self {
+        Self {
+            _pieces: pieces,
+            _prepared: None,
+        }
+    }
+
+    fn prepared(prepared: Option<Arc<Prepared>>) -> Self {
+        Self {
+            _pieces: Vec::new(),
+            _prepared: prepared,
+        }
+    }
+}
 
 enum Step<T> {
     Done(VfsResult<T>),
@@ -396,8 +441,14 @@ impl Workspace {
         self.serve(move |workspace| workspace.shared(|core| core.readlink(&op, ino)))
     }
 
+    /// With `O_TRUNC` it makes the file empty first, which needs no jj-daemon.
     pub fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<OpenOutcome> {
         self.shared(|core| {
+            if flags.contains(libc::O_TRUNC) {
+                let empty = Some(0);
+                core.setattr(op, ino, None, None, None, empty, None, None, None, None)?;
+            }
+            let flags = OpenFlags::new(flags.bits() & !libc::O_TRUNC);
             let opened = core.open(op, ino, flags)?;
             self.handles().insert(opened.fh, ino);
             Ok(opened)
@@ -417,11 +468,101 @@ impl Workspace {
         let op = *op;
         self.serve_as(content_kind, Some((ino, fh)), move |workspace| {
             workspace.shared(|core| {
-                if !workspace.is_open(ino, fh) {
-                    return Err(VfsError::from_errno(libc::EBADF));
-                }
+                workspace.check_open(ino, fh)?;
                 core.read(&op, ino, fh, offset, size)
             })
+        })
+    }
+
+    /// Writes all of `data`, or fails. Bytes before a failure may be there
+    /// then, as with any file. With `O_APPEND` among the `flags` it writes at
+    /// the end that the file has when its turn comes, whatever `offset` is. So
+    /// no two appends overwrite each other.
+    pub fn write(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        flags: OpenFlags,
+    ) -> Reply<u32> {
+        let offset = match offset {
+            _ if flags.contains(libc::O_APPEND) => AT_THE_END,
+            AT_THE_END.. => return Reply::Ready(Err(VfsError::from_errno(libc::EFBIG))),
+            offset => offset,
+        };
+        let op = *op;
+        let write = move |workspace: &Self, data: &[u8]| {
+            workspace.shared(|core| {
+                workspace.check_open(ino, fh)?;
+                core.write(&op, ino, fh, offset, data)
+            })
+        };
+        // Copies the data only if it has to wait.
+        let mut came = None;
+        let first = |workspace: &Self| write(workspace, data);
+        match self.step(&first, &mut Held::default(), &mut came) {
+            Step::Done(result) => Reply::Ready(result),
+            Step::Fetch(fetch) => {
+                let data = data.to_vec();
+                let call = move |workspace: &Self| write(workspace, &data);
+                self.pending(content_kind, Some((ino, fh)), (fetch, came), call)
+            }
+        }
+    }
+
+    /// Makes all changes or none, and answers with what the file shows then.
+    pub fn setattr(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        fh: Option<FileHandle>,
+        changes: AttrChanges,
+    ) -> Reply<AttrResult> {
+        let op = *op;
+        let AttrChanges {
+            perm,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+            ctime,
+        } = changes;
+        let handle = fh.map(|fh| (ino, fh));
+        self.serve_as(content_kind, handle, move |workspace| {
+            let attr = workspace.shared(|core| {
+                if let Some(fh) = fh {
+                    workspace.check_open(ino, fh)?;
+                }
+                let file = perm.and_then(|perm| Some((workspace.states.file(ino)?, perm)));
+                let _handed = match &file {
+                    Some((file, perm)) => Some(file.hand_mode(*perm)?),
+                    None => None,
+                };
+                let mode = perm.map(u32::from);
+                core.setattr(&op, ino, mode, uid, gid, size, atime, mtime, ctime, fh)
+            })?;
+            workspace.states.record_time(ino)?;
+            Ok(attr)
+        })
+    }
+
+    /// Fails with `EOPNOTSUPP` for every mode, as the default jjfsd does.
+    /// Programs write the bytes themselves then.
+    pub fn fallocate(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+    ) -> VfsResult<()> {
+        self.shared(|core| {
+            self.check_open(ino, fh)?;
+            core.fallocate(op, ino, fh, offset, length, mode)
         })
     }
 
@@ -549,6 +690,14 @@ impl Workspace {
         self.handles().get(&fh) == Some(&ino)
     }
 
+    fn check_open(&self, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+        if self.is_open(ino, fh) {
+            Ok(())
+        } else {
+            Err(VfsError::from_errno(libc::EBADF))
+        }
+    }
+
     /// Ends every pending answer that runs with the kind `Cancelled`, wherever
     /// it waits, and every one that is run later at once. Nothing takes it
     /// back.
@@ -577,30 +726,40 @@ impl Workspace {
         handle: Option<(InodeId, FileHandle)>,
         call: impl Fn(&Self) -> VfsResult<T> + Send + 'static,
     ) -> Reply<T> {
-        match self.step(&call, &mut Held::new()) {
+        let mut came = None;
+        match self.step(&call, &mut Held::default(), &mut came) {
             Step::Done(result) => Reply::Ready(result),
-            Step::Fetch(fetch) => {
-                let workspace = Arc::clone(self);
-                let cancelled = CancellationToken::new();
-                let request = cancelled.clone();
-                Reply::Pending(Pending {
-                    kind: kind(&fetch),
-                    cancelled,
-                    run: Box::new(move || workspace.finish(&call, handle, fetch, &request)),
-                })
-            }
+            Step::Fetch(fetch) => self.pending(kind, handle, (fetch, came), call),
         }
+    }
+
+    /// The rest of `call`, which lacks what `fetch` brings.
+    fn pending<T: 'static>(
+        self: &Arc<Self>,
+        kind: fn(&Fetch) -> PendingKind,
+        handle: Option<(InodeId, FileHandle)>,
+        (fetch, came): (Fetch, Option<(InodeId, Came)>),
+        call: impl Fn(&Self) -> VfsResult<T> + Send + 'static,
+    ) -> Reply<T> {
+        let workspace = Arc::clone(self);
+        let cancelled = CancellationToken::new();
+        let request = cancelled.clone();
+        Reply::Pending(Pending {
+            kind: kind(&fetch),
+            cancelled,
+            run: Box::new(move || workspace.finish(&call, handle, (fetch, came), &request)),
+        })
     }
 
     fn finish<T>(
         &self,
         call: &impl Fn(&Self) -> VfsResult<T>,
         handle: Option<(InodeId, FileHandle)>,
-        mut fetch: Fetch,
+        (mut fetch, mut came): (Fetch, Option<(InodeId, Came)>),
         cancelled: &CancellationToken,
     ) -> VfsResult<T> {
         let source = self.source.for_request(cancelled);
-        let mut held = Held::new();
+        let mut held = Held::default();
         let wanted = || handle.is_none_or(|(ino, fh)| self.is_open(ino, fh));
         for _ in 0..TRIES {
             // Here too: what was missing may have come from another operation.
@@ -611,9 +770,16 @@ impl Workspace {
                 Fetch::Listing(ino, state) => {
                     state.load(ino, &self.states, &source, &self.guard)?;
                 }
-                Fetch::Content(state, plan) => held = state.fetch_content(plan, &source, wanted)?,
+                Fetch::Content(state, plan) => {
+                    held = Held::pieces(state.fetch_content(plan, &source, wanted)?);
+                }
+                Fetch::Change(state, plan) => {
+                    // The backend asks for it only if there is one.
+                    let overlay = self.states.overlay().ok_or_else(super::read_only)?;
+                    held = Held::prepared(state.fetch_change(plan, &source, overlay, wanted)?);
+                }
             }
-            match self.step(call, &mut held) {
+            match self.step(call, &mut held, &mut came) {
                 Step::Done(result) => return result,
                 Step::Fetch(next) => fetch = next,
             }
@@ -622,8 +788,14 @@ impl Workspace {
     }
 
     /// Calls the core, again if what was missing is here by now. Waits for
-    /// nothing but locks.
-    fn step<T>(&self, call: &impl Fn(&Self) -> VfsResult<T>, held: &mut Held) -> Step<T> {
+    /// nothing but locks. `came` keeps for all steps of a change when it came
+    /// to its file.
+    fn step<T>(
+        &self,
+        call: &impl Fn(&Self) -> VfsResult<T>,
+        held: &mut Held,
+        came: &mut Option<(InodeId, Came)>,
+    ) -> Step<T> {
         for _ in 0..TRIES {
             let error = match call(self) {
                 Ok(done) => return Step::Done(Ok(done)),
@@ -643,11 +815,30 @@ impl Workspace {
                 (Missing::Content { offset, len }, Some(Node::File(state))) => {
                     match state.plan_read(offset, len) {
                         Ok(ReadPlan::Local(pieces)) => {
-                            *held = pieces;
+                            *held = Held::pieces(pieces);
                             continue;
                         }
                         Ok(ReadPlan::Size) => Step::Fetch(Fetch::Size(state)),
                         Ok(ReadPlan::Content(plan)) => Step::Fetch(Fetch::Content(state, plan)),
+                        Err(error) => Step::Done(Err(error)),
+                    }
+                }
+                (Missing::Kept { keep }, Some(Node::File(state))) => {
+                    let since = match *came {
+                        Some((file, since)) if file == ino => Ok(since),
+                        _ => state.now(),
+                    };
+                    let plan = since.and_then(|since| {
+                        *came = Some((ino, since));
+                        state.plan_change(keep, since)
+                    });
+                    match plan {
+                        Ok(ChangePlan::Ready(prepared)) => {
+                            *held = Held::prepared(prepared);
+                            continue;
+                        }
+                        Ok(ChangePlan::Size) => Step::Fetch(Fetch::Size(state)),
+                        Ok(ChangePlan::Content(plan)) => Step::Fetch(Fetch::Change(state, plan)),
                         Err(error) => Step::Done(Err(error)),
                     }
                 }
@@ -676,10 +867,11 @@ fn entry_kind(fetch: &Fetch) -> PendingKind {
     }
 }
 
-/// What a read may wait for that starts with `fetch`.
+/// What a read, or a change of a file, may wait for that starts with `fetch`.
 fn content_kind(fetch: &Fetch) -> PendingKind {
     match fetch {
         Fetch::Content(_, plan) if !plan.is_large() => PendingKind::SmallContent,
+        Fetch::Change(_, plan) if !plan.is_large() => PendingKind::SmallContent,
         _ => PendingKind::LargeContent,
     }
 }

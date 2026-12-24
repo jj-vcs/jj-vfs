@@ -337,7 +337,7 @@ impl Rebased<'_> {
         }
         let present = children.entries.values();
         let present = present.map(|child| INodeNo::from(child.ino)).collect();
-        overlay.lose_taken(&classifier.drop_gone_kids(dir, &present));
+        overlay.lose_taken(classifier.drop_gone_kids_first(dir, &present));
         let mut clashes = Vec::new();
         for child in children.entries.values() {
             let ino = INodeNo::from(child.ino);
@@ -368,7 +368,7 @@ impl Rebased<'_> {
                 continue;
             };
             let registration = self.states.reserve(self.dir)?;
-            overlay.lose_taken(&classifier.take_name(ino, dir, &name));
+            overlay.lose_taken(classifier.take_name_first(ino, dir, &name));
             overlay.add_orphan(ino);
             overlay.queue_detach(ino, dir);
             drop(children.take(&name));

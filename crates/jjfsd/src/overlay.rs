@@ -107,6 +107,7 @@ use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::classify::Classifier;
 use crate::classify::RenamedEntry;
+use crate::classify::Taken;
 use crate::content::HoldSlots;
 use crate::control::DirtySignal;
 use crate::manifest;
@@ -659,14 +660,8 @@ fn overlay_in_lost(state_dir: &Path, lost: &mut Option<PathBuf>) -> io::Result<P
 }
 
 /// Adds `lines` to `origins` in the run's `lost-` directory: all of them, or
-/// none. If their records are in the index, which are removed next, the lines
-/// are on disk then.
-fn note_in_lost(
-    state_dir: &Path,
-    lost: &mut Option<PathBuf>,
-    lines: &str,
-    records: Records,
-) -> io::Result<()> {
+/// none. They are on disk then, so that the records can leave the index.
+fn note_in_lost(state_dir: &Path, lost: &mut Option<PathBuf>, lines: &str) -> io::Result<()> {
     let kept = overlay_in_lost(state_dir, lost)?;
     let dir = kept.parent().unwrap_or(state_dir);
     let mut origins = fs::OpenOptions::new()
@@ -674,25 +669,16 @@ fn note_in_lost(
         .create(true)
         .open(dir.join(manifest::ORIGINS))?;
     let before = origins.metadata()?.len();
-    let mut written = origins.write_all(lines.as_bytes());
-    if records == Records::InTheIndex {
-        written = written
-            .and_then(|()| origins.sync_data())
-            .and_then(|()| sync_dir(dir))
-            .and_then(|()| sync_dir(state_dir));
-    }
+    let written = origins
+        .write_all(lines.as_bytes())
+        .and_then(|()| origins.sync_data())
+        .and_then(|()| sync_dir(dir))
+        .and_then(|()| sync_dir(state_dir));
     if written.is_err() {
         // Half a line would spoil the next one.
         origins.set_len(before)?;
     }
     written
-}
-
-/// Whether the index has the records of entries that are set aside.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Records {
-    InTheIndex,
-    Removed,
 }
 
 /// What [`Overlay::set_aside`] moves.
@@ -1540,9 +1526,7 @@ impl Overlay {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let why = format!("{path} waited to be linked again and its place was taken");
                 let line = manifest::aside_line(&entry.data, path);
-                if let Err(error) =
-                    note_in_lost(&self.state_dir, &mut lost, &line, Records::InTheIndex)
-                {
+                if let Err(error) = note_in_lost(&self.state_dir, &mut lost, &line) {
                     tracing::error!("cannot note in lost-* that a file was at {path}: {error}");
                 }
                 match move_to_lost(&self.state_dir, &mut lost, &file, &why) {
@@ -1613,7 +1597,8 @@ impl Overlay {
     pub fn lose_restored(&self, path: &str, entry: &Persist) {
         let mut entries = Vec::new();
         self.take_restored_below(path.to_owned(), entry.clone(), &mut entries);
-        self.set_aside(&entries, Records::InTheIndex);
+        let unplaced = self.set_aside(&entries);
+        self.forget_but(&entries, unplaced);
     }
 
     /// Adds the entry at `path` to `taken`, and all that waits below it.
@@ -1631,21 +1616,62 @@ impl Overlay {
         taken.push((path, entry));
     }
 
-    /// Moves the bytes of the live overlay entries `taken` (see
-    /// `Classifier::take_subtree`) to `lost-`.
-    pub fn lose_taken(&self, taken: &[(String, Persist)]) {
-        self.set_aside(taken, Records::Removed);
+    /// Moves what a checkout has taken out of the overlay to `lost-`, and then
+    /// removes the records. If that fails, as on a full disk, they stay for the
+    /// next start.
+    pub fn lose_taken(&self, taken: Taken) {
+        let records = self.classifier.records_below(&taken.gone);
+        let is_file = |entry: &Persist| matches!(entry.kind, PersistKind::File { .. });
+        let files = taken.entries.iter().filter(|(_, entry)| is_file(entry));
+        let files: BTreeSet<&str> = files.map(|(_, entry)| entry.data.as_str()).collect();
+        // Each file with all its names. Another record can be the one of a file
+        // that is still there.
+        let named = records.iter();
+        let named = named.filter(|(_, entry)| is_file(entry) && files.contains(&*entry.data));
+        let mut entries: Vec<(String, Persist)> = named
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        let named: BTreeSet<String> = entries.iter().map(|(_, e)| e.data.clone()).collect();
+        let others = taken.entries.iter();
+        let others = others.filter(|(_, entry)| !is_file(entry) || !named.contains(&entry.data));
+        entries.extend(others.cloned());
+        let unplaced = self.set_aside(&entries);
+        if unplaced.is_empty() {
+            for path in &taken.gone {
+                self.classifier.forget_path(path);
+            }
+            self.test_point("lose:forgotten");
+        } else {
+            let records: Vec<_> = records.into_iter().collect();
+            self.forget_but(&records, unplaced);
+        }
+    }
+
+    /// Removes the records `entries` from the index, but not the `unplaced`.
+    fn forget_but(&self, entries: &[(String, Persist)], mut unplaced: Vec<(String, Persist)>) {
+        let stay: BTreeSet<&str> = unplaced.iter().map(|(path, _)| path.as_str()).collect();
+        for (path, entry) in entries {
+            if !stay.contains(path.as_str()) {
+                self.classifier.forget_record(path, entry);
+            }
+        }
+        self.unplaced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&mut unplaced);
+        self.test_point("lose:forgotten");
     }
 
     /// Moves what `entries` hold to `lost-`, where `origins` gets their paths.
-    /// Records that are still in the index are removed last, once all that is
-    /// on disk: whenever jjfsd is killed, one of the two places has it.
-    fn set_aside(&self, entries: &[(String, Persist)], records: Records) {
+    /// The caller removes the records from the index afterwards, but not those
+    /// of what this returns, which could not be moved. So whenever jjfsd is
+    /// killed, one of the two places has it.
+    fn set_aside(&self, entries: &[(String, Persist)]) -> Vec<(String, Persist)> {
         let Aside {
             files,
             symlinks,
             lines,
-        } = self.plan_aside(entries, records);
+        } = self.plan_aside(entries);
         let mut kept = BTreeSet::new();
         if !lines.is_empty() {
             let mut lost = self
@@ -1653,7 +1679,7 @@ impl Overlay {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.test_point("lose:planned");
-            let noted = note_in_lost(&self.state_dir, &mut lost, &lines, records);
+            let noted = note_in_lost(&self.state_dir, &mut lost, &lines);
             if let Err(error) = &noted {
                 tracing::error!("cannot write to lost-*, so nothing is moved there: {error}");
             }
@@ -1691,12 +1717,10 @@ impl Overlay {
                 ));
                 let moved = match &noted {
                     // The record has it.
-                    Err(error) if records == Records::InTheIndex => {
-                        Err(io::Error::from(error.kind()))
-                    }
+                    Err(error) => Err(io::Error::from(error.kind())),
                     // Left in the data directory if it cannot move: the next
                     // start sets it aside as bytes without a record.
-                    _ => fs::write(&file, target.as_bytes())
+                    Ok(()) => fs::write(&file, target.as_bytes())
                         .and_then(|()| move_aside(&self.state_dir, &mut lost, &file)),
                 };
                 match moved {
@@ -1716,8 +1740,7 @@ impl Overlay {
                     }
                 }
             }
-            if records == Records::InTheIndex
-                && let Some(dir) = &*lost
+            if let Some(dir) = &*lost
                 && let Err(error) = sync_dir(&dir.join("overlay"))
             {
                 tracing::warn!("cannot sync {}: {error}", dir.display());
@@ -1732,31 +1755,16 @@ impl Overlay {
                 self.classifier.keep_bytes(file);
             }
         }
-        if records == Records::Removed {
-            return;
-        }
-        let mut unplaced = Vec::new();
-        for (path, entry) in entries {
-            let stays = match entry.kind {
-                PersistKind::File { .. } => kept.contains(entry.data.as_str()),
-                PersistKind::Symlink => kept.contains(path.as_str()),
-                PersistKind::Dir => !kept.is_empty(),
-            };
-            if stays {
-                unplaced.push((path.clone(), entry.clone()));
-            } else {
-                self.classifier.forget_record(path, entry);
-            }
-        }
-        self.unplaced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .append(&mut unplaced);
-        self.test_point("lose:forgotten");
+        let stays = |entry: &&(String, Persist)| match entry.1.kind {
+            PersistKind::File { .. } => kept.contains(entry.1.data.as_str()),
+            PersistKind::Symlink => kept.contains(entry.0.as_str()),
+            PersistKind::Dir => !kept.is_empty(),
+        };
+        entries.iter().filter(stays).cloned().collect()
     }
 
     /// What of `entries` has to move.
-    fn plan_aside<'a>(&self, entries: &'a [(String, Persist)], records: Records) -> Aside<'a> {
+    fn plan_aside<'a>(&self, entries: &'a [(String, Persist)]) -> Aside<'a> {
         let mut aside = Aside::default();
         let mut names: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (path, entry) in entries {
@@ -1779,15 +1787,11 @@ impl Overlay {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (data, paths) in names {
-            let own = match records {
-                Records::InTheIndex => paths.len(),
-                Records::Removed => 0,
-            };
             let known = gone_names.entry(data.to_owned()).or_default();
             known.extend(paths.iter().map(|path| (*path).to_owned()));
             // Another record names the bytes file (a hard link): the bytes are
             // that name's too, and stay.
-            if self.classifier.bytes_file_refs(data) > own {
+            if self.classifier.bytes_file_refs(data) > paths.len() {
                 tracing::warn!(
                     "the tree has an entry at {} now, or above it; the bytes of what was there \
                      stay with another name of the file",
@@ -1849,7 +1853,8 @@ impl Overlay {
                 self.take_restored_below(format!("{key}/{name}"), entry, &mut taken);
             }
         }
-        self.set_aside(&taken, Records::InTheIndex);
+        let unplaced = self.set_aside(&taken);
+        self.forget_but(&taken, unplaced);
     }
 
     /// The directory at `old` moved: entries the index holds below it, that no

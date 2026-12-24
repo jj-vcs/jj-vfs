@@ -28,6 +28,7 @@ const TAKEN: [&str; 5] = ["two.o", "a.txt", "target", ".gitignore", "one.o"];
 fn every_link_is_as_with_the_default_jjfsd_and_survives_a_crash() {
     let (cas, root) = fixture_with_rules(RULES);
     let (mut done, mut wrong) = (0, Vec::new());
+    let mut texts = [String::new(), String::new()];
     for from in [
         "one.o",
         "soft.o",
@@ -63,14 +64,19 @@ fn every_link_is_as_with_the_default_jjfsd_and_survives_a_crash() {
             let legacy = Mount::new(cas.clone(), root.clone());
             let state = tempfile::tempdir().unwrap();
             let ours = Target::start(&cas, &root, state.path());
+            let mut sides = texts.iter_mut();
             let seen = [&legacy as &dyn Side, &ours].map(|side| {
                 populate(side);
-                let changes = side.changes();
+                let (old, changes) = (lines(side), side.changes());
                 let answer = side.ln(from, to);
                 if answer == 0 {
                     assert_eq!(side.number(to), side.number(from), "{from} -> {to}");
                 }
-                (answer, side.view(), side.changes() > changes)
+                let changed = side.changes() > changes;
+                let text = sides.next().unwrap();
+                *text += &format!("# {from} -> {to}: {answer}, a change: {changed}\n");
+                *text += &difference(&old, &lines(side));
+                (answer, side.view(), changed)
             });
             if seen[0] != seen[1] {
                 wrong.push(format!("{from} -> {to}: {} / {}", seen[0].0, seen[1].0));
@@ -100,6 +106,7 @@ fn every_link_is_as_with_the_default_jjfsd_and_survives_a_crash() {
             same_in_both(&cas, &root, state.path());
         }
     }
+    both_as_recorded("links", &texts);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     assert!(done >= 16, "{done}");
 }
@@ -294,23 +301,24 @@ fn a_link_that_ends_early_is_there_or_not() {
 /// Names made before a crash and after it are of one file.
 #[test]
 fn a_file_that_came_back_can_be_linked_again() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    assert_eq!(
-        target.ln("target/debug/top-again.o", "target/debug/deep/new.o"),
-        0
-    );
-    let names = [
-        "target/top.o",
-        "target/debug/top-again.o",
-        "src/deep/top.env",
-    ];
-    for name in names {
-        assert_eq!(target.ino(name), target.ino("target/debug/deep/new.o"));
-        assert_eq!(target.show()[name].2, 4, "{name}");
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        assert_eq!(
+            target.ln("target/debug/top-again.o", "target/debug/deep/new.o"),
+            0
+        );
+        let names = [
+            "target/top.o",
+            "target/debug/top-again.o",
+            "src/deep/top.env",
+        ];
+        for name in names {
+            assert_eq!(target.ino(name), target.ino("target/debug/deep/new.o"));
+            assert_eq!(target.show()[name].2, 4, "{name}");
+        }
+        target.write("target/debug/deep/new.o", 0, b"TOP");
+        assert_eq!(target.read("src/deep/top.env").unwrap(), b"TOP");
+        let shown = same_in_both(&cas, &root, state.path());
+        assert_eq!(shown["target/debug/deep/new.o"].2, 4);
     }
-    target.write("target/debug/deep/new.o", 0, b"TOP");
-    assert_eq!(target.read("src/deep/top.env").unwrap(), b"TOP");
-    let shown = same_in_both(&cas, &root, state.path());
-    assert_eq!(shown["target/debug/deep/new.o"].2, 4);
 }

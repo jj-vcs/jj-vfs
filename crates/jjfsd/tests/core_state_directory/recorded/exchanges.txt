@@ -1,0 +1,1384 @@
+# one.o <-> soft.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "soft.o" Symlink 777 1 "x", ignored
++ "one.o" Symlink 777 1 "x", ignored
++ "soft.o" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> target: 0, a change: true
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "one.o" Directory 755 1 "", ignored
++ "one.o/empty" Directory 755 1 "", ignored
++ "one.o/out" RegularFile 644 1 "target/out", ignored
++ "one.o/sub" Directory 755 1 "", ignored
++ "one.o/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "one.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> target/sub: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "one.o" Directory 755 1 "", ignored
++ "one.o/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> target/empty: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "target/empty" Directory 755 1 "", ignored
++ "one.o" Directory 755 1 "", ignored
++ "target/empty" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "new.txt" RegularFile 644 1 "one.o"
++ "one.o" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> soft: 0, a change: true
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "soft" Symlink 777 1 "x"
++ "one.o" Symlink 777 1 "x"
++ "soft" RegularFile 644 1 "one.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> newdir: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "newdir" RegularFile 644 1 "one.o"
++ "one.o" Directory 755 1 ""
++ "one.o/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "one.o/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> empty: 0, a change: true
+- "empty" Directory 755 1 ""
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "empty" RegularFile 644 1 "one.o"
++ "one.o" Directory 755 1 ""
+after a crash:
+- "one.o" Directory 755 1 ""
+# one.o <-> src/keep.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "one.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> src/lib.rs: 0, a change: true
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "one.o" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" RegularFile 644 1 "one.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# one.o <-> src/main.rs: only the default exchanges them
+# one.o <-> a.txt: only the default exchanges them
+# one.o <-> link: only the default exchanges them
+# one.o <-> src/deep: only the default exchanges them
+# one.o <-> src: only the default exchanges them
+# soft.o <-> one.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "soft.o" Symlink 777 1 "x", ignored
++ "one.o" Symlink 777 1 "x", ignored
++ "soft.o" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> target: 0, a change: true
+- "soft.o" Symlink 777 1 "x", ignored
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft.o" Directory 755 1 "", ignored
++ "soft.o/empty" Directory 755 1 "", ignored
++ "soft.o/out" RegularFile 644 1 "target/out", ignored
++ "soft.o/sub" Directory 755 1 "", ignored
++ "soft.o/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> target/sub: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft.o" Directory 755 1 "", ignored
++ "soft.o/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Symlink 777 1 "x", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> target/empty: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
+- "target/empty" Directory 755 1 "", ignored
++ "soft.o" Directory 755 1 "", ignored
++ "target/empty" Symlink 777 1 "x", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "soft.o" Symlink 777 1 "x", ignored
++ "new.txt" Symlink 777 1 "x"
++ "soft.o" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> soft: 0, a change: true
+- "soft.o" Symlink 777 1 "x", ignored
++ "soft.o" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> newdir: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "soft.o" Symlink 777 1 "x", ignored
++ "newdir" Symlink 777 1 "x"
++ "soft.o" Directory 755 1 ""
++ "soft.o/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "soft.o/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> empty: 0, a change: true
+- "empty" Directory 755 1 ""
+- "soft.o" Symlink 777 1 "x", ignored
++ "empty" Symlink 777 1 "x"
++ "soft.o" Directory 755 1 ""
+after a crash:
+- "soft.o" Directory 755 1 ""
+# soft.o <-> src/keep.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "soft.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/keep.o" Symlink 777 1 "x", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# soft.o <-> src/lib.rs: 0, a change: true
+- "soft.o" Symlink 777 1 "x", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "soft.o" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Symlink 777 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# soft.o <-> src/main.rs: only the default exchanges them
+# soft.o <-> a.txt: only the default exchanges them
+# soft.o <-> link: only the default exchanges them
+# soft.o <-> src/deep: only the default exchanges them
+# soft.o <-> src: only the default exchanges them
+# target <-> one.o: 0, a change: true
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "one.o" Directory 755 1 "", ignored
++ "one.o/empty" Directory 755 1 "", ignored
++ "one.o/out" RegularFile 644 1 "target/out", ignored
++ "one.o/sub" Directory 755 1 "", ignored
++ "one.o/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "one.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# target <-> soft.o: 0, a change: true
+- "soft.o" Symlink 777 1 "x", ignored
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft.o" Directory 755 1 "", ignored
++ "soft.o/empty" Directory 755 1 "", ignored
++ "soft.o/out" RegularFile 644 1 "target/out", ignored
++ "soft.o/sub" Directory 755 1 "", ignored
++ "soft.o/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# target <-> target/sub: 22, a change: false
+# target <-> target/empty: 22, a change: false
+# target <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "new.txt" Directory 755 1 ""
++ "new.txt/empty" Directory 755 1 "", ignored
++ "new.txt/out" RegularFile 644 1 "target/out", ignored
++ "new.txt/sub" Directory 755 1 "", ignored
++ "new.txt/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# target <-> soft: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft" Directory 755 1 ""
++ "soft/empty" Directory 755 1 "", ignored
++ "soft/out" RegularFile 644 1 "target/out", ignored
++ "soft/sub" Directory 755 1 "", ignored
++ "soft/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# target <-> newdir: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "newdir/empty" Directory 755 1 "", ignored
++ "newdir/out" RegularFile 644 1 "target/out", ignored
++ "newdir/sub" Directory 755 1 "", ignored
++ "newdir/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Directory 755 1 ""
++ "target/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "target/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# target <-> empty: 0, a change: true
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "empty/empty" Directory 755 1 "", ignored
++ "empty/out" RegularFile 644 1 "target/out", ignored
++ "empty/sub" Directory 755 1 "", ignored
++ "empty/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Directory 755 1 ""
+after a crash:
+- "target" Directory 755 1 ""
+# target <-> src/keep.o: 0, a change: true
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/keep.o" Directory 755 1 "", ignored
++ "src/keep.o/empty" Directory 755 1 "", ignored
++ "src/keep.o/out" RegularFile 644 1 "target/out", ignored
++ "src/keep.o/sub" Directory 755 1 "", ignored
++ "src/keep.o/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "src/keep.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# target <-> src/lib.rs: 0, a change: true
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs/empty" Directory 755 1 "", ignored
++ "src/lib.rs/out" RegularFile 644 1 "target/out", ignored
++ "src/lib.rs/sub" Directory 755 1 "", ignored
++ "src/lib.rs/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "src/lib.rs"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
+- "src/lib.rs/empty" Directory 755 1 ""
+- "src/lib.rs/out" RegularFile 644 1 "target/out"
+- "src/lib.rs/sub" Directory 755 1 ""
+- "src/lib.rs/sub/deep" RegularFile 644 1 "target/sub/deep"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# target <-> src/main.rs: only the default exchanges them
+# target <-> a.txt: only the default exchanges them
+# target <-> link: only the default exchanges them
+# target <-> src/deep: only the default exchanges them
+# target <-> src: only the default exchanges them
+# target/sub <-> one.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "one.o" Directory 755 1 "", ignored
++ "one.o/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> soft.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft.o" Directory 755 1 "", ignored
++ "soft.o/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Symlink 777 1 "x", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> target: 22, a change: false
+# target/sub <-> target/empty: 0, a change: false
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/empty/deep" RegularFile 644 1 "target/sub/deep", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "new.txt" Directory 755 1 ""
++ "new.txt/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> soft: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft" Directory 755 1 ""
++ "soft/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> newdir: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "newdir/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Directory 755 1 ""
++ "target/sub/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "target/sub/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> empty: 0, a change: true
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "empty/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Directory 755 1 ""
+after a crash:
+- "target/sub" Directory 755 1 ""
+# target/sub <-> src/keep.o: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/keep.o" Directory 755 1 "", ignored
++ "src/keep.o/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "src/keep.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/sub <-> src/lib.rs: 0, a change: true
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "src/lib.rs"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
+- "src/lib.rs/deep" RegularFile 644 1 "target/sub/deep"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# target/sub <-> src/main.rs: only the default exchanges them
+# target/sub <-> a.txt: only the default exchanges them
+# target/sub <-> link: only the default exchanges them
+# target/sub <-> src/deep: only the default exchanges them
+# target/sub <-> src: only the default exchanges them
+# target/empty <-> one.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "target/empty" Directory 755 1 "", ignored
++ "one.o" Directory 755 1 "", ignored
++ "target/empty" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/empty <-> soft.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
+- "target/empty" Directory 755 1 "", ignored
++ "soft.o" Directory 755 1 "", ignored
++ "target/empty" Symlink 777 1 "x", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/empty <-> target: 22, a change: false
+# target/empty <-> target/sub: 0, a change: false
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/empty/deep" RegularFile 644 1 "target/sub/deep", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/empty <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "target/empty" Directory 755 1 "", ignored
++ "new.txt" Directory 755 1 ""
++ "target/empty" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "new.txt" Directory 755 1 ""
+# target/empty <-> soft: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "target/empty" Directory 755 1 "", ignored
++ "soft" Directory 755 1 ""
++ "target/empty" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "soft" Directory 755 1 ""
+# target/empty <-> newdir: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "target/empty" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 ""
++ "target/empty/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "target/empty/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "newdir" Directory 755 1 ""
+# target/empty <-> empty: 0, a change: true
+- "target/empty" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 ""
+after a crash:
+- "empty" Directory 755 1 ""
+- "target/empty" Directory 755 1 ""
+# target/empty <-> src/keep.o: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "target/empty" Directory 755 1 "", ignored
++ "src/keep.o" Directory 755 1 "", ignored
++ "target/empty" RegularFile 644 1 "src/keep.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# target/empty <-> src/lib.rs: 0, a change: true
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "target/empty" Directory 755 1 "", ignored
++ "src/lib.rs" Directory 755 1 ""
++ "target/empty" RegularFile 644 1 "src/lib.rs"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs" RegularFile 644 1 "lib"
+# target/empty <-> src/main.rs: only the default exchanges them
+# target/empty <-> a.txt: only the default exchanges them
+# target/empty <-> link: only the default exchanges them
+# target/empty <-> src/deep: only the default exchanges them
+# target/empty <-> src: only the default exchanges them
+# new.txt <-> one.o: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "new.txt" RegularFile 644 1 "one.o"
++ "one.o" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> soft.o: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "soft.o" Symlink 777 1 "x", ignored
++ "new.txt" Symlink 777 1 "x"
++ "soft.o" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> target: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "new.txt" Directory 755 1 ""
++ "new.txt/empty" Directory 755 1 "", ignored
++ "new.txt/out" RegularFile 644 1 "target/out", ignored
++ "new.txt/sub" Directory 755 1 "", ignored
++ "new.txt/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> target/sub: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "new.txt" Directory 755 1 ""
++ "new.txt/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> target/empty: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "target/empty" Directory 755 1 "", ignored
++ "new.txt" Directory 755 1 ""
++ "target/empty" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "new.txt" Directory 755 1 ""
+# new.txt <-> soft: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "soft" Symlink 777 1 "x"
++ "new.txt" Symlink 777 1 "x"
++ "soft" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> newdir: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "new.txt" Directory 755 1 ""
++ "new.txt/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "new.txt/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "newdir" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> empty: 0, a change: true
+- "empty" Directory 755 1 ""
+- "new.txt" RegularFile 644 1 "new.txt"
++ "empty" RegularFile 644 1 "new.txt"
++ "new.txt" Directory 755 1 ""
+after a crash:
+- "new.txt" Directory 755 1 ""
+# new.txt <-> src/keep.o: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "new.txt" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> src/lib.rs: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "new.txt" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# new.txt <-> src/main.rs: only the default exchanges them
+# new.txt <-> a.txt: only the default exchanges them
+# new.txt <-> link: only the default exchanges them
+# new.txt <-> src/deep: only the default exchanges them
+# new.txt <-> src: only the default exchanges them
+# soft <-> one.o: 0, a change: true
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "soft" Symlink 777 1 "x"
++ "one.o" Symlink 777 1 "x"
++ "soft" RegularFile 644 1 "one.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> soft.o: 0, a change: true
+- "soft.o" Symlink 777 1 "x", ignored
++ "soft.o" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> target: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft" Directory 755 1 ""
++ "soft/empty" Directory 755 1 "", ignored
++ "soft/out" RegularFile 644 1 "target/out", ignored
++ "soft/sub" Directory 755 1 "", ignored
++ "soft/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> target/sub: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "soft" Directory 755 1 ""
++ "soft/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> target/empty: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "target/empty" Directory 755 1 "", ignored
++ "soft" Directory 755 1 ""
++ "target/empty" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "soft" Directory 755 1 ""
+# soft <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "soft" Symlink 777 1 "x"
++ "new.txt" Symlink 777 1 "x"
++ "soft" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> newdir: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "soft" Symlink 777 1 "x"
++ "newdir" Symlink 777 1 "x"
++ "soft" Directory 755 1 ""
++ "soft/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "soft/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> empty: 0, a change: true
+- "empty" Directory 755 1 ""
+- "soft" Symlink 777 1 "x"
++ "empty" Symlink 777 1 "x"
++ "soft" Directory 755 1 ""
+after a crash:
+- "soft" Directory 755 1 ""
+# soft <-> src/keep.o: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "soft" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# soft <-> src/lib.rs: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "soft" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Symlink 777 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# soft <-> src/main.rs: only the default exchanges them
+# soft <-> a.txt: only the default exchanges them
+# soft <-> link: only the default exchanges them
+# soft <-> src/deep: only the default exchanges them
+# soft <-> src: only the default exchanges them
+# newdir <-> one.o: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "newdir" RegularFile 644 1 "one.o"
++ "one.o" Directory 755 1 ""
++ "one.o/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "one.o/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> soft.o: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "soft.o" Symlink 777 1 "x", ignored
++ "newdir" Symlink 777 1 "x"
++ "soft.o" Directory 755 1 ""
++ "soft.o/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "soft.o/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> target: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "newdir/empty" Directory 755 1 "", ignored
++ "newdir/out" RegularFile 644 1 "target/out", ignored
++ "newdir/sub" Directory 755 1 "", ignored
++ "newdir/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Directory 755 1 ""
++ "target/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "target/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> target/sub: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "newdir/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Directory 755 1 ""
++ "target/sub/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "target/sub/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> target/empty: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "target/empty" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 ""
++ "target/empty/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "target/empty/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "newdir" Directory 755 1 ""
+# newdir <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "new.txt" Directory 755 1 ""
++ "new.txt/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "new.txt/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "newdir" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> soft: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "soft" Symlink 777 1 "x"
++ "newdir" Symlink 777 1 "x"
++ "soft" Directory 755 1 ""
++ "soft/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "soft/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> empty: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "empty/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "empty/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "newdir" Directory 755 1 ""
+# newdir <-> src/keep.o: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "newdir" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" Directory 755 1 ""
++ "src/keep.o/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "src/keep.o/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# newdir <-> src/lib.rs: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "newdir" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "src/lib.rs/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
+- "src/lib.rs/in.o" RegularFile 644 1 "newdir/in.o"
+- "src/lib.rs/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# newdir <-> src/main.rs: only the default exchanges them
+# newdir <-> a.txt: only the default exchanges them
+# newdir <-> link: only the default exchanges them
+# newdir <-> src/deep: only the default exchanges them
+# newdir <-> src: only the default exchanges them
+# empty <-> one.o: 0, a change: true
+- "empty" Directory 755 1 ""
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "empty" RegularFile 644 1 "one.o"
++ "one.o" Directory 755 1 ""
+after a crash:
+- "one.o" Directory 755 1 ""
+# empty <-> soft.o: 0, a change: true
+- "empty" Directory 755 1 ""
+- "soft.o" Symlink 777 1 "x", ignored
++ "empty" Symlink 777 1 "x"
++ "soft.o" Directory 755 1 ""
+after a crash:
+- "soft.o" Directory 755 1 ""
+# empty <-> target: 0, a change: true
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "empty/empty" Directory 755 1 "", ignored
++ "empty/out" RegularFile 644 1 "target/out", ignored
++ "empty/sub" Directory 755 1 "", ignored
++ "empty/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" Directory 755 1 ""
+after a crash:
+- "target" Directory 755 1 ""
+# empty <-> target/sub: 0, a change: true
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "empty/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" Directory 755 1 ""
+after a crash:
+- "target/sub" Directory 755 1 ""
+# empty <-> target/empty: 0, a change: true
+- "target/empty" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 ""
+after a crash:
+- "empty" Directory 755 1 ""
+- "target/empty" Directory 755 1 ""
+# empty <-> new.txt: 0, a change: true
+- "empty" Directory 755 1 ""
+- "new.txt" RegularFile 644 1 "new.txt"
++ "empty" RegularFile 644 1 "new.txt"
++ "new.txt" Directory 755 1 ""
+after a crash:
+- "new.txt" Directory 755 1 ""
+# empty <-> soft: 0, a change: true
+- "empty" Directory 755 1 ""
+- "soft" Symlink 777 1 "x"
++ "empty" Symlink 777 1 "x"
++ "soft" Directory 755 1 ""
+after a crash:
+- "soft" Directory 755 1 ""
+# empty <-> newdir: 0, a change: true
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "empty/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "empty/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "newdir" Directory 755 1 ""
+# empty <-> src/keep.o: 0, a change: true
+- "empty" Directory 755 1 ""
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "empty" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" Directory 755 1 ""
+after a crash:
+- "src/keep.o" Directory 755 1 ""
+# empty <-> src/lib.rs: 0, a change: true
+- "empty" Directory 755 1 ""
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "empty" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Directory 755 1 ""
+after a crash:
+- "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs" RegularFile 644 1 "lib"
+# empty <-> src/main.rs: only the default exchanges them
+# empty <-> a.txt: only the default exchanges them
+# empty <-> link: only the default exchanges them
+# empty <-> src/deep: only the default exchanges them
+# empty <-> src: only the default exchanges them
+# src/keep.o <-> one.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "one.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 1 "one.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> soft.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "soft.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/keep.o" Symlink 777 1 "x", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> target: 0, a change: true
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/keep.o" Directory 755 1 "", ignored
++ "src/keep.o/empty" Directory 755 1 "", ignored
++ "src/keep.o/out" RegularFile 644 1 "target/out", ignored
++ "src/keep.o/sub" Directory 755 1 "", ignored
++ "src/keep.o/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "src/keep.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> target/sub: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/keep.o" Directory 755 1 "", ignored
++ "src/keep.o/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "src/keep.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> target/empty: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "target/empty" Directory 755 1 "", ignored
++ "src/keep.o" Directory 755 1 "", ignored
++ "target/empty" RegularFile 644 1 "src/keep.o", ignored
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "new.txt" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> soft: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "soft" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> newdir: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "newdir" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" Directory 755 1 ""
++ "src/keep.o/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "src/keep.o/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> empty: 0, a change: true
+- "empty" Directory 755 1 ""
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "empty" RegularFile 644 1 "src/keep.o"
++ "src/keep.o" Directory 755 1 ""
+after a crash:
+- "src/keep.o" Directory 755 1 ""
+# src/keep.o <-> src/lib.rs: 0, a change: true
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/keep.o" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" RegularFile 644 1 "src/keep.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/keep.o <-> src/main.rs: only the default exchanges them
+# src/keep.o <-> a.txt: only the default exchanges them
+# src/keep.o <-> link: only the default exchanges them
+# src/keep.o <-> src/deep: only the default exchanges them
+# src/keep.o <-> src: 22, a change: false
+# src/lib.rs <-> one.o: 0, a change: true
+- "one.o" RegularFile 644 1 "one.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "one.o" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" RegularFile 644 1 "one.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/lib.rs <-> soft.o: 0, a change: true
+- "soft.o" Symlink 777 1 "x", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "soft.o" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Symlink 777 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> target: 0, a change: true
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "target" Directory 755 1 "", ignored
+- "target/empty" Directory 755 1 "", ignored
+- "target/out" RegularFile 644 1 "target/out", ignored
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs/empty" Directory 755 1 "", ignored
++ "src/lib.rs/out" RegularFile 644 1 "target/out", ignored
++ "src/lib.rs/sub" Directory 755 1 "", ignored
++ "src/lib.rs/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target" RegularFile 644 1 "src/lib.rs"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
+- "src/lib.rs/empty" Directory 755 1 ""
+- "src/lib.rs/out" RegularFile 644 1 "target/out"
+- "src/lib.rs/sub" Directory 755 1 ""
+- "src/lib.rs/sub/deep" RegularFile 644 1 "target/sub/deep"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> target/sub: 0, a change: true
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "target/sub" Directory 755 1 "", ignored
+- "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "target/sub" RegularFile 644 1 "src/lib.rs"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
+- "src/lib.rs/deep" RegularFile 644 1 "target/sub/deep"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> target/empty: 0, a change: true
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "target/empty" Directory 755 1 "", ignored
++ "src/lib.rs" Directory 755 1 ""
++ "target/empty" RegularFile 644 1 "src/lib.rs"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> new.txt: 0, a change: true
+- "new.txt" RegularFile 644 1 "new.txt"
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "new.txt" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" RegularFile 644 1 "new.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/lib.rs <-> soft: 0, a change: true
+- "soft" Symlink 777 1 "x"
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "soft" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Symlink 777 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Symlink 777 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> newdir: 0, a change: true
+- "newdir" Directory 755 1 ""
+- "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
+- "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "newdir" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "src/lib.rs/in.txt" RegularFile 644 1 "newdir/in.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/lib.rs" Directory 755 1 ""
+- "src/lib.rs/in.o" RegularFile 644 1 "newdir/in.o"
+- "src/lib.rs/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> empty: 0, a change: true
+- "empty" Directory 755 1 ""
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "empty" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" Directory 755 1 ""
+after a crash:
+- "src/lib.rs" Directory 755 1 ""
++ "src/lib.rs" RegularFile 644 1 "lib"
+# src/lib.rs <-> src/keep.o: 0, a change: true
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/keep.o" RegularFile 644 1 "src/lib.rs"
++ "src/lib.rs" RegularFile 644 1 "src/keep.o"
+after a crash:
+- "empty" Directory 755 1 ""
+# src/lib.rs <-> src/main.rs: only the default exchanges them
+# src/lib.rs <-> a.txt: only the default exchanges them
+# src/lib.rs <-> link: only the default exchanges them
+# src/lib.rs <-> src/deep: only the default exchanges them
+# src/lib.rs <-> src: 22, a change: false
+# src/main.rs <-> one.o: only the default exchanges them
+# src/main.rs <-> soft.o: only the default exchanges them
+# src/main.rs <-> target: only the default exchanges them
+# src/main.rs <-> target/sub: only the default exchanges them
+# src/main.rs <-> target/empty: only the default exchanges them
+# src/main.rs <-> new.txt: only the default exchanges them
+# src/main.rs <-> soft: only the default exchanges them
+# src/main.rs <-> newdir: only the default exchanges them
+# src/main.rs <-> empty: only the default exchanges them
+# src/main.rs <-> src/keep.o: only the default exchanges them
+# src/main.rs <-> src/lib.rs: only the default exchanges them
+# src/main.rs <-> a.txt: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "src/main.rs" RegularFile 644 1 "main"
++ "a.txt" RegularFile 644 1 "main"
++ "src/main.rs" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" RegularFile 644 1 "main"
+- "empty" Directory 755 1 ""
+- "src/main.rs" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "src/main.rs" RegularFile 644 1 "main"
+# src/main.rs <-> link: 0, a change: true
+- "link" Symlink 777 1 "a.txt"
+- "src/main.rs" RegularFile 644 1 "main"
++ "link" RegularFile 644 1 "main"
++ "src/main.rs" Symlink 777 1 "a.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "link" RegularFile 644 1 "main"
+- "src/main.rs" Symlink 777 1 "a.txt"
++ "link" Symlink 777 1 "a.txt"
++ "src/main.rs" RegularFile 644 1 "main"
+# src/main.rs <-> src/deep: 0, a change: true
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
+- "src/main.rs" RegularFile 644 1 "main"
++ "src/deep" RegularFile 644 1 "main"
++ "src/main.rs" Directory 755 1 ""
++ "src/main.rs/x" RegularFile 644 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/deep" RegularFile 644 1 "main"
+- "src/main.rs" Directory 755 1 ""
+- "src/main.rs/x" RegularFile 644 1 "x"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/main.rs" RegularFile 644 1 "main"
+# src/main.rs <-> src: 22, a change: false
+# a.txt <-> one.o: only the default exchanges them
+# a.txt <-> soft.o: only the default exchanges them
+# a.txt <-> target: only the default exchanges them
+# a.txt <-> target/sub: only the default exchanges them
+# a.txt <-> target/empty: only the default exchanges them
+# a.txt <-> new.txt: only the default exchanges them
+# a.txt <-> soft: only the default exchanges them
+# a.txt <-> newdir: only the default exchanges them
+# a.txt <-> empty: only the default exchanges them
+# a.txt <-> src/keep.o: only the default exchanges them
+# a.txt <-> src/lib.rs: only the default exchanges them
+# a.txt <-> src/main.rs: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "src/main.rs" RegularFile 644 1 "main"
++ "a.txt" RegularFile 644 1 "main"
++ "src/main.rs" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" RegularFile 644 1 "main"
+- "empty" Directory 755 1 ""
+- "src/main.rs" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "src/main.rs" RegularFile 644 1 "main"
+# a.txt <-> link: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "link" Symlink 777 1 "a.txt"
++ "a.txt" Symlink 777 1 "a.txt"
++ "link" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" Symlink 777 1 "a.txt"
+- "empty" Directory 755 1 ""
+- "link" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
+# a.txt <-> src/deep: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
++ "a.txt" Directory 755 1 ""
++ "a.txt/x" RegularFile 644 1 "x"
++ "src/deep" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" Directory 755 1 ""
+- "a.txt/x" RegularFile 644 1 "x"
+- "empty" Directory 755 1 ""
+- "src/deep" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
+# a.txt <-> src: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "src" Directory 755 1 ""
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "src/main.rs" RegularFile 644 1 "main"
++ "a.txt" Directory 755 1 ""
++ "a.txt/deep" Directory 755 1 ""
++ "a.txt/deep/x" RegularFile 644 1 "x"
++ "a.txt/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "a.txt/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "a.txt/main.rs" RegularFile 644 1 "main"
++ "src" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" Directory 755 1 ""
+- "a.txt/deep" Directory 755 1 ""
+- "a.txt/deep/x" RegularFile 644 1 "x"
+- "a.txt/keep.o" RegularFile 644 1 "src/keep.o"
+- "a.txt/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "a.txt/main.rs" RegularFile 644 1 "main"
+- "empty" Directory 755 1 ""
+- "src" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
+# link <-> one.o: only the default exchanges them
+# link <-> soft.o: only the default exchanges them
+# link <-> target: only the default exchanges them
+# link <-> target/sub: only the default exchanges them
+# link <-> target/empty: only the default exchanges them
+# link <-> new.txt: only the default exchanges them
+# link <-> soft: only the default exchanges them
+# link <-> newdir: only the default exchanges them
+# link <-> empty: only the default exchanges them
+# link <-> src/keep.o: only the default exchanges them
+# link <-> src/lib.rs: only the default exchanges them
+# link <-> src/main.rs: 0, a change: true
+- "link" Symlink 777 1 "a.txt"
+- "src/main.rs" RegularFile 644 1 "main"
++ "link" RegularFile 644 1 "main"
++ "src/main.rs" Symlink 777 1 "a.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "link" RegularFile 644 1 "main"
+- "src/main.rs" Symlink 777 1 "a.txt"
++ "link" Symlink 777 1 "a.txt"
++ "src/main.rs" RegularFile 644 1 "main"
+# link <-> a.txt: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "link" Symlink 777 1 "a.txt"
++ "a.txt" Symlink 777 1 "a.txt"
++ "link" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" Symlink 777 1 "a.txt"
+- "empty" Directory 755 1 ""
+- "link" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
+# link <-> src/deep: 0, a change: true
+- "link" Symlink 777 1 "a.txt"
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
++ "link" Directory 755 1 ""
++ "link/x" RegularFile 644 1 "x"
++ "src/deep" Symlink 777 1 "a.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "link" Directory 755 1 ""
+- "link/x" RegularFile 644 1 "x"
+- "src/deep" Symlink 777 1 "a.txt"
++ "link" Symlink 777 1 "a.txt"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
+# link <-> src: 0, a change: true
+- "link" Symlink 777 1 "a.txt"
+- "src" Directory 755 1 ""
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "src/main.rs" RegularFile 644 1 "main"
++ "link" Directory 755 1 ""
++ "link/deep" Directory 755 1 ""
++ "link/deep/x" RegularFile 644 1 "x"
++ "link/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "link/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "link/main.rs" RegularFile 644 1 "main"
++ "src" Symlink 777 1 "a.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "link" Directory 755 1 ""
+- "link/deep" Directory 755 1 ""
+- "link/deep/x" RegularFile 644 1 "x"
+- "link/keep.o" RegularFile 644 1 "src/keep.o"
+- "link/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "link/main.rs" RegularFile 644 1 "main"
+- "src" Symlink 777 1 "a.txt"
++ "link" Symlink 777 1 "a.txt"
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
+# src/deep <-> one.o: only the default exchanges them
+# src/deep <-> soft.o: only the default exchanges them
+# src/deep <-> target: only the default exchanges them
+# src/deep <-> target/sub: only the default exchanges them
+# src/deep <-> target/empty: only the default exchanges them
+# src/deep <-> new.txt: only the default exchanges them
+# src/deep <-> soft: only the default exchanges them
+# src/deep <-> newdir: only the default exchanges them
+# src/deep <-> empty: only the default exchanges them
+# src/deep <-> src/keep.o: only the default exchanges them
+# src/deep <-> src/lib.rs: only the default exchanges them
+# src/deep <-> src/main.rs: 0, a change: true
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
+- "src/main.rs" RegularFile 644 1 "main"
++ "src/deep" RegularFile 644 1 "main"
++ "src/main.rs" Directory 755 1 ""
++ "src/main.rs/x" RegularFile 644 1 "x"
+after a crash:
+- "empty" Directory 755 1 ""
+- "src/deep" RegularFile 644 1 "main"
+- "src/main.rs" Directory 755 1 ""
+- "src/main.rs/x" RegularFile 644 1 "x"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/main.rs" RegularFile 644 1 "main"
+# src/deep <-> a.txt: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
++ "a.txt" Directory 755 1 ""
++ "a.txt/x" RegularFile 644 1 "x"
++ "src/deep" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" Directory 755 1 ""
+- "a.txt/x" RegularFile 644 1 "x"
+- "empty" Directory 755 1 ""
+- "src/deep" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
+# src/deep <-> link: 0, a change: true
+- "link" Symlink 777 1 "a.txt"
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
++ "link" Directory 755 1 ""
++ "link/x" RegularFile 644 1 "x"
++ "src/deep" Symlink 777 1 "a.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "link" Directory 755 1 ""
+- "link/x" RegularFile 644 1 "x"
+- "src/deep" Symlink 777 1 "a.txt"
++ "link" Symlink 777 1 "a.txt"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
+# src/deep <-> src: 22, a change: false
+# src <-> one.o: only the default exchanges them
+# src <-> soft.o: only the default exchanges them
+# src <-> target: only the default exchanges them
+# src <-> target/sub: only the default exchanges them
+# src <-> target/empty: only the default exchanges them
+# src <-> new.txt: only the default exchanges them
+# src <-> soft: only the default exchanges them
+# src <-> newdir: only the default exchanges them
+# src <-> empty: only the default exchanges them
+# src <-> src/keep.o: 22, a change: false
+# src <-> src/lib.rs: 22, a change: false
+# src <-> src/main.rs: 22, a change: false
+# src <-> a.txt: 0, a change: true
+- "a.txt" RegularFile 644 1 "alpha"
+- "src" Directory 755 1 ""
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "src/main.rs" RegularFile 644 1 "main"
++ "a.txt" Directory 755 1 ""
++ "a.txt/deep" Directory 755 1 ""
++ "a.txt/deep/x" RegularFile 644 1 "x"
++ "a.txt/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "a.txt/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "a.txt/main.rs" RegularFile 644 1 "main"
++ "src" RegularFile 644 1 "alpha"
+after a crash:
+- "a.txt" Directory 755 1 ""
+- "a.txt/deep" Directory 755 1 ""
+- "a.txt/deep/x" RegularFile 644 1 "x"
+- "a.txt/keep.o" RegularFile 644 1 "src/keep.o"
+- "a.txt/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "a.txt/main.rs" RegularFile 644 1 "main"
+- "empty" Directory 755 1 ""
+- "src" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
+# src <-> link: 0, a change: true
+- "link" Symlink 777 1 "a.txt"
+- "src" Directory 755 1 ""
+- "src/deep" Directory 755 1 ""
+- "src/deep/x" RegularFile 644 1 "x"
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
+- "src/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "src/main.rs" RegularFile 644 1 "main"
++ "link" Directory 755 1 ""
++ "link/deep" Directory 755 1 ""
++ "link/deep/x" RegularFile 644 1 "x"
++ "link/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "link/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "link/main.rs" RegularFile 644 1 "main"
++ "src" Symlink 777 1 "a.txt"
+after a crash:
+- "empty" Directory 755 1 ""
+- "link" Directory 755 1 ""
+- "link/deep" Directory 755 1 ""
+- "link/deep/x" RegularFile 644 1 "x"
+- "link/keep.o" RegularFile 644 1 "src/keep.o"
+- "link/lib.rs" RegularFile 644 1 "src/lib.rs"
+- "link/main.rs" RegularFile 644 1 "main"
+- "src" Symlink 777 1 "a.txt"
++ "link" Symlink 777 1 "a.txt"
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
+# src <-> src/deep: 22, a change: false

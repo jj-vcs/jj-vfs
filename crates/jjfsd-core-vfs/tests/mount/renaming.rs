@@ -30,6 +30,7 @@ use rustix::fs::CWD;
 use rustix::fs::RenameFlags;
 use rustix::fs::renameat_with;
 
+use crate::checkouts::lines;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
@@ -39,12 +40,13 @@ use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::answers;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::stop;
 use crate::subject::stop_with;
 use crate::writable::command;
-use crate::writable::shown;
 use crate::writable::start;
 
 fn kill(mut jjfsd: Jjfsd) {
@@ -134,7 +136,7 @@ fn names_move_as_with_the_default_jjfsd() {
         };
         let jjfsd = begin();
         let results = rename_all(&place.mount());
-        let now = shown(&place);
+        let now = answers(&results) + &lines(&server, &place);
         if which == Which::CoreVfs {
             kill(jjfsd);
             let jjfsd = begin();
@@ -153,10 +155,9 @@ fn names_move_as_with_the_default_jjfsd() {
         } else {
             kill(jjfsd);
         }
-        seen.push((results, now));
+        seen.push(now);
     }
-    assert_eq!(seen[1].0, seen[0].0);
-    assert_eq!(seen[1].1, seen[0].1);
+    both_as_recorded("names-that-move", &seen[0], &seen[1]);
 }
 
 /// What each process of this user has open below `dir`, or as its directory.

@@ -26,6 +26,7 @@ use crate::fixture::Tree;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::check_fresh;
 use crate::subject::output_of;
@@ -74,7 +75,8 @@ fn both_binaries_take_the_same_options() {
     let ours = options(Which::CoreVfs);
     // Seven, and those for the help and the version.
     assert_eq!(ours.len(), 9, "{ours:?}");
-    assert_eq!(ours, options(Which::Legacy));
+    let text = |options: Vec<String>| options.join("\n") + "\n";
+    both_as_recorded("options", &text(options(Which::Legacy)), &text(ours));
 }
 
 /// What the help of `jjfsd` promises and this binary does not do.

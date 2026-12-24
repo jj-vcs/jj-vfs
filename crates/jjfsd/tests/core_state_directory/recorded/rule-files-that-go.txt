@@ -1,0 +1,59 @@
+# src/.gitignore -> src/rules.log
++ ".gitignore" RegularFile 644 1 "*.o\n.gitignore\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
++ "one.o" RegularFile 644 1 "one", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
++ "src/rules.log" RegularFile 644 1 "*.log\n"
+after a crash:
+# src/.gitignore -> src/rules.o
++ ".gitignore" RegularFile 644 1 "*.o\n.gitignore\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
++ "one.o" RegularFile 644 1 "one", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
++ "src/rules.o" RegularFile 644 1 "*.log\n", ignored
+after a crash:
+# one.o -> src/one.log
++ ".gitignore" RegularFile 644 1 "*.o\n.gitignore\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
++ "src" Directory 755 1 ""
++ "src/.gitignore" RegularFile 644 1 "*.log\n", ignored
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
++ "src/one.log" RegularFile 644 1 "one", ignored
+after a crash:
+# one.o -> src/.gitignore
++ ".gitignore" RegularFile 644 1 "*.o\n.gitignore\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
++ "src" Directory 755 1 ""
++ "src/.gitignore" RegularFile 644 1 "one", ignored
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
+after a crash:
+# src/.gitignore -> src/deep/rules.log
++ ".gitignore" RegularFile 644 1 "*.o\n.gitignore\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "link" Symlink 777 1 "a.txt"
++ "one.o" RegularFile 644 1 "one", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/rules.log" RegularFile 644 1 "*.log\n"
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/lib.rs" RegularFile 644 1 "lib"
++ "src/main.rs" RegularFile 644 1 "main"
+after a crash:

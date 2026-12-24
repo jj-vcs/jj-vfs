@@ -1,0 +1,71 @@
+# other rules
+.gitignore 100644 1 "*.tmp\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+late.log 100644 1 "late.log"
+late.tmp 100644 1 "late.tmp"
+o.tmp 100644 1 "o.tmp"
+sub 40755 1 ""
+sub/.gitignore 100644 1 "*.log\n"
+sub/f 100644 1 "f"
+sub/late 100644 1 "sub/late"
+sub/x.user 100644 1 "x.log"
+sub/y.log 100644 1 "sub/y.log"
+x.log 100644 1 "x.log"
+z.user 100644 1 "z.user"
+reported: "late.log": ("late.log", false)
+reported: "sub/late": ("sub/late", false)
+reported: "x.log": ("x.log", false)
+
+# no rules
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+late.log 100644 1 "late.log"
+late.tmp 100644 1 "late.tmp"
+new.log 100644 1 "new.log"
+new.tmp 100644 1 "new.tmp"
+o.tmp 100644 1 "o.tmp"
+sub 40755 1 ""
+sub/f 100644 1 "f"
+sub/late 100644 1 "sub/late"
+sub/new.log 100644 1 "sub/new.log"
+sub/x.user 100644 1 "still ignored"
+sub/y.log 100644 1 "sub/y.log"
+x.log 100644 1 "x.log"
+z.user 100644 1 "z.user"
+reported: "late.tmp": ("late.tmp", false)
+reported: "new.tmp": ("new.tmp", false)
+reported: "sub/new.log": ("sub/new.log", false)
+reported: "sub/y.log": ("sub/y.log", false)
+
+# back
+.gitignore 100644 1 "*.log\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+last.log 100644 1 "last"
+sub 40755 1 ""
+sub/f 100644 1 "f"
+sub/x.user 100644 1 "still ignored"
+z.user 100644 1 "z.user"
+

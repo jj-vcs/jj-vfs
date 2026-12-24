@@ -1,0 +1,54 @@
+new.txt -> made/new.txt RenameFlags(0x0): 0
+made/new.txt -> a.txt RenameFlags(0x0): 0
+src/lib.rs -> made/lib.rs RenameFlags(0x0): 0
+made/lib.rs -> src/lib.rs RenameFlags(0x0): 0
+made -> src/made RenameFlags(0x0): 0
+src/made/in -> empty RenameFlags(0x0): 0
+target/dir -> target/dir2 RenameFlags(0x0): 0
+target/dir2/o -> target/o RenameFlags(0x0): 0
+target/o -> visible.txt RenameFlags(0x0): 0
+target -> target2 RenameFlags(0x0): 0
+target2 -> target RenameFlags(0x0): 0
+empty -> target/dir2 RenameFlags(0x0): 0
+src/made -> src/made/below RenameFlags(0x0): 22
+src/made -> target RenameFlags(0x0): 39
+src -> a.txt RenameFlags(0x0): 20
+a.txt -> src RenameFlags(0x0): 21
+none -> a.txt RenameFlags(0x0): 2
+src -> moved RenameFlags(0x0): 0
+moved/made -> made RenameFlags(0x0): 0
+a.txt -> .jj/x RenameFlags(0x0): 13
+.jj -> x RenameFlags(0x0): 1
+visible.txt -> a.txt RenameFlags(NOREPLACE): 17
+visible.txt -> free.txt RenameFlags(NOREPLACE): 0
+free.txt -> made/z.tmp RenameFlags(EXCHANGE): 0
+target -> made/in RenameFlags(EXCHANGE): 2
+made/in -> target RenameFlags(EXCHANGE): 2
+moved -> moved/lib.rs RenameFlags(EXCHANGE): 22
+free.txt -> none RenameFlags(EXCHANGE): 2
+made -> .jj RenameFlags(EXCHANGE): 1
+.gitignore 100644 1 "target/\n*.env\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "new.txt"
+free.txt 100644 1 "made/z.tmp"
+link 120777 1 "a.txt"
+made 40755 1 ""
+made/x 100644 1 "made/x"
+made/z.tmp 100644 1 "target/dir/o"
+moved 40755 1 ""
+moved/deep 40755 1 ""
+moved/deep/x 100644 1 "x"
+moved/lib.rs 100644 1 "edited"
+moved/local.env 100644 1 "SECRET"
+moved/main.rs 100644 1 "main"
+target 40755 1 ""
+target/dir2 40755 1 ""
+target/dir2/y 100644 1 "made/in/y"
+target/out 100644 1 "built"

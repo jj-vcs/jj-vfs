@@ -229,3 +229,132 @@ fn a_snapshot_after_a_rename_to_an_ignored_name_moves_times_only_with_the_defaul
         kill(jjfsd);
     }
 }
+
+/// Row A1. The new jjfsd shows the ctime of the file's own copy of the bytes
+/// once it has forgotten the old one: no program can set a ctime.
+#[test]
+fn a_restart_moves_only_the_ctime_of_a_file_renamed_to_an_ignored_name() {
+    if !can_mount() {
+        return;
+    }
+    for which in BOTH {
+        let mut server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        let at = |name: &str| place.mount().join(name);
+        let before = times(&at("a.txt"));
+        // The clock of the disk is coarse, here and below.
+        std::thread::sleep(Duration::from_millis(100));
+        fs::rename(at("a.txt"), at("a.env")).unwrap();
+        snapshot(&server, &mut session).unwrap();
+        let taken = times(&at("a.env"));
+        let moved = [0, 1].map(|time| taken[time] > before[time]);
+        assert_eq!(moved, [which == Which::Legacy; 2], "{which:?}");
+
+        kill(jjfsd);
+        std::thread::sleep(Duration::from_millis(100));
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        let started = times(&at("a.env"));
+        let moved = [0, 1].map(|time| started[time] > taken[time]);
+        assert_eq!(moved, [false, which == Which::CoreVfs], "{which:?}");
+        assert!(started[1] > before[1], "{which:?}");
+        snapshot(&server, &mut session).unwrap();
+        assert_eq!(times(&at("a.env")), started, "{which:?}");
+        kill(jjfsd);
+    }
+}
+
+/// The same on both. The upload reads the bytes through a further link to them.
+#[test]
+fn each_snapshot_moves_the_ctime_and_atime_of_a_file_that_is_no_longer_ignored() {
+    if !can_mount() {
+        return;
+    }
+    for which in BOTH {
+        let mut server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        let at = |name: &str| place.mount().join(name);
+        fs::write(at("a.env"), "text").unwrap();
+        let shown = || {
+            let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_FORCE_SYNC;
+            let it = rustix::fs::statx(CWD, at("a.env"), flags, StatxFlags::BASIC_STATS).unwrap();
+            [it.stx_mtime, it.stx_ctime, it.stx_atime].map(|time| (time.tv_sec, time.tv_nsec))
+        };
+        let mut last = shown();
+        for (is_ignored, moves) in [
+            (true, [false; 3]),
+            (false, [false, true, true]),
+            (false, [false, true, true]),
+        ] {
+            if !is_ignored && at(".gitignore").exists() {
+                fs::remove_file(at(".gitignore")).unwrap();
+                assert_eq!(shown(), last, "{which:?}");
+            }
+            // The clock of the disk is coarse.
+            std::thread::sleep(Duration::from_millis(100));
+            snapshot(&server, &mut session).unwrap();
+            let now = shown();
+            let moved = [0, 1, 2].map(|time| now[time] != last[time]);
+            assert_eq!(moved, moves, "{which:?}, ignored: {is_ignored}");
+            last = now;
+        }
+        kill(jjfsd);
+    }
+}
+
+/// Row A1. A name that is ignored only for a while. After a kill, the default
+/// jjfsd has the file in `lost-*`, as in row C1.
+#[test]
+fn a_file_with_a_normal_name_again_moves_with_snapshots_only_with_the_default_until_a_restart() {
+    if !can_mount() {
+        return;
+    }
+    for which in BOTH {
+        let mut server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        let at = |name: &str| place.mount().join(name);
+        fs::rename(at("a.txt"), at("a.env")).unwrap();
+        snapshot(&server, &mut session).unwrap();
+        fs::rename(at("a.env"), at("b.txt")).unwrap();
+
+        let shown = || {
+            let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_FORCE_SYNC;
+            let it = rustix::fs::statx(CWD, at("b.txt"), flags, StatxFlags::BASIC_STATS).unwrap();
+            [it.stx_mtime, it.stx_ctime, it.stx_atime].map(|time| (time.tv_sec, time.tv_nsec))
+        };
+        let moved_by_a_snapshot = |server: &Server, session: &mut _| {
+            let before = shown();
+            // The clock of the disk is coarse.
+            std::thread::sleep(Duration::from_millis(100));
+            snapshot(server, session).unwrap();
+            let after = shown();
+            [0, 1, 2].map(|time| after[time] != before[time])
+        };
+        let is_default = which == Which::Legacy;
+        for _ in 0..2 {
+            let moved = moved_by_a_snapshot(&server, &mut session);
+            assert_eq!(moved, [false, is_default, is_default], "{which:?}");
+        }
+
+        let before = shown();
+        kill(jjfsd);
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        if is_default {
+            assert!(fs::symlink_metadata(at("b.txt")).is_err());
+        } else {
+            assert_eq!(shown()[0], before[0]);
+            for _ in 0..2 {
+                let moved = moved_by_a_snapshot(&server, &mut session);
+                assert_eq!(moved, [false, true, true], "after a restart");
+            }
+        }
+        kill(jjfsd);
+    }
+}

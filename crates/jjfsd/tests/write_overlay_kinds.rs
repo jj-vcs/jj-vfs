@@ -1713,6 +1713,29 @@ fn calls_about_other_names_do_not_read_an_unreadable_tree_again_at_once() {
     assert_eq!(reads(&m), back, "the entry was there already");
 }
 
+/// With a jj-daemon that hangs, each read takes as long as its deadline, and
+/// the directory waits for it. So a failure stands for as long as it took.
+#[test]
+fn a_slow_failure_stands_for_as_long_as_it_took() {
+    let (m, _, _) = displaced_and_unreadable();
+    let reads = || m.env.cas.calls().read_tree;
+    m.env
+        .cas
+        .delay_read_tree(std::time::Duration::from_millis(2500));
+    m.try_ino("x.lnk").unwrap_err();
+    let failed = std::time::Instant::now();
+    m.env.cas.delay_read_tree(std::time::Duration::ZERO);
+    let before = reads();
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    m.ino("a");
+    if failed.elapsed() < std::time::Duration::from_millis(2400) {
+        assert_eq!(reads(), before, "a call about another name read it again");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2600).saturating_sub(failed.elapsed()));
+    m.ino("a");
+    assert_eq!(reads(), before + 1, "a call after the hold");
+}
+
 /// The rules of a `.gitignore` are about the other names, so while one cannot
 /// be read, a failure stands for no call.
 #[test]
@@ -1733,6 +1756,26 @@ fn calls_about_other_names_read_an_unreadable_gitignore_again() {
     m.ino("sub/a");
     m.write("sub/x.o", b"object");
     assert_eq!(snapshot_paths(&m), Vec::<String>::new(), "x.o is ignored");
+}
+
+/// A failure that a call about another name met does not stand for a create
+/// at the entry: that call needs it, and asks again at once.
+#[test]
+fn a_create_at_the_entry_reads_it_again_while_a_failure_stands() {
+    let (m, _, _) = displaced_and_unreadable();
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    // A call about another name: the read fails, and the failure stands.
+    m.ino("a");
+    trees_are_back(&m);
+    let mode = core_vfs_reimpl::types::FileType::RegularFile.to_mode(0o644);
+    assert_eq!(
+        m.fs.mknod(owner(), root, "x.lnk".as_ref(), mode, 0, 0)
+            .map_err(|error| error.errno())
+            .err(),
+        Some(libc::EEXIST),
+        "a create at the entry within the hold"
+    );
+    assert_eq!(m.read("x.lnk"), b"COMMITTED");
 }
 
 /// A later checkout gives the name its entry itself; the read that was still

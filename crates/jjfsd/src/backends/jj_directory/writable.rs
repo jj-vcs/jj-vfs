@@ -124,6 +124,7 @@ use crate::classify::clean_reader;
 use crate::classify::index_error;
 use crate::classify::with_next_class;
 use crate::classify::with_next_ignored_path;
+use crate::content::FAILURE_HOLD;
 use crate::content::Fetches;
 use crate::marker::MARKER_NAME;
 use crate::name_rules::ChangeTable;
@@ -785,7 +786,9 @@ impl JjDirectory {
     /// If they cannot be read, they stay `missing` with the error, for the
     /// caller to check ([`Self::unfilled`], [`Self::check_listing`]): the call
     /// at hand may not concern them. A later call tries again, once the failure
-    /// does not stand any more.
+    /// does not stand any more. It stands for as long as the read took, and for
+    /// `FAILURE_HOLD` at least: the directory waits for each read, so that a
+    /// jj-daemon that hangs would else block it nearly all the time.
     fn fill_missing(&mut self, context: &FsContext<'_>) {
         if self.missing.is_empty() {
             return;
@@ -795,10 +798,14 @@ impl JjDirectory {
             return;
         }
         let read = self.missing_reads.start();
+        let begun = Instant::now();
         // A refusal is about who asks, and says nothing to the next one.
         let filled = crate::overlay::jj_daemon(context).and_then(|(cas, workspace)| {
             self.try_fill_missing(context, cas, workspace)
-                .map_err(|error| self.missing_reads.failed(read, error))
+                .map_err(|error| {
+                    let hold = begun.elapsed().max(FAILURE_HOLD);
+                    self.missing_reads.failed_for(read, error, hold)
+                })
         });
         if let Err(error) = filled {
             tracing::warn!(

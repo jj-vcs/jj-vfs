@@ -361,6 +361,7 @@ can be a short outage. It must never cause a permanent failure.
 | Size, symlink target, or content of the wrong length | Not remembered. The next call asks again | The same |
 | Tree, `Unavailable` or `DeadlineExceeded` | Fails for 1 s, then the next call fetches again | The same |
 | Tree, any other kind | Legacy: fails until a checkout updates the directory or jjfsd restarts. The backends for core_vfs meet the target | Fails for 1 s, then the next call fetches again |
+| Tree, for entries that a changed file of another kind has hidden (default jjfsd) | Calls about other names go on without them, and read the tree again after 1 s, or after as long as the failed read took if that is more. Calls that need them ask at once | The same |
 
 The 1 s matters because Linux repeats a failed page read at once. Without it,
 one failed `read` waits for two fetches.

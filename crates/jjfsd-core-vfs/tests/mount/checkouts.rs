@@ -975,3 +975,53 @@ fn a_stop_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
     assert_eq!(files["b.txt"].0, "meanwhile");
     stop(ours);
 }
+
+/// The snapshot reports it as deleted alone, and the checkout of that commit
+/// and a kill leave it with its bytes.
+#[test]
+fn a_file_renamed_to_an_ignored_name_leaves_the_commit_and_stays_on_both() {
+    if !can_mount() {
+        return;
+    }
+    for which in [Which::Legacy, Which::CoreVfs] {
+        let tree = Tree::new()
+            .file(".gitignore", "*.log\n")
+            .file("read.txt", "read")
+            .file("unread.txt", "unread")
+            .file("dir/edited.txt", "old");
+        let mut server = Server::new(&tree);
+        let place = Place::new();
+        let jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        let at = |path: &str| place.mount().join(path);
+        assert_eq!(fs::read(at("read.txt")).unwrap(), b"read");
+        fs::write(at("dir/edited.txt"), "edited").unwrap();
+        for name in ["read", "unread", "dir/edited"] {
+            fs::rename(at(&format!("{name}.txt")), at(&format!("{name}.log"))).unwrap();
+        }
+        let result = snapshot(&server, &mut session).unwrap();
+        let reported = reported(&server, &result);
+        let paths = reported.iter().map(|(path, (what, _))| (&**path, &**what));
+        let paths: Vec<_> = paths.collect();
+        let gone = ["dir/edited.txt", "read.txt", "unread.txt"];
+        assert_eq!(paths, gone.map(|path| (path, "(deleted)")), "{which:?}");
+        let root = with_changes(&server, &tree, &result).load(&server.daemon.fake);
+        let keep = Some(result.snapshot_gen);
+        checkout(&server, &mut session, &root, keep, &[]).unwrap();
+        let all_there = |when: &str| {
+            for (path, content) in [
+                ("read.log", "read"),
+                ("unread.log", "unread"),
+                ("dir/edited.log", "edited"),
+            ] {
+                let found = fs::read_to_string(at(path)).ok();
+                assert_eq!(found.as_deref(), Some(content), "{which:?}, {when}: {path}");
+            }
+        };
+        all_there("after the checkout");
+        kill(jjfsd);
+        let jjfsd = start_which(which, &place, &server);
+        all_there("after a kill");
+        end_which(which, jjfsd);
+    }
+}

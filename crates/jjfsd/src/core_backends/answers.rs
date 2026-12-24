@@ -29,7 +29,9 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::sync::Arc;
 
@@ -73,6 +75,8 @@ type Question<'a, T> = &'a dyn Fn(&Names<'_>) -> T;
 pub(super) struct Answers {
     rules: HashMap<FileId, Option<Vec<u8>>>,
     trees: HashMap<TreeId, Option<Arc<TreeListing>>>,
+    /// The files whose content could not be fetched.
+    unread: HashSet<InodeId>,
 }
 
 /// What a look at the whole workspace lacked, with the paths to ask with.
@@ -80,11 +84,15 @@ pub(super) struct Answers {
 pub(super) struct Missed {
     pub(super) rules: HashMap<FileId, String>,
     pub(super) trees: HashMap<TreeId, String>,
+    /// Files whose content is needed. [`Workspace::fetch_missed`] gets it.
+    ///
+    /// [`Workspace::fetch_missed`]: super::workspace::Workspace::fetch_missed
+    pub(super) contents: BTreeSet<InodeId>,
 }
 
 impl Missed {
     pub(super) fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.trees.is_empty()
+        self.rules.is_empty() && self.trees.is_empty() && self.contents.is_empty()
     }
 }
 
@@ -213,17 +221,32 @@ impl Answers {
         self.trees.get(id).cloned()
     }
 
-    /// Fetches all of `missed`, called with no lock held. Fails only if the
-    /// request was cancelled. As above, nothing is fetched after a failure, in
-    /// a later call neither.
+    /// Whether the content of `ino` could not be fetched.
+    pub(super) fn is_unread(&self, ino: InodeId) -> bool {
+        self.unread.contains(&ino)
+    }
+
+    pub(super) fn note_unread(&mut self, ino: InodeId) {
+        self.unread.insert(ino);
+    }
+
+    /// Whether something could not be fetched. Then nothing more is.
+    pub(super) fn has_failed(&self) -> bool {
+        self.rules.values().any(Option::is_none)
+            || self.trees.values().any(Option::is_none)
+            || !self.unread.is_empty()
+    }
+
+    /// Fetches the rules and the trees of `missed`, called with no lock held.
+    /// Fails only if the request was cancelled. As above, nothing is fetched
+    /// after a failure, in a later call neither.
     pub(super) fn fetch_missed(
         &mut self,
         missed: Missed,
         overlay: &Overlay,
         source: &RequestSource<'_>,
     ) -> VfsResult<()> {
-        let mut failed = self.rules.values().any(Option::is_none);
-        failed |= self.trees.values().any(Option::is_none);
+        let mut failed = self.has_failed();
         for (id, path) in missed.rules {
             let read = if failed {
                 None

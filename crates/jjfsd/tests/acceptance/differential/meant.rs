@@ -30,6 +30,8 @@ use std::collections::BTreeSet;
 use super::side::Aspect;
 use super::side::Facts;
 use super::trace::Mode;
+use crate::fixture::Entry;
+use crate::fixture::Tree;
 use crate::subject::Change;
 use crate::subject::Exit;
 
@@ -54,6 +56,15 @@ pub enum Meant {
     /// shows when jjfsd made it again: at the start, or at the first look. They
     /// only may not be from before the restart, nor change between two looks.
     IgnoredDirectories,
+    /// A directory that a checkout brings has the time of the first look. The
+    /// default jjfsd shows the time of the checkout. Only a run that does not
+    /// look after each step can tell the two apart.
+    TimesOfBroughtDirectories,
+    /// Only in a sparse run: a time that nobody has seen since the last
+    /// checkout, commit or restart can be another one on each. The candidate
+    /// may not show one from before the last change of the content, nor, for a
+    /// directory, one that was seen before its names changed.
+    TimesNobodySaw,
 }
 
 /// The times of one path as [`super::side`] writes them: `modified`,
@@ -100,6 +111,19 @@ pub struct Expected {
     /// sides showed at the first look after it.
     restarted: Option<usize>,
     accessed: BTreeMap<String, [String; 2]>,
+    /// The checkouts, by step.
+    checkouts: BTreeSet<usize>,
+    /// By slot, the path of the open file.
+    open: BTreeMap<String, String>,
+    /// By path, the step at which a file last got other content.
+    written: BTreeMap<String, usize>,
+    /// By path, the step at which a `stat` last showed the times, and what the
+    /// candidate showed.
+    shown: BTreeMap<String, (usize, Times)>,
+    /// By path, the times that nobody had seen when they were compared.
+    unseen: BTreeMap<String, [Times; 2]>,
+    /// The step of the last checkout, commit or restart.
+    turned: usize,
     /// Whether a snapshot has judged the ignored files since a checkout may
     /// have made one of them a change.
     is_judged: bool,
@@ -116,6 +140,12 @@ impl Expected {
             renamed: BTreeMap::new(),
             restarted: None,
             accessed: BTreeMap::new(),
+            checkouts: BTreeSet::new(),
+            open: BTreeMap::new(),
+            written: BTreeMap::new(),
+            shown: BTreeMap::new(),
+            unseen: BTreeMap::new(),
+            turned: 0,
             is_judged: true,
             before: None,
         }
@@ -170,6 +200,12 @@ impl Expected {
             }
             self.times_of_renamed(baseline, candidate);
         }
+        if words[0] == "checkout" && is_ok {
+            self.checkouts.insert(number);
+        }
+        if self.has(Meant::TimesOfBroughtDirectories) && self.mode == Mode::Sparse {
+            self.times_of_brought(&words, baseline, candidate);
+        }
         if words[0] == "restart" && is_ok {
             self.restarted = Some(number);
             self.accessed.clear();
@@ -179,6 +215,9 @@ impl Expected {
             if let ["stat", path] = *words {
                 self.access_time_of_stat(path, baseline, candidate);
             }
+        }
+        if self.has(Meant::TimesNobodySaw) && self.mode == Mode::Sparse {
+            self.times_nobody_saw(&words, number, is_ok, baseline, candidate);
         }
         match words[0] {
             "commit" | "checkout" | "restart" => self.is_judged = false,
@@ -370,9 +409,176 @@ impl Expected {
             return;
         };
         let shown = [theirs, ours];
+        if self.mode == Mode::Sparse && rest.contains("is_dir: true") {
+            // This is the first look, if there was none.
+            let is_new = step_of(&shown[0]).is_none_or(|theirs| Some(theirs) >= self.restarted);
+            let is_kept = step_of(&shown[1]).is_none_or(|ours| Some(ours) < self.restarted);
+            if is_new && is_kept && self.has(Meant::AccessTimes) {
+                self.accessed
+                    .entry(path.to_owned())
+                    .or_insert_with(|| shown.clone());
+            }
+        }
         if shown[0] != shown[1] && self.accessed.get(path) == Some(&shown) {
             baseline.insert(key, format!("{rest}, accessed {}", shown[1]));
         }
+    }
+
+    /// In a sparse run, a directory of the tree that has the time of a checkout
+    /// on the baseline may have a later one, which is that of the first look.
+    fn times_of_brought(&mut self, words: &[&str], baseline: &mut Facts, candidate: &Facts) {
+        let brought = |theirs: &Times, ours: &Times| {
+            let step = step_of(&theirs[0]).unwrap_or(usize::MAX);
+            let is_brought = self.checkouts.contains(&step) && theirs[0] == theirs[1];
+            let is_later = ours[..2]
+                .iter()
+                .all(|time| step_of(time).is_some_and(|ours| ours >= step));
+            if is_brought && is_later && ours[..2] != theirs[..2] {
+                return Some(ours.clone());
+            }
+            // Its names have changed since, on both. The last access stays.
+            let step = step_of(&theirs[2])?;
+            let is_later = step_of(&ours[2]).is_some_and(|ours| ours >= step);
+            let is_brought = self.checkouts.contains(&step) && theirs[2] != ours[2];
+            (is_brought && is_later && ours[..2] == theirs[..2]).then(|| ours.clone())
+        };
+        let mut found = Vec::new();
+        if let ["stat", _] = *words
+            && let Some((rest, theirs)) = result_with_times(baseline)
+            && let Some((_, ours)) = result_with_times(candidate)
+            && rest.contains("is_dir: true")
+            && let Some(ours) = brought(&theirs, &ours)
+        {
+            let key = (Aspect::Result, String::new());
+            found.push((key, rest + &times_text(&ours)));
+        }
+        for (key, value) in baseline.iter().filter(|(key, _)| key.0 == Aspect::Times) {
+            let is_dir = baseline
+                .get(&(Aspect::Kind, key.1.clone()))
+                .is_some_and(|kind| kind.contains("is_dir: true"));
+            if let (true, Some(theirs), Some(ours)) = (
+                is_dir,
+                times_of(value),
+                candidate.get(key).and_then(|value| times_of(value)),
+            ) && let Some(ours) = brought(&theirs, &ours)
+            {
+                found.push((key.clone(), times_text(&ours)));
+            }
+        }
+        if !found.is_empty() {
+            self.applied.insert(Meant::TimesOfBroughtDirectories);
+            baseline.extend(found);
+        }
+    }
+
+    /// Notes which files got other content by the step `number`, a checkout
+    /// from the first to the second of `trees`. To be called before
+    /// [`Self::after`].
+    pub fn checked_out(&mut self, number: usize, trees: [&Tree; 2]) {
+        let [before, after] = trees.map(Tree::entries);
+        let content = |entry: Option<&Entry>| match entry {
+            Some(Entry::File { bytes, .. }) => Some(bytes.clone()),
+            Some(Entry::Symlink { target }) => Some(target.clone().into_bytes()),
+            Some(Entry::EmptyDir) | None => None,
+        };
+        for path in after.keys() {
+            if content(before.get(path)) != content(after.get(path)) {
+                self.written.insert(path.clone(), number);
+            }
+        }
+    }
+
+    /// In a sparse run, the times that nobody has seen may differ, unless one
+    /// of the candidate hides a change.
+    fn times_nobody_saw(
+        &mut self,
+        words: &[&str],
+        number: usize,
+        is_ok: bool,
+        baseline: &mut Facts,
+        candidate: &Facts,
+    ) {
+        match *words {
+            ["commit" | "checkout" | "restart", ..] if is_ok => self.turned = number,
+            ["write" | "append" | "truncate" | "create", path, ..] if is_ok => {
+                self.written.insert(path.to_owned(), number);
+            }
+            ["rename", from, to, how] if is_ok => {
+                let written = std::mem::take(&mut self.written);
+                self.written = written
+                    .into_iter()
+                    .map(|(path, step)| (after_rename(&path, from, to, how), step))
+                    .collect();
+                for path in self.open.values_mut() {
+                    *path = after_rename(path, from, to, how);
+                }
+                for path in [from, to] {
+                    self.shown.retain(|shown, _| !is_at_or_below(shown, path));
+                    self.unseen.retain(|shown, _| !is_at_or_below(shown, path));
+                }
+            }
+            ["open", slot, path, _] if is_ok => {
+                self.open.insert(slot.to_owned(), path.to_owned());
+            }
+            _ => {}
+        }
+        let mut found = Vec::new();
+        let named = match *words {
+            ["stat", path] => Some(path.to_owned()),
+            ["stat-open", slot] => self.open.get(slot).cloned(),
+            _ => None,
+        };
+        if let Some(path) = &named
+            && let Some((rest, theirs)) = result_with_times(baseline)
+            && let Some((_, ours)) = result_with_times(candidate)
+        {
+            let is_dir = rest.contains("is_dir: true");
+            if self.is_unseen(path, is_dir, &theirs, &ours) {
+                let key = (Aspect::Result, String::new());
+                found.push((key, rest + &times_text(&ours)));
+            }
+            self.shown.insert(path.clone(), (number, ours));
+        }
+        let times = baseline.iter().filter(|(key, _)| key.0 == Aspect::Times);
+        for (key, value) in times.map(|(key, value)| (key.clone(), value.clone())) {
+            let is_dir = candidate
+                .get(&(Aspect::Kind, key.1.clone()))
+                .is_some_and(|kind| kind.contains("is_dir: true"));
+            if let Some(theirs) = times_of(&value)
+                && let Some(ours) = candidate.get(&key).and_then(|value| times_of(value))
+                && self.is_unseen(&key.1, is_dir, &theirs, &ours)
+            {
+                found.push((key, times_text(&ours)));
+            }
+        }
+        if !found.is_empty() {
+            self.applied.insert(Meant::TimesNobodySaw);
+            baseline.extend(found);
+        }
+    }
+
+    fn is_unseen(&mut self, path: &str, is_dir: bool, theirs: &Times, ours: &Times) -> bool {
+        let pair = [theirs.clone(), ours.clone()];
+        if theirs == ours {
+            return false;
+        }
+        if self.unseen.get(path) == Some(&pair) {
+            return true;
+        }
+        let shown = self.shown.get(path);
+        if shown.is_some_and(|(step, _)| *step >= self.turned) {
+            return false;
+        }
+        let is_stale = if is_dir {
+            shown.is_some_and(|(_, last)| last[0] == ours[0] && theirs[0] != ours[0])
+        } else {
+            let written = self.written.get(path).copied().unwrap_or(0);
+            step_of(&ours[0]).is_none_or(|ours| ours < written)
+        };
+        if !is_stale {
+            self.unseen.insert(path.to_owned(), pair);
+        }
+        !is_stale
     }
 
     /// The restart left the edits `left` behind, by path, as a snapshot of the
@@ -446,6 +652,25 @@ impl Expected {
     }
 }
 
+/// Where `path` is after a rename.
+fn after_rename(path: &str, from: &str, to: &str, how: &str) -> String {
+    if is_at_or_below(path, from) {
+        format!("{to}{}", &path[from.len()..])
+    } else if how == "exchange" && is_at_or_below(path, to) {
+        format!("{from}{}", &path[to.len()..])
+    } else {
+        path.to_owned()
+    }
+}
+
+/// The result of a `stat`, up to its times.
+fn result_with_times(facts: &Facts) -> Option<(String, Times)> {
+    let result = facts.get(&(Aspect::Result, String::new()))?;
+    let start = result.find("modified ")?;
+    let times = times_of(&result[start..])?;
+    Some((result[..start].to_owned(), times))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +701,40 @@ mod tests {
 
     fn of_result(result: &str) -> Facts {
         facts(&[(Aspect::Result, "", result)])
+    }
+
+    /// Whether a sparse run fails in which `step` is the second one, and the
+    /// first look, a `stat` in the third, shows these times of `what`.
+    fn first_look_fails(step: &str, what: &str, theirs: [usize; 3], ours: [usize; 3]) -> bool {
+        let meant = &[Meant::AccessTimes, Meant::TimesOfBroughtDirectories];
+        let mut run = Expected::new(meant, Mode::Sparse);
+        let quiet = of_result("ok");
+        run.after(step, 2, &mut quiet.clone(), &quiet);
+        let of = |steps| of_result(&format!("ok {what} {}", times(steps)));
+        let (mut theirs, ours) = (of(theirs), of(ours));
+        run.after("stat src", 3, &mut theirs, &ours);
+        differ(&theirs, &ours)
+    }
+
+    #[test]
+    fn a_directory_that_a_checkout_brought_may_have_the_time_of_the_first_look() {
+        assert!(!first_look_fails("checkout 1", DIR, [2; 3], [3; 3]));
+        // Not one from before the checkout, not without one, and no file.
+        assert!(first_look_fails("checkout 1", DIR, [2; 3], [1; 3]));
+        assert!(first_look_fails("commit", DIR, [2; 3], [3; 3]));
+        assert!(first_look_fails("checkout 1", DIR, [1; 3], [3; 3]));
+        assert!(first_look_fails("checkout 1", FILE, [2; 3], [3; 3]));
+    }
+
+    #[test]
+    fn the_first_look_after_a_restart_may_be_a_stat() {
+        assert!(!first_look_fails("restart", DIR, [1, 1, 3], [1, 1, 1]));
+        // Only ours keeps the time, and only the one of the last access.
+        assert!(first_look_fails("restart", DIR, [1, 1, 1], [1, 1, 3]));
+        assert!(first_look_fails("restart", DIR, [1, 1, 3], [1, 1, 2]));
+        assert!(first_look_fails("restart", DIR, [3, 3, 3], [1, 1, 1]));
+        assert!(first_look_fails("restart", FILE, [1, 1, 3], [1, 1, 1]));
+        assert!(first_look_fails("commit", DIR, [1, 1, 3], [1, 1, 1]));
     }
 
     /// Whether the run fails if `x.env` shows these times on the two sides
@@ -629,5 +888,71 @@ mod tests {
             assert_eq!(seen, theirs, "{step}");
         }
         assert!(run.applied().is_empty());
+    }
+
+    #[test]
+    fn a_time_that_hides_a_change_is_never_taken_for_unseen() {
+        let shown = |kind: &str, steps| {
+            facts(&[
+                (Aspect::Result, "", "ok"),
+                (Aspect::Kind, "x", kind),
+                (Aspect::Times, "x", &times(steps)),
+            ])
+        };
+        let stat =
+            |is_dir: bool, steps| of_result(&format!("ok is_dir: {is_dir} {}", times(steps)));
+        // What it is, the steps before, whether somebody saw the first times,
+        // and the times of ours at the end.
+        for (kind, steps, is_seen, ours, expected) in [
+            (FILE, &["checkout 1"][..], false, [1, 1, 1], false),
+            (FILE, &["write x 1 1", "checkout 1"], false, [1, 1, 1], true),
+            (FILE, &[], true, [1, 1, 1], true),
+            (
+                DIR,
+                &["create x/n 0644", "restart"],
+                false,
+                [1, 1, 1],
+                false,
+            ),
+            (DIR, &["create x/n 0644", "restart"], true, [1, 1, 1], true),
+        ] {
+            let mut run = Expected::new(&[Meant::TimesNobodySaw], Mode::Sparse);
+            if is_seen {
+                let seen = stat(kind == DIR, [1, 1, 1]);
+                run.after("stat x", 1, &mut seen.clone(), &seen);
+            }
+            for (index, step) in steps.iter().enumerate() {
+                run.after(step, 2 + index, &mut of_result("ok"), &of_result("ok"));
+            }
+            let (mut theirs, ours) = (shown(kind, [9, 9, 9]), shown(kind, ours));
+            run.after("observe", 9, &mut theirs, &ours);
+            assert_eq!(
+                differ(&theirs, &ours),
+                expected,
+                "{kind} {steps:?} {is_seen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_changes_a_file_ends_its_old_time() {
+        // The step from which on the candidate may show a time.
+        for (content, first) in [("old", 1), ("new", 2)] {
+            for ours in [1, 2] {
+                let mut run = Expected::new(&[Meant::TimesNobodySaw], Mode::Sparse);
+                let tree = |text| Tree::new().file("x", text);
+                run.after("open s0 x r", 1, &mut of_result("ok"), &of_result("ok"));
+                run.checked_out(2, [&tree("old"), &tree(content)]);
+                run.after("checkout 1", 2, &mut of_result("ok"), &of_result("ok"));
+                let shown = |step| of_result(&format!("ok {FILE} {}", times([step; 3])));
+                let (mut theirs, ours_shown) = (shown(3), shown(ours));
+                run.after("stat-open s0", 3, &mut theirs, &ours_shown);
+                assert_eq!(
+                    differ(&theirs, &ours_shown),
+                    ours < first,
+                    "{content} {ours}"
+                );
+            }
+        }
     }
 }

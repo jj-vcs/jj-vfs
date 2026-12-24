@@ -258,6 +258,47 @@ mod tests {
         }
     }
 
+    /// The names go on in byte order inside a page too, and none comes twice:
+    /// otherwise the last name of a page is no bound for the next page, and a
+    /// name that comes twice fails a hydration with `EEXIST`, for good.
+    #[test]
+    fn names_out_of_order_inside_a_page_are_an_error() {
+        let page = |names: &[&str], next: Option<&str>| TreePage {
+            entries: names
+                .iter()
+                .map(|name| TreeEntry {
+                    name: (*name).to_owned(),
+                    kind: TreeEntryKind::Tree {
+                        tree_id: TreeId::new(vec![1]),
+                    },
+                })
+                .collect(),
+            next_page_token: next.map(str::to_owned),
+            skipped: 0,
+        };
+        let mut tokens = PageTokens::default();
+        assert!(
+            tokens.advance(&page(&["a", "a"], None)).is_err(),
+            "a name that comes twice on one page is accepted"
+        );
+        // "c" then "b" across the pages, and "c" twice.
+        let mut tokens = PageTokens::default();
+        let first = tokens.advance(&page(&["c", "a"], Some("x")));
+        let second = tokens.advance(&page(&["b", "c"], None));
+        assert!(
+            first.is_err() || second.is_err(),
+            "names that go back are accepted: {first:?} {second:?}"
+        );
+        // A name on two pages: `<=`, not `<`, in the check across pages.
+        let mut tokens = PageTokens::default();
+        assert_eq!(tokens.advance(&page(&["a", "b"], Some("x"))), Ok(true));
+        assert!(tokens.advance(&page(&["b", "c"], None)).is_err());
+        // Sorted pages are fine.
+        let mut tokens = PageTokens::default();
+        assert_eq!(tokens.advance(&page(&["a", "b"], Some("x"))), Ok(true));
+        assert_eq!(tokens.advance(&page(&["c"], None)), Ok(false));
+    }
+
     /// A page can hold only entries of kinds from a later version. What they
     /// are called is not known here, so the names go on from the page before.
     #[test]

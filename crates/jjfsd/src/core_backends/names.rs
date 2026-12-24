@@ -22,9 +22,9 @@
 //! * **The inode locks order it.** The core holds that of the directory, and
 //!   that of an entry that goes. The guard is held with others, so no lookup in
 //!   another directory waits while the index is written.
-//! * **Every new file has a record,** like every changed one. For an ignored
-//!   one it says that. A record of another one is kept until a checkout has the
-//!   file in its tree.
+//! * **Every new file or symlink has a record,** like every changed file. For
+//!   an ignored one it says that. A record of another one is kept until a
+//!   checkout has it in its tree.
 //! * **A deletion is in no record** if the tree has the name: after a crash it
 //!   is back as in the tree, as with the default jjfsd. The record of what was
 //!   deleted goes, but if the disk refuses that line, a crash can bring the
@@ -56,7 +56,9 @@ use super::inode_states::InodeStates;
 use super::inode_states::Node;
 use super::inode_states::Registration;
 use super::read_only;
+use super::symlink::SymlinkState;
 use crate::classify::GITIGNORE_NAME;
+use crate::classify::OVERLAY_GENERATION;
 use crate::classify::index_error;
 use crate::local_file::LocalFile;
 use crate::name_rules::EntryChange;
@@ -257,6 +259,32 @@ impl DirectoryBinding {
             file.attach_rules(classifier.cell_for(ino));
         }
         let node = Node::File(Arc::new(FileState::local(file)));
+        self.show(new, node, entry, change)
+    }
+
+    /// Makes a symlink. Like a file, it has a record in any case: nothing else
+    /// here says its target.
+    pub(super) fn make_symlink(&self, name: &OsStr, target: &OsStr) -> VfsResult<InodeId> {
+        let target = target
+            .to_str()
+            .ok_or_else(|| VfsError::invalid_argument("not UTF-8"))?;
+        let new = self.new_entry(name, false)?;
+        let classifier = new.overlay.classifier();
+        let entry = Persist {
+            kind: PersistKind::Symlink,
+            data: target.to_owned(),
+            perm: None,
+        };
+        let recorded = if new.ignored {
+            classifier.record_new(self.ino().into(), &name.to_owned(), &entry)
+        } else {
+            classifier.record_changed_link(&new.before.path(), &entry, new.ino())
+        };
+        recorded.map_err(|error| index_error(&error))?;
+        new.overlay.test_point("symlink:recorded");
+        let change = (!new.ignored).then(|| new.overlay.record_mutation());
+        let state = SymlinkState::local(target.to_owned(), change.unwrap_or(OVERLAY_GENERATION));
+        let node = Node::Symlink(Arc::new(state));
         self.show(new, node, entry, change)
     }
 

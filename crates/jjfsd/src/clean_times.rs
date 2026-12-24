@@ -166,6 +166,8 @@ struct Inner {
     /// Open for append; `None` when it could not be opened (times then stay
     /// in memory only).
     file: Option<fs::File>,
+    /// See [`CleanTimes::is_new`].
+    is_new: bool,
     /// Nothing is ever written, not even by a compaction.
     read_only: bool,
 }
@@ -569,6 +571,7 @@ impl CleanTimes {
     /// that times are not remembered.
     pub fn open(state_dir: &Path) -> Self {
         let path = state_dir.join(FILE_NAME);
+        let is_new = matches!(path.try_exists(), Ok(false));
         let (mut records, mut lines, torn) = load(&path);
         // A torn last line would swallow the next record appended to it.
         let mut compact = torn || lines > records.len() * SLACK_FACTOR + SLACK_FLOOR;
@@ -621,6 +624,7 @@ impl CleanTimes {
                 batching: false,
                 buffer: String::new(),
                 file,
+                is_new,
                 read_only: false,
             }),
         }
@@ -635,6 +639,7 @@ impl CleanTimes {
     /// older time again under the next jjfsd.
     pub fn open_read_only(state_dir: &Path) -> Self {
         let path = state_dir.join(FILE_NAME);
+        let is_new = matches!(path.try_exists(), Ok(false));
         let (records, lines, _) = load(&path);
         Self {
             inner: Mutex::new(Inner {
@@ -651,9 +656,17 @@ impl CleanTimes {
                 kept_moved: BTreeSet::new(),
                 moved: BTreeMap::new(),
                 file: None,
+                is_new,
                 read_only: true,
             }),
         }
+    }
+
+    /// Whether there was no file when this was opened. Then no jjfsd has served
+    /// this state directory for changes before, or the file was removed as it
+    /// could not be written.
+    pub fn is_new(&self) -> bool {
+        self.inner().is_new
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -783,6 +796,12 @@ impl CleanTimes {
             }
         }
         Self::put_locked(inner, path, record);
+    }
+
+    /// Whether a time is stored for `path`, whatever it has there.
+    pub fn has(&self, path: &str) -> bool {
+        let inner = self.inner();
+        inner.records.contains_key(path) || inner.moved.contains_key(path)
     }
 
     /// Drops the record of `path`, for good: its file turned dirty or went

@@ -752,3 +752,20 @@ fn what_an_earlier_jjfsd_left_comes_back_while_nobody_looks() {
     drop(look);
     assert!(matches!(soon(&found), Ok(LookupResult::Found(_))));
 }
+
+/// Only a change can leave something half done.
+#[test]
+fn a_panic_in_a_read_ends_no_changes() {
+    let f = fixture();
+    let ws = &f.workspace;
+    let panicked = |call: &dyn Fn()| {
+        let call = std::panic::AssertUnwindSafe(call);
+        assert!(std::panic::catch_unwind(call).is_err());
+    };
+    panicked(&|| ws.shared(|_core| panic!("on purpose")));
+    ws.change(|_core| Ok(())).unwrap();
+    panicked(&|| drop(ws.change(|_core| -> VfsResult<()> { panic!("on purpose") })));
+    let refused = ws.change(|_core| Ok(())).unwrap_err();
+    assert_eq!(refused.errno(), libc::EROFS);
+    ws.shared(|_core| ());
+}

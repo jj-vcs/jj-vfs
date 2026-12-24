@@ -136,7 +136,10 @@ impl Prepared {
 
 impl Drop for Prepared {
     fn drop(&mut self) {
+        // After a panic the record may name it already. The next start sees to
+        // a file without one.
         if !*self.used.get_mut()
+            && !std::thread::panicking()
             && let Err(error) = std::fs::remove_file(&self.path)
         {
             let path = self.path.display();

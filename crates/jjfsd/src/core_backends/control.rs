@@ -105,6 +105,19 @@ impl WorkspaceControl {
         }
     }
 
+    /// A look that still runs announces itself what it finds.
+    fn has_changes_for_an_attach(&self) -> bool {
+        let asked = self.overlay.classifier().examinations_asked();
+        let is_left_to_the_look = {
+            let look = locked(&self.look);
+            !look.begun || look.running > 0 || look.none_at == Some(asked)
+        };
+        if is_left_to_the_look && self.overlay.classifier().examination_due() {
+            return !self.overlay.writes_retired();
+        }
+        self.has_dirty_entries()
+    }
+
     /// In the background, as it asks jj-daemon for rules and trees.
     fn look_for_what_was_left(&self) {
         let running = Running::new(&self.look);
@@ -179,18 +192,17 @@ impl ControlHandler for WorkspaceControl {
         })
     }
 
-    /// A look that still runs announces itself what it finds. A write announces
-    /// itself, too, but perhaps on a stream that broke.
+    /// First it forgets what was announced to an earlier stream, and only then
+    /// it looks. So a write in between announces itself, is seen here, or both.
     fn attaches_with_changes(&self) -> bool {
-        let asked = self.overlay.classifier().examinations_asked();
-        let is_left_to_the_look = {
-            let look = locked(&self.look);
-            !look.begun || look.running > 0 || look.none_at == Some(asked)
-        };
-        if is_left_to_the_look && self.overlay.classifier().examination_due() {
-            return !self.overlay.writes_retired();
+        self.overlay.forget_announcement();
+        self.overlay.test_point("attach:forgotten");
+        let attaches_with_changes = self.has_changes_for_an_attach();
+        if attaches_with_changes {
+            // The attach tells of them.
+            self.overlay.keep_announced();
         }
-        self.has_dirty_entries()
+        attaches_with_changes
     }
 
     fn apply_settings(&self, settings: &Settings) -> Result<(), ControlFailure> {

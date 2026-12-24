@@ -2095,6 +2095,12 @@ impl Overlay {
         self.state().snapshots_begun
     }
 
+    /// Has the next change announced again. For a new stream: a jj-daemon that
+    /// went may have been the only one to hear of the last announcement.
+    pub fn forget_announcement(&self) {
+        self.state().dirty_announced = false;
+    }
+
     /// Says in the log that changes of an earlier jjfsd are back, once. The
     /// start says so by itself if that one has left a list of them, which it
     /// has not if it was killed.

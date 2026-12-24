@@ -1,0 +1,6 @@
+file, executable false, size None: (18, 420, 4096)
+file, executable false, size Some(18): (18, 420, 4096)
+file, executable true, size None: (18, 493, 4096)
+file, executable true, size Some(18): (18, 493, 4096)
+symlink, known None: (11, 511, 4096) to "../a/target"
+symlink, known Some("../a/target"): (11, 511, 4096) to "../a/target"

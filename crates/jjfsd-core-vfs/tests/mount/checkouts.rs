@@ -49,15 +49,18 @@ use crate::remote::RemoteDaemon;
 use crate::snapshots::PATIENCE;
 use crate::snapshots::attached;
 use crate::snapshots::reported;
+use crate::snapshots::reported_lines;
 use crate::snapshots::snapshot;
 use crate::state_directory::lost;
 use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::end_default;
 use crate::subject::end_with;
+use crate::subject::quoted;
 use crate::subject::stop;
 use crate::subject::stop_and_hear_of;
 use crate::subject::stop_with;
@@ -146,25 +149,45 @@ pub fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
     }
 }
 
+/// What each step of a session showed.
+pub type Steps = Vec<(&'static str, String)>;
+
+/// Runs `session` with both, and compares each step with the recording `name`.
+pub fn as_recorded(name: &str, session: fn(Which) -> Steps) -> Steps {
+    let (ours, legacy) = std::thread::scope(|scope| {
+        let ours = scope.spawn(|| session(Which::CoreVfs));
+        let legacy = scope.spawn(|| session(Which::Legacy));
+        (ours.join().unwrap(), legacy.join().unwrap())
+    });
+    let [default, now] = [&legacy, &ours].map(|steps| {
+        let steps = steps.iter();
+        let steps = steps.map(|(step, seen)| format!("# {step}\n{seen}\n"));
+        steps.collect::<String>()
+    });
+    both_as_recorded(name, &default, &now);
+    ours
+}
+
+/// Every path below the mount, a line for each.
+pub fn lines(server: &Server, place: &Place) -> String {
+    let names = shown(place).into_iter();
+    // The socket is another one in each run.
+    let socket = format!("{:?}", server.daemon.socket);
+    let lines = names.map(|(name, mode, links, bytes)| {
+        let bytes = quoted(&bytes).replace(&socket, "(socket)");
+        format!("{name} {mode:o} {links} {bytes}\n")
+    });
+    lines.collect()
+}
+
 /// All that is on the mount, and what the next snapshot reports.
 pub fn seen(server: &Server, session: &mut Session, place: &Place) -> String {
     let result = snapshot(server, session).unwrap();
-    let reported = reported(server, &result);
-    let names = shown(place).into_iter();
-    let names: Vec<_> = names
-        .map(|(name, mode, links, bytes)| {
-            let bytes = String::from_utf8_lossy(&bytes).into_owned();
-            // The socket is another one for each of the two.
-            let socket = server.daemon.socket.display().to_string();
-            let bytes = bytes.replace(&socket, "(socket)");
-            format!("{name} {mode:o} {links} {bytes:?}")
-        })
-        .collect();
-    format!("{names:#?}\n{reported:#?}")
+    lines(server, place) + &reported_lines(&reported(server, &result))
 }
 
 /// Changes, snapshots and checkouts. Returns what was seen after each step.
-fn a_session_of_work(which: Which) -> Vec<(&'static str, String)> {
+fn a_session_of_work(which: Which) -> Steps {
     let base = workspace_tree()
         .file("kind", "a file")
         .file("tree/x", "x")
@@ -245,22 +268,14 @@ fn checkouts_show_the_same_as_with_the_default_jjfsd() {
     if !can_mount() {
         return;
     }
-    let (ours, legacy) = std::thread::scope(|scope| {
-        let ours = scope.spawn(|| a_session_of_work(Which::CoreVfs));
-        let legacy = scope.spawn(|| a_session_of_work(Which::Legacy));
-        (ours.join().unwrap(), legacy.join().unwrap())
-    });
-    assert_eq!(ours.len(), legacy.len());
-    for ((step, ours), (_, legacy)) in ours.iter().zip(&legacy) {
-        assert!(ours == legacy, "{step}\nours: {ours}\nlegacy: {legacy}");
-    }
+    let ours = as_recorded("checkouts", a_session_of_work);
     assert_eq!(ours[2], ("open", "ALPHA, longer".to_owned()));
     assert!(ours[4].1.contains("!LPHA, longer"), "{}", ours[4].1);
 }
 
 /// Renames after a snapshot, which its checkout must keep: of changed, new and
 /// unchanged files, over another one, of a symlink and of a directory.
-fn a_session_of_renames(which: Which) -> Vec<(&'static str, String)> {
+fn a_session_of_renames(which: Which) -> Steps {
     let base = workspace_tree().file("deep/er/f", "deep");
     let mut server = Server::new(&base);
     let place = Place::new();
@@ -305,15 +320,7 @@ fn checkouts_after_renames_show_the_same_as_with_the_default_jjfsd() {
     if !can_mount() {
         return;
     }
-    let (ours, legacy) = std::thread::scope(|scope| {
-        let ours = scope.spawn(|| a_session_of_renames(Which::CoreVfs));
-        let legacy = scope.spawn(|| a_session_of_renames(Which::Legacy));
-        (ours.join().unwrap(), legacy.join().unwrap())
-    });
-    assert_eq!(ours.len(), legacy.len());
-    for ((step, ours), (_, legacy)) in ours.iter().zip(&legacy) {
-        assert!(ours == legacy, "{step}\nours: {ours}\nlegacy: {legacy}");
-    }
+    let ours = as_recorded("checkouts-after-renames", a_session_of_renames);
     assert!(ours[1].1.contains("\"moved.rs\""), "{}", ours[1].1);
 }
 

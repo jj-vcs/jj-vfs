@@ -1,0 +1,64 @@
+# target/top.o -> target/moved.o: 0
+- "target/top.o" RegularFile 644 3 "top", ignored
++ "target/moved.o" RegularFile 644 3 "top", ignored
+after a crash:
+# target/top.o -> target/secret: 0
+- "target/secret" RegularFile 600 1 "for me", ignored
+- "target/top.o" RegularFile 644 3 "top", ignored
++ "target/secret" RegularFile 644 3 "top", ignored
+after a crash:
+# target/top.o -> moved.txt: 18
+after a crash:
+# target/top.o -> a.txt: 18
+after a crash:
+# target/top.o -> target/debug/top-again.o: 0
+after a crash:
+# target/debug -> target/moved: 0
+- "target/debug" Directory 755 1 "", ignored
+- "target/debug/app.o" RegularFile 644 1 "object code", ignored
+- "target/debug/deep" Directory 755 1 "", ignored
+- "target/debug/deep/x.o" RegularFile 644 1 "deep", ignored
+- "target/debug/top-again.o" RegularFile 644 3 "top", ignored
++ "target/moved" Directory 755 1 "", ignored
++ "target/moved/app.o" RegularFile 644 1 "object code", ignored
++ "target/moved/deep" Directory 755 1 "", ignored
++ "target/moved/deep/x.o" RegularFile 644 1 "deep", ignored
++ "target/moved/top-again.o" RegularFile 644 3 "top", ignored
+after a crash:
+# target/debug -> moved: 18
+after a crash:
+# target/secret -> target/top.o: 0
+- "src/deep/top.env" RegularFile 644 3 "top", ignored
+- "target/debug/top-again.o" RegularFile 644 3 "top", ignored
+- "target/secret" RegularFile 600 1 "for me", ignored
+- "target/top.o" RegularFile 644 3 "top", ignored
++ "src/deep/top.env" RegularFile 644 2 "top", ignored
++ "target/debug/top-again.o" RegularFile 644 2 "top", ignored
++ "target/top.o" RegularFile 600 1 "for me", ignored
+after a crash:
+# a.txt -> target/top.o: 0
+- "a.txt" RegularFile 644 1 "alpha"
+- "src/deep/top.env" RegularFile 644 3 "top", ignored
+- "target/debug/top-again.o" RegularFile 644 3 "top", ignored
+- "target/top.o" RegularFile 644 3 "top", ignored
++ "src/deep/top.env" RegularFile 644 2 "top", ignored
++ "target/debug/top-again.o" RegularFile 644 2 "top", ignored
++ "target/top.o" RegularFile 644 1 "alpha"
+after a crash:
+- "target/top.o" RegularFile 644 1 "alpha"
++ "a.txt" RegularFile 644 1 "alpha"
+# src/deep/top.env -> src/moved.env: 0
+- "src/deep/top.env" RegularFile 644 3 "top", ignored
++ "src/moved.env" RegularFile 644 3 "top", ignored
+after a crash:
+# src/deep -> moved: 0
+- "src/deep" Directory 755 1 ""
+- "src/deep/top.env" RegularFile 644 3 "top", ignored
+- "src/deep/x" RegularFile 644 1 "x"
++ "moved" Directory 755 1 ""
++ "moved/top.env" RegularFile 644 3 "top", ignored
++ "moved/x" RegularFile 644 1 "x"
+after a crash:
+- "moved/x" RegularFile 644 1 "x"
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"

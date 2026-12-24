@@ -1,0 +1,9 @@
+--daemon-socket <PATH>
+--workspace <REPOSITORY_ID/WORKSPACE_NAME>
+--mount <DIR>
+--state-dir <DIR>
+--shutdown-wait <SECONDS>
+--no-passthrough
+--fuse-threads <N>
+-h, --help
+-V, --version

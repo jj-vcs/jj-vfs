@@ -26,6 +26,8 @@ use std::time::SystemTime;
 use jjfsd_proto::v1alpha::ControlFromDaemon;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
 
+use crate::checkouts::Steps;
+use crate::checkouts::as_recorded;
 use crate::checkouts::checkout;
 use crate::checkouts::end_which;
 use crate::checkouts::seen;
@@ -46,8 +48,6 @@ use crate::subject::end_with;
 use crate::writable::shown;
 use crate::writing::kill;
 
-type Steps = Vec<(&'static str, String)>;
-
 pub fn send_excludes(session: &Session, rules: &str) {
     let SettingsReply::Settings(settings) = excluding(rules) else {
         panic!("no settings");
@@ -62,20 +62,6 @@ fn with_excludes(tree: &Tree, rules: &str) -> Server {
     let server = Server::new(tree);
     *server.daemon.fake.settings_default.lock().unwrap() = Some(excluding(rules));
     server
-}
-
-/// Runs `session` with both and compares each step.
-fn same_as_the_default(session: fn(Which) -> Steps) -> Steps {
-    let (ours, legacy) = std::thread::scope(|scope| {
-        let ours = scope.spawn(|| session(Which::CoreVfs));
-        let legacy = scope.spawn(|| session(Which::Legacy));
-        (ours.join().unwrap(), legacy.join().unwrap())
-    });
-    assert_eq!(ours.len(), legacy.len());
-    for ((step, ours), (_, legacy)) in ours.iter().zip(&legacy) {
-        assert!(ours == legacy, "{step}\nours: {ours}\nlegacy: {legacy}");
-    }
-    ours
 }
 
 /// Files, symlinks and hard links that rules begin and cease to ignore.
@@ -147,7 +133,7 @@ fn rules_that_change_count_as_with_the_default_jjfsd() {
     if !can_mount() {
         return;
     }
-    let steps = same_as_the_default(rules_that_change);
+    let steps = as_recorded("rules-that-change", rules_that_change);
     let of = |step: &str| &steps.iter().find(|(name, _)| *name == step).unwrap().1;
     let reports = |step: &str, name: &str| of(step).contains(&format!("\"{name}\": ("));
     assert!(!reports("ignored", "z.user"));
@@ -219,7 +205,7 @@ fn rules_that_a_checkout_brings_count_as_with_the_default_jjfsd() {
     if !can_mount() {
         return;
     }
-    let steps = same_as_the_default(rules_that_a_checkout_brings);
+    let steps = as_recorded("rules-that-a-checkout-brings", rules_that_a_checkout_brings);
     let of = |step: usize| &steps[step].1;
     assert!(of(0).contains("\"x.log\": ("), "{}", of(0));
     assert!(!of(0).contains("\"sub/y.log\": ("), "{}", of(0));

@@ -1,0 +1,245 @@
+# newdir/.gitignore <-> newdir/in.txt
+newdir/m.log: ignored true
+newdir/m.one: ignored false
+newdir/m.txt: ignored false
+newdir/m.other: ignored false
+newdir/m: ignored false
+other/m.log: ignored false
+other/m.one: ignored false
+other/m.txt: ignored false
+other/m.other: ignored true
+other/m: ignored false
++ ".gitignore" RegularFile 644 1 "*.o\ntarget/\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "empty" Directory 755 1 ""
++ "link" Symlink 777 1 "a.txt"
++ "new.txt" RegularFile 644 1 "new.txt"
++ "new2.txt" RegularFile 644 1 "new2.txt"
++ "newdir" Directory 755 1 ""
++ "newdir/.gitignore" RegularFile 644 1 "*.log\n"
++ "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "newdir/in.txt" RegularFile 644 1 "*.txt\n"
++ "newdir/m" RegularFile 644 1 "made"
++ "newdir/m.log" RegularFile 644 1 "made", ignored
++ "newdir/m.one" RegularFile 644 1 "made"
++ "newdir/m.other" RegularFile 644 1 "made"
++ "newdir/m.txt" RegularFile 644 1 "made"
++ "one.o" RegularFile 644 1 "*.one\n", ignored
++ "other" Directory 755 1 ""
++ "other/.gitignore" RegularFile 644 1 "*.other\n"
++ "other/dir" Directory 755 1 ""
++ "other/m" RegularFile 644 1 "made"
++ "other/m.log" RegularFile 644 1 "made"
++ "other/m.one" RegularFile 644 1 "made"
++ "other/m.other" RegularFile 644 1 "made", ignored
++ "other/m.txt" RegularFile 644 1 "made"
++ "soft" Symlink 777 1 "x"
++ "soft.o" Symlink 777 1 "x", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/main.rs" RegularFile 644 1 "main"
++ "target" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 "", ignored
++ "target/out" RegularFile 644 1 "target/out", ignored
++ "target/sub" Directory 755 1 "", ignored
++ "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "two.o" RegularFile 644 1 "two.o", ignored
+# newdir/in.txt <-> newdir/.gitignore
+newdir/m.log: ignored true
+newdir/m.one: ignored false
+newdir/m.txt: ignored false
+newdir/m.other: ignored false
+newdir/m: ignored false
+other/m.log: ignored false
+other/m.one: ignored false
+other/m.txt: ignored false
+other/m.other: ignored true
+other/m: ignored false
++ ".gitignore" RegularFile 644 1 "*.o\ntarget/\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "empty" Directory 755 1 ""
++ "link" Symlink 777 1 "a.txt"
++ "new.txt" RegularFile 644 1 "new.txt"
++ "new2.txt" RegularFile 644 1 "new2.txt"
++ "newdir" Directory 755 1 ""
++ "newdir/.gitignore" RegularFile 644 1 "*.log\n"
++ "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "newdir/in.txt" RegularFile 644 1 "*.txt\n"
++ "newdir/m" RegularFile 644 1 "made"
++ "newdir/m.log" RegularFile 644 1 "made", ignored
++ "newdir/m.one" RegularFile 644 1 "made"
++ "newdir/m.other" RegularFile 644 1 "made"
++ "newdir/m.txt" RegularFile 644 1 "made"
++ "one.o" RegularFile 644 1 "*.one\n", ignored
++ "other" Directory 755 1 ""
++ "other/.gitignore" RegularFile 644 1 "*.other\n"
++ "other/dir" Directory 755 1 ""
++ "other/m" RegularFile 644 1 "made"
++ "other/m.log" RegularFile 644 1 "made"
++ "other/m.one" RegularFile 644 1 "made"
++ "other/m.other" RegularFile 644 1 "made", ignored
++ "other/m.txt" RegularFile 644 1 "made"
++ "soft" Symlink 777 1 "x"
++ "soft.o" Symlink 777 1 "x", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/main.rs" RegularFile 644 1 "main"
++ "target" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 "", ignored
++ "target/out" RegularFile 644 1 "target/out", ignored
++ "target/sub" Directory 755 1 "", ignored
++ "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "two.o" RegularFile 644 1 "two.o", ignored
+# newdir/.gitignore <-> one.o
+newdir/m.log: ignored false
+newdir/m.one: ignored true
+newdir/m.txt: ignored false
+newdir/m.other: ignored false
+newdir/m: ignored false
+other/m.log: ignored false
+other/m.one: ignored false
+other/m.txt: ignored false
+other/m.other: ignored true
+other/m: ignored false
++ ".gitignore" RegularFile 644 1 "*.o\ntarget/\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "empty" Directory 755 1 ""
++ "link" Symlink 777 1 "a.txt"
++ "new.txt" RegularFile 644 1 "new.txt"
++ "new2.txt" RegularFile 644 1 "new2.txt"
++ "newdir" Directory 755 1 ""
++ "newdir/.gitignore" RegularFile 644 1 "*.one\n"
++ "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "newdir/in.txt" RegularFile 644 1 "*.log\n"
++ "newdir/m" RegularFile 644 1 "made"
++ "newdir/m.log" RegularFile 644 1 "made"
++ "newdir/m.one" RegularFile 644 1 "made", ignored
++ "newdir/m.other" RegularFile 644 1 "made"
++ "newdir/m.txt" RegularFile 644 1 "made"
++ "one.o" RegularFile 644 1 "*.txt\n"
++ "other" Directory 755 1 ""
++ "other/.gitignore" RegularFile 644 1 "*.other\n"
++ "other/dir" Directory 755 1 ""
++ "other/m" RegularFile 644 1 "made"
++ "other/m.log" RegularFile 644 1 "made"
++ "other/m.one" RegularFile 644 1 "made"
++ "other/m.other" RegularFile 644 1 "made", ignored
++ "other/m.txt" RegularFile 644 1 "made"
++ "soft" Symlink 777 1 "x"
++ "soft.o" Symlink 777 1 "x", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/main.rs" RegularFile 644 1 "main"
++ "target" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 "", ignored
++ "target/out" RegularFile 644 1 "target/out", ignored
++ "target/sub" Directory 755 1 "", ignored
++ "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "two.o" RegularFile 644 1 "two.o", ignored
+# newdir/.gitignore <-> other/.gitignore
+newdir/m.log: ignored false
+newdir/m.one: ignored false
+newdir/m.txt: ignored false
+newdir/m.other: ignored true
+newdir/m: ignored false
+other/m.log: ignored false
+other/m.one: ignored false
+other/m.txt: ignored true
+other/m.other: ignored false
+other/m: ignored false
++ ".gitignore" RegularFile 644 1 "*.o\ntarget/\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "empty" Directory 755 1 ""
++ "link" Symlink 777 1 "a.txt"
++ "new.txt" RegularFile 644 1 "new.txt"
++ "new2.txt" RegularFile 644 1 "new2.txt"
++ "newdir" Directory 755 1 ""
++ "newdir/.gitignore" RegularFile 644 1 "*.other\n"
++ "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "newdir/in.txt" RegularFile 644 1 "*.log\n"
++ "newdir/m" RegularFile 644 1 "made"
++ "newdir/m.log" RegularFile 644 1 "made"
++ "newdir/m.one" RegularFile 644 1 "made"
++ "newdir/m.other" RegularFile 644 1 "made", ignored
++ "newdir/m.txt" RegularFile 644 1 "made"
++ "one.o" RegularFile 644 1 "*.one\n", ignored
++ "other" Directory 755 1 ""
++ "other/.gitignore" RegularFile 644 1 "*.txt\n"
++ "other/dir" Directory 755 1 ""
++ "other/m" RegularFile 644 1 "made"
++ "other/m.log" RegularFile 644 1 "made"
++ "other/m.one" RegularFile 644 1 "made"
++ "other/m.other" RegularFile 644 1 "made"
++ "other/m.txt" RegularFile 644 1 "made", ignored
++ "soft" Symlink 777 1 "x"
++ "soft.o" Symlink 777 1 "x", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/main.rs" RegularFile 644 1 "main"
++ "target" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 "", ignored
++ "target/out" RegularFile 644 1 "target/out", ignored
++ "target/sub" Directory 755 1 "", ignored
++ "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "two.o" RegularFile 644 1 "two.o", ignored
+# newdir/.gitignore <-> other/dir
+newdir/m.log: ignored false
+newdir/m.one: ignored false
+newdir/m.txt: ignored false
+newdir/m.other: ignored false
+newdir/m: ignored false
+other/m.log: ignored false
+other/m.one: ignored false
+other/m.txt: ignored false
+other/m.other: ignored true
+other/m: ignored false
++ ".gitignore" RegularFile 644 1 "*.o\ntarget/\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "empty" Directory 755 1 ""
++ "link" Symlink 777 1 "a.txt"
++ "new.txt" RegularFile 644 1 "new.txt"
++ "new2.txt" RegularFile 644 1 "new2.txt"
++ "newdir" Directory 755 1 ""
++ "newdir/.gitignore" Directory 755 1 ""
++ "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "newdir/in.txt" RegularFile 644 1 "*.log\n"
++ "newdir/m" RegularFile 644 1 "made"
++ "newdir/m.log" RegularFile 644 1 "made"
++ "newdir/m.one" RegularFile 644 1 "made"
++ "newdir/m.other" RegularFile 644 1 "made"
++ "newdir/m.txt" RegularFile 644 1 "made"
++ "one.o" RegularFile 644 1 "*.one\n", ignored
++ "other" Directory 755 1 ""
++ "other/.gitignore" RegularFile 644 1 "*.other\n"
++ "other/dir" RegularFile 644 1 "*.txt\n"
++ "other/m" RegularFile 644 1 "made"
++ "other/m.log" RegularFile 644 1 "made"
++ "other/m.one" RegularFile 644 1 "made"
++ "other/m.other" RegularFile 644 1 "made", ignored
++ "other/m.txt" RegularFile 644 1 "made"
++ "soft" Symlink 777 1 "x"
++ "soft.o" Symlink 777 1 "x", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/main.rs" RegularFile 644 1 "main"
++ "target" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 "", ignored
++ "target/out" RegularFile 644 1 "target/out", ignored
++ "target/sub" Directory 755 1 "", ignored
++ "target/sub/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "two.o" RegularFile 644 1 "two.o", ignored

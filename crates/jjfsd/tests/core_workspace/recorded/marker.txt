@@ -1,0 +1,9 @@
+.jj Dir
+.jj/daemon.sock Symlink("/run/jj/daemon.sock")
+.jj/repo Dir
+.jj/repo/store Dir
+.jj/repo/store/type 444 "jj_daemon"
+.jj/working_copy Dir
+.jj/working_copy/type 444 "jj_daemon"
+.jj/working_copy/workspace 444 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a Dir

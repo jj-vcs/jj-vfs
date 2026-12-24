@@ -28,6 +28,7 @@ const TAKEN: [&str; 5] = ["two.o", "a.txt", "target", ".gitignore", "one.o"];
 fn every_link_is_as_with_the_default_jjfsd_and_survives_a_crash() {
     let (cas, root) = fixture_with_rules(RULES);
     let (mut done, mut wrong) = (0, Vec::new());
+    let mut texts = [String::new(), String::new()];
     for from in [
         "one.o",
         "soft.o",
@@ -63,14 +64,19 @@ fn every_link_is_as_with_the_default_jjfsd_and_survives_a_crash() {
             let legacy = Mount::new(cas.clone(), root.clone());
             let state = tempfile::tempdir().unwrap();
             let ours = Target::start(&cas, &root, state.path());
+            let mut sides = texts.iter_mut();
             let seen = [&legacy as &dyn Side, &ours].map(|side| {
                 populate(side);
-                let changes = side.changes();
+                let (old, changes) = (lines(side), side.changes());
                 let answer = side.ln(from, to);
                 if answer == 0 {
                     assert_eq!(side.number(to), side.number(from), "{from} -> {to}");
                 }
-                (answer, side.view(), side.changes() > changes)
+                let changed = side.changes() > changes;
+                let text = sides.next().unwrap();
+                *text += &format!("# {from} -> {to}: {answer}, a change: {changed}\n");
+                *text += &difference(&old, &lines(side));
+                (answer, side.view(), changed)
             });
             if seen[0] != seen[1] {
                 wrong.push(format!("{from} -> {to}: {} / {}", seen[0].0, seen[1].0));
@@ -100,6 +106,7 @@ fn every_link_is_as_with_the_default_jjfsd_and_survives_a_crash() {
             same_in_both(&cas, &root, state.path());
         }
     }
+    both_as_recorded("links", &texts);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     assert!(done >= 16, "{done}");
 }

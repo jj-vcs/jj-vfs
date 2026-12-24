@@ -37,6 +37,7 @@ use crate::marker_tree::MarkerConfig;
 
 mod changed_names;
 mod fetch;
+mod kept_modes;
 
 const ROOT: InodeId = InodeId::ROOT;
 const PAST_FAILURE_HOLD: Duration = FAILURE_HOLD.saturating_add(Duration::from_millis(100));

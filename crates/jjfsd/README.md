@@ -132,16 +132,16 @@ stays writable by the kernel, which bypasses jjfsd, until it is closed. A new
 open of such a file joins the existing hand-over and can write too, for as long
 as any handle of the file stays open. That is
 deliberate: passthrough applies only to ignored (overlay) files, which are never
-snapshotted, while the gate protects unsaved writes to tracked files. A hand-over
-in flight when the switch comes either completes first and counts as handed over,
-or is refused.
+snapshotted, while the gate protects unsaved writes to tracked files. A
+hand-over in flight when the switch comes either completes first and counts as
+handed over, or is refused.
 
 Limitation: one jj-daemon runs per OS user and serves all of that user's mounts,
 so every mount gets the same global settings. A different `$HOME` or
 `$XDG_CONFIG_HOME` under one uid (sudo with a preserved environment, environment
-overrides, containers, a shell with a project-local config) is not supported yet.
-A later version can carry the client's config location in the attach, so that
-jj-daemon reads global settings per workspace.
+overrides, containers, a shell with a project-local config) is not supported
+yet. A later version can carry the client's config location in the attach, so
+that jj-daemon reads global settings per workspace.
 
 The excludes are the lowest-precedence rules of the ignored-files classifier:
 under every `.gitignore` on disk, chained as stock jj chains them, so a
@@ -319,10 +319,10 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
   jjfsd is told about FUSE passthrough. `JJFSD_PASSTHROUGH` in the environment
   of the tests changes nothing. Every jjfsd gets `--fuse-threads 8` too, unless
   a scenario needs another number.
-* **[as_root.sh](tests/acceptance/as_root.sh)** runs the tests as root, once with
-  passthrough and once without. The kernel grants passthrough only to real root,
-  so an ordinary run never tests it. The script fails if the manifest does not
-  say that passthrough was active.
+* **[as_root.sh](tests/acceptance/as_root.sh)** runs the tests as root, once
+  with passthrough and once without. The kernel grants passthrough only to real
+  root, so an ordinary run never tests it. The script fails if the manifest does
+  not say that passthrough was active.
 * **`JJFSD_ACCEPTANCE_MANIFEST`:** a file that gets one JSON line per scenario:
   its name, its outcome (`green`, `known red`, `skipped`, `left out`,
   `failed`), the FUSE
@@ -330,7 +330,8 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
   whether the kernel really served a file without jjfsd (`active` or
   `inactive`), measured once per binary; `inactive` is usual without
   `CAP_SYS_ADMIN`. It is `not measured` for a run that was skipped or left
-  out, and for a jjfsd that only reads. Lines are appended, so name a new file for each run.
+  out, and for a jjfsd that only reads. Lines are appended, so name a new file
+  for each run.
 
 Each scenario prints one outcome:
 
@@ -393,8 +394,9 @@ JJ_VFS_REQUIRE_E2E=1 \
 ```
 
 `JJFSD_DIFF_BASELINE_IMPL` and `JJFSD_DIFF_CANDIDATE_IMPL` default to `legacy`
-(without `JJFSD_DIFF_CANDIDATE_BIN`, the candidate's to `JJFSD_ACCEPTANCE_IMPL`),
-and each binary has to prove its implementation as above.
+(without `JJFSD_DIFF_CANDIDATE_BIN`, the candidate's to
+`JJFSD_ACCEPTANCE_IMPL`), and each binary has to prove its implementation as
+above.
 
 | Test | What it runs |
 | --- | --- |
@@ -410,25 +412,26 @@ Such a candidate runs
 
 * **What is compared:** after each step its result or errno, a snapshot with its
   tree, the dirty notice, and for every path its kind, mode, owner, size, bytes,
-  link count, times and inode identity, `.` and `..` included. Every sequence then runs again on new
-  mounts and compares only the results until the last step, because looking at
-  everything warms every cache.
+  link count, times and inode identity, `.` and `..` included. Every sequence
+  then runs again on new mounts and compares only the results until the last
+  step, because looking at everything warms every cache.
 * **What is normalised:** inode numbers, times from the clock, generation
   numbers and listing order. The header of
   [side.rs](tests/acceptance/differential/side.rs) lists each rule and what is
   not looked at.
 * **`JJFSD_DIFF_SEEDS=5,6,7`, `JJFSD_DIFF_STEPS=500`, `JJFSD_DIFF_ROUNDS=20`:**
   other seeds, longer sequences, more stress rounds.
-* **`JJFSD_DIFF_FUSE_THREADS`:** the `--fuse-threads` of both sides, 8 by default.
+* **`JJFSD_DIFF_FUSE_THREADS`:** the `--fuse-threads` of both sides, 8 by
+  default.
 * **A mismatch** fails the test with the step and the differences. The sequence
-  and a shrunk one go to `JJFSD_DIFF_OUT`, by default `tmp/jjfsd-differential` in
-  the target directory, with the command that replays them. A mismatch that does
-  not come back on the same steps still fails, and says so.
-* **Nothing passes by not running:** an empty sequence, a step on a file slot that
-  nothing was opened in, a workflow with a step that returns an error, and an
-  operation that never succeeded over a profile's default seeds all fail. After
-  an `open` that failed, a step on its slot counts as `without_a_file` in the
-  manifest.
+  and a shrunk one go to `JJFSD_DIFF_OUT`, by default `tmp/jjfsd-differential`
+  in the target directory, with the command that replays them. A mismatch that
+  does not come back on the same steps still fails, and says so.
+* **Nothing passes by not running:** an empty sequence, a step on a file slot
+  that nothing was opened in, a workflow with a step that returns an error, and
+  an operation that never succeeded over a profile's default seeds all fail.
+  After an `open` that failed, a step on its slot counts as `without_a_file` in
+  the manifest.
 
 The manifest gets a line for each sequence, with both binaries and the outcome
 `agree`, `failed` or `skipped`. With the default seeds, a whole run of the

@@ -54,9 +54,11 @@ use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::end_default;
 use crate::subject::end_with;
+use crate::subject::quoted;
 use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
@@ -129,6 +131,16 @@ pub fn reported(server: &Server, result: &SnapshotResult) -> Reported {
         .collect()
 }
 
+pub fn reported_lines(reported: &Reported) -> String {
+    let lines = reported.iter();
+    lines
+        .map(|(name, (bytes, executable))| {
+            let bytes = quoted(bytes.as_bytes());
+            format!("reported: {name:?}: ({bytes}, {executable})\n")
+        })
+        .collect()
+}
+
 /// Waits until the snapshot has pinned what it uploads, in `place`.
 fn wait_for_pins(place: &Place) {
     let pins = || {
@@ -168,15 +180,18 @@ fn a_snapshot_reports_the_same_as_with_the_default_jjfsd() {
         // It clears nothing.
         let again = snapshot(&server, &mut session).unwrap();
         assert_eq!(again.entries, result.entries, "{which:?}");
-        seen.push((reported(&server, &result), result.base_root_tree_id));
+        let root = workspace_tree().load(&server.daemon.fake);
+        assert_eq!(result.base_root_tree_id, root, "{which:?}");
+        seen.push(reported(&server, &result));
         end_with(Left::Changes, which, &place, &server, jjfsd);
     }
-    let changed: Vec<_> = seen[1].0.keys().collect();
+    let changed: Vec<_> = seen[1].keys().collect();
     assert_eq!(
         changed,
         ["a.txt", "src/deep/x", "src/lib.rs", "src/main.rs"]
     );
-    assert_eq!(seen[0], seen[1]);
+    let [default, ours] = [&seen[0], &seen[1]].map(reported_lines);
+    both_as_recorded("snapshot-of-changed-files", &default, &ours);
 }
 
 /// Files made and removed in every way, also before a kill and a restart.
@@ -232,8 +247,12 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
         }
         report
     };
-    assert_eq!(first, &accepted(&seen[0][0]));
-    assert_eq!(second, &accepted(&seen[0][1]));
+    let text = |first: &Reported, second: &Reported| {
+        let [first, second] = [first, second].map(reported_lines);
+        format!("# first\n{first}# second\n{second}")
+    };
+    let default = text(&accepted(&seen[0][0]), &accepted(&seen[0][1]));
+    both_as_recorded("snapshots-of-changed-names", &default, &text(first, second));
     // After a kill the default one has set aside what no checkout applied.
     // Here all is back but the removals, which have no record.
     let mut kept = second.clone();

@@ -15,6 +15,9 @@
 //! The read-only adapter on a mount when the file system panics, and when an
 //! answer has to wait after the unmount.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 #[path = "common/tree.rs"]
 mod tree;

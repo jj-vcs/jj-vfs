@@ -15,6 +15,9 @@
 //! Stops whose `FUSERMOUNT_PATH` names a helper that mounts, but does not
 //! unmount. A process of its own has that variable.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::path::Path;

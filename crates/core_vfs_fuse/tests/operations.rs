@@ -16,6 +16,9 @@
 //! answer, what counts as a reference, and how invalidations are sent. Needs
 //! `/dev/fuse` and `fusermount3` like `tests/mount.rs`.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::collections::HashMap;

@@ -37,6 +37,7 @@ mod core_namespace_support;
 
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io::IoSlice;
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -70,6 +71,7 @@ use core_vfs::core_vfs::fs_observer::FsEvent;
 use core_vfs::core_vfs::fs_observer::FsEventKind;
 use core_vfs::core_vfs::fs_observer::FsObserver;
 use core_vfs::core_vfs::types::FileHandle;
+use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::RenameFlags;
@@ -208,7 +210,7 @@ fn core_limit_a_create_that_fails_after_mknod_leaves_its_name() {
             let file = ProbeFile("new", probe.clone());
             *naive.faults.next_file.lock().unwrap() = Some(Box::new(file));
             let op = naive.op();
-            let mode = libc::S_IFREG | 0o644;
+            let mode = FileType::RegularFile.to_mode(0o644);
             let made = naive.core.mknod(&op, Naive::A, "new".as_ref(), mode);
             let ino = naive.find(Naive::A, "new").unwrap();
             if step == "getattr" {
@@ -837,6 +839,7 @@ fn partial_and_failed_appends_report_what_reached_the_file() {
 /// The kernel appends to a lent file with no lock of ours, here between our
 /// choice of the end and our write. Only an append of the file system below
 /// keeps both records. The place is unknown then.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_append_beside_the_kernel_loses_nothing() {
     let (state, ws) = fixture();

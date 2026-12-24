@@ -1830,6 +1830,9 @@ impl LocalFile {
             file_id,
             origin_path,
         } = &self.state
+            // The checkout that removed it has forgotten its time. The one at
+            // its path now is that of another file.
+            && !self.removed_by_checkout
         {
             times.forget_own(origin_path, file_id, self.executable, self.recorded);
         }

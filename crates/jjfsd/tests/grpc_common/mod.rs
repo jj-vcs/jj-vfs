@@ -416,9 +416,12 @@ impl VfsObjects for Objects {
             return Err(Status::new(code, "injected"));
         }
         let trees = self.0.trees.lock().unwrap();
-        let entries = trees
+        let mut entries = trees
             .get(&request.tree_id)
-            .ok_or_else(|| Status::not_found("no such tree"))?;
+            .ok_or_else(|| Status::not_found("no such tree"))?
+            .clone();
+        // As jj-daemon sends them.
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
         // A token names its tree, so that one used for another tree is seen.
         let token = |at: usize| format!("{}@{at}", request.tree_id.escape_ascii());
         let start: usize = if request.page_token.is_empty() {

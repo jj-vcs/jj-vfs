@@ -2264,7 +2264,8 @@ fn restore_overlay(
         }
         if shared && overlay.link_inode(&entry).is_some() {
             // The file has an inode already, under another name: this name
-            // joins it, under the store lock (`snapshot::restore_links`).
+            // joins it, under the store lock
+            // (`backends::snapshot::restore_links`).
             overlay.defer_link(dir_path, name, entry);
             continue;
         }

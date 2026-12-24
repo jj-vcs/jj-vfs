@@ -57,6 +57,30 @@ fn unsupported() -> VfsError {
     VfsError::from_errno(libc::ENOSYS)
 }
 
+/// Who sends a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    /// A program, and waits for the answer. With the flags that its descriptor
+    /// has now, so they show an `O_APPEND` set after the open.
+    Program(OpenFlags),
+    /// The kernel: it writes back what programs stored through a mapping. The
+    /// handle can be another one of the file. If it is refused, a program hears
+    /// of it only if it asks (`msync`), and the kernel keeps the data in its
+    /// cache, but does not try again.
+    Kernel,
+}
+
+impl Writer {
+    /// Whether the data belongs at the end of the file. The kernel knows where
+    /// its own pages belong.
+    pub fn appends(self) -> bool {
+        match self {
+            Self::Program(flags) => flags.contains(libc::O_APPEND),
+            Self::Kernel => false,
+        }
+    }
+}
+
 /// The operations of a file system, called on the session's workers.
 ///
 /// * **Replies are owned.** Every reply can move to another thread and be sent
@@ -247,8 +271,6 @@ pub trait Operations: Send + Sync + 'static {
         reply.error(&unsupported());
     }
 
-    /// `flags` are the descriptor's flags now, so they show an `O_APPEND` set
-    /// after the open.
     fn write(
         &self,
         caller: &OpContext,
@@ -256,7 +278,7 @@ pub trait Operations: Send + Sync + 'static {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
         reply: WriteReply,
     ) {
         reply.error(&unsupported());

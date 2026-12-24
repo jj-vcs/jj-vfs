@@ -62,6 +62,7 @@ use crate::handles::Opened;
 use crate::killed::is_killed;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
+use crate::operations::Writer;
 use crate::pending::Answer;
 use crate::pending::Wait;
 use crate::pending::WaitLimits;
@@ -739,7 +740,7 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
         _fh: FileHandle,
         _offset: u64,
         _data: &[u8],
-        _flags: OpenFlags,
+        _writer: Writer,
         reply: WriteReply,
     ) {
         reply.error(&read_only());

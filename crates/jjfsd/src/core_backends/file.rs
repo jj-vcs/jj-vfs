@@ -160,6 +160,9 @@ struct Inner {
     opens: usize,
     /// Somebody has read or written it, so the kernel may have pages of it.
     has_pages: bool,
+    /// Where the last write ended, or began if it was refused, until the answer
+    /// to it has been made.
+    written_to: Option<u64>,
     /// Every piece that somebody still holds: a running request, or `window`.
     pieces: Vec<Weak<Piece>>,
     /// Keeps the window for the next reads.
@@ -516,6 +519,7 @@ impl FileState {
                     unlinked: false,
                     opens: 0,
                     has_pages: false,
+                    written_to: None,
                     pieces: Vec::new(),
                     window: None,
                     content: Arc::new(Content::Unasked),
@@ -794,6 +798,10 @@ impl FileState {
             .part(|inner| &inner.file, |inner| &mut inner.file))
     }
 
+    pub(super) fn take_written_to(&self) -> VfsResult<Option<u64>> {
+        Ok(self.lock()?.written_to.take())
+    }
+
     /// Whether the kernel may have pages of it.
     pub(super) fn has_pages(&self) -> VfsResult<bool> {
         Ok(self.lock()?.has_pages)
@@ -867,6 +875,8 @@ impl FileState {
             read_end: _,
             // The kernel has none once it has forgotten the inode.
             has_pages: _,
+            // For the answer to that write.
+            written_to: _,
             // The next read finds out.
             failed: _,
             fetches: _,
@@ -1082,9 +1092,13 @@ impl FileBackend for FileBinding {
             offset
         };
         let fetch = &mut nothing_to_fetch;
-        inner
-            .file
-            .write_and_keep_time(context.clock, &overlay, offset, data, fetch)
+        inner.written_to = Some(offset);
+        let written =
+            inner
+                .file
+                .write_and_keep_time(context.clock, &overlay, offset, data, fetch)?;
+        inner.written_to = Some(offset + u64::from(written));
+        Ok(written)
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {

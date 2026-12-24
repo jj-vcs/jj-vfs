@@ -21,6 +21,15 @@
 //!   takes no thread from a listing or a small file.
 //! * **What the kernel forgets** may leave memory (see
 //!   [`Workspace::forgotten`]).
+//! * **What the kernel gets wrong** it has to forget. It keeps what it knows
+//!   from its own requests, but it does not know where an append ended if the
+//!   file had another size, nor that a change was made whose answer is an
+//!   error.
+//! * **A refused write** can still show its data, from the page in the kernel.
+//!   The kernel has to drop that, but not while a program may have stored
+//!   something else in it through a mapping: it would write the page back
+//!   first, and lose it if that is refused. What it could not write back itself
+//!   ([`Writer::Kernel`]) stays, as the program can store it again.
 //! * **The end of the connection** cancels each answer that the session waits
 //!   for (see [`Pending::canceller`]), and nothing else that uses the
 //!   workspace. The session drops the file system when it is over, and that
@@ -28,11 +37,19 @@
 //!
 //! [`Pending::canceller`]: jjfsd::core_backends::Pending::canceller
 
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::convert::identity;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+use std::time::Instant;
 
+use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
@@ -49,11 +66,14 @@ use core_vfs_fuse::DirectoryEntry;
 use core_vfs_fuse::ReadOperations;
 use core_vfs_fuse::Wait;
 use core_vfs_fuse::WriteOperations;
+use core_vfs_fuse::Writer;
 use jjfsd::core_backends::AttrChanges as WorkspaceChanges;
 use jjfsd::core_backends::PendingKind;
 use jjfsd::core_backends::Reply;
 use jjfsd::core_backends::Workspace;
 use tokio::sync::oneshot;
+
+use crate::kernel::KernelPages;
 
 /// The most entries a listing answers with at a time. More than fit in the
 /// kernel's usual buffer, so none are read for nothing twice.
@@ -62,20 +82,129 @@ const LISTED: usize = 256;
 /// A workspace behind a FUSE session.
 pub struct MountedWorkspace {
     workspace: Arc<Workspace>,
+    kernel: Arc<dyn KernelPages>,
+    refused: Arc<RefusedFiles>,
+    /// Files whose pages the kernel has to forget when no program can have a
+    /// mapping of them any more. Locked before [`Workspace::may_be_mapped`].
+    later: Arc<Mutex<HashSet<InodeId>>>,
     /// Closed by dropping it.
     _in_use: oneshot::Sender<()>,
 }
 
 impl MountedWorkspace {
     /// The receiver ends, with an error, when the session is over.
-    pub fn new(workspace: Arc<Workspace>) -> (Self, oneshot::Receiver<()>) {
+    pub fn new(
+        workspace: Arc<Workspace>,
+        kernel: Arc<dyn KernelPages>,
+    ) -> (Self, oneshot::Receiver<()>) {
         let (in_use, over) = oneshot::channel();
         let mounted = Self {
             workspace,
+            kernel,
+            refused: Arc::default(),
+            later: Arc::default(),
             _in_use: in_use,
         };
         (mounted, over)
     }
+
+    /// Before a change of the entries `names`: what to do with its result. If
+    /// it fails, it may have been made even so, all but the time of the
+    /// directory, say. The kernel takes an error for no change, so it must ask
+    /// again, for the link count of the inodes, too.
+    fn changes<T>(
+        &self,
+        names: &[(InodeId, &OsStr)],
+        ino: Option<InodeId>,
+    ) -> impl FnOnce(&VfsResult<T>) + Send + 'static {
+        let found = names
+            .iter()
+            .filter_map(|(parent, name)| self.workspace.inode_of(*parent, name));
+        let inodes: BTreeSet<_> = found
+            .chain(ino)
+            .chain(names.iter().map(|it| it.0))
+            .collect();
+        let names: Vec<_> = names
+            .iter()
+            .map(|(parent, name)| (*parent, (*name).to_owned()))
+            .collect();
+        let kernel = self.kernel.clone();
+        move |result| {
+            if !result.as_ref().is_err_and(may_be_made) {
+                return;
+            }
+            for (parent, name) in names {
+                kernel.entry(parent, &name);
+            }
+            for ino in inodes {
+                kernel.attributes(ino);
+            }
+        }
+    }
+}
+
+const REFUSED: &str = "what programs stored in a file through a mapping could not be written: \
+                       jjfsd does not have it, and it is lost if the programs do not store it \
+                       again";
+
+/// How long the log does not name a file again.
+const NAMED_AGAIN: Duration = Duration::from_secs(60);
+
+/// How many files the log names in that time.
+const NAMED: usize = 20;
+
+/// The files that the log has named lately: the kernel writes back a page at a
+/// time, and on a full disk each is refused.
+#[derive(Default)]
+struct RefusedFiles(Mutex<HashMap<InodeId, Instant>>);
+
+impl RefusedFiles {
+    /// Calls `log` if the file may be named `now`, and says whether it is the
+    /// last one for some time.
+    fn tell(&self, ino: InodeId, now: Instant, log: impl FnOnce(bool)) {
+        let last = {
+            let mut named = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            named.retain(|_, at| now.saturating_duration_since(*at) < NAMED_AGAIN);
+            if named.len() >= NAMED || named.contains_key(&ino) {
+                return;
+            }
+            named.insert(ino, now);
+            named.len() == NAMED
+        };
+        log(last);
+    }
+}
+
+/// Where the kernel may show something else than the file has after a write of
+/// `len` bytes at `offset` that was refused, or of which only a part was taken:
+/// offsets and lengths. `began` is where a refused one began in the file.
+///
+/// Only that and not the whole file, which other programs may be reading.
+fn not_taken(
+    written: &VfsResult<u32>,
+    offset: u64,
+    len: u64,
+    began: Option<u64>,
+) -> Vec<(u64, u64)> {
+    let taken = written.as_ref().map_or(0, |taken| u64::from(*taken));
+    let mut parts = vec![(offset.saturating_add(taken), len.saturating_sub(taken))];
+    if written.is_err() {
+        // On a full disk a part of the data may be there.
+        parts.extend(began.filter(|began| *began != offset).map(|at| (at, len)));
+    }
+    parts.retain(|(_, len)| *len > 0);
+    parts
+}
+
+/// Whether a change that failed with `error` may have been made. Not with these
+/// errors: they are found before anything is changed, and say what is at the
+/// name. Programs meet them all the time (`mkdir -p`, `rm -f`, a lock file that
+/// is there), and the kernel must not have to ask again each time.
+fn may_be_made(error: &VfsError) -> bool {
+    !matches!(
+        error.errno(),
+        libc::ENOENT | libc::EEXIST | libc::ENOTEMPTY | libc::ENOTDIR | libc::EISDIR
+    )
 }
 
 fn wait_of(kind: PendingKind) -> Wait {
@@ -89,11 +218,24 @@ fn wait_of(kind: PendingKind) -> Wait {
 
 /// The answer with the result as the session wants it.
 fn answer<T: 'static, U: 'static>(reply: Reply<T>, convert: fn(T) -> U) -> Answer<U> {
+    answer_and(reply, convert, |_result| {})
+}
+
+/// The same, and `first` sees the result before the session does.
+fn answer_and<T: 'static, U: 'static>(
+    reply: Reply<T>,
+    convert: fn(T) -> U,
+    first: impl FnOnce(&VfsResult<T>) + Send + 'static,
+) -> Answer<U> {
+    let finish = move |result: VfsResult<T>| {
+        first(&result);
+        result.map(convert)
+    };
     match reply {
-        Reply::Ready(result) => Answer::Ready(result.map(convert)),
+        Reply::Ready(result) => Answer::Ready(finish(result)),
         Reply::Pending(pending) => {
             let (kind, cancel) = (wait_of(pending.kind()), pending.canceller());
-            match Answer::pending(kind, move || pending.run().map(convert)) {
+            match Answer::pending(kind, move || finish(pending.run())) {
                 Answer::Pending(answer) => Answer::Pending(answer.cancelled_by(cancel)),
                 ready => ready,
             }
@@ -130,7 +272,13 @@ impl ReadOperations for MountedWorkspace {
     }
 
     fn release(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
-        self.workspace.release(op, ino, fh)
+        let released = self.workspace.release(op, ino, fh);
+        let mut later = self.later.lock().unwrap_or_else(PoisonError::into_inner);
+        if later.contains(&ino) && !self.workspace.may_be_mapped(ino) {
+            later.remove(&ino);
+            self.kernel.inode(ino);
+        }
+        released
     }
 
     fn opendir(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
@@ -184,8 +332,9 @@ impl WriteOperations for MountedWorkspace {
         _umask: u32,
         flags: OpenFlags,
     ) -> Answer<Created> {
+        let changes = self.changes(&[(parent, name)], None);
         let created = self.workspace.create(op, parent, name, mode, flags);
-        answer(created, |(entry, fh)| Created { entry, fh })
+        answer_and(created, |(entry, fh)| Created { entry, fh }, changes)
     }
 
     fn mknod(
@@ -197,7 +346,12 @@ impl WriteOperations for MountedWorkspace {
         _umask: u32,
         _rdev: u32,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.mknod(op, parent, name, mode), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(
+            self.workspace.mknod(op, parent, name, mode),
+            identity,
+            changes,
+        )
     }
 
     fn mkdir(
@@ -208,7 +362,12 @@ impl WriteOperations for MountedWorkspace {
         mode: u32,
         _umask: u32,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.mkdir(op, parent, name, mode), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(
+            self.workspace.mkdir(op, parent, name, mode),
+            identity,
+            changes,
+        )
     }
 
     fn symlink(
@@ -218,15 +377,22 @@ impl WriteOperations for MountedWorkspace {
         name: &OsStr,
         target: &OsStr,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.symlink(op, parent, name, target), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(
+            self.workspace.symlink(op, parent, name, target),
+            identity,
+            changes,
+        )
     }
 
     fn unlink(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
-        answer(self.workspace.unlink(op, parent, name), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(self.workspace.unlink(op, parent, name), identity, changes)
     }
 
     fn rmdir(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
-        answer(self.workspace.rmdir(op, parent, name), identity)
+        let changes = self.changes(&[(parent, name)], None);
+        answer_and(self.workspace.rmdir(op, parent, name), identity, changes)
     }
 
     fn rename(
@@ -238,9 +404,10 @@ impl WriteOperations for MountedWorkspace {
         new_name: &OsStr,
         flags: RenameFlags,
     ) -> Answer<()> {
+        let changes = self.changes(&[(parent, name), (new_parent, new_name)], None);
         let workspace = &self.workspace;
         let renamed = workspace.rename(op, parent, name, new_parent, new_name, flags);
-        answer(renamed, identity)
+        answer_and(renamed, identity, changes)
     }
 
     fn link(
@@ -250,7 +417,9 @@ impl WriteOperations for MountedWorkspace {
         new_parent: InodeId,
         new_name: &OsStr,
     ) -> Answer<EntryResult> {
-        answer(self.workspace.link(op, ino, new_parent, new_name), identity)
+        let changes = self.changes(&[(new_parent, new_name)], Some(ino));
+        let linked = self.workspace.link(op, ino, new_parent, new_name);
+        answer_and(linked, identity, changes)
     }
 
     fn write(
@@ -260,10 +429,58 @@ impl WriteOperations for MountedWorkspace {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        flags: OpenFlags,
+        writer: Writer,
     ) -> Answer<u32> {
+        // The kernel knows where its own pages belong.
+        let flags = match writer {
+            Writer::Program(flags) => flags,
+            Writer::Kernel => OpenFlags::new(0),
+        };
         let written = self.workspace.write(op, ino, fh, offset, data, flags);
-        answer(written, identity)
+        let (workspace, kernel) = (self.workspace.clone(), self.kernel.clone());
+        let (refused, later) = (self.refused.clone(), self.later.clone());
+        let (append, len) = (writer.appends(), data.len() as u64);
+        answer_and(written, identity, move |written| {
+            let place = workspace.take_written_to(ino);
+            if writer == Writer::Kernel {
+                // The page stays: the program still sees what it stored, and
+                // all of it comes again once it stores more there.
+                if let Err(error) = written {
+                    refused.tell(ino, Instant::now(), |last| {
+                        let path = workspace.path_of(ino);
+                        tracing::error!(path, %error, more_files_not_named = last, "{REFUSED}");
+                    });
+                }
+                return;
+            }
+            if let Ok(written) = written
+                && append
+                && place != Some(offset + u64::from(*written))
+            {
+                // The kernel has the data at the end that it knew.
+                return kernel.inode(ino);
+            }
+            let parts = not_taken(written, offset, len, place);
+            if parts.is_empty() {
+                return;
+            }
+            // The kernel writes back a page before it drops it, and there may
+            // be no room now for what a program stored in it.
+            let mut later = later.lock().unwrap_or_else(PoisonError::into_inner);
+            if workspace.may_be_mapped(ino) {
+                later.insert(ino);
+                return kernel.attributes(ino);
+            }
+            drop(later);
+            // What is recorded here is sent at once, but by another thread. A
+            // program that opens the file, maps it and stores something in just
+            // this page before that, while there is still no room, loses it,
+            // and hears of it from `msync`. To close the gap, opens would have
+            // to wait for the kernel.
+            for (offset, len) in parts {
+                kernel.data(ino, offset, len);
+            }
+        })
     }
 
     fn setattr(
@@ -282,7 +499,12 @@ impl WriteOperations for MountedWorkspace {
             mtime: changes.mtime,
             ctime: changes.ctime,
         };
-        answer(self.workspace.setattr(op, ino, fh, changes), identity)
+        let failed = self.changes(&[], Some(ino));
+        answer_and(
+            self.workspace.setattr(op, ino, fh, changes),
+            identity,
+            failed,
+        )
     }
 
     fn fallocate(
@@ -320,18 +542,327 @@ impl WriteOperations for MountedWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-    use std::time::Instant;
+    use std::os::unix::fs::PermissionsExt;
 
     use core_vfs::core_vfs::user_context::UserContext;
     use jjfsd::cas::TreeEntry;
     use jjfsd::cas::TreeEntryKind;
     use jjfsd::cas::WorkspaceRef;
     use jjfsd::clean_times::CleanTimes;
+    use jjfsd::control::DirtySignal;
     use jjfsd::core_backends::CommittedTree;
+    use jjfsd::core_backends::KernelCaches;
     use jjfsd::fake_cas::FakeCas;
+    use jjfsd::overlay::Overlay;
 
     use super::*;
+
+    /// What the kernel has to forget.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<String>>);
+
+    impl Told {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        fn note(&self, what: String) {
+            self.0.lock().unwrap().push(what);
+        }
+    }
+
+    impl KernelPages for Told {
+        fn data(&self, ino: InodeId, offset: u64, len: u64) {
+            if len > 0 {
+                self.note(format!("data {ino} {offset} {len}"));
+            }
+        }
+    }
+
+    impl KernelCaches for Told {
+        fn entry(&self, parent: InodeId, name: &OsStr) {
+            self.note(format!("{parent}/{}", name.display()));
+        }
+
+        fn lookups(&self, parent: InodeId) {
+            self.note(format!("lookups {parent}"));
+        }
+
+        fn attributes(&self, ino: InodeId) {
+            self.note(format!("attributes {ino}"));
+        }
+
+        fn inode(&self, ino: InodeId) {
+            self.note(format!("inode {ino}"));
+        }
+
+        fn flush(&self, _limit: Duration) -> VfsResult<()> {
+            Ok(())
+        }
+
+        fn refused(&self) -> Option<InodeId> {
+            None
+        }
+    }
+
+    /// A workspace with the files `a` and `b`, which changes unless it is
+    /// `read_only`: then every change fails.
+    struct Files {
+        mounted: MountedWorkspace,
+        told: Arc<Told>,
+        inodes: [InodeId; 2],
+        _over: oneshot::Receiver<()>,
+        _runtime: tokio::runtime::Runtime,
+        _state_dir: tempfile::TempDir,
+    }
+
+    impl Files {
+        fn new(read_only: bool) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let cas = Arc::new(FakeCas::new());
+            let files = ["a", "b"].map(|name| TreeEntry {
+                name: name.to_owned(),
+                kind: TreeEntryKind::File {
+                    file_id: cas.insert_file(b"text"),
+                    executable: false,
+                    size: Some(4),
+                },
+            });
+            let root = cas.insert_tree(files.to_vec());
+            let tree = CommittedTree {
+                root: root.clone(),
+                cas,
+                workspace: WorkspaceRef::new("repo", "ws"),
+                marker: None,
+                times: None,
+                owner: op().user,
+            };
+            let state_dir = tempfile::tempdir().unwrap();
+            let workspace = if read_only {
+                tree.open(runtime.handle())
+            } else {
+                let overlay = Overlay::new(state_dir.path(), root, DirtySignal::new().0);
+                tree.open_with_changes(Arc::new(overlay.unwrap()), runtime.handle())
+            };
+            let told = Arc::new(Told::default());
+            let (mounted, over) = MountedWorkspace::new(workspace.unwrap(), told.clone());
+            let inodes = ["a", "b"].map(|name| {
+                let found = mounted.lookup(&op(), InodeId::ROOT, name.as_ref()).wait();
+                let LookupResult::Found(found) = found.unwrap() else {
+                    panic!("{name} is not there");
+                };
+                found.attr.ino
+            });
+            Self {
+                mounted,
+                told,
+                inodes,
+                _over: over,
+                _runtime: runtime,
+                _state_dir: state_dir,
+            }
+        }
+    }
+
+    /// The change may have been made, as far as anybody here knows.
+    #[test]
+    fn after_a_failed_change_the_kernel_asks_again() {
+        let files = Files::new(true);
+        let (fs, root, [a, b]) = (&files.mounted, InodeId::ROOT, files.inodes);
+        let (op, name) = (&op(), OsStr::new);
+        let check = |what: &str, failed: bool, names: &[&str], inodes: &[InodeId]| {
+            assert!(failed, "{what}");
+            let names = names.iter().map(|name| format!("{root}/{name}"));
+            let inodes = inodes.iter().map(|ino| format!("attributes {ino}"));
+            let mut expected: Vec<_> = names.chain(inodes).collect();
+            let mut told = files.told.take();
+            expected.sort();
+            told.sort();
+            assert_eq!(told, expected, "{what}");
+        };
+        let flags = OpenFlags::new(libc::O_RDWR | libc::O_CREAT);
+        let failed = fs.create(op, root, name("n"), 0o644, 0, flags).wait();
+        check("create", failed.is_err(), &["n"], &[root]);
+        let failed = fs.mknod(op, root, name("n"), libc::S_IFREG, 0, 0).wait();
+        check("mknod", failed.is_err(), &["n"], &[root]);
+        let failed = fs.mkdir(op, root, name("n"), 0o755, 0).wait();
+        check("mkdir", failed.is_err(), &["n"], &[root]);
+        let failed = fs.symlink(op, root, name("n"), name("to")).wait();
+        check("symlink", failed.is_err(), &["n"], &[root]);
+        let failed = fs.unlink(op, root, name("a")).wait();
+        check("unlink", failed.is_err(), &["a"], &[root, a]);
+        let failed = fs.link(op, a, root, name("n")).wait();
+        check("link", failed.is_err(), &["n"], &[root, a]);
+        let none = RenameFlags::empty();
+        let failed = fs.rename(op, root, name("a"), root, name("b"), none).wait();
+        check("rename", failed.is_err(), &["a", "b"], &[root, a, b]);
+        let changes = AttrChanges {
+            perm: Some(0o600),
+            ..AttrChanges::default()
+        };
+        let failed = fs.setattr(op, a, None, changes).wait();
+        check("setattr", failed.is_err(), &[], &[a]);
+    }
+
+    /// `mkdir -p` and `rm -f` meet these all the time.
+    #[test]
+    fn a_change_that_is_made_or_not_needed_tells_the_kernel_nothing() {
+        let files = Files::new(false);
+        let (fs, root) = (&files.mounted, InodeId::ROOT);
+        let (op, name) = (&op(), OsStr::new);
+        fs.mkdir(op, root, name("d"), 0o755, 0).wait().unwrap();
+        let there = fs.mkdir(op, root, name("d"), 0o755, 0).wait();
+        assert_eq!(there.unwrap_err().errno(), libc::EEXIST);
+        fs.unlink(op, root, name("a")).wait().unwrap();
+        let gone = fs.unlink(op, root, name("a")).wait();
+        assert_eq!(gone.unwrap_err().errno(), libc::ENOENT);
+        assert_eq!(files.told.take(), Vec::<String>::new());
+    }
+
+    /// The kernel puts an append at the end that it knows, which an earlier
+    /// checkout may have moved.
+    #[test]
+    fn an_append_that_lands_elsewhere_makes_the_kernel_read_again() {
+        let files = Files::new(false);
+        let (fs, [a, _]) = (&files.mounted, files.inodes);
+        let flags = OpenFlags::new(libc::O_RDWR | libc::O_APPEND);
+        let fh = fs.open(&op(), a, flags).unwrap();
+        let append = |offset: u64| {
+            let written = fs
+                .write(&op(), a, fh, offset, b"more", Writer::Program(flags))
+                .wait();
+            assert_eq!(written.unwrap(), 4);
+            files.told.take()
+        };
+        assert_eq!(append(4), Vec::<String>::new());
+        assert_eq!(append(4), [format!("inode {a}")]);
+        assert_eq!(append(12), Vec::<String>::new());
+        assert_eq!(append(100), [format!("inode {a}")]);
+        let plain = OpenFlags::new(libc::O_RDWR);
+        let written = fs
+            .write(&op(), a, fh, 0, b"T", Writer::Program(plain))
+            .wait();
+        assert_eq!(written.unwrap(), 1);
+        assert_eq!(files.told.take(), Vec::<String>::new());
+    }
+
+    /// Linux 7.3 goes on showing what it could not write, older ones drop it.
+    /// The other pages stay: a program may have stored something there.
+    #[test]
+    fn a_refused_write_makes_the_kernel_read_its_pages_again() {
+        let files = Files::new(true);
+        let (fs, [a, _]) = (&files.mounted, files.inodes);
+        let flags = OpenFlags::new(libc::O_RDONLY);
+        let fh = fs.open(&op(), a, flags).unwrap();
+        let refused = fs
+            .write(&op(), a, fh, 5000, b"Text", Writer::Program(flags))
+            .wait();
+        refused.unwrap_err();
+        assert_eq!(files.told.take(), [format!("data {a} 5000 4")]);
+    }
+
+    #[test]
+    fn a_refused_append_makes_the_kernel_read_both_places_again() {
+        let files = Files::new(false);
+        let (fs, [a, _]) = (&files.mounted, files.inodes);
+        let flags = OpenFlags::new(libc::O_WRONLY | libc::O_APPEND);
+        let fh = fs.open(&op(), a, flags).unwrap();
+        fs.write(&op(), a, fh, 4, b"more", Writer::Program(flags))
+            .wait()
+            .unwrap();
+        assert_eq!(files.told.take(), Vec::<String>::new());
+        // Its end is found, and then it cannot be opened.
+        let data = files._state_dir.path().join("overlay/data");
+        for bytes in std::fs::read_dir(data).unwrap() {
+            let closed = std::fs::Permissions::from_mode(0o400);
+            std::fs::set_permissions(bytes.unwrap().path(), closed).unwrap();
+        }
+        let refused = fs
+            .write(&op(), a, fh, 100, b"lost", Writer::Program(flags))
+            .wait();
+        refused.unwrap_err();
+        let both = [100, 8].map(|offset| format!("data {a} {offset} 4"));
+        assert_eq!(files.told.take(), both);
+        // This one does not reach the file.
+        let unknown = FileHandle::new(12345);
+        let refused = fs
+            .write(&op(), a, unknown, 100, b"lost", Writer::Program(flags))
+            .wait();
+        refused.unwrap_err();
+        assert_eq!(files.told.take(), [format!("data {a} 100 4")]);
+    }
+
+    /// A program can have stored something in the page of a refused write.
+    #[test]
+    fn a_page_that_may_be_mapped_is_read_again_when_no_mapping_is_left() {
+        let files = Files::new(false);
+        let (fs, [a, b]) = (&files.mounted, files.inodes);
+        let [reads, maps] = [libc::O_RDONLY, libc::O_RDWR].map(OpenFlags::new);
+        let open = |ino, flags| fs.open(&op(), ino, flags).unwrap();
+        let (reader, first, second, other) =
+            (open(a, reads), open(a, maps), open(a, maps), open(b, maps));
+        let unknown = FileHandle::new(12345);
+        let refused = fs.write(&op(), a, unknown, 5000, b"Text", Writer::Program(maps));
+        refused.wait().unwrap_err();
+        assert_eq!(files.told.take(), [format!("attributes {a}")]);
+        for (ino, fh) in [(a, first), (b, other), (a, reader)] {
+            fs.release(&op(), ino, fh).unwrap();
+        }
+        assert_eq!(files.told.take(), Vec::<String>::new());
+        fs.release(&op(), a, second).unwrap();
+        assert_eq!(files.told.take(), [format!("inode {a}")]);
+        // Once is enough.
+        let again = open(a, maps);
+        fs.release(&op(), a, again).unwrap();
+        assert_eq!(files.told.take(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_kernel_keeps_a_page_that_it_could_not_write_back() {
+        let files = Files::new(true);
+        let (fs, [a, _]) = (&files.mounted, files.inodes);
+        let flags = OpenFlags::new(libc::O_RDONLY);
+        let fh = fs.open(&op(), a, flags).unwrap();
+        let refused = fs.write(&op(), a, fh, 0, b"Text", Writer::Kernel).wait();
+        refused.unwrap_err();
+        assert_eq!(files.told.take(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_log_names_a_file_once_a_minute_and_few_files() {
+        let files = RefusedFiles::default();
+        let start = Instant::now();
+        let told = |ino: u64, seconds| {
+            let mut told = None;
+            let now = start + Duration::from_secs(seconds);
+            files.tell(InodeId::new(ino), now, |last| told = Some(last));
+            told
+        };
+        assert_eq!(told(1, 0), Some(false));
+        assert_eq!(told(1, 59), None);
+        assert_eq!(told(1, 60), Some(false));
+        for ino in 2..20 {
+            assert_eq!(told(ino, 61), Some(false));
+        }
+        assert_eq!(told(20, 61), Some(true));
+        assert_eq!(told(21, 62), None);
+        assert_eq!(told(21, 121), Some(false));
+    }
+
+    #[test]
+    fn what_a_write_did_not_take_is_read_again() {
+        let refused = || Err(VfsError::from_errno(libc::ENOSPC));
+        for (written, began, expected) in [
+            (Ok(10), None, vec![]),
+            (Ok(4), Some(104), vec![(104, 6)]),
+            (Ok(0), Some(100), vec![(100, 10)]),
+            (refused(), Some(100), vec![(100, 10)]),
+            (refused(), Some(50), vec![(100, 10), (50, 10)]),
+            (refused(), None, vec![(100, 10)]),
+        ] {
+            assert_eq!(not_taken(&written, 100, 10, began), expected);
+        }
+    }
 
     /// Another transport, or jjfsd's own work, goes on with the workspace.
     #[test]
@@ -347,7 +878,7 @@ mod tests {
             owner: UserContext::new(1, 1),
         };
         let workspace = tree.open(runtime.handle()).unwrap();
-        let (mounted, _over) = MountedWorkspace::new(workspace.clone());
+        let (mounted, _over) = MountedWorkspace::new(workspace.clone(), Arc::new(Told::default()));
         mounted.connection_ended();
         let op = OpContext::new(UserContext::new(1, 1));
         let Reply::Pending(listing) =
@@ -398,7 +929,10 @@ mod tests {
                 times: Some(Arc::new(CleanTimes::open(state_dir.path()))),
                 owner: op().user,
             };
-            let (mounted, _over) = MountedWorkspace::new(tree.open(runtime.handle()).unwrap());
+            let (mounted, _over) = MountedWorkspace::new(
+                tree.open(runtime.handle()).unwrap(),
+                Arc::new(Told::default()),
+            );
             Self {
                 runtime,
                 cas,
@@ -508,7 +1042,10 @@ mod tests {
             times: None,
             owner,
         };
-        let (mounted, _over) = MountedWorkspace::new(tree.open(runtime.handle()).unwrap());
+        let (mounted, _over) = MountedWorkspace::new(
+            tree.open(runtime.handle()).unwrap(),
+            Arc::new(Told::default()),
+        );
         let op = OpContext::new(owner);
         let flags = OpenFlags::new(libc::O_RDONLY);
         let found = mounted.lookup(&op, InodeId::ROOT, "a".as_ref()).wait();

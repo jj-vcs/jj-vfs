@@ -757,6 +757,25 @@ impl Workspace {
         }
     }
 
+    /// Where the last write to the file `ino` ended, or began if it was
+    /// refused; `None` if it was refused before that, or somebody has asked.
+    /// For an append that may be elsewhere than the kernel thinks.
+    pub fn take_written_to(&self, ino: InodeId) -> Option<u64> {
+        let Some(Node::File(state)) = self.states.node(ino) else {
+            return None;
+        };
+        state.take_written_to().ok()?
+    }
+
+    /// The inode of `name` in `parent`, if that is here.
+    pub fn inode_of(&self, parent: InodeId, name: &OsStr) -> Option<InodeId> {
+        let Some(Node::Directory(state)) = self.states.node(parent) else {
+            return None;
+        };
+        let found = state.find(parent, name).ok()??;
+        Some(found.0)
+    }
+
     /// Makes all changes or none, and answers with what the file shows then.
     pub fn setattr(
         self: &Arc<Self>,
@@ -1070,6 +1089,13 @@ impl Workspace {
     /// See [`Self::handles`].
     pub(super) fn mappable(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
         self.mappable.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a program may change the file `ino` through a mapping. When the
+    /// last handle that allows it is released, the kernel has written back all
+    /// that was stored.
+    pub fn may_be_mapped(&self, ino: InodeId) -> bool {
+        self.mappable().values().any(|mapped| *mapped == ino)
     }
 
     /// Before the answer, so that who waits for the kernel to write back finds

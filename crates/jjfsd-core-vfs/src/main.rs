@@ -374,7 +374,8 @@ fn serve(
     }
 
     let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
-    let (mounted, session_over) = MountedWorkspace::new(workspace.clone());
+    let (mounted, session_over) =
+        MountedWorkspace::new(workspace.clone(), Arc::new(Kernel(invalidator.clone())));
     let session = match *state {
         State::ReadOnly(_) => Session::mount(
             Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),

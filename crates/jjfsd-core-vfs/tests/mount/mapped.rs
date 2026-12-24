@@ -25,6 +25,7 @@ use std::process::Child;
 use std::process::ChildStdin;
 use std::process::ChildStdout;
 use std::process::Command;
+use std::process::Output;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -675,4 +676,182 @@ fn a_full_disk_refuses_the_checkout_and_costs_no_store() {
     let output = script.join().unwrap().0.unwrap();
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(said.contains("DONE"), "{output:?}");
+}
+
+/// With the file `$2` that has nothing in it yet, so each page needs room on
+/// the disk of the state directory `$1`. All through one handle: whoever closes
+/// one has the kernel write back all that is stored in the file.
+const WRITE_AND_STORE: &str = r#"
+import errno, mmap, os, sys, time
+state, path = sys.argv[1:]
+f = os.open(path, os.O_RDWR | os.O_CREAT)
+os.ftruncate(f, 100 << 10)
+m = mmap.mmap(f, 0)
+page = lambda n: os.pread(f, 4, n << 12)
+assert page(10) == bytes(4)
+m[0:4] = b"KEPT"
+fill = os.open(state + "/fill", os.O_WRONLY | os.O_CREAT)
+def refused(write):
+    try:
+        write()
+    except OSError as error:
+        return error.errno == errno.ENOSPC
+    return False
+while not refused(lambda: os.write(fill, bytes(4096))):
+    pass
+assert refused(lambda: os.pwrite(f, b"LOST", 10 << 12)), "it was written"
+time.sleep(1)
+assert os.fstat(f).st_size == 100 << 10
+assert page(0) == b"KEPT", page(0)
+os.ftruncate(fill, 0)
+m.flush()
+direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
+room = mmap.mmap(-1, 4096)
+os.readv(direct, [room])
+assert room[0:4] == b"KEPT", ("jjfsd has", room[0:4])
+print("DONE")
+"#;
+
+/// The refused write goes to the page that has a store. If `CLOSES`, the
+/// program has closed the file by then, and only the mapping is left. Python's
+/// own `mmap` would keep a descriptor.
+const WRITE_AND_STORE_IN_A_PAGE: &str = r#"
+import ctypes, errno, os, sys, time
+state, path = sys.argv[1:]
+LENGTH = 100 << 10
+f = os.open(path, os.O_RDWR | os.O_CREAT)
+os.ftruncate(f, LENGTH)
+libc = ctypes.CDLL(None, use_errno=True)
+word, size, number = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
+libc.mmap.restype = word
+libc.mmap.argtypes = [word, size, number, number, number, ctypes.c_long]
+libc.msync.argtypes = [word, size, number]
+PROT_READ_WRITE, MAP_SHARED, MS_SYNC = 3, 1, 4
+m = libc.mmap(None, LENGTH, PROT_READ_WRITE, MAP_SHARED, f, 0)
+stored = lambda: ctypes.string_at(m + 2000, 4)
+assert stored() == bytes(4)
+if CLOSES:
+    os.close(f)
+writer = os.open(path, os.O_WRONLY)
+ctypes.memmove(m + 2000, b"KEPT", 4)
+fill = os.open(state + "/fill", os.O_WRONLY | os.O_CREAT)
+def refused(write):
+    try:
+        write()
+    except OSError as error:
+        return error.errno == errno.ENOSPC
+    return False
+while not refused(lambda: os.write(fill, bytes(4096))):
+    pass
+assert refused(lambda: os.pwrite(writer, b"LOST", 0)), "it was written"
+time.sleep(1)
+assert stored() == b"KEPT", ("the program sees", stored())
+os.ftruncate(fill, 0)
+assert libc.msync(m, LENGTH, MS_SYNC) == 0, ctypes.get_errno()
+direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
+import mmap
+room = mmap.mmap(-1, 4096)
+os.readv(direct, [room])
+assert room[2000:2004] == b"KEPT", ("jjfsd has", room[2000:2004])
+print("DONE")
+"#;
+
+/// Three write-backs of page 0 are refused, then there is room.
+const STORE_AGAIN: &str = r#"
+import errno, mmap, os, sys, time
+state, path = sys.argv[1:]
+f = os.open(path, os.O_RDWR | os.O_CREAT)
+os.ftruncate(f, 100 << 10)
+m = mmap.mmap(f, 0)
+assert m[0:4] == bytes(4)
+fill = os.open(state + "/fill", os.O_WRONLY | os.O_CREAT)
+def refused(write):
+    try:
+        write()
+    except OSError as error:
+        return error.errno == errno.ENOSPC
+    return False
+while not refused(lambda: os.write(fill, bytes(4096))):
+    pass
+for text in b"LOST", b"PAST", b"KEPT":
+    m[0:4] = text
+    assert refused(m.flush), "msync has no error"
+end = time.monotonic() + 1
+while time.monotonic() < end:
+    assert m[0:4] == b"KEPT", ("the program sees", m[0:4])
+    assert os.pread(f, 4, 0) == b"KEPT", ("others see", os.pread(f, 4, 0))
+    time.sleep(0.05)
+os.ftruncate(fill, 0)
+m[4:8] = b"MORE"
+m.flush()
+direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
+room = mmap.mmap(-1, 4096)
+os.readv(direct, [room])
+assert room[0:8] == b"KEPTMORE", ("jjfsd has", room[0:8])
+print("DONE")
+"#;
+
+/// `$1` to `$3` are the state directory, the mount and the program.
+const FULL_DISK_AND_A_WRITE: &str = r#"
+state=$1; mount=$2; program=$3; shift 3
+mkdir -p "$state"; mount -t tmpfs -o size=1m tmpfs "$state" || exit 77
+"$@" & pid=$!
+for _ in $(seq 300); do mountpoint -q "$mount" && break; sleep 0.1; done
+python3 -c "$program" "$state" "$mount/sparse"
+kill -9 $pid; wait $pid 2> /dev/null; umount -l "$mount"
+"#;
+
+/// Runs `program` in a namespace with a state directory of 1 MiB. `None` if
+/// there can be no such mount here.
+fn on_a_small_disk(program: &str) -> Option<Output> {
+    if !can_mount() {
+        return None;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let jjfsd = command(&place, &server);
+    let mut namespace = Command::new("unshare");
+    namespace
+        .args(["-rm", "--propagation", "slave"])
+        .args(["bash", "-c", FULL_DISK_AND_A_WRITE, "-"])
+        .args([place.state(), place.mount()])
+        .arg(program)
+        .arg(jjfsd.get_program())
+        .args(jjfsd.get_args());
+    let output = within(PATIENCE, move || namespace.output()).0.unwrap();
+    if output.status.code() == Some(77) {
+        eprintln!("skipped: {output:?}");
+        assert!(std::env::var_os("JJ_VFS_REQUIRE_E2E").is_none());
+        return None;
+    }
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(said.contains("DONE"), "{output:?}");
+    Some(output)
+}
+
+/// If the kernel forgot more than the page of the refused write, it would throw
+/// the store away: there is no room for it either.
+#[test]
+fn a_write_that_a_full_disk_refuses_costs_no_store_elsewhere_in_the_file() {
+    on_a_small_disk(WRITE_AND_STORE);
+}
+
+#[test]
+fn a_write_that_a_full_disk_refuses_costs_no_store_in_its_page() {
+    for closes in ["False", "True"] {
+        on_a_small_disk(&format!("CLOSES = {closes}\n{WRITE_AND_STORE_IN_A_PAGE}"));
+    }
+}
+
+/// As on a local file system: the program keeps what it stored, and all of it
+/// arrives once it stores more there.
+#[test]
+fn a_store_that_a_full_disk_refuses_arrives_with_the_next_one() {
+    let Some(output) = on_a_small_disk(STORE_AGAIN) else {
+        return;
+    };
+    // Without RUST_LOG, so this is what everybody gets.
+    let log = String::from_utf8_lossy(&output.stderr);
+    let named = |line: &&str| line.contains("could not be written") && line.contains("sparse");
+    assert_eq!(log.lines().filter(named).count(), 1, "{log}");
 }

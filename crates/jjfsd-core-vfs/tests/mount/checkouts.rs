@@ -485,7 +485,7 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     fs::write(&path, "one").unwrap();
 
     daemon.ask_to_drop_big_0();
-    std::thread::sleep(Duration::from_millis(700));
+    daemon.wait_until_it_sends_big_0();
     daemon.kill();
     fs::write(&path, "two").unwrap();
     daemon.start_again();
@@ -496,7 +496,7 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     assert_eq!(after, r#"{"a.txt": ("two", false)}"#);
 
     daemon.ask_to_drop_big_0();
-    std::thread::sleep(Duration::from_millis(700));
+    daemon.wait_until_it_sends_big_0();
     daemon.freeze();
     let (write, file) = (Instant::now(), path.clone());
     let (written, _) = within(PATIENCE, move || fs::write(file, "three"));
@@ -853,10 +853,16 @@ struct HeldUp {
     read: mpsc::Receiver<std::io::Result<String>>,
 }
 
+fn shows_the_name_new(dir: &Path) -> bool {
+    let mut entries = fs::read_dir(dir).unwrap();
+    entries.any(|entry| entry.unwrap().file_name() == "new")
+}
+
 fn held_up() -> HeldUp {
     let base = Tree::new().file("a.txt", "alpha").file("b.txt", "beta");
     let mut server = Server::new(&base);
     let next = Tree::new().file("a.txt", "another").file("b.txt", "beta");
+    let next = next.file("new", "");
     let root = next.load(&server.daemon.fake);
     let place = Place::new();
     // The limit is the 30 s of the program.
@@ -887,6 +893,12 @@ fn held_up() -> HeldUp {
         tokio::time::timeout(Duration::from_secs(1), answer).await
     });
     assert!(answered.is_err(), "{answered:?}");
+    // A write before the new tree is there would be a change that refuses this
+    // checkout.
+    while !shows_the_name_new(&place.mount()) {
+        assert!(Instant::now() < deadline, "the new tree does not come");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     fs::write(place.mount().join("b.txt"), "meanwhile").unwrap();
     HeldUp {
         server,

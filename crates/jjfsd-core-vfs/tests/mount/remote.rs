@@ -18,12 +18,16 @@
 //! does ([`RemoteDaemon::ask`], [`RemoteDaemon::ask_to_drop_big_0`]).
 
 use std::fs;
+use std::fs::File;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -34,13 +38,19 @@ use tempfile::TempDir;
 
 use crate::checkouts::checkout;
 use crate::fixture::Tree;
+use crate::snapshots::PATIENCE;
 use crate::snapshots::reported;
 use crate::snapshots::snapshot;
+use crate::subject::Place;
 use crate::subject::Server;
+use crate::subject::Which;
+use crate::subject::can_mount;
+use crate::subject::stop;
 
 const DIRECTORY: &str = "JJFSD_TEST_FAKE_DAEMON_DIR";
 const CHUNK_DELAY: &str = "JJFSD_TEST_FAKE_DAEMON_CHUNK_DELAY_MS";
 const STORE_DELAY: &str = "JJFSD_TEST_FAKE_DAEMON_STORE_DELAY_MS";
+const ATTACH_DELAY: &str = "JJFSD_TEST_FAKE_DAEMON_ATTACH_DELAY_MS";
 const CHUNK: usize = 64 << 10;
 
 /// The size of each of the files `big-0` to `big-3`.
@@ -73,6 +83,10 @@ fn the_process() {
         let delay = Duration::from_millis(delay.parse().unwrap());
         *server.daemon.fake.write_answer_delay.lock().unwrap() = delay;
     }
+    if let Ok(delay) = std::env::var(ATTACH_DELAY) {
+        let delay = Duration::from_millis(delay.parse().unwrap());
+        *server.daemon.fake.attach_delay.lock().unwrap() = delay;
+    }
     if let Ok(delay) = std::env::var(CHUNK_DELAY) {
         let fake = &server.daemon.fake;
         *fake.read_chunk.lock().unwrap() = Some(CHUNK);
@@ -87,8 +101,13 @@ fn the_process() {
     let mut session = None;
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
-        while let Ok(newer) = server.daemon.sessions.try_recv() {
-            session = Some(newer);
+        while let Ok(mut newer) = server.daemon.sessions.try_recv() {
+            // The fake passes the attach on after its answer. A request before
+            // that answer would make jjfsd break the stream.
+            let attach = async { tokio::time::timeout(PATIENCE, newer.from_client.recv()).await };
+            if let Ok(Some(_)) = server.runtime.block_on(attach) {
+                session = Some(newer);
+            }
         }
         if let Some(session) = &mut session
             && fs::remove_file(directory.join("ask")).is_ok()
@@ -103,7 +122,24 @@ fn the_process() {
             && fs::remove_file(directory.join("ask-to-drop")).is_ok()
         {
             let root = tree().without("big-0").load(&server.daemon.fake);
-            let answer = match checkout(&server, session, &root, Some(0), &["big-0"]) {
+            let reads = || {
+                let is_one =
+                    |call: &&String| call.starts_with("read_file") && call.ends_with("big-0");
+                server.daemon.fake.seen().iter().filter(is_one).count()
+            };
+            let (before, over) = (reads(), AtomicBool::new(false));
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while reads() == before && !over.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    fs::write(directory.join("sends-big-0"), "").unwrap();
+                });
+                let result = checkout(&server, session, &root, Some(0), &["big-0"]);
+                over.store(true, Ordering::SeqCst);
+                result
+            });
+            let answer = match result {
                 Ok(()) => "checked out".to_owned(),
                 Err(error) => format!("error: {}", error.message),
             };
@@ -118,7 +154,7 @@ fn reply(directory: &Path, answer: &str) {
 }
 
 pub struct RemoteDaemon {
-    process: Child,
+    process: Mutex<Child>,
     dir: TempDir,
     delay: Option<(&'static str, Duration)>,
 }
@@ -134,12 +170,17 @@ impl RemoteDaemon {
         Self::start_with(Some((STORE_DELAY, delay)))
     }
 
+    /// It takes `delay` to look at a new stream of a jjfsd.
+    pub fn slow_to_attach(delay: Duration) -> Self {
+        Self::start_with(Some((ATTACH_DELAY, delay)))
+    }
+
     fn start_with(delay: Option<(&'static str, Duration)>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let process = Self::spawn(&dir, delay);
         Self {
-            process,
+            process: Mutex::new(process),
             dir,
             delay,
         }
@@ -147,20 +188,23 @@ impl RemoteDaemon {
 
     fn spawn(dir: &TempDir, delay: Option<(&str, Duration)>) -> Child {
         let _ = fs::remove_file(dir.path().join("daemon.sock"));
+        let log = File::create(dir.path().join("log")).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "remote::the_process"])
+            .args(["--exact", "remote::the_process", "--nocapture"])
             .env(DIRECTORY, dir.path())
             // A killed process leaves its files behind: here they go with us.
             .env("TMPDIR", dir.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null());
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
         if let Some((what, delay)) = delay {
             command.env(what, delay.as_millis().to_string());
         }
-        let process = command.spawn().unwrap();
+        let mut process = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while !dir.path().join("daemon.sock").exists() {
+            assert_runs(&mut process, dir);
             assert!(Instant::now() < deadline, "no fake jj-daemon");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -173,12 +217,13 @@ impl RemoteDaemon {
 
     /// `kill -9`.
     pub fn kill(&mut self) {
-        self.process.kill().unwrap();
-        self.process.wait().unwrap();
+        let process = self.process.get_mut().unwrap();
+        process.kill().unwrap();
+        process.wait().unwrap();
     }
 
     pub fn start_again(&mut self) {
-        self.process = Self::spawn(&self.dir, self.delay);
+        *self.process.get_mut().unwrap() = Self::spawn(&self.dir, self.delay);
     }
 
     /// Makes it ask jjfsd for a snapshot.
@@ -191,7 +236,19 @@ impl RemoteDaemon {
     /// is to stay. Every change is kept.
     pub fn ask_to_drop_big_0(&self) {
         let _ = fs::remove_file(self.dir.path().join("answer"));
+        let _ = fs::remove_file(self.dir.path().join("sends-big-0"));
         fs::write(self.dir.path().join("ask-to-drop"), "").unwrap();
+    }
+
+    /// Waits until jjfsd has asked for `big-0` for that checkout.
+    pub fn wait_until_it_sends_big_0(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.dir.path().join("sends-big-0").exists() {
+            assert_runs(&mut self.process.lock().unwrap(), &self.dir);
+            assert!(Instant::now() < deadline, "nobody reads big-0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!self.dir.path().join("answer").exists(), "it was too fast");
     }
 
     /// What came back: the files with their bytes, or the error.
@@ -201,23 +258,54 @@ impl RemoteDaemon {
             if let Ok(answer) = fs::read_to_string(self.dir.path().join("answer")) {
                 return answer;
             }
+            assert_runs(&mut self.process.lock().unwrap(), &self.dir);
             assert!(Instant::now() < deadline, "no answer to a snapshot");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
+    fn pid(&self) -> Pid {
+        Pid::from_child(&self.process.lock().unwrap())
+    }
+
     pub fn freeze(&self) {
-        kill_process(Pid::from_child(&self.process), Signal::STOP).unwrap();
+        kill_process(self.pid(), Signal::STOP).unwrap();
     }
 
     pub fn thaw(&self) {
-        kill_process(Pid::from_child(&self.process), Signal::CONT).unwrap();
+        kill_process(self.pid(), Signal::CONT).unwrap();
     }
 }
 
 impl Drop for RemoteDaemon {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        // A failed test may have panicked with the lock held.
+        let process = self.process.get_mut().unwrap_or_else(|e| e.into_inner());
+        let _ = process.kill();
+        let _ = process.wait();
     }
+}
+
+/// Fails with the output of the process if it has ended.
+fn assert_runs(process: &mut Child, dir: &TempDir) {
+    if let Some(status) = process.try_wait().unwrap() {
+        let log = fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+        panic!("the fake jj-daemon ended: {status}\n{log}");
+    }
+}
+
+/// jj-daemon answers the attach before it asks for anything. A test that asks
+/// just when a jjfsd comes back must not break that.
+#[test]
+fn a_request_waits_until_jjfsd_has_attached() {
+    if !can_mount() {
+        return;
+    }
+    let daemon = RemoteDaemon::slow_to_attach(Duration::from_millis(500));
+    daemon.ask();
+    let place = Place::new();
+    let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
+    let ours = place.start_command(Which::CoreVfs, command.arg("--writable"));
+    assert_eq!(daemon.answer(), "{}");
+    stop(ours);
 }

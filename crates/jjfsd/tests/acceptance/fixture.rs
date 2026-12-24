@@ -18,6 +18,8 @@
 //! its objects in the fake and returns the root tree id, which a subject
 //! mounts or checks out. Ids are made up from the content, so loading the
 //! same tree twice gives the same id.
+//! A file or a symlink has the id that the fake gives to an upload of the same
+//! content, as with the real jj-daemon.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +30,7 @@ use jjfsd_proto::v1alpha::TreeRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
 
 use crate::grpc_common::Fake;
+use crate::grpc_common::id_of;
 
 /// What a tree holds at a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,7 +170,7 @@ fn store(dir: &Dir, fake: &Fake) -> Vec<u8> {
     for (name, leaf) in &dir.leaves {
         let kind = match leaf {
             Entry::File { bytes, executable } => {
-                let file_id = id("file", bytes);
+                let file_id = id_of(bytes);
                 fake.files
                     .lock()
                     .unwrap()
@@ -179,7 +182,7 @@ fn store(dir: &Dir, fake: &Fake) -> Vec<u8> {
                 })
             }
             Entry::Symlink { target } => {
-                let symlink_id = id("symlink", target.as_bytes());
+                let symlink_id = id_of(target.as_bytes());
                 fake.symlinks
                     .lock()
                     .unwrap()
@@ -198,20 +201,19 @@ fn store(dir: &Dir, fake: &Fake) -> Vec<u8> {
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let encoded: Vec<u8> = format!("{entries:?}").into_bytes();
-    let tree_id = id("tree", &encoded);
+    let tree_id = tree_id_of(&encoded);
     fake.trees.lock().unwrap().insert(tree_id.clone(), entries);
     tree_id
 }
 
-/// A made-up content id: the kind, then FNV-1a of the bytes. Only the fake
-/// reads it.
-fn id(kind: &str, bytes: &[u8]) -> Vec<u8> {
+/// A made-up id: FNV-1a of the bytes. Only the fake reads it.
+fn tree_id_of(bytes: &[u8]) -> Vec<u8> {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{kind}-{hash:016x}-{}", bytes.len()).into_bytes()
+    format!("tree-{hash:016x}-{}", bytes.len()).into_bytes()
 }
 
 /// The committed `.gitignore` of [`workspace_tree`].
@@ -233,5 +235,5 @@ pub fn workspace_tree() -> Tree {
 
 /// The id the fake serves a file with `bytes` under.
 pub fn file_id(bytes: &[u8]) -> Vec<u8> {
-    id("file", bytes)
+    id_of(bytes)
 }

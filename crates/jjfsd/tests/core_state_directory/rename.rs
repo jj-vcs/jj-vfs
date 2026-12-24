@@ -29,6 +29,8 @@ pub(super) trait Side {
     fn delete(&self, path: &str);
     /// The errno, or 0.
     fn mv(&self, from: &str, to: &str, flags: RenameFlags) -> i32;
+    /// The errno, or 0.
+    fn ln(&self, from: &str, to: &str) -> i32;
     fn number(&self, path: &str) -> u64;
     fn view(&self) -> Shown;
     fn hidden(&self, path: &str) -> bool;
@@ -66,6 +68,10 @@ impl Side for Mount {
         let (name, new_name) = (name.as_ref(), new_name.as_ref());
         let done = self.fs.rename(owner(), dir, name, new_dir, new_name, flags);
         code(done, |error| error.errno())
+    }
+
+    fn ln(&self, from: &str, to: &str) -> i32 {
+        code(self.link(from, to).map(drop), |error| error.errno())
     }
 
     fn number(&self, path: &str) -> u64 {
@@ -116,6 +122,12 @@ impl Side for Target {
         code(self.rename(from, to, flags), |error| error.errno())
     }
 
+    fn ln(&self, from: &str, to: &str) -> i32 {
+        code(self.link(self.ino(from), to).map(drop), |error| {
+            error.errno()
+        })
+    }
+
     fn number(&self, path: &str) -> u64 {
         core_vfs_reimpl::types::INodeNo::from(self.ino(path)).as_u64()
     }
@@ -138,6 +150,12 @@ impl Target {
         let ((dir, name), (new_dir, new_name)) = (self.split(from), self.split(to));
         let ws = &self.workspace;
         wait(ws.rename(&self.op, dir, name, new_dir, new_name, flags))
+    }
+
+    pub(super) fn link(&self, ino: InodeId, to: &str) -> VfsResult<InodeId> {
+        let (dir, name) = self.split(to);
+        let linked = wait(self.workspace.link(&self.op, ino, dir, name))?;
+        Ok(linked.attr.ino)
     }
 }
 
@@ -278,6 +296,9 @@ fn populated() -> Vec<Vec<u8>> {
         fn make_link(&self, _: &str, _: &str) {}
         fn delete(&self, _: &str) {}
         fn mv(&self, _: &str, _: &str, _: RenameFlags) -> i32 {
+            0
+        }
+        fn ln(&self, _: &str, _: &str) -> i32 {
             0
         }
         fn number(&self, _: &str) -> u64 {

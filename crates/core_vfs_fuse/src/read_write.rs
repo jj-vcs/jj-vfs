@@ -15,8 +15,10 @@
 //! Serves a file system for reading and writing.
 //!
 //! * **Reads** are those of [`ReadOnly`], with its waits and handles.
-//! * **The kernel caches nothing** by default ([`ReadWrite::new`]), so it needs
-//!   no invalidation. **Or it keeps every answer**
+//! * **The kernel caches nothing** by default ([`ReadWrite::new`]) that the
+//!   next open shows. A descriptor that stays open keeps the pages it has read,
+//!   so a change that the kernel did not make needs an invalidation of the
+//!   inode to be seen there. **Or it keeps every answer**
 //!   ([`ReadWrite::invalidated`]), but never an error, and the file system says
 //!   what else changed.
 //! * **What is not implemented is refused** with `EROFS`, one operation at a

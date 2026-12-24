@@ -73,9 +73,10 @@
 //!   exists: a call that names it, and a listing, fail with the store's error
 //!   (`EIO`), never as if it were absent, and tries the read again, whatever
 //!   the error was. Every other name goes on working: a call about one tries
-//!   again only `FAILURE_HOLD` after the last failure, since the read is of the
-//!   whole tree and may take a deadline. While a `.gitignore` is missing, every
-//!   call tries: its rules are about the other names.
+//!   again only `FAILURE_HOLD` after the last failure, or later if that read
+//!   took longer, since it is of the whole tree and may take a deadline. While
+//!   a `.gitignore` is missing, every call tries: its rules are about the other
+//!   names.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -2409,7 +2410,10 @@ impl JjDirectory {
     ) -> VfsResult<()> {
         // Taken before anything can return, so it never outlives its rename.
         // A rollback gives the old entry its name back: nothing was replaced.
-        let replaced = (self.replaced.take()).filter(|old| !rollback && old.name == name);
+        let replaced = self
+            .replaced
+            .take()
+            .filter(|old| !rollback && old.name == name);
         #[cfg(feature = "test-hooks")]
         if FAIL_ADD_CHILD.with(std::cell::Cell::get) || trips(&FAIL_NTH_ADD_CHILD) {
             return Err(VfsError::internal("add_child fails (test hook)").with_errno(libc::EIO));

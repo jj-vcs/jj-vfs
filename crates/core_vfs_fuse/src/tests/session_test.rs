@@ -41,7 +41,10 @@ fn an_error_that_ended_the_session_reaches_the_caller_with_its_errno() {
         let mut session = fs.mount(&at, &config(1));
         let (done, finished) = mpsc::channel();
         let real = std::mem::replace(&mut session.finished, finished);
-        fusermount("-u", &at.path);
+        // Lazily: a program may look at the new mount, as a test of a dead
+        // mount does at every mount with the numbers of its own, and then a
+        // plain unmount fails with EBUSY. The session ends once it lets go.
+        fusermount("-uz", &at.path);
         real.recv_timeout(PATIENCE).unwrap().unwrap();
         let error = errno.map_or_else(|| io::Error::other("x"), io::Error::from_raw_os_error);
         done.send(Err(error)).unwrap();

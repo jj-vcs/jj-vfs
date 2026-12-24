@@ -94,12 +94,26 @@ pub fn mount_entry(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Runs `fusermount3`, and fails the test if it has not ended after
+/// [`PATIENCE`] (killed then, so that it does not outlive the test).
 pub fn fusermount(flags: &str, mountpoint: &Path) {
-    let status = Command::new("fusermount3")
+    let mut helper = Command::new("fusermount3")
         .arg(flags)
         .arg(mountpoint)
-        .status()
+        .spawn()
         .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let status = loop {
+        if let Some(status) = helper.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            panic!("fusermount3 {flags} has not ended after {PATIENCE:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert!(status.success(), "fusermount3 {flags} failed: {status}");
 }
 

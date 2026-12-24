@@ -19,6 +19,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -257,17 +258,23 @@ fn the_state_directory_stays_locked_until_the_process_ends() {
     assert_eq!(exit_within(&mut jjfsd, SOON).code(), Some(0));
 }
 
-/// Stops ours with `--shutdown-wait 0` and a helper that runs `unmount` instead
-/// of unmounting. Returns the exit status, the log and the helper's directory.
-fn stop_with_helper(unmount: &str) -> (Option<i32>, String, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let helper = dir.path().join("helper");
+/// A `fusermount3` in `dir` that runs `unmount` instead of unmounting.
+fn write_helper(dir: &Path, unmount: &str) -> PathBuf {
+    let helper = dir.join("helper");
     let script =
         format!("#!/bin/sh\ncase \"$1\" in -u) {unmount} ;; esac\nexec fusermount3 \"$@\"\n");
     // Written by another process, or a fork of ours could hold it open.
     let mut write = Command::new("sh");
     write.args(["-c", r#"printf %s "$1" > "$0" && chmod +x "$0""#]);
     assert!(output_of(write.arg(&helper).arg(script)).status.success());
+    helper
+}
+
+/// Stops ours with `--shutdown-wait 0` and a helper that runs `unmount` instead
+/// of unmounting. Returns the exit status, the log and the helper's directory.
+fn stop_with_helper(unmount: &str) -> (Option<i32>, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let helper = write_helper(dir.path(), unmount);
 
     let server = Server::new(&Tree::new().file("a.txt", "alpha"));
     let place = Place::new();
@@ -318,6 +325,98 @@ fn a_helper_that_does_not_unmount_is_an_error() {
         let advice = "remove it with: fusermount3 -uz";
         assert!(log.contains(advice), "{unmount}: {log}");
     }
+}
+
+/// The unmount went well, but nobody may look at the path for a moment. Then it
+/// is not known whose mount is there, so nobody is told to remove it, and there
+/// is nothing to wait for beyond the programs.
+#[test]
+fn a_look_that_fails_after_the_unmount_gives_no_advice() {
+    if !can_mount() || rustix::process::getuid().is_root() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let other_server = Server::new(&Tree::new().file("b.txt", "beta"));
+    for replaced in [false, true] {
+        let place = Place::new();
+        let mount = place.mount();
+        let helper = tempfile::tempdir().unwrap();
+        let closed = helper.path().join("helper.closed");
+        let path = write_helper(
+            helper.path(),
+            &format!(
+                "fusermount3 \"$@\"; rc=$?; chmod 000 '{0}'; : > \"$0.closed\"; (sleep 1; chmod \
+                 700 '{0}') >/dev/null 2>&1 & exit $rc",
+                mount.parent().unwrap().display()
+            ),
+        );
+        let mut command = place.command(Which::CoreVfs, &server);
+        command
+            .args(["--shutdown-wait", "5"])
+            .env("FUSERMOUNT_PATH", path);
+        let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
+        let file = File::open(mount.join("a.txt")).unwrap();
+        let start = Instant::now();
+        jjfsd.sigterm();
+        while !closed.exists() || fs::metadata(&mount).is_err() {
+            assert!(start.elapsed() < SOON, "the helper did not run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let other_state = tempfile::tempdir().unwrap();
+        let other = replaced.then(|| {
+            let mut command =
+                place.command_with_state(Which::CoreVfs, &other_server, other_state.path());
+            place.start_command(Which::CoreVfs, &mut command)
+        });
+        let status = exit_within(&mut jjfsd, Duration::from_secs(40));
+        let took = start.elapsed();
+        eprintln!("MEASURED SIGTERM, a wait of 5 s, no look at the path: {took:?}");
+        let log = place.log();
+        drop(file);
+        if let Some(other) = other {
+            let theirs = fs::read(mount.join("b.txt"));
+            stop(other);
+            assert_eq!(theirs.unwrap(), b"beta");
+        }
+        assert!(!log.contains("remove it with"), "{replaced}: {log}");
+        assert_eq!(status.code(), Some(0), "{replaced}: {log}");
+        assert!(took < Duration::from_secs(15), "{replaced}: {took:?}");
+    }
+}
+
+/// The connection dies during a stop, and the unmount fails. The mount is still
+/// there then, so the process may not end before it has removed it.
+#[test]
+fn a_mount_that_dies_during_the_stop_is_removed() {
+    if !can_mount() || rustix::process::getuid().is_root() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let place = Place::new();
+    let helper = tempfile::tempdir().unwrap();
+    // Slow the second time: whoever does not wait for it is gone by then.
+    let path = write_helper(
+        helper.path(),
+        "if [ -e \"$0.ran\" ]; then sleep 1; exec fusermount3 \"$@\"; fi; : > \"$0.ran\"; echo 1 \
+         > \"$(cat \"$0.abort\")\"; exit 1",
+    );
+    let mut command = place.command(Which::CoreVfs, &server);
+    command
+        .args(["--shutdown-wait", "0"])
+        .env("FUSERMOUNT_PATH", path);
+    let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    let abort = connection_file(&place.mount(), "abort");
+    fs::write(helper.path().join("helper.abort"), abort.to_str().unwrap()).unwrap();
+    jjfsd.sigterm();
+    let status = exit_within(&mut jjfsd, SOON);
+    let left = mounted_source(&place.mount());
+    if left.is_some() {
+        output_of(Command::new("fusermount3").arg("-uz").arg(place.mount()));
+    }
+    let log = place.log();
+    assert!(helper.path().join("helper.ran").exists(), "{log}");
+    assert_eq!(left, None, "{log}");
+    assert_eq!(status.code(), Some(0), "{log}");
 }
 
 #[test]

@@ -31,6 +31,7 @@ use crate::invalidate::Invalidator;
 use crate::invalidate::KernelCache;
 use crate::operations::Operations;
 use crate::own_mount::OwnMount;
+use crate::own_mount::Whereabouts;
 use crate::passthrough::BackedOpens;
 use crate::passthrough::Passthrough;
 use crate::reply::Replies;
@@ -56,6 +57,21 @@ pub struct Session {
     finished: mpsc::Receiver<io::Result<()>>,
     /// The kernel refused the unmount, so the session goes on.
     unmount_refused: bool,
+}
+
+/// What [`Session::detach`] knows about the mount. In each case
+/// [`Session::join`] comes next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detached {
+    /// It has left the tree. What is mounted at the path from then on is
+    /// someone else's, and this session never touches it.
+    Gone,
+    /// The connection is dead, and the mount may still be there. `join` removes
+    /// it, so do not end the process before.
+    Dead,
+    /// The unmount was not refused, but a look at the path failed. Nobody knows
+    /// whose mount is there, if there is one. Programs may still use ours.
+    Unknown,
 }
 
 /// Detaches the invalidator when the session thread ends, also by a panic.
@@ -186,20 +202,27 @@ impl Session {
     /// if nobody else has, and does not wait for programs that still use it.
     /// Follow it with [`Session::join`].
     ///
-    /// True if the mount is known to be gone. What is mounted at the path from
-    /// then on is someone else's, and this session never touches it. False if
-    /// the connection is dead and the mount may still be there: `join` removes
-    /// it then. After an error the session goes on.
-    pub fn detach(&mut self) -> Result<bool, TransportError> {
+    /// The kernel and `fusermount3` unmount by path. This looks right before
+    /// whether ours is there, but one that someone puts in its place after that
+    /// look goes instead.
+    ///
+    /// After an error the session goes on, and the mount may still be there.
+    /// Call this again to try again: dropping the session does not unmount or
+    /// clean up then.
+    pub fn detach(&mut self) -> Result<Detached, TransportError> {
         let detached = self.take_out();
         self.unmount_refused = detached.is_err();
         detached
     }
 
     /// See [`Self::detach`].
-    fn take_out(&mut self) -> Result<bool, TransportError> {
+    fn take_out(&mut self) -> Result<Detached, TransportError> {
         let Some(mount) = &self.mount else {
-            return Ok(true);
+            return Ok(Detached::Gone);
+        };
+        let left_behind = |source| TransportError::LeftBehind {
+            path: mount.path().to_owned(),
+            source,
         };
         let mut taken_out = false;
         let refused = match mount.is_on_top() {
@@ -209,30 +232,36 @@ impl Session {
                 result.err().map(TransportError::Unmount)
             }
             Ok(false) => None,
-            Err(source) => Some(TransportError::LeftBehind {
-                path: mount.path().to_owned(),
-                source,
-            }),
+            Err(source) => Some(left_behind(source)),
         };
         // Someone else may have been faster, and then a refusal is no error:
         // whoever still uses the mount is waited for all the same. And what
         // comes to this path from now on is not ours, whatever its numbers.
-        let still_there = mount.is_still_on_top(taken_out);
-        if let Ok(false) = still_there {
+        let now = mount.whereabouts(taken_out);
+        if let Ok(Whereabouts::Gone) = now {
             self.mount = None;
-            return Ok(true);
+            return Ok(Detached::Gone);
         }
-        // A helper can report a success that was none. Waiting for the session
-        // would then never end.
-        let refused = match (refused, still_there) {
-            (None, Ok(true)) => Some(TransportError::Unmount(io::Error::other(
+        if !mount.connection().is_alive() {
+            return Ok(Detached::Dead);
+        }
+        match (refused, now) {
+            // Nobody saw whose mount is at the path, so this is not an error
+            // that asks for an unmount there.
+            (Some(TransportError::Unmount(source)), Err(_)) => Err(left_behind(source)),
+            (Some(refused), _) => Err(refused),
+            // A helper can report a success that was none. Waiting for the
+            // session would then never end.
+            (None, Ok(Whereabouts::OnTop)) => Err(TransportError::Unmount(io::Error::other(
                 "the unmount reported success, but the mount is still there",
             ))),
-            (refused, _) => refused,
-        };
-        match refused {
-            Some(error) if mount.connection().is_alive() => Err(error),
-            _ => Ok(false),
+            #[cfg(target_os = "linux")]
+            (None, Ok(Whereabouts::Hidden)) => Err(left_behind(crate::own_mount::hidden())),
+            (None, Ok(_)) => Ok(Detached::Unknown),
+            (None, Err(error)) => {
+                tracing::warn!(%error, "cannot look whether the mount is gone");
+                Ok(Detached::Unknown)
+            }
         }
     }
 

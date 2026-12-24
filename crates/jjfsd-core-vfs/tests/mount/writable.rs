@@ -635,3 +635,19 @@ fn a_link_count_is_right_at_the_first_look() {
     assert_eq!(fs::read(&two).unwrap(), b"bytes");
     stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
+
+#[test]
+fn the_cause_of_an_unusable_state_directory_is_said_once() {
+    if !can_mount() || rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = with_recorded_files();
+    let closed = place.state().join("lock");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut jjfsd = Jjfsd::spawn(&mut command(&place, &server), &place.mount());
+    assert!(!exit_within(&mut jjfsd, Duration::from_secs(20)).success());
+    let log = place.log();
+    assert!(log.contains("cannot use --state-dir"), "{log}");
+    assert_eq!(log.matches("Permission denied").count(), 1, "{log}");
+}

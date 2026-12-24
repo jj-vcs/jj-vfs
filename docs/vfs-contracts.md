@@ -118,7 +118,7 @@ The backends for core_vfs end the listing of a whole directory after 1 h or
 | `fstat` or a cached read of the same file | It completes. An `fstat` that needs the size asks for it with a call of its own |
 | A second read that needs the same bytes | It waits for the fetch that is under way and uses the result, or fails as that did |
 | Checkout of another path | It completes |
-| Checkout of the file being read | The target: it completes without waiting for the fetch. Today it [waits for the read](vfs-integration.md#checkout-of-the-file-being-read) |
+| Checkout of the file being read | In the backends for core_vfs a read that waits goes on with the new content. If it holds up the checkout for 30 s, it fails with `EIO`, as does a write that waits for the content. The default jjfsd [waits for the read](vfs-integration.md#checkout-of-the-file-being-read) |
 
 In the default jjfsd a fetch holds its worker. When every worker waits, no new
 request starts until one fetch ends. One slow read does this with one worker, eight do it with eight. The
@@ -131,6 +131,10 @@ for their turn. So when jj-daemon stands still, a read there fails after two
 deadlines, one for its turn and one for its download, and some reads of huge
 files after three. The [Workspace](../crates/jjfsd/src/core_backends/workspace.rs)
 states the exact bounds.
+
+After a checkout ended the reads of a file that way, a read of it that starts
+within the next second and needs jj-daemon fails with `EIO`, too. So do a write
+that needs the content and, for a directory, a listing.
 
 If 16 or more reads of one size class wait for objects that jj-daemon sends
 nothing for, and no other download of that class moves, the reads queued behind

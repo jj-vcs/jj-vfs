@@ -57,7 +57,7 @@ use crate::snapshot::reclassify;
 use crate::snapshot::take;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// How far a walk came.
 enum Walked {
@@ -161,7 +161,7 @@ impl Workspace {
         Ok(changed)
     }
 
-    fn changes_here(&self) -> VfsResult<&Arc<Overlay>> {
+    pub(super) fn changes_here(&self) -> VfsResult<&Arc<Overlay>> {
         let none = || VfsError::failed_precondition("this workspace takes no changes");
         self.states.overlay().ok_or_else(none)
     }
@@ -172,7 +172,7 @@ impl Workspace {
         !self.states.changes_ended()
     }
 
-    fn list_what_was_left(self: &Arc<Self>, overlay: &Overlay) -> VfsResult<()> {
+    pub(super) fn list_what_was_left(self: &Arc<Self>, overlay: &Overlay) -> VfsResult<()> {
         let Some(owner) = self.states.owner() else {
             return Ok(());
         };
@@ -196,7 +196,7 @@ impl Workspace {
 /// Looks at the ignored files again if the rules may have changed. What is not
 /// ignored any more is a change from then on. Fails if one can't become that,
 /// as nothing would report it.
-fn settle(nodes: &mut LockedNodes<'_>, overlay: &Overlay) -> VfsResult<()> {
+pub(super) fn settle(nodes: &mut LockedNodes<'_>, overlay: &Overlay) -> VfsResult<()> {
     overlay.settle_detached(nodes);
     if overlay.classifier().reclassify_pending() {
         reclassify(nodes, overlay)?;
@@ -205,7 +205,7 @@ fn settle(nodes: &mut LockedNodes<'_>, overlay: &Overlay) -> VfsResult<()> {
     Ok(())
 }
 
-fn all_is_listed(overlay: &Overlay) -> VfsResult<()> {
+pub(super) fn all_is_listed(overlay: &Overlay) -> VfsResult<()> {
     match overlay.restored_dirs().first() {
         None => Ok(()),
         Some(path) => Err(VfsError::internal(format!(

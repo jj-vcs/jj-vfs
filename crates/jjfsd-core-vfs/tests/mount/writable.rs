@@ -25,7 +25,6 @@ use std::process::Command;
 use std::time::Duration;
 
 use jjfsd_proto::v1alpha::CheckoutRequest;
-use jjfsd_proto::v1alpha::ControlErrorCode;
 use jjfsd_proto::v1alpha::ControlFromDaemon;
 use jjfsd_proto::v1alpha::SnapshotRequest;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
@@ -201,7 +200,7 @@ fn each_start_attaches_with_another_instance_id() {
 }
 
 #[test]
-fn a_checkout_is_refused_and_what_was_left_is_announced() {
+fn what_was_left_is_announced() {
     if !can_mount() {
         return;
     }
@@ -247,15 +246,10 @@ fn a_checkout_is_refused_and_what_was_left_is_announced() {
                 assert_eq!(result.entries, []);
                 continue;
             }
-            let Some(FromJjfsd::Error(error)) = answer else {
-                panic!("{request:?} is not refused");
+            let Some(FromJjfsd::CheckoutDone(done)) = answer else {
+                panic!("no checkout: {answer:?}");
             };
-            assert_eq!(error.code(), ControlErrorCode::Internal);
-            assert!(
-                error.message.contains("changes are kept"),
-                "{}",
-                error.message
-            );
+            assert_eq!(done.request_id, 7);
         }
     });
     stop(ours);

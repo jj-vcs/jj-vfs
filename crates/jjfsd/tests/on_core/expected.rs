@@ -185,8 +185,8 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("read_concurrent::an_earlier_fetch_failing_after_a_later_success_is_not_remembered", ONE_FETCH),
     ("read_concurrent::two_first_reads_without_a_descriptor_keep_both_read_files", ONE_FETCH),
     ("read_concurrent::two_readers_of_one_file_fetch_at_once", ONE_FETCH),
-    ("read_concurrent::a_descriptor_for_a_path_a_checkout_moved_the_file_from_is_not_kept", Undecided("content that was asked for at the old path of a renamed file serves the read: it has the same id. The default dispatcher asks again")),
-    ("read_concurrent::a_read_file_not_kept_for_its_path_leaves_the_descriptor_unasked", Undecided("content that was asked for at the old path of a renamed file serves the read: it has the same id. The default dispatcher asks again")),
+    ("read_concurrent::a_descriptor_for_a_path_a_checkout_moved_the_file_from_is_not_kept", Documented("an answer for the old path of a file that moved serves the read: it has the same id. The default dispatcher asks again")),
+    ("read_concurrent::a_read_file_not_kept_for_its_path_leaves_the_descriptor_unasked", Documented("an answer for the old path of a file that moved serves the read: it has the same id. The default dispatcher asks again")),
     ("read_concurrent::a_failed_read_file_is_served_by_a_descriptor_kept_meanwhile", Undecided("a read whose fetch fails is `EIO`, also if another read has got a descriptor meanwhile")),
     ("read_concurrent::a_read_file_for_a_size_a_checkout_changed_is_not_kept", ByHand("one content with two sizes, which no store has. The read shows as much as the new size says")),
     ("read_concurrent::a_write_while_a_descriptor_is_asked_for_drops_it", ByHand("counts the slot of a descriptor from the question on, here from the answer on. See `file/tests.rs`: `content_replaced_during_the_fetch_is_never_mixed`")),
@@ -289,7 +289,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_untrack_keep::copies_of_a_failed_attempt_are_all_removed", LAYOUT),
     ("write_untrack_keep::an_unlinked_kept_file_keeps_its_bytes_until_its_removal_is_on_disk", ByHand("counts the writes that fail. The removal is written again before the bytes go. See `core_state_directory`: `the_bytes_stay_as_long_as_the_removal_cannot_be_recorded`")),
     ("write_untrack_keep::keeping_a_file_open_after_a_partial_read_fetches_it_whole", Undecided("a failed fetch of an open file stands for a second, also for the next checkout. The default dispatcher asks again at once")),
-    ("read_concurrent::a_read_file_for_a_path_a_checkout_moved_the_file_from_is_not_kept", Undecided("a fetch that began at the old path of a renamed file and fails there fails the read. The default dispatcher asks again at the new path")),
 ];
 
 /// Held alone by a test that starts a process. Until the child execs, it has

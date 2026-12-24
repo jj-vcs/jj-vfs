@@ -448,6 +448,75 @@ fn content_replaced_during_the_fetch_is_never_mixed() {
     }
 }
 
+/// A checkout moves the file, with the same content, while a read fetches it
+/// under the old path. The answer counts for the new one, too. A failure does
+/// not: jj-daemon may have looked at the path.
+#[test]
+fn a_file_that_moves_during_the_fetch_is_read_once_or_asked_for_at_the_new_path() {
+    for (len, is_sized, rpc) in [
+        (1000, true, Rpc::ReadFile),
+        (HANDOFF_MIN + 1, true, Rpc::OpenContent),
+        (1000, false, Rpc::StatFile),
+    ] {
+        for fails in [false, true] {
+            let content = pattern(len);
+            let f = Arc::new(fixture());
+            let ino = f.add_file(f.tree_file("old", &content, is_sized));
+            let file = Open::again(&f, ino);
+            f.daemon.fake.serve_content(Box::new(|c| Some(cached(c))));
+            if fails {
+                let error = VfsError::permission_denied("no access to old");
+                f.daemon.fake.inject_error_at(rpc, "old", error);
+            }
+            let (state, tree) = (file.state(), f.tree_file("new", &content, is_sized));
+            file.once_meanwhile(move || {
+                state.retire(tree.clone(), None).unwrap();
+            });
+            let read = pending(file.start(0, len)).run();
+            assert!(read.unwrap() == content, "{rpc:?}, {fails}");
+            let asked = f.daemon.fake.call_log();
+            let asked = asked.iter().filter(|call| call.rpc == rpc);
+            let paths: Vec<_> = asked.filter_map(|c| c.repo_path.as_deref()).collect();
+            let expected = if fails {
+                vec!["old", "new"]
+            } else {
+                vec!["old"]
+            };
+            assert_eq!(paths, expected, "{rpc:?}");
+        }
+    }
+}
+
+/// If it fails at the new path, too, that is the answer.
+#[test]
+fn a_file_that_moves_during_the_fetch_and_fails_at_both_paths_fails_once() {
+    let file = Open::new(b"alpha");
+    let f = file.f.clone();
+    f.daemon
+        .fake
+        .inject_error(Rpc::ReadFile, VfsError::permission_denied("no access"));
+    let (state, tree) = (file.state(), f.tree_file("new", b"alpha", true));
+    file.once_meanwhile(move || {
+        state.retire(tree.clone(), None).unwrap();
+    });
+    let error = pending(file.start(0, 5)).run().unwrap_err();
+    assert_eq!(error.kind(), VfsErrorKind::PermissionDenied);
+    assert_eq!(file.calls().1, 2);
+}
+
+/// Nor does a failure at the old path stand for the reads after the move.
+#[test]
+fn a_failure_at_the_old_path_does_not_stand_at_the_new_one() {
+    let file = Open::new(b"alpha");
+    let f = file.f.clone();
+    let error = VfsError::permission_denied("no access to f");
+    f.daemon.fake.inject_error_at(Rpc::ReadFile, "f", error);
+    file.read(0, 5).unwrap_err();
+    let tree = f.tree_file("new", b"alpha", true);
+    file.state().retire(tree, None).unwrap();
+    assert_eq!(file.read(0, 5).unwrap(), b"alpha");
+}
+
 /// Another read replaces the window before the core has served this one.
 #[test]
 fn a_waiting_read_keeps_the_bytes_it_found() {

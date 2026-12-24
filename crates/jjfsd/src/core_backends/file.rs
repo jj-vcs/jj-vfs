@@ -284,6 +284,15 @@ impl Inner {
         }
     }
 
+    /// Whether a checkout has moved the file since `tree`. If a fetch for the
+    /// old path has failed, jj-daemon may have looked at the path, so nobody
+    /// gets that error: the caller asks the core again, and then jj-daemon at
+    /// the new path. An answer is good for both.
+    fn has_moved_since(&self, tree: &TreeFile) -> bool {
+        self.tree()
+            .is_some_and(|now| now.origin_path != tree.origin_path)
+    }
+
     /// The content is another one now, so nothing that was fetched counts, nor
     /// what is being fetched.
     fn content_replaced(&mut self) {
@@ -509,7 +518,10 @@ impl FileState {
         };
         let mut inner = self.lock()?;
         if inner.version == version && inner.file.size.is_none() {
-            inner.file.size = Some(size?);
+            match size {
+                Err(_) if inner.has_moved_since(&tree) => {}
+                size => inner.file.size = Some(size?),
+            }
         }
         Ok(())
     }
@@ -601,6 +613,7 @@ impl FileState {
                 inner.add(&pieces);
                 local.extend(pieces);
             }
+            Err(_) if inner.has_moved_since(&plan.tree) => {}
             Err(FetchError::NotKept(error)) => return Err(error),
             Err(FetchError::Failed(error)) => {
                 inner.failed(&error);
@@ -672,6 +685,7 @@ impl FileState {
                 inner.prepared = Arc::downgrade(&prepared);
                 Ok(Some(prepared))
             }
+            Err(_) if inner.has_moved_since(&plan.tree) => Ok(None),
             Err(FetchError::NotKept(error)) => Err(error),
             Err(FetchError::Failed(error)) => {
                 inner.failed(&error);

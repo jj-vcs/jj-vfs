@@ -22,7 +22,6 @@ use std::time::Instant;
 
 use crate::fixture::workspace_tree;
 use crate::harness;
-use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::observe;
@@ -76,31 +75,15 @@ fn outage() {
                 .to_vec()),
             "a read directory during the outage"
         );
-        // The one that only reads keeps listings, but no file content yet: it
-        // answers each of the two files with EIO. Any other answer, for either,
-        // is not that.
-        harness::expect_red_for(
-            &[Implementation::CoreVfsReadOnly],
-            "the jjfsd that only reads keeps no file content it has read yet",
-            "no read file is served during the outage",
-            || {
-                check!(
-                    [&a_txt, &lib]
-                        .iter()
-                        .any(|answer| **answer != Err(Some(libc::EIO))),
-                    "no read file is served during the outage"
-                );
-                check_eq!(
-                    a_txt,
-                    Ok(vec!["alpha".to_owned()]),
-                    "a read file during the outage"
-                );
-                check_eq!(
-                    lib,
-                    Ok(vec!["lib".to_owned()]),
-                    "a read file in a read directory"
-                );
-            },
+        check_eq!(
+            a_txt,
+            Ok(vec!["alpha".to_owned()]),
+            "a read file during the outage"
+        );
+        check_eq!(
+            lib,
+            Ok(vec!["lib".to_owned()]),
+            "a read file in a read directory"
         );
         // Not read: EIO, and not a hang.
         let started = Instant::now();

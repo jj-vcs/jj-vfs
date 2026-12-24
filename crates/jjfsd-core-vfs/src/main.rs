@@ -26,6 +26,10 @@
 //! * **A snapshot finds no changes**, so `jj` commands work as long as they
 //!   leave the tree of `@` alone. A checkout to another tree is refused (see
 //!   [`ReadOnlyControl`]).
+//! * **The kernel keeps what it read:** names, attributes, symlink targets and
+//!   pages, so reading again costs no request. That is right without a single
+//!   invalidation because the mount shows one tree from its start to its end.
+//!   Errors are never kept.
 //! * **The end:** a signal, an unmount from outside, an abort of the FUSE
 //!   connection, or the end of the `Control` stream. The mount leaves the tree
 //!   at once. Programs that still use it are served until the last one lets go,
@@ -265,9 +269,9 @@ fn serve(args: &Args, runtime: &tokio::runtime::Handle) -> VfsResult<()> {
     let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
     let (mounted, session_over) = MountedWorkspace::new(workspace);
     let session = Session::mount(
-        Arc::new(ReadOnly::new(mounted, WAIT_LIMITS)),
+        Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS)),
         &mount,
-        &SessionConfig::with_long_waits(NAME, workers),
+        &SessionConfig::unchanging(NAME, workers),
         &Invalidator::new(),
     );
     let session = match session {

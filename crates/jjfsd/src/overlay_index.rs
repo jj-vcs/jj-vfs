@@ -291,6 +291,10 @@ pub struct Journal {
     /// The file starts with the `version` line, which every `link` line needs
     /// before it (an older jjfsd drops a line it does not know).
     versioned: bool,
+    /// How many lines the file got, and up to which of them a sync has made
+    /// them durable. What an earlier jjfsd left counts as one line.
+    written: u64,
+    synced: u64,
     /// How many appends fail, for tests, and whether each writes half its
     /// line first (a short write).
     #[cfg(feature = "test-hooks")]
@@ -323,18 +327,21 @@ pub struct Journal {
 /// The index with lines that may not be on the disk yet.
 pub struct Unsynced {
     file: fs::File,
+    /// The last line that the file has; see [`Journal::synced_up_to`].
+    line: u64,
     #[cfg(feature = "test-hooks")]
     before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
 impl Unsynced {
-    /// Waits for the disk.
-    pub fn sync(self) -> io::Result<()> {
+    /// Waits for the disk. Returns the last line that is on it.
+    pub fn sync(self) -> io::Result<u64> {
         #[cfg(feature = "test-hooks")]
         if let Some(then) = self.before {
             then()?;
         }
-        self.file.sync_all()
+        self.file.sync_all()?;
+        Ok(self.line)
     }
 }
 
@@ -367,6 +374,8 @@ impl Journal {
             entries,
             queued: std::collections::VecDeque::new(),
             broken: false,
+            written: 1,
+            synced: 0,
             #[cfg(feature = "test-hooks")]
             fail_appends: (0, false),
             #[cfg(feature = "test-hooks")]
@@ -432,7 +441,19 @@ impl Journal {
         {
             self.syncs_made += 1;
         }
-        self.file.sync_all()
+        self.file.sync_all()?;
+        self.synced = self.written;
+        Ok(())
+    }
+
+    /// Whether a line may not be on the disk yet.
+    pub fn has_unsynced(&self) -> bool {
+        self.has_unwritten() || self.synced < self.written
+    }
+
+    /// Notes that the disk has every line up to `line`.
+    pub fn synced_up_to(&mut self, line: u64) {
+        self.synced = self.synced.max(line);
     }
 
     /// The same, but leaves the wait for the disk to the caller, who does not
@@ -447,6 +468,7 @@ impl Journal {
         }
         Ok(Unsynced {
             file,
+            line: self.written,
             #[cfg(feature = "test-hooks")]
             before: self.before_sync.take(),
         })
@@ -546,6 +568,7 @@ impl Journal {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         self.file.write_all(line.as_bytes())?;
+        self.written += 1;
         #[cfg(feature = "test-hooks")]
         if let Some((left, then)) = self.after_appends.take() {
             if left > 1 {
@@ -577,6 +600,9 @@ impl Journal {
         self.queued.clear();
         self.broken = false;
         self.versioned = true;
+        // Its bytes are on the disk, but its name may not be: `rewrite` only
+        // logs that.
+        self.written += 1;
         Ok(())
     }
 

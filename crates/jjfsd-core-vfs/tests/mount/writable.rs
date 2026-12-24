@@ -137,7 +137,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("refuses every exchange"), "{log}");
+    assert!(log.contains("refuses every hard link"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop(ours);

@@ -31,7 +31,7 @@
 //!   that the default jjfsd has, so each can go on after the other. [`restore`]
 //!   brings back what is there. Files can change (see [`file`]), and entries be
 //!   made and removed (see [`names`]) and renamed (see [`rename`]). None can be
-//!   exchanged or linked yet.
+//!   linked yet.
 //! * **Lock order:** the workspace's guard (see [`guard`]), the turn of one
 //!   file, inodes by ascending number, the state of one node, then the locks of
 //!   the overlay (see [`order`], which checks it). The store's shard locks and

@@ -97,10 +97,6 @@ const ONE_FETCH: Why = Documented(
     "one fetch at a time for each file: a second read of it waits, also one of other bytes. The \
      default dispatcher lets both ask",
 );
-const LOST_TREE: Why = Fault(
-    "a directory in which an earlier jjfsd left something fails every snapshot and every checkout \
-     as long as it cannot be read. If its tree is lost, no other commit can be checked out",
-);
 const UNREADABLE: Why = Documented(
     "a directory in which an earlier jjfsd left something fails the snapshot while it cannot be \
      read. The default dispatcher leaves out what it holds",
@@ -325,7 +321,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_symlink_restart::fsyncdir_syncs_the_origins_line_of_a_new_symlink", SYMLINK_ORIGINS),
     ("write_symlink_restart::many_symlinks_do_not_sync_origins_one_by_one", SYMLINK_ORIGINS),
     ("write_symlink_restart::the_next_walk_syncs_the_symlink_line", SYMLINK_ORIGINS),
-    ("write_untrack_keep::a_checkout_leaves_a_commit_whose_tree_is_lost", LOST_TREE),
+    ("write_untrack_keep::a_checkout_leaves_a_commit_whose_tree_is_lost", ByHand("wants the lookup of a directory whose tree is lost to fail. Here only reading what is in it fails. See `checkout/tests/lost.rs`: `ignored_files_stay_when_the_user_leaves_a_commit_whose_tree_is_lost`")),
     ("write_untrack_keep::a_strict_keep_is_refused_while_a_write_is_unsnapshotted", LAYOUT),
     ("write_untrack_keep::an_untrack_that_meets_a_lost_tree_fails_and_changes_nothing", LAYOUT),
     ("write_untrack_keep::copies_of_a_failed_attempt_are_all_removed", LAYOUT),

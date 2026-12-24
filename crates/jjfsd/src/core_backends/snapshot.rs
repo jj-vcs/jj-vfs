@@ -18,7 +18,10 @@
 //!    a restart is only in the index until its directory is listed, and the
 //!    walk does not look into a directory that nobody listed. So those
 //!    directories are read, with no lock held. If one cannot be, the snapshot
-//!    fails.
+//!    fails. Only if jj-daemon says twice that it does not have the tree does
+//!    the snapshot go on without what is there, and says so in the log. It is
+//!    no change that a checkout could take for committed: it has no generation
+//!    before it comes back, which it does in the next commit.
 //! 2. **The walk** (see [`crate::snapshot`]) has the workspace for itself and
 //!    waits for nothing but the disk. If it needs something that is not here,
 //!    it stops, and begins again once that is fetched: a rule file, a tree, the
@@ -38,7 +41,10 @@
 //!
 //! [`CasClient`]: crate::cas::CasClient
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
@@ -52,6 +58,7 @@ use super::change::Prepared;
 use super::locked::LockedNodes;
 use super::workspace::RequestSource;
 use super::workspace::Workspace;
+use crate::content::FAILURE_HOLD;
 use crate::control::SnapshotOutcome;
 use crate::overlay::Overlay;
 use crate::overlay::StoreWalk;
@@ -88,7 +95,7 @@ impl Workspace {
                 entries: Vec::new(),
             });
         }
-        self.list_what_was_left(overlay)?;
+        let lost = self.list_what_was_left(overlay)?;
         let cancelled = CancellationToken::new();
         let source = self.source.for_request(&cancelled);
         let mut answers = Answers::default();
@@ -96,7 +103,7 @@ impl Workspace {
         let mut contents = Vec::new();
         // Each round fetches something new, or learns that it cannot.
         let taken = loop {
-            let walked = self.walk_for_snapshot(overlay, &answers);
+            let walked = self.walk_for_snapshot(overlay, &lost, &answers);
             // The walk may have taken the last name of a file.
             self.retire_removed();
             let missed = match walked? {
@@ -108,6 +115,15 @@ impl Workspace {
             overlay.test_point("snapshot:fetched");
         };
         overlay.test_point("snapshot:walked");
+        if !lost.0.is_empty() {
+            tracing::error!(
+                "jj-daemon does not have the trees of the directories {:?} any more. This \
+                 snapshot leaves out what an earlier jjfsd left there: it stays in {}, and is \
+                 back in the workspace once you check out another commit",
+                lost.topmost(),
+                overlay.state_dir().display()
+            );
+        }
         taken.write_manifest(overlay);
         let uploaded = source.wait(taken.upload(&*source.cas, &source.workspace));
         taken.finish(overlay, uploaded.and_then(|uploaded| uploaded))
@@ -145,9 +161,14 @@ impl Workspace {
 
     /// Fails if something here cannot be read. The changes count as announced
     /// again then.
-    fn walk_for_snapshot(&self, overlay: &Overlay, answers: &Answers) -> VfsResult<Walked> {
+    fn walk_for_snapshot(
+        &self,
+        overlay: &Overlay,
+        lost: &LostTrees,
+        answers: &Answers,
+    ) -> VfsResult<Walked> {
         let _alone = self.guard.exclusive();
-        all_is_listed(overlay)?;
+        all_is_listed(overlay, lost)?;
         let reads = overlay.begin_walk(StoreWalk::Snapshot);
         let mut nodes = LockedNodes::new(&self.states, overlay, answers);
         settle(&mut nodes, overlay)?;
@@ -235,24 +256,77 @@ impl Workspace {
         !self.states.changes_ended()
     }
 
-    pub(super) fn list_what_was_left(self: &Arc<Self>, overlay: &Overlay) -> VfsResult<()> {
+    /// Lists the directories in which an earlier jjfsd left something, so that
+    /// it comes back. Fails if one can't be read, but not if jj-daemon says
+    /// that it does not have the tree: that would hold the user in this commit
+    /// for good. What is there waits then, and may be an edit.
+    pub(super) fn list_what_was_left(self: &Arc<Self>, overlay: &Overlay) -> VfsResult<LostTrees> {
         let Some(owner) = self.states.owner() else {
-            return Ok(());
+            return Ok(LostTrees::default());
         };
         let op = OpContext::new(owner);
+        let mut lost = self.list_left(&op, overlay)?;
+        let is_known = lost.0.is_subset(&self.known_lost().0);
+        if !is_known {
+            // A store that is being repaired says it, too. Until then the
+            // failed reads stand.
+            std::thread::sleep(FAILURE_HOLD);
+            lost = self.list_left(&op, overlay)?;
+        }
+        *self.known_lost() = lost.clone();
+        Ok(lost)
+    }
+
+    fn list_left(self: &Arc<Self>, op: &OpContext, overlay: &Overlay) -> VfsResult<LostTrees> {
+        let mut lost = LostTrees::default();
         // Parents first. One that is listed can bring back what is below it.
         for path in overlay.restored_dirs() {
-            if let Err(error) = self.list(&op, &path) {
-                return Err(VfsError::new(
-                    error.kind(),
-                    format!(
-                        "cannot read the directory {path:?}, where an earlier jjfsd left \
-                         something: {error}"
-                    ),
-                ));
+            match self.list(op, &path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == VfsErrorKind::DataLoss => {
+                    lost.0.insert(path);
+                }
+                Err(error) => {
+                    return Err(VfsError::new(
+                        error.kind(),
+                        format!(
+                            "cannot read the directory {path:?}, where an earlier jjfsd left \
+                             something: {error}"
+                        ),
+                    ));
+                }
             }
         }
-        Ok(())
+        Ok(lost)
+    }
+
+    /// Taken for one access.
+    pub(super) fn known_lost(&self) -> MutexGuard<'_, LostTrees> {
+        let known = self.known_lost.lock();
+        known.unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The directories in which an earlier jjfsd left something, and whose tree, or
+/// that of a directory above, jj-daemon does not have any more.
+#[derive(Clone, Default)]
+pub(super) struct LostTrees(BTreeSet<String>);
+
+impl LostTrees {
+    /// Without those below another one.
+    fn topmost(&self) -> Vec<&str> {
+        let mut topmost: Vec<&str> = Vec::new();
+        // A directory comes before all below it.
+        for path in &self.0 {
+            let is_below = |above: &&str| {
+                let rest = path.strip_prefix(*above);
+                rest.is_some_and(|rest| rest.starts_with('/'))
+            };
+            if !topmost.iter().any(is_below) {
+                topmost.push(path);
+            }
+        }
+        topmost
     }
 }
 
@@ -278,8 +352,11 @@ pub(super) fn settle(nodes: &mut LockedNodes<'_>, overlay: &Overlay) -> VfsResul
     Ok(())
 }
 
-pub(super) fn all_is_listed(overlay: &Overlay) -> VfsResult<()> {
-    match overlay.restored_dirs().first() {
+/// Fails if something of an earlier jjfsd waits in a directory that is not one
+/// of the `lost`.
+pub(super) fn all_is_listed(overlay: &Overlay, lost: &LostTrees) -> VfsResult<()> {
+    let waits = overlay.restored_dirs();
+    match waits.iter().find(|path| !lost.0.contains(*path)) {
         None => Ok(()),
         Some(path) => Err(VfsError::internal(format!(
             "what an earlier jjfsd left in the directory {path:?} has not come back"

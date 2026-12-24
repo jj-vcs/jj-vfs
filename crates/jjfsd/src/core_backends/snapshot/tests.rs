@@ -408,11 +408,11 @@ fn a_change_that_panicked_fails_the_snapshot_of_a_clean_workspace() {
 fn what_has_not_come_back_is_no_clean_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let files = Files::start(dir.path());
-    all_is_listed(&files.overlay).unwrap();
+    all_is_listed(&files.overlay, &LostTrees::default()).unwrap();
     files.write("dir/b", 0, b"NEW");
     drop(files);
     let files = Files::start(dir.path());
-    let failed = all_is_listed(&files.overlay).unwrap_err();
+    let failed = all_is_listed(&files.overlay, &LostTrees::default()).unwrap_err();
     assert!(failed.to_string().contains("\"dir\""), "{failed}");
 }
 

@@ -254,7 +254,10 @@ impl CasClient for Daemon {
         length: Option<u64>,
         content: &mut (dyn AsyncRead + Send + Unpin),
     ) -> VfsResult<FileId> {
-        self.fake.write_file(workspace, path, length, content).await
+        let answer = self.fake.write_file(workspace, path, length, content);
+        let answer = answer.await;
+        self.held(Rpc::WriteFile, path).await;
+        answer
     }
 
     async fn open_content(

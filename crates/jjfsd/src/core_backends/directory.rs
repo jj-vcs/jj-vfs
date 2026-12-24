@@ -46,6 +46,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -83,6 +84,7 @@ use super::read_only;
 use super::restore::restore;
 use super::symlink::TreeSymlink;
 use super::workspace::RequestSource;
+use crate::backends::jj_directory::JjNotHydrated;
 use crate::cas::TreeEntry;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
@@ -91,6 +93,8 @@ use crate::classify::GITIGNORE_NAME;
 use crate::content::FAILURE_HOLD;
 use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::ChangeTable;
+use crate::name_rules::EntryChange;
+use crate::nodes::DirectoryNode;
 use crate::overlay::Overlay;
 use crate::tree_pages::read_whole_tree;
 
@@ -397,6 +401,13 @@ impl Inner {
     }
 }
 
+fn broken() -> VfsError {
+    VfsError::eio(
+        "a directory did not get back all that the state directory has for it; the next start \
+         tries again",
+    )
+}
+
 impl DirectoryState {
     /// `time` is the one that the directory showed before a restart, if any.
     pub(super) fn new(tree: TreeDirectory, time: Option<SystemTime>) -> Self {
@@ -442,6 +453,77 @@ impl DirectoryState {
         }
     }
 
+    /// The directory as a snapshot sees it.
+    pub(super) fn as_node(&self) -> VfsResult<DirectoryNode> {
+        self.check_whole()?;
+        let inner = self.lock()?;
+        let tree = inner.tree.clone().map(|tree| JjNotHydrated {
+            origin_path: tree.origin_path,
+            tree_id: tree.tree_id,
+        });
+        match (&inner.listing, tree) {
+            (Listing::Loaded(_), tree) => Ok(DirectoryNode::Read(tree)),
+            (Listing::Cold, Some(tree)) => Ok(DirectoryNode::Unread(tree)),
+            (Listing::Failed(..), Some(tree)) => Ok(DirectoryNode::Failed(tree)),
+            (Listing::Broken, _) => Err(broken()),
+            (_, None) => Err(VfsError::internal(
+                "a directory has neither a tree nor entries",
+            )),
+        }
+    }
+
+    /// Its entries; none if they are not in memory.
+    pub(super) fn entries(&self) -> VfsResult<Vec<(OsString, INodeNo, FileType)>> {
+        match &self.lock()?.listing {
+            Listing::Loaded(children) => Ok(children
+                .entries
+                .values()
+                .map(|child| {
+                    (
+                        OsString::from(&child.name),
+                        INodeNo::from(child.ino),
+                        child.kind,
+                    )
+                })
+                .collect()),
+            Listing::Broken => Err(broken()),
+            Listing::Cold | Listing::Failed(..) => Ok(Vec::new()),
+        }
+    }
+
+    pub(super) fn changed_names(&self) -> VfsResult<impl DerefMut<Target = ChangeTable>> {
+        Ok(self
+            .lock()?
+            .part(|inner| &inner.table, |inner| &mut inner.table))
+    }
+
+    /// Gives the entry `name`, one of the names of `old`, the inode `new` of
+    /// its own, and records that with `generation`.
+    pub(super) fn split(
+        &self,
+        classifier: &Classifier,
+        name: &OsStr,
+        (old, new): (InodeId, InodeId),
+        generation: u64,
+    ) -> VfsResult<()> {
+        let mut inner = self.lock()?;
+        inner.capture_base(classifier);
+        let base_kind = inner.table.base_kind(name);
+        let child = match &mut inner.listing {
+            Listing::Loaded(children) => children.get_mut(name),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => None,
+        };
+        let child = child.filter(|child| child.ino == old);
+        let child = child.ok_or_else(|| VfsError::internal("the split name changed"))?;
+        (child.ino, child.entry) = (new, None);
+        let change = EntryChange {
+            generation,
+            base_kind,
+        };
+        inner.table.record(name.to_owned(), change);
+        Ok(())
+    }
+
     /// Lists the inode `marker` as `.jj`, whatever the tree has there.
     pub(super) fn set_marker(&self, marker: InodeId) -> VfsResult<()> {
         self.lock()?.marker = Some(marker);
@@ -454,10 +536,7 @@ impl DirectoryState {
         match &self.lock()?.listing {
             Listing::Loaded(_) => Ok(false),
             Listing::Failed(error, until) if Instant::now() < *until => Err(error.clone()),
-            Listing::Broken => Err(VfsError::eio(
-                "a directory did not get back all that the state directory has for it; the next \
-                 start tries again",
-            )),
+            Listing::Broken => Err(broken()),
             Listing::Cold | Listing::Failed(..) => Ok(true),
         }
     }

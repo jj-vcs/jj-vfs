@@ -59,7 +59,7 @@ use crate::writable::start;
 /// Longer than any change may take that fails.
 const FAILS_WITHIN: Duration = Duration::from_secs(60);
 
-fn open_to_write(path: impl AsRef<Path>) -> io::Result<File> {
+pub fn open_to_write(path: impl AsRef<Path>) -> io::Result<File> {
     File::options().write(true).open(path)
 }
 
@@ -73,7 +73,7 @@ pub fn kill(mut jjfsd: Jjfsd) {
 }
 
 /// Changes files in every way there is.
-fn change_files(mount: &Path) {
+pub fn change_files(mount: &Path) {
     let at = |name: &str| mount.join(name);
     let file = File::options().read(true).write(true).open(at("a.txt"));
     let mut file = file.unwrap();

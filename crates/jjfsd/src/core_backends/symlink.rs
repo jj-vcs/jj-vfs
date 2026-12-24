@@ -20,6 +20,7 @@
 //! length, and before `readlink`.
 
 use std::ffi::OsString;
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -106,7 +107,7 @@ impl SymlinkState {
         Self::with(JjSymlinkState::Local { target, generation }, None)
     }
 
-    fn with(symlink: JjSymlinkState, time: Option<SystemTime>) -> Self {
+    pub(super) fn with(symlink: JjSymlinkState, time: Option<SystemTime>) -> Self {
         Self {
             inner: NodeState::new(
                 "symlink",
@@ -164,6 +165,12 @@ impl SymlinkState {
         } = &*inner;
         let same = !unlinked && *times == recorded.map(Times::all);
         Ok(inner.tree().filter(|_| same))
+    }
+
+    pub(super) fn locked(&self) -> VfsResult<impl DerefMut<Target = JjSymlinkState>> {
+        Ok(self
+            .lock()?
+            .part(|inner| &inner.symlink, |inner| &mut inner.symlink))
     }
 
     /// The time that is not stored yet, if any, and the entry it is for. Call

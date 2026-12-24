@@ -66,6 +66,7 @@ pub mod local_file;
 pub mod manifest;
 pub mod marker;
 pub mod marker_tree;
+pub mod name_rules;
 pub mod overlay;
 pub mod overlay_index;
 pub mod read_only;

@@ -47,7 +47,8 @@
 //!   * At the end the mount leaves the tree at once. After a signal and the end
 //!     of the stream, programs that still use it are served for a limited time
 //!     (see [`finish`]). Their files fail after it, and nothing can be lost.
-//! * **`df`** shows a size of 0: there is no room for anything.
+//! * **`df`** shows 4 TiB, all free, so that programs which look for room first
+//!   do not refuse to write. What the disk really has shows at a write.
 
 mod kernel;
 mod mounted;

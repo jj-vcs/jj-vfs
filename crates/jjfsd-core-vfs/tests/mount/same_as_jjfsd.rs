@@ -35,6 +35,7 @@ use crate::subject::end_default;
 use crate::subject::output_of;
 use crate::subject::quoted;
 use crate::subject::stop;
+use crate::writable;
 
 const WINDOW: usize = 4 << 20;
 
@@ -116,6 +117,44 @@ fn ls(dir: &Path) -> String {
     let output = output_of(command.args(["-1aRp", "."]).current_dir(dir));
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// The room on the file system of `path`, as `df` and programs that look before
+/// they write see it.
+fn room(path: &Path) -> [(&'static str, u64); 8] {
+    let totals = rustix::fs::statvfs(path).unwrap();
+    [
+        ("blocks", totals.f_blocks),
+        ("free blocks", totals.f_bfree),
+        ("available blocks", totals.f_bavail),
+        ("files", totals.f_files),
+        ("free files", totals.f_ffree),
+        ("block size", totals.f_bsize),
+        ("fragment size", totals.f_frsize),
+        ("name length", totals.f_namemax),
+    ]
+}
+
+#[test]
+fn both_have_the_same_room() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("dir/a.txt", "alpha"));
+    let places = [Place::new(), Place::new(), Place::new()];
+    let legacy = places[0].start(Which::Legacy, &server);
+    let read_only = places[1].start(Which::CoreVfs, &server);
+    let writable = writable::start(&places[2], &server);
+    for path in ["", "dir", "dir/a.txt"] {
+        let [expected, read_only, writable] =
+            [0, 1, 2].map(|n| room(&places[n].mount().join(path)));
+        assert_ne!(expected[2].1, 0, "{path}");
+        assert_eq!(read_only, expected, "read-only: {path}");
+        assert_eq!(writable, expected, "writable: {path}");
+    }
+    end_default(legacy);
+    stop(read_only);
+    stop(writable);
 }
 
 #[test]

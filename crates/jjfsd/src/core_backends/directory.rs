@@ -43,6 +43,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
@@ -179,6 +180,11 @@ pub(super) struct Inner {
     listing: Listing,
     /// The names that changed since the tree was read.
     pub(super) table: ChangeTable,
+    /// Those of `table` that are ignored directories which a checkout kept. A
+    /// restart shows them, so they are no reason not to store a time. Of the
+    /// root only: elsewhere a restart shows a later time, as with the default
+    /// jjfsd, but that one shows 1970 for the root.
+    kept_ignored: HashSet<OsString>,
     /// A change of a name panicked. The listing is as before it or as after it,
     /// but what else depends on the name may not fit.
     pub(super) half_changed: bool,
@@ -192,6 +198,10 @@ pub(super) struct Inner {
     times: Option<Times>,
     /// The `mtime` that is stored for after a restart.
     pub(super) recorded: Option<SystemTime>,
+    /// A change of a name has begun, and the core has not set its time yet.
+    /// `times` is one from before it, so it may not be stored. A change that
+    /// fails leaves this until the next one: then a restart shows a later time.
+    pub(super) changing: bool,
     pub(super) mode: u16,
     /// The mode of the last `chmod`, with the bits that the core drops.
     asked_mode: Option<u16>,
@@ -202,6 +212,27 @@ pub(super) struct Times {
     pub(super) atime: SystemTime,
     pub(super) mtime: SystemTime,
     pub(super) ctime: SystemTime,
+}
+
+impl Inner {
+    /// Whether a restart shows the entries of now, whatever is in the table.
+    fn shows_all_after_restart(&self) -> bool {
+        let mut names = self.table.changes().keys();
+        names.all(|name| self.kept_ignored.contains(name))
+    }
+
+    /// Whether a restart shows the entries that `times` belong to.
+    fn may_store_time(&self) -> bool {
+        self.shows_all_after_restart() && !self.unlinked && !self.changing
+    }
+}
+
+impl Inner {
+    /// Notes the change of `name` that a snapshot has to report.
+    pub(super) fn record(&mut self, name: OsString, change: EntryChange) {
+        self.kept_ignored.remove(&name);
+        self.table.record(name, change);
+    }
 }
 
 impl Times {
@@ -439,6 +470,7 @@ impl DirectoryState {
                 "directory",
                 Inner {
                     table,
+                    kept_ignored: HashSet::new(),
                     half_changed: false,
                     unlinked: false,
                     tree,
@@ -449,6 +481,7 @@ impl DirectoryState {
                     replaced: CancellationToken::new(),
                     times: time.map(Times::all),
                     recorded: time,
+                    changing: false,
                     mode,
                     asked_mode: None,
                 },
@@ -523,7 +556,7 @@ impl DirectoryState {
             generation,
             base_kind,
         };
-        inner.table.record(name.to_owned(), change);
+        inner.record(name.to_owned(), change);
         Ok(())
     }
 
@@ -730,12 +763,11 @@ impl DirectoryState {
     }
 
     /// Shows `time` instead of the clock at the first `getattr`, unless a time
-    /// was stored or shown before. It is the same after a restart without being
-    /// stored.
+    /// was stored or shown before.
     pub(super) fn show_at_first(&self, time: SystemTime) -> VfsResult<()> {
         let mut inner = self.lock()?;
         if inner.times.is_none() {
-            (inner.times, inner.recorded) = (Some(Times::all(time)), Some(time));
+            inner.times = Some(Times::all(time));
         }
         Ok(())
     }
@@ -797,7 +829,10 @@ impl DirectoryState {
             unlinked,
             times,
             recorded,
+            changing,
             mode,
+            // Of the root, which stays.
+            kept_ignored: _,
             // Of a state that goes.
             version: _,
             fetching: _,
@@ -827,6 +862,7 @@ impl DirectoryState {
             && table.changes().is_empty()
             && !half_changed
             && !unlinked
+            && !changing
             && *mode == MODE
             && *times == recorded.map(Times::all);
         Ok(tree.clone().filter(|_| same))
@@ -892,7 +928,8 @@ impl DirectoryState {
 
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is. None is stored once names have
-    /// changed: a restart may bring the listing of the tree back.
+    /// changed: a restart may bring the listing of the tree back. Nor is one
+    /// while a name changes.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeDirectory, SystemTime)>> {
         let inner = self.lock()?;
         let time = inner.times.map(|times| times.mtime);
@@ -900,7 +937,7 @@ impl DirectoryState {
             return Ok(None);
         };
         let tree = inner.tree.clone();
-        let tree = tree.filter(|_| inner.table.changes().is_empty() && !inner.unlinked);
+        let tree = tree.filter(|_| inner.may_store_time());
         Ok(tree.map(|tree| (tree, time)))
     }
 
@@ -913,12 +950,19 @@ impl DirectoryState {
     ) -> VfsResult<bool> {
         let mut inner = self.lock()?;
         let same = inner.tree.as_ref() == Some(stored)
-            && inner.table.changes().is_empty()
-            && !inner.unlinked;
+            && inner.times.is_some_and(|times| times.mtime == time)
+            && inner.may_store_time();
         if same {
             inner.recorded = Some(time);
         }
         Ok(same)
+    }
+
+    /// No time is stored any more: also not a newer one that another look has
+    /// stored meanwhile. The next look stores it again.
+    pub(super) fn time_forgotten(&self) -> VfsResult<()> {
+        self.lock()?.recorded = None;
+        Ok(())
     }
 
     /// Gives a directory that was not listed another tree, as a checkout will.
@@ -1209,6 +1253,7 @@ impl DirectoryBackend for DirectoryBinding {
             times.atime = atime.unwrap_or(times.atime);
             times.mtime = mtime.unwrap_or(times.mtime);
             times.ctime = ctime.unwrap_or(now);
+            inner.changing &= mtime.is_none();
         }
         self.getattr(context)
     }

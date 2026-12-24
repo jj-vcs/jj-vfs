@@ -110,7 +110,12 @@ impl CommittedTree {
             &self.owner,
         )?;
         if let Some(Node::Directory(root)) = states.node(InodeId::ROOT) {
-            root.show_at_first(SystemTime::UNIX_EPOCH)?;
+            // At the very first start only, and stored at once: if a later one
+            // finds no time, the root has changed since somebody looked.
+            if states.times().is_none_or(CleanTimes::is_new) {
+                root.show_at_first(SystemTime::UNIX_EPOCH)?;
+                states.record_time(InodeId::ROOT)?;
+            }
         }
         let slots = HoldSlots::new(default_max_held_files());
         let source = ObjectSource::new(self.cas, self.workspace, slots, runtime.clone());

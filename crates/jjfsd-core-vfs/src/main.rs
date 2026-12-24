@@ -67,6 +67,8 @@ use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::vfs_core::VfsCore;
 use core_vfs_fuse::Detached;
 use core_vfs_fuse::Invalidator;
+use core_vfs_fuse::Leaving;
+use core_vfs_fuse::Left;
 use core_vfs_fuse::ReadOnly;
 use core_vfs_fuse::ReadWrite;
 use core_vfs_fuse::Session;
@@ -403,6 +405,7 @@ fn serve(
             return Err(transport_error(error));
         }
     };
+    let _last = session.leaving(&invalidator).map(LastStep);
     tracing::info!(
         workspace = %args.workspace,
         mount = %mount.display(),
@@ -578,6 +581,36 @@ impl WritableStop<'_> {
             signals,
         })
         .await
+    }
+}
+
+/// Runs when [`serve`] returns, however it does: programs may still use the
+/// mount then, and the process has to be able to end (see [`Leaving::end`]).
+/// Every change that was answered is recorded by then, and counted.
+struct LastStep(Leaving);
+
+/// How long the kernel may take to forget a name, and as long again after an
+/// abort. Whoever sent a second signal wants the stop to end, so this is short.
+/// Requests that need no jj-daemon are answered in far less. One that waits for
+/// a frozen jj-daemon would take 10 s, and its program loses the mount anyway.
+const FORGETTING: Duration = Duration::from_secs(1);
+
+impl Drop for LastStep {
+    fn drop(&mut self) {
+        match self.0.end(FORGETTING) {
+            Left::Free => {}
+            Left::Aborted => tracing::warn!(
+                "a program waits for an answer, and the kernel waits for that program to forget a \
+                 name: aborted the connection of the mount, so that this process can end"
+            ),
+            Left::Stuck { by_hand, error } => tracing::error!(
+                %error,
+                "a program waits for an answer, and the kernel waits for that program to forget a \
+                 name. This process may hang at its end and keep the state directory locked. To \
+                 end it: echo 1 > {}",
+                by_hand.display()
+            ),
+        }
     }
 }
 

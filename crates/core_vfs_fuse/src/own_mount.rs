@@ -262,6 +262,31 @@ impl Connection {
     }
 }
 
+/// Ends the connection of a mount, however many programs use it. It has the
+/// number that the mount had when it was made: nothing is looked up by path.
+#[derive(Clone, Debug)]
+pub(crate) struct Abort {
+    pub(crate) number: u32,
+    connection: Connection,
+}
+
+impl Abort {
+    /// Only the user who mounted may write to it.
+    pub(crate) fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/sys/fs/fuse/connections/{}/abort", self.number))
+    }
+
+    pub(crate) fn abort(&self) -> io::Result<()> {
+        // Someone else can have the number once ours is dead.
+        if !self.connection.is_alive() {
+            return Ok(());
+        }
+        // Not `fs::write`, which would make the file if it were not there.
+        let mut file = fs::OpenOptions::new().write(true).open(self.path())?;
+        file.write_all(b"1")
+    }
+}
+
 /// What a look says about our mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Whereabouts {
@@ -324,6 +349,13 @@ impl OwnMount {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn abort(&self) -> Abort {
+        Abort {
+            number: self.id.device.1,
+            connection: self.connection.clone(),
+        }
     }
 
     /// Takes the mount out of the tree if it is still there. Lazily, so nobody

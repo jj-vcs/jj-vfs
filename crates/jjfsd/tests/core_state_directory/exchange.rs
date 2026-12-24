@@ -412,40 +412,41 @@ fn exchanged_directories_have_their_new_parents_and_rules() {
 /// A name of a file with others stays among the ignored ones.
 #[test]
 fn a_name_of_a_hard_linked_file_is_exchanged_only_where_it_is_ignored() {
-    let (cas, root, state) = left_by_legacy();
-    let mut texts = [String::new(), String::new()];
-    for (a, b) in [
-        ("target/top.o", "target/secret"),
-        ("target/top.o", "target/debug/top-again.o"),
-        ("target/top.o", "a.txt"),
-        ("a.txt", "target/top.o"),
-        ("target/debug", "target/secret"),
-        ("target/debug", "src"),
-        ("src/deep/top.env", "target/secret"),
-    ] {
-        let dir = copy(state.path());
-        let legacy = Mount::over(cas.clone(), root.clone(), copy(state.path()));
-        let ours = Target::start(&cas, &root, dir.path());
-        let before = ours.show();
-        let mut sides = texts.iter_mut();
-        let answers = [&legacy as &dyn Side, &ours].map(|side| {
-            let old = lines(side);
-            let answer = side.mv(a, b, SWAP);
-            let text = sides.next().unwrap();
-            *text += &format!("# {a} <-> {b}: {answer}\n");
-            *text += &difference(&old, &lines(side));
-            answer
-        });
-        assert_eq!(answers[1], answers[0], "{a} <-> {b}");
-        assert_eq!(ours.show(), legacy.view(), "{a} <-> {b}");
-        if answers[1] != 0 {
-            assert_eq!(ours.show(), before, "{a} <-> {b}");
+    for (cas, root, state) in left() {
+        let mut texts = [String::new(), String::new()];
+        for (a, b) in [
+            ("target/top.o", "target/secret"),
+            ("target/top.o", "target/debug/top-again.o"),
+            ("target/top.o", "a.txt"),
+            ("a.txt", "target/top.o"),
+            ("target/debug", "target/secret"),
+            ("target/debug", "src"),
+            ("src/deep/top.env", "target/secret"),
+        ] {
+            let dir = copy(state.path());
+            let legacy = Mount::over(cas.clone(), root.clone(), copy(state.path()));
+            let ours = Target::start(&cas, &root, dir.path());
+            let before = ours.show();
+            let mut sides = texts.iter_mut();
+            let answers = [&legacy as &dyn Side, &ours].map(|side| {
+                let old = lines(side);
+                let answer = side.mv(a, b, SWAP);
+                let text = sides.next().unwrap();
+                *text += &format!("# {a} <-> {b}: {answer}\n");
+                *text += &difference(&old, &lines(side));
+                answer
+            });
+            assert_eq!(answers[1], answers[0], "{a} <-> {b}");
+            assert_eq!(ours.show(), legacy.view(), "{a} <-> {b}");
+            if answers[1] != 0 {
+                assert_eq!(ours.show(), before, "{a} <-> {b}");
+            }
+            let after = same_in_both(&cas, &root, dir.path());
+            let after = after_a_crash(&ours.show(), &after);
+            texts.iter_mut().for_each(|text| *text += &after);
         }
-        let after = same_in_both(&cas, &root, dir.path());
-        let after = after_a_crash(&ours.show(), &after);
-        texts.iter_mut().for_each(|text| *text += &after);
+        both_as_recorded("exchanges-of-hard-links", &texts);
     }
-    both_as_recorded("exchanges-of-hard-links", &texts);
 }
 
 /// Rules count in the directory that the file with them is in now.

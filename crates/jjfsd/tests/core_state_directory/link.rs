@@ -301,23 +301,24 @@ fn a_link_that_ends_early_is_there_or_not() {
 /// Names made before a crash and after it are of one file.
 #[test]
 fn a_file_that_came_back_can_be_linked_again() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    assert_eq!(
-        target.ln("target/debug/top-again.o", "target/debug/deep/new.o"),
-        0
-    );
-    let names = [
-        "target/top.o",
-        "target/debug/top-again.o",
-        "src/deep/top.env",
-    ];
-    for name in names {
-        assert_eq!(target.ino(name), target.ino("target/debug/deep/new.o"));
-        assert_eq!(target.show()[name].2, 4, "{name}");
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        assert_eq!(
+            target.ln("target/debug/top-again.o", "target/debug/deep/new.o"),
+            0
+        );
+        let names = [
+            "target/top.o",
+            "target/debug/top-again.o",
+            "src/deep/top.env",
+        ];
+        for name in names {
+            assert_eq!(target.ino(name), target.ino("target/debug/deep/new.o"));
+            assert_eq!(target.show()[name].2, 4, "{name}");
+        }
+        target.write("target/debug/deep/new.o", 0, b"TOP");
+        assert_eq!(target.read("src/deep/top.env").unwrap(), b"TOP");
+        let shown = same_in_both(&cas, &root, state.path());
+        assert_eq!(shown["target/debug/deep/new.o"].2, 4);
     }
-    target.write("target/debug/deep/new.o", 0, b"TOP");
-    assert_eq!(target.read("src/deep/top.env").unwrap(), b"TOP");
-    let shown = same_in_both(&cas, &root, state.path());
-    assert_eq!(shown["target/debug/deep/new.o"].2, 4);
 }

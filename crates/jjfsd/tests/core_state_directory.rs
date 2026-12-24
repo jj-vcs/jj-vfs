@@ -59,6 +59,7 @@ use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
 use jjfsd::overlay::Overlay;
 use jjfsd::settings::Settings;
+use rename::Side;
 use rename::as_recorded;
 use rename::shown_and_lost;
 use tempfile::TempDir;
@@ -298,41 +299,62 @@ fn lost(state: &Path) -> Vec<Vec<u8>> {
     found
 }
 
-/// The state directory of a default jjfsd that made ignored files of every
-/// kind, on the tree that is returned.
-fn left_by_legacy() -> (Arc<FakeCas>, TreeId, TempDir) {
-    let (cas, root) = fixture_with_rules("target/\n*.env\n");
-    let m = Mount::new(cas.clone(), root.clone());
-    m.mkdir("target");
-    m.mkdir("target/debug");
-    m.mkdir("target/debug/deep");
-    m.mkdir("target/none");
-    m.write("target/debug/app.o", b"object code");
-    m.write("target/debug/deep/x.o", b"deep");
-    m.write("target/top.o", b"top");
-    m.write("target/empty", b"");
-    m.write("target/tab\there\nand\\there", b"odd name");
-    m.write("target/secret", b"for me");
-    m.write("target/run", b"#!/bin/sh");
-    for (path, mode) in [
-        ("target/secret", 0o600),
-        ("target/run", 0o755),
-        ("target/none", 0o700),
-    ] {
-        let mode = SetAttrRequest {
-            perm: Some(mode),
-            ..Default::default()
-        };
-        m.fs.setattr(owner(), m.ino(path), None, mode).unwrap();
-    }
-    m.symlink("target/latest", "debug");
-    m.symlink("target/dangling", "no/such");
-    m.write("src/local.env", b"SECRET=1");
-    // One file with a name in each of three directories.
-    m.link("target/top.o", "target/debug/top-again.o").unwrap();
-    m.link("target/top.o", "src/deep/top.env").unwrap();
-    let state = copy(m.env.state_dir.path());
+/// The store, the tree that was shown, and the state directory.
+type Left = (Arc<FakeCas>, TreeId, TempDir);
+type Leave = fn() -> Left;
+
+/// What a jjfsd leaves that made ignored files of every kind, with the tree
+/// that it showed: first the default one, then ours.
+fn left() -> impl Iterator<Item = Left> {
+    let by: [(&str, Leave); 2] = [
+        ("the default jjfsd", left_by_legacy),
+        ("ours", left_by_ours),
+    ];
+    by.into_iter().map(|(who, leave)| {
+        eprintln!("left by {who}");
+        leave()
+    })
+}
+
+const LEFT_RULES: &str = "target/\n*.env\n";
+
+fn left_by_legacy() -> Left {
+    let (cas, root) = fixture_with_rules(LEFT_RULES);
+    let legacy = Mount::new(cas.clone(), root.clone());
+    make_ignored_files(&legacy);
+    let state = copy(legacy.env.state_dir.path());
     (cas, root, state)
+}
+
+fn left_by_ours() -> Left {
+    let (cas, root) = fixture_with_rules(LEFT_RULES);
+    let state = tempfile::tempdir().unwrap();
+    let ours = Target::start(&cas, &root, state.path());
+    make_ignored_files(&ours);
+    let state = copy(state.path());
+    (cas, root, state)
+}
+
+fn make_ignored_files(side: &dyn Side) {
+    for dir in ["target", "target/debug", "target/debug/deep", "target/none"] {
+        side.make_dir(dir);
+    }
+    side.make("target/debug/app.o", b"object code");
+    side.make("target/debug/deep/x.o", b"deep");
+    side.make("target/top.o", b"top");
+    side.make("target/empty", b"");
+    side.make("target/tab\there\nand\\there", b"odd name");
+    side.make("target/secret", b"for me");
+    side.make("target/run", b"#!/bin/sh");
+    side.set_mode("target/secret", 0o600);
+    side.set_mode("target/run", 0o755);
+    side.set_mode("target/none", 0o700);
+    side.make_link("target/latest", "debug");
+    side.make_link("target/dangling", "no/such");
+    side.make("src/local.env", b"SECRET=1");
+    // One file with a name in each of three directories.
+    assert_eq!(side.ln("target/top.o", "target/debug/top-again.o"), 0);
+    assert_eq!(side.ln("target/top.o", "src/deep/top.env"), 0);
 }
 
 /// Shows the same as the default jjfsd on a copy of the state directory, and
@@ -341,127 +363,138 @@ fn same_in_both(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> Shown {
     // One copy for both: a workspace that still runs on `state` deletes the
     // bytes of removed files at any time.
     let dir = copy(state);
-    let legacy = Mount::over(cas.clone(), root.clone(), copy(dir.path()));
-    let expected = show_legacy(&legacy);
-    let set_aside = lost(legacy.env.state_dir.path());
-    drop(legacy);
+    let untouched = copy(dir.path());
+    let (shown, set_aside) = shown_by_ours(cas, root, dir.path());
 
-    for _ in 0..2 {
-        let target = Target::start(cas, root, dir.path());
-        assert_eq!(target.show(), expected);
-    }
-    assert_eq!(lost(dir.path()), set_aside);
+    let legacy = Mount::over(cas.clone(), root.clone(), untouched);
+    assert_eq!(shown, show_legacy(&legacy));
+    assert_eq!(set_aside, lost(legacy.env.state_dir.path()));
     let after = Mount::over(cas.clone(), root.clone(), dir);
-    assert_eq!(show_legacy(&after), expected);
-    expected
+    assert_eq!(show_legacy(&after), shown);
+    shown
+}
+
+/// What ours shows and has set aside, at one start as at the next. It needs no
+/// default jjfsd.
+fn shown_by_ours(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> (Shown, Vec<Vec<u8>>) {
+    let [first, second] = [(); 2].map(|()| {
+        let shown = Target::start(cas, root, state).show();
+        (shown, lost(state))
+    });
+    assert_eq!(second, first);
+    first
 }
 
 #[test]
 fn what_the_default_jjfsd_left_is_served() {
-    let (cas, root, state) = left_by_legacy();
-    let shown = same_in_both(&cas, &root, state.path());
-    as_recorded("left", &shown_and_lost(&shown, &[]));
-    assert_eq!(shown["target/debug/app.o"].3, b"object code");
-    assert_eq!(shown["target/secret"].1, 0o600);
-    assert_eq!(shown["target/none"].1, 0o700);
-    for name in [
-        "target/top.o",
-        "target/debug/top-again.o",
-        "src/deep/top.env",
-    ] {
-        assert_eq!(
-            (shown[name].2, &shown[name].3[..]),
-            (3, &b"top"[..]),
-            "{name}"
-        );
+    for (cas, root, state) in left() {
+        let shown = same_in_both(&cas, &root, state.path());
+        as_recorded("left", &shown_and_lost(&shown, &[]));
+        assert_eq!(shown["target/debug/app.o"].3, b"object code");
+        assert_eq!(shown["target/secret"].1, 0o600);
+        assert_eq!(shown["target/none"].1, 0o700);
+        for name in [
+            "target/top.o",
+            "target/debug/top-again.o",
+            "src/deep/top.env",
+        ] {
+            assert_eq!(
+                (shown[name].2, &shown[name].3[..]),
+                (3, &b"top"[..]),
+                "{name}"
+            );
+        }
     }
 }
 
 /// The tree has some of the names now, and lacks directories that it had.
 #[test]
 fn what_was_left_on_another_tree_is_served_or_set_aside_as_before() {
-    let (cas, _, state) = left_by_legacy();
-    let bytes = |content: &[u8]| cas.insert_file(content);
-    let debug = cas.insert_tree(vec![file("app.o", bytes(b"committed"))]);
-    let target = cas.insert_tree(vec![
-        // A changed file, a file for a directory, one for a symlink, one of
-        // several names, and a directory for a file.
-        file("secret", bytes(b"no secret")),
-        file("none", bytes(b"was a directory")),
-        file("latest", bytes(b"was a link")),
-        file("top.o", bytes(b"was one of three")),
-        tree("run", cas.insert_tree(vec![file("in", bytes(b"in"))])),
-        tree("debug", debug),
-    ]);
-    // Without `src`, which holds ignored files.
-    let root = cas.insert_tree(vec![tree("target", target)]);
-    let shown = same_in_both(&cas, &root, state.path());
-    assert_eq!(shown["target/secret"].3, b"for me");
-    assert_eq!(shown["target/debug/app.o"].3, b"object code");
-    assert_eq!(shown["src/local.env"].3, b"SECRET=1");
-    assert_eq!(shown["target/top.o"].3, b"was one of three");
-    assert_eq!(shown["target/debug/top-again.o"].2, 2);
+    for (cas, _, state) in left() {
+        let bytes = |content: &[u8]| cas.insert_file(content);
+        let debug = cas.insert_tree(vec![file("app.o", bytes(b"committed"))]);
+        let target = cas.insert_tree(vec![
+            // A changed file, a file for a directory, one for a symlink, one of
+            // several names, and a directory for a file.
+            file("secret", bytes(b"no secret")),
+            file("none", bytes(b"was a directory")),
+            file("latest", bytes(b"was a link")),
+            file("top.o", bytes(b"was one of three")),
+            tree("run", cas.insert_tree(vec![file("in", bytes(b"in"))])),
+            tree("debug", debug),
+        ]);
+        // Without `src`, which holds ignored files.
+        let root = cas.insert_tree(vec![tree("target", target)]);
+        let shown = same_in_both(&cas, &root, state.path());
+        assert_eq!(shown["target/secret"].3, b"for me");
+        assert_eq!(shown["target/debug/app.o"].3, b"object code");
+        assert_eq!(shown["src/local.env"].3, b"SECRET=1");
+        assert_eq!(shown["target/top.o"].3, b"was one of three");
+        assert_eq!(shown["target/debug/top-again.o"].2, 2);
 
-    let state = copy(state.path());
-    drop(Target::start(&cas, &root, state.path()).show());
-    let set_aside = lost(state.path());
-    assert!(set_aside.contains(&b"#!/bin/sh".to_vec()), "{set_aside:?}");
-    // Of a symlink the origins are kept, which name the run.
-    let bytes: Vec<_> = set_aside
-        .into_iter()
-        .filter(|bytes| !bytes.contains(&b'\t'))
-        .collect();
-    as_recorded("left-on-another-tree", &shown_and_lost(&shown, &bytes));
+        let state = copy(state.path());
+        drop(Target::start(&cas, &root, state.path()).show());
+        let set_aside = lost(state.path());
+        assert!(set_aside.contains(&b"#!/bin/sh".to_vec()), "{set_aside:?}");
+        // Of a symlink the origins are kept, which name the run.
+        let bytes: Vec<_> = set_aside
+            .into_iter()
+            .filter(|bytes| !bytes.contains(&b'\t'))
+            .collect();
+        as_recorded("left-on-another-tree", &shown_and_lost(&shown, &bytes));
+    }
 }
 
 #[test]
 fn what_was_left_is_announced_and_an_edit_takes_a_generation() {
-    let (cas, root, state) = left_by_legacy();
-    let mut target = Target::start(&cas, &root, state.path());
-    // Only the look announces something, and the rules ignore all of this.
-    assert_eq!(target.signals(), 0);
-    assert!(target.looks_for_changes().is_some());
-    assert_eq!(target.signals(), 0);
-    target.show();
-    assert_eq!(target.overlay.current_generation(), 0);
-    assert_eq!(target.signals(), 0);
-    drop(target);
+    for (cas, root, state) in left() {
+        let mut target = Target::start(&cas, &root, state.path());
+        // Only the look announces something, and the rules ignore all of this.
+        assert_eq!(target.signals(), 0);
+        assert!(target.looks_for_changes().is_some());
+        assert_eq!(target.signals(), 0);
+        target.show();
+        assert_eq!(target.overlay.current_generation(), 0);
+        assert_eq!(target.signals(), 0);
+        drop(target);
 
-    let edited = cas.insert_tree(vec![file("secret", cas.insert_file(b"old"))]);
-    let root = cas.insert_tree(vec![tree("target", edited)]);
-    let mut target = Target::start(&cas, &root, state.path());
-    assert_eq!(target.read("target/secret").unwrap(), b"for me");
-    assert_eq!(target.overlay.current_generation(), 1);
-    // The tree has this file, with other bytes.
-    assert!(target.looks_for_changes().is_none());
-    assert_eq!(target.signals(), 1);
+        let edited = cas.insert_tree(vec![file("secret", cas.insert_file(b"old"))]);
+        let root = cas.insert_tree(vec![tree("target", edited)]);
+        let mut target = Target::start(&cas, &root, state.path());
+        assert_eq!(target.read("target/secret").unwrap(), b"for me");
+        assert_eq!(target.overlay.current_generation(), 1);
+        // The tree has this file, with other bytes.
+        assert!(target.looks_for_changes().is_none());
+        assert_eq!(target.signals(), 1);
 
-    let empty = tempfile::tempdir().unwrap();
-    let mut target = Target::start(&cas, &root, empty.path());
-    target.show();
-    assert_eq!(target.signals(), 0);
+        let empty = tempfile::tempdir().unwrap();
+        let mut target = Target::start(&cas, &root, empty.path());
+        target.show();
+        assert_eq!(target.signals(), 0);
+    }
 }
 
 /// What the index does not say any more goes to `lost-*`, in both.
 #[test]
 fn a_cut_index_shows_the_same_in_both() {
-    let (cas, root, state) = left_by_legacy();
-    let index = state.path().join("overlay/index");
-    let whole = fs::read(&index).unwrap();
-    let (mut shown, mut text) = (Vec::new(), String::new());
-    // Whole lines for the recording, as their length depends on the run.
-    let lines: Vec<_> = whole.split_inclusive(|byte| *byte == b'\n').collect();
-    for tenths in 1..10 {
-        fs::write(&index, &whole[..whole.len() * tenths / 10]).unwrap();
-        shown.push(same_in_both(&cas, &root, state.path()).len());
-        let kept = lines.len() * tenths / 10;
-        fs::write(&index, lines[..kept].concat()).unwrap();
-        let found = same_in_both(&cas, &root, state.path());
-        text += &format!("# {kept} of {} lines\n", lines.len());
-        text += &shown_and_lost(&found, &[]);
+    for (cas, root, state) in left() {
+        let index = state.path().join("overlay/index");
+        let whole = fs::read(&index).unwrap();
+        let (mut shown, mut text) = (Vec::new(), String::new());
+        // Whole lines for the recording, as their length depends on the run.
+        let lines: Vec<_> = whole.split_inclusive(|byte| *byte == b'\n').collect();
+        for tenths in 1..10 {
+            fs::write(&index, &whole[..whole.len() * tenths / 10]).unwrap();
+            shown.push(same_in_both(&cas, &root, state.path()).len());
+            let kept = lines.len() * tenths / 10;
+            fs::write(&index, lines[..kept].concat()).unwrap();
+            let found = same_in_both(&cas, &root, state.path());
+            text += &format!("# {kept} of {} lines\n", lines.len());
+            text += &shown_and_lost(&found, &[]);
+        }
+        as_recorded("left-with-a-cut-index", &text);
+        assert!(shown.is_sorted() && shown[0] < shown[8], "{shown:?}");
     }
-    as_recorded("left-with-a-cut-index", &text);
-    assert!(shown.is_sorted() && shown[0] < shown[8], "{shown:?}");
 }
 
 /// The index is rewritten from memory now and then, and it alone knows whose
@@ -484,77 +517,80 @@ fn an_edit_that_was_left_stays_in_the_index() {
 /// Each start is cut off somewhere, by a kill or by an error.
 #[test]
 fn a_start_that_ends_early_loses_nothing() {
-    let (cas, root, state) = left_by_legacy();
-    let expected = same_in_both(&cas, &root, state.path());
-    let mut dir = copy(state.path());
-    let steps: [&dyn Fn(&Target); 5] = [
-        &|_| {},
-        &|target| target.workspace.restore_links(),
-        &|target| drop(target.list("").unwrap()),
-        &|target| drop(target.list("target").unwrap()),
-        &|target| drop(target.list("target/debug").unwrap()),
-    ];
-    for step in steps {
-        let target = Target::start_without_links(&cas, &root, dir.path());
-        step(&target);
-        // As it is on the disk now, while that one still runs.
-        let next = copy(dir.path());
-        drop(target);
-        dir = next;
-        assert!(lost(dir.path()).is_empty());
+    for (cas, root, state) in left() {
+        let expected = same_in_both(&cas, &root, state.path());
+        let mut dir = copy(state.path());
+        let steps: [&dyn Fn(&Target); 5] = [
+            &|_| {},
+            &|target| target.workspace.restore_links(),
+            &|target| drop(target.list("").unwrap()),
+            &|target| drop(target.list("target").unwrap()),
+            &|target| drop(target.list("target/debug").unwrap()),
+        ];
+        for step in steps {
+            let target = Target::start_without_links(&cas, &root, dir.path());
+            step(&target);
+            // As it is on the disk now, while that one still runs.
+            let next = copy(dir.path());
+            drop(target);
+            dir = next;
+            assert!(lost(dir.path()).is_empty());
+        }
+        let target = Target::start(&cas, &root, dir.path());
+        assert_eq!(target.show(), expected);
     }
-    let target = Target::start(&cas, &root, dir.path());
-    assert_eq!(target.show(), expected);
 }
 
 /// Without the other directory a file shows fewer names, but the same bytes.
 #[test]
 fn a_directory_that_cannot_be_read_keeps_what_was_left_for_later() {
-    let (cas, root, state) = left_by_legacy();
-    let expected = same_in_both(&cas, &root, state.path());
-    let target = Target::start_without_links(&cas, &root, state.path());
-    cas.inject_error(Rpc::ReadTree, VfsError::unavailable("jj-daemon is down"));
-    target.workspace.restore_links();
-    target.list("").unwrap_err();
-    cas.clear_error(Rpc::ReadTree);
-    // The failure stands for a second.
-    std::thread::sleep(Duration::from_millis(1100));
-    let _ = target.show();
-    assert_eq!(target.show(), expected);
+    for (cas, root, state) in left() {
+        let expected = same_in_both(&cas, &root, state.path());
+        let target = Target::start_without_links(&cas, &root, state.path());
+        cas.inject_error(Rpc::ReadTree, VfsError::unavailable("jj-daemon is down"));
+        target.workspace.restore_links();
+        target.list("").unwrap_err();
+        cas.clear_error(Rpc::ReadTree);
+        // The failure stands for a second.
+        std::thread::sleep(Duration::from_millis(1100));
+        let _ = target.show();
+        assert_eq!(target.show(), expected);
+    }
 }
 
 #[test]
 fn bytes_that_cannot_be_read_are_an_error_and_never_an_empty_file() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    target.list("target").unwrap();
-    let data = state.path().join("overlay/data");
-    let bytes = fs::read_dir(&data)
-        .unwrap()
-        .map(|entry| entry.unwrap().path());
-    let bytes = bytes
-        .into_iter()
-        .find(|path| fs::read(path).unwrap() == b"for me");
-    let bytes = bytes.unwrap();
-    let mode = |mode| fs::set_permissions(&bytes, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0);
-    if fs::File::open(&bytes).is_err() {
-        let error = target.read("target/secret").unwrap_err();
-        assert_eq!(error.errno(), libc::EACCES);
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        target.list("target").unwrap();
+        let data = state.path().join("overlay/data");
+        let bytes = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let bytes = bytes
+            .into_iter()
+            .find(|path| fs::read(path).unwrap() == b"for me");
+        let bytes = bytes.unwrap();
+        let mode = |mode| fs::set_permissions(&bytes, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        if fs::File::open(&bytes).is_err() {
+            let error = target.read("target/secret").unwrap_err();
+            assert_eq!(error.errno(), libc::EACCES);
+        }
+        mode(0o600);
+        assert_eq!(target.read("target/secret").unwrap(), b"for me");
+        let away = state.path().join("away");
+        let ino = target.ino("target");
+        let secret = target.ino("target/secret");
+        let fh = target.workspace.open(&target.op, secret, READ).unwrap().fh;
+        fs::rename(&bytes, &away).unwrap();
+        let read = wait(target.workspace.read(&target.op, secret, fh, 0, 10));
+        assert_eq!(read.unwrap_err().errno(), libc::EIO);
+        let looked = wait(target.workspace.lookup(&target.op, ino, "secret".as_ref()));
+        assert_eq!(looked.err().unwrap().errno(), libc::EIO);
+        fs::rename(&away, &bytes).unwrap();
+        assert_eq!(target.read("target/secret").unwrap(), b"for me");
     }
-    mode(0o600);
-    assert_eq!(target.read("target/secret").unwrap(), b"for me");
-    let away = state.path().join("away");
-    let ino = target.ino("target");
-    let secret = target.ino("target/secret");
-    let fh = target.workspace.open(&target.op, secret, READ).unwrap().fh;
-    fs::rename(&bytes, &away).unwrap();
-    let read = wait(target.workspace.read(&target.op, secret, fh, 0, 10));
-    assert_eq!(read.unwrap_err().errno(), libc::EIO);
-    let looked = wait(target.workspace.lookup(&target.op, ino, "secret".as_ref()));
-    assert_eq!(looked.err().unwrap().errno(), libc::EIO);
-    fs::rename(&away, &bytes).unwrap();
-    assert_eq!(target.read("target/secret").unwrap(), b"for me");
 }
 
 /// The bytes are in no snapshot yet: the record is all that says whose they
@@ -745,66 +781,68 @@ fn errno<T>(result: VfsResult<T>) -> i32 {
 
 #[test]
 fn a_new_file_is_there_after_a_crash_in_both() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    target.create("target/debug/new.o", b"ignored");
-    target.create("src/deep/too.env", b"");
-    target.create("new.txt", b"visible");
-    target.create("src/empty", b"");
-    target.create_with("src/run", 0o4755, NEW).unwrap();
-    target.create_with("target/run2", 0o1700, NEW).unwrap();
-    for (path, ignored) in [
-        ("target/debug/new.o", true),
-        ("src/deep/too.env", true),
-        ("target/run2", true),
-        ("new.txt", false),
-        ("src/empty", false),
-    ] {
-        assert_eq!(target.is_ignored(path), ignored, "{path}");
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        target.create("target/debug/new.o", b"ignored");
+        target.create("src/deep/too.env", b"");
+        target.create("new.txt", b"visible");
+        target.create("src/empty", b"");
+        target.create_with("src/run", 0o4755, NEW).unwrap();
+        target.create_with("target/run2", 0o1700, NEW).unwrap();
+        for (path, ignored) in [
+            ("target/debug/new.o", true),
+            ("src/deep/too.env", true),
+            ("target/run2", true),
+            ("new.txt", false),
+            ("src/empty", false),
+        ] {
+            assert_eq!(target.is_ignored(path), ignored, "{path}");
+        }
+        let killed = copy(state.path());
+        let shown = same_in_both(&cas, &root, killed.path());
+        assert_eq!(shown, target.show());
+        let of = |path: &str| (shown[path].1, &shown[path].3[..]);
+        assert_eq!(of("target/debug/new.o"), (0o644, &b"ignored"[..]));
+        assert_eq!(of("new.txt"), (0o644, &b"visible"[..]));
+        assert_eq!(of("src/empty"), (0o644, &b""[..]));
+        assert_eq!(of("src/run").0, 0o4755);
+        assert_eq!(of("target/run2").0, 0o1700);
+        assert!(lost(killed.path()).is_empty());
     }
-    let killed = copy(state.path());
-    let shown = same_in_both(&cas, &root, killed.path());
-    assert_eq!(shown, target.show());
-    let of = |path: &str| (shown[path].1, &shown[path].3[..]);
-    assert_eq!(of("target/debug/new.o"), (0o644, &b"ignored"[..]));
-    assert_eq!(of("new.txt"), (0o644, &b"visible"[..]));
-    assert_eq!(of("src/empty"), (0o644, &b""[..]));
-    assert_eq!(of("src/run").0, 0o4755);
-    assert_eq!(of("target/run2").0, 0o1700);
-    assert!(lost(killed.path()).is_empty());
 }
 
 /// No record says that a tracked name went: it is back as in the tree, never
 /// with an edit that went with it. Everything else stays gone.
 #[test]
 fn a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    target.create("new.txt", b"new");
-    target.create("target/new.o", b"new");
-    target.write("a.txt", 0, b"EDIT");
-    let gone = [
-        "new.txt",
-        "target/new.o",
-        "target/secret",
-        "target/latest",
-        // One of three names.
-        "target/top.o",
-    ];
-    for path in gone.iter().chain(&["a.txt", "link", "src/lib.rs"]) {
-        target.unlink(path).unwrap();
-        assert_eq!(errno(target.unlink(path)), libc::ENOENT, "{path}");
-    }
-    let now = target.show();
-    assert!(!now.contains_key("a.txt") && !now.contains_key("target/top.o"));
-    assert_eq!(now["target/debug/top-again.o"].2, 2);
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        target.create("new.txt", b"new");
+        target.create("target/new.o", b"new");
+        target.write("a.txt", 0, b"EDIT");
+        let gone = [
+            "new.txt",
+            "target/new.o",
+            "target/secret",
+            "target/latest",
+            // One of three names.
+            "target/top.o",
+        ];
+        for path in gone.iter().chain(&["a.txt", "link", "src/lib.rs"]) {
+            target.unlink(path).unwrap();
+            assert_eq!(errno(target.unlink(path)), libc::ENOENT, "{path}");
+        }
+        let now = target.show();
+        assert!(!now.contains_key("a.txt") && !now.contains_key("target/top.o"));
+        assert_eq!(now["target/debug/top-again.o"].2, 2);
 
-    let killed = copy(state.path());
-    let mut shown = same_in_both(&cas, &root, killed.path());
-    assert_eq!(shown.remove("a.txt").unwrap().3, b"alpha");
-    assert_eq!(shown.remove("src/lib.rs").unwrap().3, b"lib");
-    assert!(shown.remove("link").is_some());
-    assert_eq!(shown, now);
+        let killed = copy(state.path());
+        let mut shown = same_in_both(&cas, &root, killed.path());
+        assert_eq!(shown.remove("a.txt").unwrap().3, b"alpha");
+        assert_eq!(shown.remove("src/lib.rs").unwrap().3, b"lib");
+        assert!(shown.remove("link").is_some());
+        assert_eq!(shown, now);
+    }
 }
 
 /// Its path may be another file's by now, whose record it must not replace.
@@ -1273,77 +1311,80 @@ fn a_deletion_that_was_not_recorded_does_not_take_a_later_file() {
 
 #[test]
 fn a_new_directory_is_there_after_a_crash_with_what_is_in_it() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let generation = target.generation();
-    target.mkdir("target/new", 0o700).unwrap();
-    target.mkdir("target/new/below", 0o1755).unwrap();
-    target.create("target/new/below/x", b"ignored");
-    assert_eq!(target.generation(), generation);
-    target.mkdir("src/new", 0o755).unwrap();
-    assert_eq!(target.generation(), generation + 1);
-    target.mkdir("src/new/below", 0o755).unwrap();
-    target.create("src/new/below/x", b"visible");
-    // Its own rules count, from the first on.
-    target.create("src/new/.gitignore", b"*.tmp\n");
-    target.create("src/new/below/a.tmp", b"ignored");
-    for (path, ignored) in [
-        ("target/new", true),
-        ("target/new/below", true),
-        ("target/new/below/x", true),
-        ("src/new", false),
-        ("src/new/below/x", false),
-        ("src/new/below/a.tmp", true),
-    ] {
-        assert_eq!(target.is_ignored(path), ignored, "{path}");
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        let generation = target.generation();
+        target.mkdir("target/new", 0o700).unwrap();
+        target.mkdir("target/new/below", 0o1755).unwrap();
+        target.create("target/new/below/x", b"ignored");
+        assert_eq!(target.generation(), generation);
+        target.mkdir("src/new", 0o755).unwrap();
+        assert_eq!(target.generation(), generation + 1);
+        target.mkdir("src/new/below", 0o755).unwrap();
+        target.create("src/new/below/x", b"visible");
+        // Its own rules count, from the first on.
+        target.create("src/new/.gitignore", b"*.tmp\n");
+        target.create("src/new/below/a.tmp", b"ignored");
+        for (path, ignored) in [
+            ("target/new", true),
+            ("target/new/below", true),
+            ("target/new/below/x", true),
+            ("src/new", false),
+            ("src/new/below/x", false),
+            ("src/new/below/a.tmp", true),
+        ] {
+            assert_eq!(target.is_ignored(path), ignored, "{path}");
+        }
+        target.mkdir("src/empty", 0o755).unwrap();
+        let mut expected = target.show();
+        assert_eq!(expected["target/new"].1, 0o700);
+        assert_eq!(expected["target/new/below"].1, 0o1755);
+        // jj has no empty directories.
+        assert!(expected.remove("src/empty").is_some());
+        let killed = copy(state.path());
+        assert_eq!(same_in_both(&cas, &root, killed.path()), expected);
+        assert!(lost(killed.path()).is_empty());
     }
-    target.mkdir("src/empty", 0o755).unwrap();
-    let mut expected = target.show();
-    assert_eq!(expected["target/new"].1, 0o700);
-    assert_eq!(expected["target/new/below"].1, 0o1755);
-    // jj has no empty directories.
-    assert!(expected.remove("src/empty").is_some());
-    let killed = copy(state.path());
-    assert_eq!(same_in_both(&cas, &root, killed.path()), expected);
-    assert!(lost(killed.path()).is_empty());
 }
 
 #[test]
 fn only_an_empty_directory_can_be_removed() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    // Nothing has listed them yet: one has a tracked file, one ignored ones.
-    for path in ["src/deep", "target/debug"] {
-        assert_eq!(errno(target.rmdir(path)), libc::ENOTEMPTY, "{path}");
-    }
-    assert_eq!(errno(target.rmdir("a.txt")), libc::ENOTDIR);
-    assert_eq!(errno(target.rmdir("link")), libc::ENOTDIR);
-    assert_eq!(errno(target.rmdir("none")), libc::ENOENT);
-    target.unlink("src/deep/x").unwrap();
-    assert_eq!(errno(target.rmdir("src/deep")), libc::ENOTEMPTY);
-    target.unlink("src/deep/top.env").unwrap();
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        // Nothing has listed them yet: one has a tracked file, one ignored
+        // ones.
+        for path in ["src/deep", "target/debug"] {
+            assert_eq!(errno(target.rmdir(path)), libc::ENOTEMPTY, "{path}");
+        }
+        assert_eq!(errno(target.rmdir("a.txt")), libc::ENOTDIR);
+        assert_eq!(errno(target.rmdir("link")), libc::ENOTDIR);
+        assert_eq!(errno(target.rmdir("none")), libc::ENOENT);
+        target.unlink("src/deep/x").unwrap();
+        assert_eq!(errno(target.rmdir("src/deep")), libc::ENOTEMPTY);
+        target.unlink("src/deep/top.env").unwrap();
 
-    let generation = target.generation();
-    target.overlay.take_orphans();
-    let ino = target.ino("target/none").into();
-    target.rmdir("target/none").unwrap();
-    assert_eq!(target.generation(), generation);
-    assert_eq!(target.overlay.take_orphans(), [ino]);
-    target.rmdir("src/deep").unwrap();
-    assert_eq!(target.generation(), generation + 1);
-    target.mkdir("src/new", 0o755).unwrap();
-    target.rmdir("src/new").unwrap();
-    let now = target.show();
-    for path in ["target/none", "src/deep", "src/new"] {
-        assert!(!now.contains_key(path), "{path}");
-        assert_eq!(errno(target.rmdir(path)), libc::ENOENT, "{path}");
+        let generation = target.generation();
+        target.overlay.take_orphans();
+        let ino = target.ino("target/none").into();
+        target.rmdir("target/none").unwrap();
+        assert_eq!(target.generation(), generation);
+        assert_eq!(target.overlay.take_orphans(), [ino]);
+        target.rmdir("src/deep").unwrap();
+        assert_eq!(target.generation(), generation + 1);
+        target.mkdir("src/new", 0o755).unwrap();
+        target.rmdir("src/new").unwrap();
+        let now = target.show();
+        for path in ["target/none", "src/deep", "src/new"] {
+            assert!(!now.contains_key(path), "{path}");
+            assert_eq!(errno(target.rmdir(path)), libc::ENOENT, "{path}");
+        }
+        let killed = copy(state.path());
+        let mut shown = same_in_both(&cas, &root, killed.path());
+        // No record says that a tracked name went.
+        assert!(shown.remove("src/deep").is_some());
+        assert_eq!(shown.remove("src/deep/x").unwrap().3, b"x");
+        assert_eq!(shown, now);
     }
-    let killed = copy(state.path());
-    let mut shown = same_in_both(&cas, &root, killed.path());
-    // No record says that a tracked name went.
-    assert!(shown.remove("src/deep").is_some());
-    assert_eq!(shown.remove("src/deep/x").unwrap().3, b"x");
-    assert_eq!(shown, now);
 }
 
 #[test]
@@ -1444,94 +1485,96 @@ fn a_removed_directory_that_comes_back_does_not_show_its_old_time() {
 
 #[test]
 fn the_mode_of_a_directory_changes_and_an_ignored_one_keeps_it() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let attr = |target: &Target, path: &str| {
-        let attr = wait(target.workspace.getattr(&target.op, target.ino(path)));
-        attr.unwrap().attr
-    };
-    target.mkdir("src/new", 0o755).unwrap();
-    target.create("src/new/x", b"");
-    let generation = target.generation();
-    // All bits, also those that the core drops.
-    let modes = [
-        ("", 0o700),
-        ("src", 0o2775),
-        ("src/new", 0o1777),
-        ("target", 0o2700),
-        ("target/debug", 0o1777),
-    ];
-    for (path, mode) in modes {
-        let before = attr(&target, path);
-        std::thread::sleep(Duration::from_millis(5));
-        target.chmod(path, mode);
-        let now = attr(&target, path);
-        assert_eq!(now.perm, mode, "{path}");
-        assert_eq!(now.mtime, before.mtime, "{path}");
-        assert!(now.ctime > before.ctime, "{path}");
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        let attr = |target: &Target, path: &str| {
+            let attr = wait(target.workspace.getattr(&target.op, target.ino(path)));
+            attr.unwrap().attr
+        };
+        target.mkdir("src/new", 0o755).unwrap();
+        target.create("src/new/x", b"");
+        let generation = target.generation();
+        // All bits, also those that the core drops.
+        let modes = [
+            ("", 0o700),
+            ("src", 0o2775),
+            ("src/new", 0o1777),
+            ("target", 0o2700),
+            ("target/debug", 0o1777),
+        ];
+        for (path, mode) in modes {
+            let before = attr(&target, path);
+            std::thread::sleep(Duration::from_millis(5));
+            target.chmod(path, mode);
+            let now = attr(&target, path);
+            assert_eq!(now.perm, mode, "{path}");
+            assert_eq!(now.mtime, before.mtime, "{path}");
+            assert!(now.ctime > before.ctime, "{path}");
+        }
+        // jj records no mode of a directory.
+        assert_eq!(target.generation(), generation);
+
+        let killed = copy(state.path());
+        let shown = same_in_both(&cas, &root, killed.path());
+        assert_eq!(shown["target"].1, 0o2700);
+        assert_eq!(shown["target/debug"].1, 0o1777);
+        assert_eq!((shown["src"].1, shown["src/new"].1), (0o755, 0o755));
+
+        let changes = AttrChanges {
+            perm: Some(0o711),
+            ..Default::default()
+        };
+        let chmod = |path: &str| {
+            let ino = target.ino(path);
+            wait(target.workspace.setattr(&target.op, ino, None, changes))
+        };
+        target.overlay.short_index_appends(1);
+        assert_eq!(errno(chmod("target")), libc::ENOSPC);
+        target.overlay.short_index_appends(0);
+        assert_eq!(attr(&target, "target").perm, 0o2700);
+        target.overlay.set_test_hook(Some(Arc::new(|point| {
+            assert!(point != "chmod:recorded", "on purpose");
+        })));
+        assert_eq!(errno(chmod("target")), libc::EIO);
+        target.overlay.set_test_hook(None);
+        assert_eq!(attr(&target, "target").perm, 0o2700);
+        assert_eq!(errno(chmod("target/debug")), libc::EROFS);
+        let shown = same_in_both(&cas, &root, state.path());
+        assert_eq!(shown["target"].1, 0o711);
     }
-    // jj records no mode of a directory.
-    assert_eq!(target.generation(), generation);
-
-    let killed = copy(state.path());
-    let shown = same_in_both(&cas, &root, killed.path());
-    assert_eq!(shown["target"].1, 0o2700);
-    assert_eq!(shown["target/debug"].1, 0o1777);
-    assert_eq!((shown["src"].1, shown["src/new"].1), (0o755, 0o755));
-
-    let changes = AttrChanges {
-        perm: Some(0o711),
-        ..Default::default()
-    };
-    let chmod = |path: &str| {
-        let ino = target.ino(path);
-        wait(target.workspace.setattr(&target.op, ino, None, changes))
-    };
-    target.overlay.short_index_appends(1);
-    assert_eq!(errno(chmod("target")), libc::ENOSPC);
-    target.overlay.short_index_appends(0);
-    assert_eq!(attr(&target, "target").perm, 0o2700);
-    target.overlay.set_test_hook(Some(Arc::new(|point| {
-        assert!(point != "chmod:recorded", "on purpose");
-    })));
-    assert_eq!(errno(chmod("target")), libc::EIO);
-    target.overlay.set_test_hook(None);
-    assert_eq!(attr(&target, "target").perm, 0o2700);
-    assert_eq!(errno(chmod("target/debug")), libc::EROFS);
-    let shown = same_in_both(&cas, &root, state.path());
-    assert_eq!(shown["target"].1, 0o711);
 }
 
 #[test]
 fn a_new_symlink_is_there_after_a_crash_in_both() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let odd = "no/such\ttarget\nof \\ a \u{fc}ser";
-    for (path, to, ignored) in [
-        ("target/debug/new", "../top.o", true),
-        ("src/deep/link.env", odd, true),
-        ("soft", "a.txt", false),
-        ("src/deep/odd\tname", odd, false),
-    ] {
-        target.symlink(path, to).unwrap();
-        assert_eq!(target.is_ignored(path), ignored, "{path}");
-    }
-    let now = target.show();
-    assert_eq!(now["soft"], ("Symlink".into(), 0o777, 1, b"a.txt".to_vec()));
-    assert_eq!(now["src/deep/odd\tname"].3, odd.as_bytes());
-    let killed = copy(state.path());
-    assert_eq!(same_in_both(&cas, &root, killed.path()), now);
-    assert!(lost(killed.path()).is_empty());
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        let odd = "no/such\ttarget\nof \\ a \u{fc}ser";
+        for (path, to, ignored) in [
+            ("target/debug/new", "../top.o", true),
+            ("src/deep/link.env", odd, true),
+            ("soft", "a.txt", false),
+            ("src/deep/odd\tname", odd, false),
+        ] {
+            target.symlink(path, to).unwrap();
+            assert_eq!(target.is_ignored(path), ignored, "{path}");
+        }
+        let now = target.show();
+        assert_eq!(now["soft"], ("Symlink".into(), 0o777, 1, b"a.txt".to_vec()));
+        assert_eq!(now["src/deep/odd\tname"].3, odd.as_bytes());
+        let killed = copy(state.path());
+        assert_eq!(same_in_both(&cas, &root, killed.path()), now);
+        assert!(lost(killed.path()).is_empty());
 
-    // Gone for good, and what has the name next is there.
-    target.unlink("soft").unwrap();
-    target.unlink("src/deep/link.env").unwrap();
-    target.symlink("src/deep/link.env", "second").unwrap();
-    target.unlink("src/deep/odd\tname").unwrap();
-    target.create("src/deep/odd\tname", b"a file");
-    let now = target.show();
-    let killed = copy(state.path());
-    assert_eq!(same_in_both(&cas, &root, killed.path()), now);
+        // Gone for good, and what has the name next is there.
+        target.unlink("soft").unwrap();
+        target.unlink("src/deep/link.env").unwrap();
+        target.symlink("src/deep/link.env", "second").unwrap();
+        target.unlink("src/deep/odd\tname").unwrap();
+        target.create("src/deep/odd\tname", b"a file");
+        let now = target.show();
+        let killed = copy(state.path());
+        assert_eq!(same_in_both(&cas, &root, killed.path()), now);
+    }
 }
 
 /// After a crash the tree has the name, and only the target is kept.
@@ -1781,27 +1824,28 @@ fn a_removed_directory_or_symlink_leaves_memory() {
 
 #[test]
 fn the_bytes_stay_until_the_last_of_several_names_has_gone() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let before = bytes_files(state.path());
-    let names = [
-        "target/top.o",
-        "target/debug/top-again.o",
-        "src/deep/top.env",
-    ];
-    let ino = target.ino(names[0]);
-    for (at, name) in names.iter().enumerate() {
-        target.unlink(name).unwrap();
-        target.forget(ino);
-        if let Some(next) = names.get(at + 1) {
-            a_while();
-            assert_eq!(bytes_files(state.path()), before);
-            assert_eq!(target.read(next).unwrap(), b"top");
-            let shown = same_in_both(&cas, &root, copy(state.path()).path());
-            assert_eq!(shown[*next].3, b"top");
+    for (cas, root, state) in left() {
+        let target = Target::start(&cas, &root, state.path());
+        let before = bytes_files(state.path());
+        let names = [
+            "target/top.o",
+            "target/debug/top-again.o",
+            "src/deep/top.env",
+        ];
+        let ino = target.ino(names[0]);
+        for (at, name) in names.iter().enumerate() {
+            target.unlink(name).unwrap();
+            target.forget(ino);
+            if let Some(next) = names.get(at + 1) {
+                a_while();
+                assert_eq!(bytes_files(state.path()), before);
+                assert_eq!(target.read(next).unwrap(), b"top");
+                let shown = same_in_both(&cas, &root, copy(state.path()).path());
+                assert_eq!(shown[*next].3, b"top");
+            }
         }
+        until_bytes_files(state.path(), before - 1);
     }
-    until_bytes_files(state.path(), before - 1);
 }
 
 #[test]

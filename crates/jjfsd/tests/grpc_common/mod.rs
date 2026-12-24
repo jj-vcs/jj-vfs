@@ -241,6 +241,8 @@ pub struct Fake {
     pub inline_targets: Mutex<bool>,
     /// Makes `ReadFile` fail with this status.
     pub read_file_status: Mutex<Option<Code>>,
+    /// The path and the file id of each `ReadFile`.
+    pub files_read: Mutex<Vec<(String, Vec<u8>)>>,
     /// Makes `ReadSymlink` fail with this status.
     pub read_symlink_status: Mutex<Option<Code>>,
     /// Makes every `WriteFile` fail with this status, right after its header.
@@ -491,6 +493,8 @@ impl VfsObjects for Objects {
         let stall_after = *self.0.read_stall_after.lock().unwrap();
         self.0
             .note("read_file", &request.workspace, &request.repo_path);
+        let read = (request.repo_path.clone(), request.file_id.clone());
+        self.0.files_read.lock().unwrap().push(read);
         if let Some(code) = *self.0.read_file_status.lock().unwrap() {
             return Err(Status::new(code, "injected"));
         }

@@ -46,6 +46,8 @@ use core_vfs_reimpl::types::INodeNo;
 
 use super::answers::Answers;
 use super::answers::Missed;
+use super::checkout::write_back::Replaced;
+use super::checkout::write_back::WriteBack;
 use super::file::ChangePlan;
 use super::file::FileState;
 use super::inode_states::InodeStates;
@@ -81,6 +83,11 @@ pub(super) struct LockedNodes<'a> {
     marker: Option<INodeNo>,
     /// The files whose content a checkout lacks.
     pub(super) lacks: Vec<InodeId>,
+    /// For a checkout, which first has the kernel write back what is stored in
+    /// the files that it replaces.
+    pub(super) write_back: Option<&'a WriteBack<'a>>,
+    /// The files that are still to be written back.
+    pub(super) replaces: Vec<Replaced>,
     /// What got other content while somebody waited for the old.
     pub(super) awaited: BTreeSet<INodeNo>,
     /// Keeps the node that was handed out last.
@@ -107,6 +114,8 @@ impl<'a> LockedNodes<'a> {
             missed: RefCell::default(),
             marker: states.marker().map(INodeNo::from),
             lacks: Vec::new(),
+            write_back: None,
+            replaces: Vec::new(),
             awaited: BTreeSet::new(),
             current: None,
             names: HashMap::new(),

@@ -170,7 +170,7 @@ fn a_write_to_a_file_that_moves_during_the_fetch_asks_at_the_new_path() {
         let moved = AtomicBool::new(false);
         daemon.meanwhile(move || {
             if !moved.swap(true, Ordering::SeqCst) {
-                state.retire(tree.clone()).unwrap();
+                state.retire(tree.clone(), None).unwrap();
             }
         });
         assert_eq!(file.write(0, b"J").unwrap(), 1, "{name}");

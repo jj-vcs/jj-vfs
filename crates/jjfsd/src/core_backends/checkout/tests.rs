@@ -31,12 +31,14 @@ use crate::cas::TreeEntry;
 use crate::control::ControlHandler as _;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
+use crate::overlay::CheckoutPhase;
 
 mod attach;
 mod forgetting;
 mod join;
 mod limit;
 mod links;
+mod mapped;
 mod merge;
 mod moved_times;
 mod read_only;

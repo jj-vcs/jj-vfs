@@ -766,11 +766,7 @@ fn a_directory_whose_change_panicked_says_so() {
     })));
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
-    let subscriber = tracing::Dispatch::new(subscriber.finish());
-    // With only one, a log line that another test's thread reaches first is off
-    // for the whole process: tracing asks only the subscriber of that thread.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-    tracing::dispatcher::with_default(&subscriber, || {
+    crate::telemetry::with_test_subscriber(subscriber.finish(), || {
         assert_eq!(create("bad").unwrap_err().errno(), libc::EIO);
     });
     let log = std::fs::read_to_string(log.path()).unwrap();

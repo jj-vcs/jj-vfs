@@ -47,6 +47,7 @@ mod client;
 mod expected;
 mod kept_times;
 mod locking;
+mod records;
 mod snapshot;
 mod vfs_core;
 

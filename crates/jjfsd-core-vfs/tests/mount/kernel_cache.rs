@@ -208,3 +208,33 @@ fn a_file_that_is_open_across_the_stop_is_read_to_its_end() {
     drop(file);
     assert_eq!(exit_within(&mut jjfsd, SOON).code(), Some(0));
 }
+
+/// A restart onto another `@` is a new mount: nothing the kernel kept of the
+/// old tree is shown, not even for a file of the same size.
+#[test]
+fn a_restart_onto_another_tree_shows_the_new_one() {
+    if !can_mount() {
+        return;
+    }
+    let before = Tree::new().file("f", "one").symlink("link", "f");
+    let server = Server::new(&before);
+    let place = Place::new();
+    let jjfsd = place.start(Which::CoreVfs, &server);
+    let mount = place.mount();
+    assert_eq!(fs::read(mount.join("f")).unwrap(), b"one");
+    assert_eq!(fs::read_link(mount.join("link")).unwrap(), Path::new("f"));
+    fs::metadata(mount.join("new")).unwrap_err();
+    stop(jjfsd);
+
+    let after = Tree::new()
+        .file("f", "two")
+        .symlink("link", "g")
+        .file("new", "x");
+    let root = after.load(&server.daemon.fake);
+    server.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root;
+    let jjfsd = place.start(Which::CoreVfs, &server);
+    assert_eq!(fs::read(mount.join("f")).unwrap(), b"two");
+    assert_eq!(fs::read_link(mount.join("link")).unwrap(), Path::new("g"));
+    assert_eq!(fs::read(mount.join("new")).unwrap(), b"x");
+    stop(jjfsd);
+}

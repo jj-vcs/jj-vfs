@@ -27,6 +27,7 @@ pub(super) trait Side {
     fn make_dir(&self, path: &str);
     fn make_link(&self, path: &str, target: &str);
     fn delete(&self, path: &str);
+    fn set_mode(&self, path: &str, mode: u16);
     /// The errno, or 0.
     fn mv(&self, from: &str, to: &str, flags: RenameFlags) -> i32;
     /// The errno, or 0.
@@ -56,6 +57,15 @@ impl Side for Mount {
 
     fn delete(&self, path: &str) {
         self.unlink(path);
+    }
+
+    fn set_mode(&self, path: &str, mode: u16) {
+        let mode = SetAttrRequest {
+            perm: Some(mode),
+            ..Default::default()
+        };
+        let set = self.fs.setattr(owner(), self.ino(path), None, mode);
+        set.unwrap();
     }
 
     fn mv(&self, from: &str, to: &str, flags: RenameFlags) -> i32 {
@@ -116,6 +126,10 @@ impl Side for Target {
 
     fn delete(&self, path: &str) {
         self.unlink(path).unwrap();
+    }
+
+    fn set_mode(&self, path: &str, mode: u16) {
+        self.chmod(path, mode);
     }
 
     fn mv(&self, from: &str, to: &str, flags: RenameFlags) -> i32 {
@@ -376,6 +390,7 @@ fn populated() -> Vec<Vec<u8>> {
         fn make_dir(&self, _: &str) {}
         fn make_link(&self, _: &str, _: &str) {}
         fn delete(&self, _: &str) {}
+        fn set_mode(&self, _: &str, _: u16) {}
         fn mv(&self, _: &str, _: &str, _: RenameFlags) -> i32 {
             0
         }
@@ -819,41 +834,42 @@ fn a_rename_that_waits_holds_up_nobody() {
 /// A name of a file with others stays among the ignored ones, or `mv` copies.
 #[test]
 fn a_name_of_a_hard_linked_file_moves_only_where_it_is_ignored() {
-    let (cas, root, state) = left_by_legacy();
-    let mut texts = [String::new(), String::new()];
-    for (from, to) in [
-        ("target/top.o", "target/moved.o"),
-        ("target/top.o", "target/secret"),
-        ("target/top.o", "moved.txt"),
-        ("target/top.o", "a.txt"),
-        ("target/top.o", "target/debug/top-again.o"),
-        ("target/debug", "target/moved"),
-        ("target/debug", "moved"),
-        ("target/secret", "target/top.o"),
-        ("a.txt", "target/top.o"),
-        ("src/deep/top.env", "src/moved.env"),
-        ("src/deep", "moved"),
-    ] {
-        let (legacy, dir) = (
-            Mount::over(cas.clone(), root.clone(), copy(state.path())),
-            copy(state.path()),
-        );
-        let ours = Target::start(&cas, &root, dir.path());
-        let mut sides = texts.iter_mut();
-        let seen = [&legacy as &dyn Side, &ours].map(|side| {
-            let old = lines(side);
-            let answer = side.mv(from, to, PLAIN);
-            let text = sides.next().unwrap();
-            *text += &format!("# {from} -> {to}: {answer}\n");
-            *text += &difference(&old, &lines(side));
-            (answer, side.view())
-        });
-        assert_eq!(seen[1], seen[0], "{from} -> {to}");
-        let after = same_in_both(&cas, &root, dir.path());
-        let after = after_a_crash(&seen[1].1, &after);
-        texts.iter_mut().for_each(|text| *text += &after);
+    for (cas, root, state) in left() {
+        let mut texts = [String::new(), String::new()];
+        for (from, to) in [
+            ("target/top.o", "target/moved.o"),
+            ("target/top.o", "target/secret"),
+            ("target/top.o", "moved.txt"),
+            ("target/top.o", "a.txt"),
+            ("target/top.o", "target/debug/top-again.o"),
+            ("target/debug", "target/moved"),
+            ("target/debug", "moved"),
+            ("target/secret", "target/top.o"),
+            ("a.txt", "target/top.o"),
+            ("src/deep/top.env", "src/moved.env"),
+            ("src/deep", "moved"),
+        ] {
+            let (legacy, dir) = (
+                Mount::over(cas.clone(), root.clone(), copy(state.path())),
+                copy(state.path()),
+            );
+            let ours = Target::start(&cas, &root, dir.path());
+            let mut sides = texts.iter_mut();
+            let seen = [&legacy as &dyn Side, &ours].map(|side| {
+                let old = lines(side);
+                let answer = side.mv(from, to, PLAIN);
+                let text = sides.next().unwrap();
+                *text += &format!("# {from} -> {to}: {answer}\n");
+                *text += &difference(&old, &lines(side));
+                (answer, side.view())
+            });
+            assert_eq!(seen[1], seen[0], "{from} -> {to}");
+            let after = same_in_both(&cas, &root, dir.path());
+            let after = after_a_crash(&seen[1].1, &after);
+            texts.iter_mut().for_each(|text| *text += &after);
+        }
+        both_as_recorded("renames-of-hard-links", &texts);
     }
-    both_as_recorded("renames-of-hard-links", &texts);
 }
 
 #[test]
@@ -979,27 +995,28 @@ fn renames_at_the_same_time_lose_nothing() {
 /// is nothing to do, and both names stay.
 #[test]
 fn a_rename_onto_another_name_of_the_file_changes_nothing() {
-    let (cas, root, state) = left_by_legacy();
-    let dir = copy(state.path());
-    let legacy = Mount::over(cas.clone(), root.clone(), copy(state.path()));
-    let ours = Target::start(&cas, &root, dir.path());
-    let names = ["target/top.o", "target/debug/top-again.o"];
-    let index = || fs::read(dir.path().join("overlay/index")).unwrap();
-    let written = index();
-    for side in [&legacy as &dyn Side, &ours] {
-        let before = (side.view(), side.changes());
-        assert_eq!(side.number(names[0]), side.number(names[1]));
-        for (from, to) in [(0, 1), (1, 0), (0, 0)] {
-            let (from, to) = (names[from], names[to]);
-            assert_eq!(side.mv(from, to, PLAIN), 0, "{from} -> {to}");
-            // The default one leaves this to the kernel.
-            let answer = ours.mv(from, to, RenameFlags::NOREPLACE);
-            assert_eq!(answer, libc::EEXIST, "{from} -> {to}");
-            assert_eq!((side.view(), side.changes()), before, "{from} -> {to}");
+    for (cas, root, state) in left() {
+        let dir = copy(state.path());
+        let legacy = Mount::over(cas.clone(), root.clone(), copy(state.path()));
+        let ours = Target::start(&cas, &root, dir.path());
+        let names = ["target/top.o", "target/debug/top-again.o"];
+        let index = || fs::read(dir.path().join("overlay/index")).unwrap();
+        let written = index();
+        for side in [&legacy as &dyn Side, &ours] {
+            let before = (side.view(), side.changes());
+            assert_eq!(side.number(names[0]), side.number(names[1]));
+            for (from, to) in [(0, 1), (1, 0), (0, 0)] {
+                let (from, to) = (names[from], names[to]);
+                assert_eq!(side.mv(from, to, PLAIN), 0, "{from} -> {to}");
+                // The default one leaves this to the kernel.
+                let answer = ours.mv(from, to, RenameFlags::NOREPLACE);
+                assert_eq!(answer, libc::EEXIST, "{from} -> {to}");
+                assert_eq!((side.view(), side.changes()), before, "{from} -> {to}");
+            }
+            assert_eq!(side.number(names[0]), side.number(names[1]));
         }
-        assert_eq!(side.number(names[0]), side.number(names[1]));
+        assert_eq!(index(), written);
     }
-    assert_eq!(index(), written);
 }
 
 /// Every write is in the file it was made to, wherever its name went.

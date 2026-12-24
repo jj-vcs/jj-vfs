@@ -200,19 +200,76 @@ impl Exit {
     /// to stop.
     fn of(status: std::process::ExitStatus, said: &str) -> Self {
         const UNCHECKED: &str = "unmounting, but ignored files could not be checked";
-        let mut errors = said.lines().filter(|line| line.contains("ERROR"));
+        let lines: Vec<String> = said.lines().map(without_colours).collect();
+        // Every error counts, except fuser's "Failed to send FUSE reply" with
+        // ENOENT: the reply to a request the kernel stopped waiting for during
+        // the unmount, which says nothing of what the stop leaves.
+        let errors: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("ERROR") && !is_late_fuse_reply(line))
+            .collect();
+        let only_unchecked = !errors.is_empty()
+            && errors.iter().all(|line| {
+                line.contains(UNCHECKED) && target_of(line).is_some_and(is_jjfsd_target)
+            });
         match (status.code(), status.signal()) {
             // Any other error means that more is wrong, or left.
-            (Some(3), _)
-                if said.contains(UNCHECKED) && errors.all(|line| line.contains(UNCHECKED)) =>
-            {
-                Self::Unchecked
-            }
+            (Some(3), _) if only_unchecked => Self::Unchecked,
             (Some(code), _) => Self::Code(code),
             (None, Some(signal)) => Self::Signal(signal),
             (None, None) => panic!("an exit status with neither a code nor a signal: {status}"),
         }
     }
+}
+
+/// `line` without the complete SGR escapes (ESC `[` digits and `;`, then
+/// `m`) that jjfsd's log puts around its fields. Anything else stays.
+fn without_colours(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find('\u{1b}') {
+        plain.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let params = after.strip_prefix('[').map(|body| {
+            body.len()
+                - body
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+                    .len()
+        });
+        match params {
+            Some(len) if after[1 + len..].starts_with('m') => rest = &after[2 + len..],
+            _ => {
+                plain.push('\u{1b}');
+                rest = after;
+            }
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The target of the log line `line`, `<time> ERROR <target>: <message>`, if
+/// the text after `ERROR ` starts with a plain module path. With a span
+/// before the target, this is the span's name.
+fn target_of(line: &str) -> Option<&str> {
+    let (_, after) = line.split_once("ERROR ")?;
+    let (target, _) = after.split_once(": ")?;
+    let plain = !target.is_empty()
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+    plain.then_some(target)
+}
+
+/// Whether `target` is jjfsd or one of its modules.
+fn is_jjfsd_target(target: &str) -> bool {
+    target == "jjfsd" || target.starts_with("jjfsd::")
+}
+
+/// Whether `line` is fuser's error for a reply that the kernel no longer
+/// waits for: target `fuser::reply`, and ENOENT.
+fn is_late_fuse_reply(line: &str) -> bool {
+    target_of(line) == Some("fuser::reply") && line.contains("No such file or directory")
 }
 
 /// Whether jjfsd named changes it leaves. Status 3 alone does not: it is also
@@ -1818,6 +1875,84 @@ mod tests {
         }
         assert_eq!(Exit::of(status(0), &unchecked), Exit::Code(0));
         assert_eq!(Exit::of(status(1), &unchecked), Exit::Code(1));
+    }
+
+    /// fuser's ENOENT for a reply the kernel no longer waits for, logged
+    /// during the unmount, doesn't turn a stop that only could not check
+    /// ignored files into one that leaves changes. Every other error still
+    /// does, and a silent status 3, or the notice from another crate, is
+    /// still no `Unchecked`.
+    #[test]
+    fn late_fuse_replies_do_not_hide_unchecked_ignored_files() {
+        let status = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        // As jjfsd's log writes them, colours included.
+        let line = |target: &str, text: &str| {
+            format!(
+                "\u{1b}[2m2026-01-01T00:00:00Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
+                 \u{1b}[2m{target}\u{1b}[0m\u{1b}[2m:\u{1b}[0m {text}\n"
+            )
+        };
+        let reply = line(
+            "fuser::reply",
+            "Failed to send FUSE reply: No such file or directory (os error 2)",
+        );
+        let unchecked = |target: &str| {
+            line(
+                target,
+                "unmounting, but ignored files could not be checked (jj-daemon did not snapshot \
+                 them in time): maybe.",
+            )
+        };
+        for target in ["jjfsd", "jjfsd::settling"] {
+            let said = format!("{reply}{}{reply}", unchecked(target));
+            assert_eq!(Exit::of(status(3), &said), Exit::Unchecked, "{said}");
+        }
+        let foreign_notice = unchecked("core_vfs::stop");
+        let unchecked = unchecked("jjfsd");
+        for said in [
+            String::new(),
+            reply.clone(),
+            format!(
+                "{reply}{unchecked}{}",
+                line("jjfsd", "stopping while jj-daemon's checkout retires")
+            ),
+            format!(
+                "{unchecked}{}",
+                line(
+                    "jjfsd::settling",
+                    "unmounting with 1 change that jj-daemon has not snapshotted"
+                )
+            ),
+            format!("{unchecked}{}", line("span{id=1}: jjfsd", "something else")),
+            // A library's error still counts.
+            format!(
+                "{unchecked}{}",
+                line(
+                    "core_vfs_reimpl::vfs_core",
+                    "rollback failed to remove an entry: Input/output error (os error 5)"
+                )
+            ),
+            // So does a jjfsd error inside a span with no fields.
+            format!(
+                "{unchecked}{}",
+                line(
+                    "settle: jjfsd::settling",
+                    "stopping while jj-daemon's checkout retires"
+                )
+            ),
+            // fuser's reply errors count unless they are ENOENT.
+            format!(
+                "{unchecked}{}",
+                line(
+                    "fuser::reply",
+                    "Failed to send FUSE reply: Bad file descriptor (os error 9)"
+                )
+            ),
+            // The notice counts only from jjfsd.
+            format!("{reply}{foreign_notice}"),
+        ] {
+            assert_eq!(Exit::of(status(3), &said), Exit::Code(3), "{said}");
+        }
     }
 
     /// A stop that is to leave changes has to say so: a missing or reworded

@@ -57,6 +57,7 @@ use jjfsd::core_backends::Workspace;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
 use jjfsd::overlay::Overlay;
+use jjfsd::settings::Settings;
 use tempfile::TempDir;
 use write_support::owner;
 use write_support::workspace;
@@ -212,6 +213,13 @@ impl Target {
             }
         }
         shown
+    }
+
+    /// What a mount does once jj-daemon has sent its settings.
+    fn looks_for_changes(&self) -> Option<u64> {
+        let limit = Duration::from_secs(10);
+        self.overlay.apply_settings(&Settings::default());
+        self.workspace.announce_what_was_left(limit)
     }
 
     fn signals(&mut self) -> usize {
@@ -400,8 +408,10 @@ fn what_was_left_on_another_tree_is_served_or_set_aside_as_before() {
 fn what_was_left_is_announced_and_an_edit_takes_a_generation() {
     let (cas, root, state) = left_by_legacy();
     let mut target = Target::start(&cas, &root, state.path());
-    // It may be a change: only a snapshot asks the rules.
-    assert_eq!(target.signals(), 1);
+    // Only the look announces something, and the rules ignore all of this.
+    assert_eq!(target.signals(), 0);
+    assert!(target.looks_for_changes().is_some());
+    assert_eq!(target.signals(), 0);
     target.show();
     assert_eq!(target.overlay.current_generation(), 0);
     assert_eq!(target.signals(), 0);
@@ -409,9 +419,12 @@ fn what_was_left_is_announced_and_an_edit_takes_a_generation() {
 
     let edited = cas.insert_tree(vec![file("secret", cas.insert_file(b"old"))]);
     let root = cas.insert_tree(vec![tree("target", edited)]);
-    let target = Target::start(&cas, &root, state.path());
+    let mut target = Target::start(&cas, &root, state.path());
     assert_eq!(target.read("target/secret").unwrap(), b"for me");
     assert_eq!(target.overlay.current_generation(), 1);
+    // The tree has this file, with other bytes.
+    assert!(target.looks_for_changes().is_none());
+    assert_eq!(target.signals(), 1);
 
     let empty = tempfile::tempdir().unwrap();
     let mut target = Target::start(&cas, &root, empty.path());

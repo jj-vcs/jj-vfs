@@ -74,9 +74,9 @@ impl CommittedTree {
     }
 
     /// The same with what an earlier jjfsd left in `overlay`, whose times it
-    /// shows instead of `times`. If there is anything, it is announced: it may
-    /// be a change, which only a snapshot can tell. Call
-    /// [`Workspace::restore_links`] before serving it.
+    /// shows instead of `times`. It announces nothing: see
+    /// [`Workspace::announce_what_was_left`]. Call [`Workspace::restore_links`]
+    /// before serving it.
     pub fn open_with_changes(
         self,
         overlay: Arc<Overlay>,
@@ -85,11 +85,7 @@ impl CommittedTree {
         let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
         overlay.classifier().ignore_reserved_names();
         let states = InodeStates::with_changes(store.clone(), overlay.clone(), self.owner);
-        let workspace = self.open_with(states, store, runtime)?;
-        if overlay.has_restored_pending() {
-            overlay.reannounce();
-        }
-        Ok(workspace)
+        self.open_with(states, store, runtime)
     }
 
     fn open_with(

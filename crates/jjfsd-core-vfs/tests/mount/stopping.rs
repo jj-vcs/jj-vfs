@@ -34,6 +34,7 @@ use crate::jjfsd_guard::Jjfsd;
 use crate::snapshots::attached;
 use crate::snapshots::reported;
 use crate::snapshots::snapshot;
+use crate::state_directory::lost;
 use crate::state_directory::lost_bytes;
 use crate::subject::Place;
 use crate::subject::Server;
@@ -269,7 +270,11 @@ impl GaveUp {
         assert_eq!(status.code(), CHANGES_LEFT, "{log}");
         assert!(log.contains("unmounting with 1 change "), "{log}");
         // jj-daemon has not published the commit, so the tree is the old one.
+        let logged = log.len();
         let jjfsd = start(&self.place, &self.server, "1");
+        let log = self.place.log().split_off(logged);
+        assert!(log.contains("are at their places again"), "{log}");
+        assert!(!log.contains("lost-"), "{log}");
         assert_eq!(read(&self.place, "new.txt"), "new");
         assert_eq!(read(&self.place, "a.txt"), "alpha");
         assert!(lost_bytes(&self.place.state()).is_empty());
@@ -318,4 +323,27 @@ fn a_checkout_that_waits_when_the_stop_gives_up_retires_nothing() {
     assert!(refused.message.contains("shutting down"), "{refused:?}");
     *stop.server.daemon.fake.read_tree_delay.lock().unwrap() = Duration::ZERO;
     stop.ends_with_the_change();
+}
+
+/// Without a record, as after a crash in the middle of a change, or from a
+/// default jjfsd.
+#[test]
+fn the_start_names_lost_files_only_if_there_are_any() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let place = Place::new();
+    kill(start(&place, &server, "1"));
+    assert!(!place.log().contains("an earlier jjfsd"), "{}", place.log());
+    fs::write(place.state().join("staging/77"), "precious").unwrap();
+    let jjfsd = start(&place, &server, "1");
+    let dirs = lost(&place.state());
+    let [dir] = &dirs[..] else { panic!("{dirs:?}") };
+    assert_eq!(fs::read(dir.join("staging/77")).unwrap(), b"precious");
+    let log = place.log();
+    let told = |line: &str| line.contains("WARN") && line.contains(dir.to_str().unwrap());
+    assert!(log.lines().any(told), "{log}");
+    assert!(!log.contains("are at their places again"), "{log}");
+    kill(jjfsd);
 }

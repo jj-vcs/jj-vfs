@@ -197,6 +197,13 @@ pub trait ControlHandler: Send + Sync + 'static {
         }
     }
 
+    /// Whether an attach announces changes. Unlike [`Self::has_dirty_entries`]
+    /// it may leave out what the handler still looks at and then announces
+    /// itself.
+    fn attaches_with_changes(&self) -> bool {
+        self.has_dirty_entries()
+    }
+
     /// Whether jj-daemon waits for the answers: a stream attached, or one ended
     /// while a request still ran. The next stream attaches only once that has
     /// finished, so a handler can stop waiting for what only the answer needs.
@@ -1068,7 +1075,7 @@ async fn run_session(
     let (root, has_dirty) = {
         let handler = handler.clone();
         match tokio::task::spawn_blocking(move || {
-            (handler.current_root(), handler.has_dirty_entries())
+            (handler.current_root(), handler.attaches_with_changes())
         })
         .await
         {

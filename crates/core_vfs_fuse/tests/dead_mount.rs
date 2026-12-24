@@ -22,6 +22,7 @@ pub(crate) mod common;
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -33,6 +34,7 @@ use std::sync::MutexGuard;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use common::FlatFs;
 use common::MountPoint;
@@ -306,13 +308,37 @@ fn stop_after_the_numbers_went_elsewhere(parent_mode: u32) {
         return;
     }
     let _alone = alone();
+    // Every wait for the end of a connection, in all rounds together.
+    let deadline = Instant::now() + PATIENCE;
     // Other programs mount, too, and may get the numbers first.
     for _ in 0..50 {
         let (at, theirs) = (MountPoint::new(), MountPoint::new());
         let (_first, session) = mount(&at);
         let before = numbers(&at.path);
+        // The numbers are free once the kernel has let go of the connection,
+        // which may wait for a program that looks at the mount. Its entry
+        // here goes then. Another connection may get the same number, but
+        // its entry is a new one, with another inode.
+        let minor = before.1.split(':').nth(1).unwrap();
+        let connection = format!("/sys/fs/fuse/connections/{minor}");
+        let ours = match fs::metadata(&connection) {
+            Ok(entry) => entry.ino(),
+            Err(error) => panic!("{connection}: {error}: is fusectl mounted?"),
+        };
         fusermount("-uz", &at.path);
-        thread::sleep(Duration::from_millis(100));
+        // Gone, or another connection's entry; any other error fails.
+        let gone = || match fs::metadata(&connection) {
+            Ok(entry) => entry.ino() != ours,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => panic!("{connection}: {error}"),
+        };
+        while !gone() {
+            assert!(
+                Instant::now() < deadline,
+                "waited in vain for the end of a connection"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         let (_second, other) = mount(&theirs);
         let reused = numbers(&theirs.path) == before;
         let parent = theirs.path.parent().unwrap();
@@ -320,7 +346,18 @@ fn stop_after_the_numbers_went_elsewhere(parent_mode: u32) {
         set(parent_mode);
         let ended = end(session, Session::unmount);
         set(0o700);
-        ended.unwrap();
+        // If theirs did not get the numbers, a mount of another program may
+        // have them. If that one is dead, ours may hide behind it, and the
+        // stop rightly says so (see `own_mount.rs`). Only a round in which
+        // theirs got them is the case under test.
+        if reused {
+            ended.unwrap();
+        } else {
+            assert!(
+                matches!(ended, Ok(()) | Err(TransportError::LeftBehind { .. })),
+                "{ended:?}"
+            );
+        }
         assert!(mount_entry(&theirs.path).is_some(), "theirs is gone");
         end(other, Session::unmount).unwrap();
         if reused {

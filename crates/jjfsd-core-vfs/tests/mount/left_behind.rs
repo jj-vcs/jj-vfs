@@ -128,6 +128,10 @@ const CASES: &[Case] = &[
         name: "clean-times",
         how: "Nothing was changed. A program has looked at every file. Then a clean stop.",
         make: |work| {
+            // The times are numbered in the order in which it looks.
+            for name in [".gitignore", "a.txt", "run.sh", "link"] {
+                fs::symlink_metadata(work.at(name)).unwrap();
+            }
             shown(&work.place);
             work.stop();
         },

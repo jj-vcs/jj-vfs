@@ -16,6 +16,7 @@
 
 use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::mpsc;
@@ -30,6 +31,7 @@ use crate::error::TransportError;
 use crate::invalidate::Invalidator;
 use crate::invalidate::KernelCache;
 use crate::operations::Operations;
+use crate::own_mount::Abort;
 use crate::own_mount::OwnMount;
 use crate::own_mount::Whereabouts;
 use crate::passthrough::BackedOpens;
@@ -72,6 +74,53 @@ pub enum Detached {
     /// The unmount was not refused, but a look at the path failed. Nobody knows
     /// whose mount is there, if there is one. Programs may still use ours.
     Unknown,
+}
+
+/// What is left to do for a process that ends while programs still use its
+/// mount (see [`Session::leaving`]).
+pub struct Leaving {
+    invalidator: Invalidator,
+    abort: Abort,
+}
+
+/// How a mount ended that programs still used.
+#[derive(Debug)]
+pub enum Left {
+    /// The process can end. The kernel fails what programs ask for then.
+    Free,
+    /// The connection had to be aborted for that, which fails it already.
+    Aborted,
+    /// The process cannot end, and nor can the programs that wait, until
+    /// somebody writes `1` to the file `by_hand`, as the user who mounted.
+    Stuck { by_hand: PathBuf, error: io::Error },
+}
+
+impl Leaving {
+    /// To be called right before the process ends, while the session still
+    /// answers, and once nothing that it has answered is left to record.
+    ///
+    /// The thread that tells the kernel what to forget can wait there for a
+    /// request that has no answer. No signal reaches it, so the process would
+    /// not end, and with it `/dev/fuse` stays open, so the kernel does not end
+    /// the connection either. The kernel would only do that at the end of the
+    /// process, so an abort takes nothing from the programs.
+    ///
+    /// Nothing is invalidated any more. Takes `limit` at most, and as long
+    /// again if the connection has to be aborted.
+    pub fn end(&self, limit: Duration) -> Left {
+        if self.invalidator.end(limit) {
+            return Left::Free;
+        }
+        let stuck = |error| Left::Stuck {
+            by_hand: self.abort.path(),
+            error,
+        };
+        match self.abort.abort() {
+            Err(error) => stuck(error),
+            Ok(()) if self.invalidator.end(limit) => Left::Aborted,
+            Ok(()) => stuck(io::Error::other("the abort did not help")),
+        }
+    }
 }
 
 /// Detaches the invalidator when the session thread ends, also by a panic.
@@ -171,6 +220,16 @@ impl Session {
     /// Invalidates the kernel's caches of this mount on the calling thread.
     pub fn kernel_cache(&self) -> KernelCache {
         self.kernel_cache.clone()
+    }
+
+    /// For a process that may end before the session does, as programs still
+    /// use the mount. To be asked for before anybody unmounts it.
+    pub fn leaving(&self, invalidator: &Invalidator) -> Option<Leaving> {
+        let mount = self.mount.as_ref()?;
+        Some(Leaving {
+            invalidator: invalidator.clone(),
+            abort: mount.abort(),
+        })
     }
 
     /// Whether opens may use the [`BackingFiles`] now: the kernel offers

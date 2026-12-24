@@ -211,7 +211,7 @@ impl Shared {
     fn work(&self) {
         // Like a session worker, a job must not wait for an invalidation: the
         // kernel may hold it back until the job has answered.
-        let _serving = Serving::start();
+        let serving = Serving::start();
         let mut queue = self.queue();
         loop {
             if let Some(next) = queue.waiting.pop_front() {
@@ -231,6 +231,7 @@ impl Shared {
                     // Its reply was dropped, which failed the request.
                     tracing::error!("an operation panicked while it waited");
                 }
+                serving.answered();
                 let cancel = self.queue().running.remove(&number);
                 // It may own anything, so it is not dropped under the lock.
                 drop(cancel);

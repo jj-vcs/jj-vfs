@@ -18,6 +18,13 @@
 //!   same directory or file. Sent from the callback that serves that request,
 //!   it waits for itself. So requests only record, and a thread of its own
 //!   sends.
+//! * What a request records is sent once the request is answered. Until then
+//!   the sender waits here, not in the kernel. It can still wait there for
+//!   another request.
+//! * In the kernel no signal reaches the sender, not even the end of the
+//!   process. If that ends with a request unanswered for which the sender
+//!   waits, neither ever goes on. So a process that leaves a mount in use calls
+//!   [`Leaving::end`](crate::Leaving::end) first.
 //! * Recording takes no lock but the queue's own and never waits for the
 //!   kernel, so it is allowed under inode locks.
 //! * The queue holds each pending invalidation once, or once more after a new
@@ -25,7 +32,9 @@
 //!   for how often.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -47,6 +56,8 @@ use crate::convert::fuser_inode;
 
 thread_local! {
     static SERVING: Cell<bool> = const { Cell::new(false) };
+    /// What the current request has recorded: the queues and the numbers there.
+    static RECORDED: RefCell<Vec<(Arc<Shared>, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Marks the current thread as one that serves a request.
@@ -57,10 +68,20 @@ impl Serving {
         SERVING.set(true);
         Self(())
     }
+
+    /// The request has its answer, or never gets one. The thread may serve
+    /// another one now.
+    pub(crate) fn answered(&self) {
+        for (shared, number) in RECORDED.take() {
+            shared.queue().held.remove(&number);
+            shared.changed.notify_all();
+        }
+    }
 }
 
 impl Drop for Serving {
     fn drop(&mut self) {
+        self.answered();
         SERVING.set(false);
     }
 }
@@ -144,6 +165,12 @@ struct Queue {
     /// was still in the kernel when the next one came.
     mounts: u64,
     pending: VecDeque<Invalidation>,
+    /// The numbers of those in `pending` whose request has no answer yet.
+    held: HashSet<u64>,
+    /// How many senders are in the kernel: also those of earlier mounts.
+    sending: usize,
+    /// Nothing more is sent to this mount.
+    ended: bool,
     /// What is in `pending`, each with the number of its last delivery.
     known: HashMap<Invalidation, u64>,
     /// The number of the last [`Invalidation::Lookups`].
@@ -161,6 +188,12 @@ struct Shared {
     origin: OpOrigin,
     queue: Mutex<Queue>,
     changed: Condvar,
+}
+
+impl Shared {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Records what the kernel must forget, and has it sent from another thread.
@@ -272,7 +305,7 @@ impl Invalidator {
         let told = self.told.load(Ordering::SeqCst);
         let mut queue = self.queue();
         let target = queue.queued;
-        while queue.attached && queue.delivered < target {
+        while queue.attached && !queue.ended && queue.delivered < target {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -308,7 +341,30 @@ impl Invalidator {
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
-        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.queue()
+    }
+
+    /// Sends nothing more, and waits until the last one is out of the kernel.
+    /// Returns whether it is within `limit`. A flush fails from now on, unless
+    /// all that it waits for was sent.
+    pub(crate) fn end(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut queue = self.queue();
+        queue.ended = true;
+        self.shared.changed.notify_all();
+        while queue.sending > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            queue = self
+                .shared
+                .changed
+                .wait_timeout(queue, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
     }
 
     fn record(&self, invalidation: Invalidation) {
@@ -326,6 +382,10 @@ impl Invalidator {
         let number = queue.queued;
         if is_wait {
             queue.lookups = number;
+        }
+        if SERVING.get() {
+            queue.held.insert(number);
+            RECORDED.with_borrow_mut(|all| all.push((Arc::clone(&self.shared), number)));
         }
         queue.known.insert(invalidation.clone(), number);
         queue.pending.push_back(invalidation);
@@ -364,19 +424,22 @@ impl Invalidator {
             queued: queue.queued,
             delivered: queue.queued,
             mounts: queue.mounts,
+            sending: queue.sending,
             ..Queue::default()
         };
         self.shared.changed.notify_all();
     }
 
     fn send_to(&self, target: &impl Target, mount: u64) {
-        let ended = |queue: &Queue| !queue.attached || queue.mounts != mount;
+        let ended = |queue: &Queue| !queue.attached || queue.ended || queue.mounts != mount;
         let mut queue = self.queue();
         loop {
             if ended(&queue) {
                 return;
             }
-            let Some(next) = queue.pending.pop_front() else {
+            let is_held = queue.held.contains(&(queue.delivered + 1));
+            let next = (!is_held).then(|| queue.pending.pop_front()).flatten();
+            let Some(next) = next else {
                 queue = self
                     .shared
                     .changed
@@ -388,6 +451,7 @@ impl Invalidator {
             if queue.known.get(&next) == Some(&(queue.delivered + 1)) {
                 queue.known.remove(&next);
             }
+            queue.sending += 1;
             drop(queue);
             let result = match &next {
                 Invalidation::Entry(parent, name) => target.entry(*parent, name),
@@ -397,7 +461,9 @@ impl Invalidator {
                 Invalidation::Inode(ino) => target.inode(*ino, 0, -1),
             };
             queue = self.queue();
-            if ended(&queue) {
+            queue.sending -= 1;
+            self.shared.changed.notify_all();
+            if !queue.attached || queue.mounts != mount {
                 return;
             }
             queue.delivered += 1;

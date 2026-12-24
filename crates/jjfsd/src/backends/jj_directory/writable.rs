@@ -196,6 +196,7 @@ pub struct JjDirectory {
     /// What a rename over an entry here took away, until the next name the
     /// directory gets: the same rename's (its source's, or the old entry's
     /// again when it fails), as the rename holds the directory throughout.
+    /// Another name than its own settles nothing.
     replaced: Option<Replaced>,
     /// Whether the time `CleanTimes` remembers for this directory was looked
     /// up (see `load_time`): before any change of its entries.
@@ -240,8 +241,8 @@ pub(crate) fn utf8_name(name: &OsStr) -> VfsResult<&str> {
 }
 
 /// The target of a rename over it.
-#[derive(Clone, Copy)]
 struct Replaced {
+    name: OsString,
     ino: INodeNo,
     /// Its index record was left for the arriving entry's line to replace.
     record_left: bool,
@@ -1897,7 +1898,11 @@ impl JjDirectory {
             }
         };
         if let Removal::Replace { .. } = removal {
-            self.replaced = Some(Replaced { ino, record_left });
+            self.replaced = Some(Replaced {
+                name: name.to_owned(),
+                ino,
+                record_left,
+            });
         }
         // An ignored entry shows times at its path too, and `record` below
         // runs only for a change a snapshot could report.
@@ -2668,7 +2673,7 @@ impl JjDirectory {
     ) -> VfsResult<()> {
         // Taken before anything can return, so it never outlives its rename.
         // A rollback gives the old entry its name back: nothing was replaced.
-        let replaced = self.replaced.take().filter(|_| !rollback);
+        let replaced = (self.replaced.take()).filter(|old| !rollback && old.name == name);
         #[cfg(feature = "test-hooks")]
         if FAIL_ADD_CHILD.with(std::cell::Cell::get) || trips(&FAIL_NTH_ADD_CHILD) {
             return Err(VfsError::internal("add_child fails (test hook)").with_errno(libc::EIO));

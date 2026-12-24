@@ -627,7 +627,12 @@ impl Journal {
 
     /// Whether the index holds a record at `path` or below it.
     pub fn holds_at_or_below(&self, path: &str) -> bool {
-        self.entries.contains_key(path) || !below(&self.entries, path).is_empty()
+        self.holds(path) || self.holds_below(path)
+    }
+
+    /// Whether the index holds a record below `path`.
+    pub fn holds_below(&self, path: &str) -> bool {
+        !below(&self.entries, path).is_empty()
     }
 
     /// Writes `line` before the change it records is made (a write-ahead

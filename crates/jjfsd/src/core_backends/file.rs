@@ -68,6 +68,7 @@ use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::fs_context::FsContext;
 use core_vfs::core_vfs::types::BackendAttr;
+use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenAccessMode;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs_reimpl::types::INodeNo;
@@ -104,6 +105,7 @@ use crate::local_file::LocalChanges;
 use crate::local_file::LocalFile;
 use crate::overlay::Overlay;
 use crate::overlay_index::PersistKind;
+use crate::snapshot::join_path;
 
 #[cfg(test)]
 mod tests;
@@ -146,6 +148,9 @@ struct Inner {
     /// The mode of the last `chmod`, with the bits that the core drops. Each
     /// one hands its own before it asks the core.
     asked_mode: Option<u16>,
+    /// The directory it is in, and its name there. For an ignored file with
+    /// several names it is one of them, or one it had.
+    place: (InodeId, String),
     /// It has lost its last name. Nothing is recorded for its path any more,
     /// which may be another file's.
     unlinked: bool,
@@ -469,16 +474,21 @@ impl ContentFetch {
 
 impl FileState {
     /// `time` is the one that the file showed before a restart, if any.
-    pub(super) fn new(tree: TreeFile, time: Option<SystemTime>) -> Self {
+    pub(super) fn new(tree: TreeFile, time: Option<SystemTime>, dir: InodeId) -> Self {
+        let name = tree
+            .origin_path
+            .rsplit_once('/')
+            .map_or(&*tree.origin_path, |(_, name)| name);
+        let place = (dir, name.to_owned());
         let mut file = clean(tree);
         if let Some(time) = time {
             file.remember_time(time);
         }
-        Self::local(file)
+        Self::local(file, place.0, &place.1)
     }
 
     /// A file that may be not as in the tree.
-    pub(super) fn local(file: LocalFile) -> Self {
+    pub(super) fn local(file: LocalFile, dir: InodeId, name: &str) -> Self {
         Self {
             turn: Mutex::default(),
             inner: NodeState::new(
@@ -489,6 +499,7 @@ impl FileState {
                     replaced: CancellationToken::new(),
                     prepared: Weak::new(),
                     asked_mode: None,
+                    place: (dir, name.to_owned()),
                     unlinked: false,
                     opens: 0,
                     pieces: Vec::new(),
@@ -715,6 +726,15 @@ impl FileState {
         Ok(turn)
     }
 
+    /// A rename gave it the name `name` in `dir`.
+    pub(super) fn set_place(&self, dir: InodeId, name: &str) -> VfsResult<()> {
+        let mut inner = self.lock()?;
+        inner.place = (dir, name.to_owned());
+        // Its time is not that of its old path, whoever is there.
+        inner.file.set_moved();
+        Ok(())
+    }
+
     pub(super) fn unlink(&self) -> VfsResult<()> {
         self.lock()?.unlinked = true;
         Ok(())
@@ -769,6 +789,8 @@ impl FileState {
             file,
             unlinked,
             opens,
+            // The listing it is made from says it.
+            place: _,
             // Of a state that goes.
             version: _,
             replaced: _,
@@ -873,7 +895,6 @@ impl FileBinding {
             None if kept == Kept::First(0) => Arc::new(Prepared::empty(overlay, inner.version)?),
             None => return Err(self.lacks(Missing::Kept { keep }, inner)),
         };
-        let path = inner.file.origin_path().unwrap_or_default().to_owned();
         let mut entry = inner.file.overlay_entry(prepared.path());
         if let Some(perm) = perm {
             entry.perm = Some(perm);
@@ -883,8 +904,12 @@ impl FileBinding {
         }
         overlay.test_point("change:kept");
         if !inner.unlinked {
-            let ino = INodeNo::from(self.registration.ino());
-            let recorded = overlay.classifier().record_change(&path, &entry, ino);
+            let (classifier, ino) = (overlay.classifier(), INodeNo::from(self.registration.ino()));
+            // Where it is now. The tree may have it somewhere else.
+            let (dir, name) = &inner.place;
+            let gone = || VfsError::internal("the directory of a file has no place");
+            let dir = classifier.dir_path(INodeNo::from(*dir)).ok_or_else(gone)?;
+            let recorded = classifier.record_change(&join_path(&dir, name), &entry, ino);
             recorded.map_err(|error| index_error(&error))?;
         }
         overlay.test_point("change:recorded");

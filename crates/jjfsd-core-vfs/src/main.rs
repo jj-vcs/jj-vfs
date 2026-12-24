@@ -40,8 +40,8 @@
 //! * **`--writable`** is hidden and unfinished. The mount shows what an earlier
 //!   jjfsd left in the state directory, too, and the kernel caches nothing.
 //!   Files can change, and files, directories and symlinks can be made and
-//!   removed. Every rename and link is refused, and so are snapshots and
-//!   checkouts (see [`RefusingControl`]).
+//!   removed and renamed. Every exchange and link is refused, and so are
+//!   snapshots and checkouts (see [`RefusingControl`]).
 //! * **`df`** shows a size of 0: there is no room for anything.
 
 mod mounted;
@@ -344,8 +344,8 @@ fn serve(args: &Args, writable: bool, runtime: &tokio::runtime::Handle) -> VfsRe
     if writable {
         tracing::warn!(
             "--writable is unfinished: files can change on this mount, files, directories and \
-             symlinks can come and go, but it refuses every rename and link, every snapshot and \
-             every checkout"
+             symlinks can come and go and be renamed, but it refuses every exchange and link, \
+             every snapshot and every checkout"
         );
     }
 

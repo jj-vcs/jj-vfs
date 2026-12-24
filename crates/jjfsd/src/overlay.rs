@@ -103,6 +103,7 @@ use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::classify::Classifier;
+use crate::classify::RenamedEntry;
 use crate::content::HoldSlots;
 use crate::control::DirtySignal;
 use crate::manifest;
@@ -1228,6 +1229,18 @@ impl Overlay {
         if let Some(new) = self.classifier.dir_path(ino) {
             self.rekey_restored(old, &new);
         }
+    }
+
+    /// Makes the rename `entry` in the index and the classifier (see
+    /// [`crate::classify::Classifier::rename`]), and for what comes back only
+    /// when its directory is listed.
+    pub(crate) fn note_renamed(&self, entry: &RenamedEntry) -> std::io::Result<()> {
+        let _busy = self.index_busy();
+        let (old, new) = self.classifier.rename(entry)?;
+        if entry.is_dir {
+            self.rekey_restored(&old, &new);
+        }
+        Ok(())
     }
 
     /// An overlay entry got the name `name` in `parent` (the second half of a

@@ -102,6 +102,7 @@ use crate::local_file::LocalFile;
 use crate::name_rules::EntryChange;
 use crate::nodes::JjNotHydrated;
 use crate::nodes::MergeNodes;
+use crate::nodes::Nodes as _;
 use crate::nodes::Reachable as _;
 use crate::overlay::Overlay;
 use crate::snapshot::any_change;
@@ -800,7 +801,16 @@ impl MergeNodes for LockedNodes<'_> {
         listing_changed: bool,
     ) -> VfsResult<()> {
         let directory = self.directory_state(ino)?;
-        let time = directory.settle_times(RealClock.now(), listing_changed)?;
+        let mut kept_ignored = HashSet::new();
+        if ino == INodeNo::from(InodeId::ROOT) {
+            let classifier = self.overlay.classifier();
+            for (name, child, kind) in self.children(ino)? {
+                if kind == FileType::Directory && classifier.is_ignored_node(child) {
+                    kept_ignored.insert(name);
+                }
+            }
+        }
+        let time = directory.settle_times(RealClock.now(), listing_changed, kept_ignored)?;
         let times = self.overlay.clean_times();
         match (new_tree, time) {
             (Some(tree_id), Some(time)) => times.put_directory(path, tree_id, time),

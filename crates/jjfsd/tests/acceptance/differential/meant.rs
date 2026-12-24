@@ -56,6 +56,10 @@ pub enum Meant {
     /// shows when jjfsd made it again: at the start, or at the first look. They
     /// only may not be from before the restart, nor change between two looks.
     IgnoredDirectories,
+    /// After a restart the root shows the times that it showed before. The
+    /// default jjfsd shows 0, if a commit came while it held an ignored
+    /// directory. A build that watches the root would then miss a change.
+    TimeOfRoot,
     /// A directory that a checkout brings has the time of the first look. The
     /// default jjfsd shows the time of the checkout. Only a run that does not
     /// look after each step can tell the two apart.
@@ -82,6 +86,9 @@ fn times_text([modified, changed, accessed]: &Times) -> String {
     format!("modified {modified}, changed {changed}, accessed {accessed}")
 }
 
+/// How [`super::side`] writes the time 0.
+const NEVER: &str = "0.000000000";
+
 /// The step a time falls into; `None` for one that is from before the run, or
 /// that a step has set.
 fn step_of(time: &str) -> Option<usize> {
@@ -102,6 +109,7 @@ struct Renamed {
 }
 
 /// What a run has done so far, as far as the differences depend on it.
+#[derive(Clone)]
 pub struct Expected {
     meant: &'static [Meant],
     mode: Mode,
@@ -111,6 +119,14 @@ pub struct Expected {
     /// sides showed at the first look after it.
     restarted: Option<usize>,
     accessed: BTreeMap<String, [String; 2]>,
+    /// The first two times of the root that each side showed after a restart,
+    /// if [`Meant::TimeOfRoot`] applies, until one of them moves.
+    root: Option<[[String; 2]; 2]>,
+    /// The step that last changed a name in the root. `None` if that is not
+    /// known, as after a checkout.
+    root_changed: Option<usize>,
+    /// Nobody has looked at the root since the last restart.
+    is_root_unseen: bool,
     /// The checkouts, by step.
     checkouts: BTreeSet<usize>,
     /// By slot, the path of the open file.
@@ -140,6 +156,9 @@ impl Expected {
             renamed: BTreeMap::new(),
             restarted: None,
             accessed: BTreeMap::new(),
+            root: None,
+            root_changed: None,
+            is_root_unseen: false,
             checkouts: BTreeSet::new(),
             open: BTreeMap::new(),
             written: BTreeMap::new(),
@@ -216,6 +235,12 @@ impl Expected {
                 self.access_time_of_stat(path, baseline, candidate);
             }
         }
+        if self.has(Meant::TimeOfRoot) {
+            if is_ok {
+                self.follow_root(&words, number);
+            }
+            self.time_of_root(baseline, candidate);
+        }
         if self.has(Meant::TimesNobodySaw) && self.mode == Mode::Sparse {
             self.times_nobody_saw(&words, number, is_ok, baseline, candidate);
         }
@@ -227,6 +252,63 @@ impl Expected {
         if seen[0].keys().any(|key| key.0 == Aspect::Kind) {
             self.is_judged = true;
             self.before = Some(seen);
+        }
+    }
+
+    fn follow_root(&mut self, words: &[&str], number: usize) {
+        let names: &[&str] = match *words {
+            ["restart"] => {
+                self.is_root_unseen = true;
+                &[]
+            }
+            ["checkout", ..] => {
+                self.root_changed = None;
+                &[]
+            }
+            ["mkdir" | "create" | "unlink" | "rmdir", ..] => &words[1..2],
+            ["symlink", _, ref to @ ..] | ["link", _, ref to @ ..] => to,
+            ["rename", ..] => &words[1..3],
+            _ => &[],
+        };
+        if names.iter().any(|name| !name.contains('/')) {
+            self.root_changed = Some(number);
+        }
+    }
+
+    /// Only the time from before the restart may come back, and only for the 0
+    /// of the baseline. It is what both showed at the look before the restart.
+    /// In a sparse run nobody may have looked, so there it is the time of the
+    /// last change of a name.
+    fn time_of_root(&mut self, baseline: &mut Facts, candidate: &Facts) {
+        let root = (Aspect::Times, String::new());
+        let shown = |facts: &Facts| facts.get(&root).and_then(|value| times_of(value));
+        let first_two =
+            |facts: &Facts| shown(facts).map(|[modified, changed, _]| [modified, changed]);
+        let (Some(theirs), Some(ours)) = (first_two(baseline), first_two(candidate)) else {
+            return;
+        };
+        if std::mem::take(&mut self.is_root_unseen) {
+            let is_kept = if self.mode == Mode::Sparse {
+                let changed = self.root_changed.map(|step| format!("during step {step}"));
+                ours.iter().all(|time| Some(time) == changed.as_ref())
+            } else {
+                let before = self.before.as_ref();
+                let was = before.map(|sides| sides.each_ref().map(first_two));
+                was == Some([Some(ours.clone()), Some(ours.clone())])
+            };
+            // A further restart finds both as the one before has left them.
+            let is_kept = is_kept || self.root == Some([theirs.clone(), ours.clone()]);
+            let is_lost = theirs.iter().all(|time| time == NEVER) && ours != theirs;
+            self.root = (is_kept && is_lost).then(|| [theirs.clone(), ours.clone()]);
+        }
+        if self.root != Some([theirs, ours.clone()]) {
+            self.root = None;
+            return;
+        }
+        if let Some([_, _, accessed]) = shown(baseline) {
+            let [modified, changed] = ours;
+            baseline.insert(root, times_text(&[modified, changed, accessed]));
+            self.applied.insert(Meant::TimeOfRoot);
         }
     }
 
@@ -680,6 +762,7 @@ mod tests {
         Meant::EditsKept,
         Meant::AccessTimes,
         Meant::IgnoredDirectories,
+        Meant::TimeOfRoot,
     ];
     const FILE: &str = "FileType { is_file: true, is_dir: false }";
     const DIR: &str = "FileType { is_file: false, is_dir: true }";
@@ -701,6 +784,104 @@ mod tests {
 
     fn of_result(result: &str) -> Facts {
         facts(&[(Aspect::Result, "", result)])
+    }
+
+    /// Whether a run fails in which the root showed `before` on the two sides,
+    /// and `after` once `step` was made.
+    fn root_fails(step: &str, before: [&str; 2], after: [&str; 2]) -> bool {
+        let mut run = Expected::new(ALL, Mode::EveryStep);
+        let of = |time: &str| {
+            let times = times_text(&[time, time, "during step 1"].map(str::to_owned));
+            facts(&[
+                (Aspect::Result, "", "ok"),
+                (Aspect::Kind, "", DIR),
+                (Aspect::Times, "", &times),
+            ])
+        };
+        run.after("observe", 1, &mut of(before[0]), &of(before[1]));
+        let (mut theirs, ours) = (of(after[0]), of(after[1]));
+        run.after(step, 2, &mut theirs, &ours);
+        let is_equal = !differ(&theirs, &ours);
+        // It stands until something changes.
+        let mut later = of(after[0]);
+        run.after("observe", 3, &mut later, &ours);
+        assert_eq!(!differ(&later, &ours), is_equal);
+        !is_equal
+    }
+
+    #[test]
+    fn only_the_root_time_from_before_a_restart_may_stand_for_the_lost_one() {
+        let [first, second] = ["during step 1", "during step 2"];
+        assert!(!root_fails("restart", [first, first], [NEVER, first]));
+        // The time of the start, or another one than before.
+        assert!(root_fails("restart", [first, first], [NEVER, second]));
+        assert!(root_fails("restart", [second, second], [NEVER, first]));
+        // The candidate loses it, too, or alone.
+        assert!(!root_fails("restart", [first, first], [NEVER, NEVER]));
+        assert!(root_fails("restart", [first, first], [first, NEVER]));
+        // The two did not agree before.
+        assert!(root_fails("restart", [NEVER, first], [NEVER, first]));
+        // The default one shows another time than 0.
+        assert!(root_fails("restart", [first, first], [second, first]));
+        assert!(root_fails("commit", [first, first], [NEVER, first]));
+    }
+
+    #[test]
+    fn in_a_sparse_run_the_root_time_is_that_of_the_last_changed_name() {
+        let fails = |steps: &[&str], shown: usize| {
+            let mut run = Expected::new(ALL, Mode::Sparse);
+            let quiet = of_result("ok");
+            for (at, step) in steps.iter().enumerate() {
+                run.after(step, at + 1, &mut quiet.clone(), &quiet);
+            }
+            let of = |time: &str| {
+                let times = times_text(&[time, time, "during step 1"].map(str::to_owned));
+                facts(&[(Aspect::Kind, "", DIR), (Aspect::Times, "", &times)])
+            };
+            let mut theirs = of(NEVER);
+            let ours = of(&format!("during step {shown}"));
+            run.after("observe", steps.len() + 1, &mut theirs, &ours);
+            differ(&theirs, &ours)
+        };
+        assert!(!fails(&["mkdir target 0755", "commit", "restart"], 1));
+        let steps = ["mkdir target 0755", "mkdir src/new 0755", "restart"];
+        assert!(!fails(&steps, 1));
+        assert!(fails(&steps, 2));
+        assert!(fails(&steps, 3));
+        // An old time hides the second change.
+        let steps = ["mkdir target 0755", "rename src/a b plain", "restart"];
+        assert!(!fails(&steps, 2));
+        assert!(fails(&steps, 1));
+        let steps = ["mkdir target 0755", "checkout 1", "restart"];
+        assert!(fails(&steps, 1));
+        assert!(fails(&["mkdir target 0755", "commit"], 1));
+    }
+
+    #[test]
+    fn the_lost_time_of_the_root_ends_with_the_next_change() {
+        let mut run = Expected::new(ALL, Mode::EveryStep);
+        let of = |time: &str| {
+            let times = times_text(&[time, time, "during step 1"].map(str::to_owned));
+            let shown = [
+                (Aspect::Result, "", "ok"),
+                (Aspect::Kind, "", DIR),
+                (Aspect::Times, "", times.as_str()),
+            ];
+            facts(&shown)
+        };
+        let [first, third] = ["during step 1", "during step 3"].map(of);
+        run.after("observe", 1, &mut first.clone(), &first);
+        run.after("restart", 2, &mut of(NEVER), &first);
+        let mut again = of(NEVER);
+        run.after("restart", 3, &mut again, &first);
+        assert!(!differ(&again, &first));
+        let mut moved = of(NEVER);
+        run.clone().after("restart", 4, &mut moved, &third);
+        assert!(differ(&moved, &third));
+        run.after("mkdir target", 3, &mut third.clone(), &third);
+        let mut lost_again = of(NEVER);
+        run.after("observe", 4, &mut lost_again, &first);
+        assert!(differ(&lost_again, &first));
     }
 
     /// Whether a sparse run fails in which `step` is the second one, and the

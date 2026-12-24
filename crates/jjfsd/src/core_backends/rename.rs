@@ -263,6 +263,8 @@ impl DirectoryBinding {
 
         // The index.
         overlay.test_point("rename:begin");
+        source_dir.begin_change(&states, &old)?;
+        target_dir.begin_change(&states, &new)?;
         let replaced = new.child.map(|(target, kind)| {
             let ino = INodeNo::from(target);
             (target, kind, classifier.is_ignored_node(ino))
@@ -383,6 +385,9 @@ impl DirectoryBinding {
 
         // The index.
         overlay.test_point("rename:begin");
+        for (dir, before) in dirs.iter().zip(&befores) {
+            dir.begin_change(states, before)?;
+        }
         let ignored = entries.map(|(ino, _)| classifier.is_ignored_node(ino.into()));
         let place = |at: usize| (INodeNo::from(places[at].0), places[at].1.clone());
         let [one, other] = [(0, 1), (1, 0)].map(|(at, there)| RenamedEntry {

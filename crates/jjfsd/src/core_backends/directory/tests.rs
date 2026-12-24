@@ -35,6 +35,7 @@ use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 use crate::marker_tree::MarkerConfig;
 
+mod changed_names;
 mod fetch;
 
 const ROOT: InodeId = InodeId::ROOT;

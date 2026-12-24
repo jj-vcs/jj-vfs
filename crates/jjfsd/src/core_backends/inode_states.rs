@@ -304,7 +304,7 @@ impl InodeStates {
         }
     }
 
-    fn times(&self) -> Option<&CleanTimes> {
+    pub(super) fn times(&self) -> Option<&CleanTimes> {
         match &self.changes {
             Some(changes) => Some(changes.overlay.clean_times()),
             None => self.times.as_deref(),
@@ -574,6 +574,7 @@ impl InodeStates {
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
                     if !state.time_recorded(&tree, time)? {
                         times.forget(&tree.origin_path);
+                        state.time_forgotten()?;
                     }
                 }
             }

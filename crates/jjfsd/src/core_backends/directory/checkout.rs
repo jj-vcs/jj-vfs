@@ -274,19 +274,22 @@ impl DirectoryState {
         Ok(gave_way)
     }
 
-    /// Moves the times to `now` if the listing `changed`. Returns the time to
-    /// store for the tree; `None` if none may be stored.
+    /// Moves the times to `now` if the listing `changed`. `kept_ignored` are
+    /// the names of kept ignored directories, for the root. Returns the time
+    /// to store for the tree; `None` if none may be stored.
     pub(in super::super) fn settle_times(
         &self,
         now: SystemTime,
         changed: bool,
+        kept_ignored: HashSet<OsString>,
     ) -> VfsResult<Option<SystemTime>> {
         let mut inner = self.lock()?;
+        inner.kept_ignored = kept_ignored;
         if changed {
             inner.show_time(now);
         }
         let time = inner.times.map(|times| times.mtime);
-        let as_in_tree = inner.tree.is_some() && inner.table.changes().is_empty();
+        let as_in_tree = inner.tree.is_some() && inner.shows_all_after_restart();
         inner.recorded = time.filter(|_| as_in_tree);
         Ok(inner.recorded)
     }

@@ -185,7 +185,7 @@ impl JjFile {
         Self::with(LocalFile::dirty(staging, generation, executable))
     }
 
-    fn with(file: LocalFile) -> Self {
+    pub(super) fn with(file: LocalFile) -> Self {
         Self {
             file,
             window: None,
@@ -195,6 +195,10 @@ impl JjFile {
             offers: 0,
             undo: None,
         }
+    }
+
+    pub(super) fn local_mut(&mut self) -> &mut LocalFile {
+        &mut self.file
     }
 
     /// See [`LocalFile::persist_time`].

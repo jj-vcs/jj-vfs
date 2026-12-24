@@ -44,6 +44,51 @@ pub enum JjSymlinkState {
     Local { target: String, generation: u64 },
 }
 
+impl JjSymlinkState {
+    /// Makes this symlink a local one with no generation: an overlay entry.
+    /// Does nothing while its target is not loaded.
+    pub fn become_overlay(&mut self) {
+        if let Some(target) = self.target().map(str::to_owned) {
+            *self = Self::Local {
+                target,
+                generation: crate::classify::OVERLAY_GENERATION,
+            };
+        }
+    }
+
+    /// Gives a symlink that stopped being an overlay entry the real
+    /// generation `generation`. Does nothing for any other symlink.
+    pub fn heal_generation(&mut self, generation: u64) {
+        if let Self::Local {
+            generation: own, ..
+        } = self
+            && *own == crate::classify::OVERLAY_GENERATION
+        {
+            *own = generation;
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    /// The `gen` counter value of its creation; `None` while clean.
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Local { generation, .. } => Some(*generation),
+            Self::Clean { .. } => None,
+        }
+    }
+
+    /// The target, if known without a call.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Clean { target, .. } => target.as_deref(),
+            Self::Local { target, .. } => Some(target),
+        }
+    }
+}
+
 /// A symlink of the workspace.
 pub struct JjSymlink {
     state: JjSymlinkState,
@@ -73,8 +118,12 @@ impl JjSymlink {
     }
 
     pub fn local(target: String, generation: u64) -> Self {
+        Self::with(JjSymlinkState::Local { target, generation })
+    }
+
+    pub(super) fn with(state: JjSymlinkState) -> Self {
         Self {
-            state: JjSymlinkState::Local { target, generation },
+            state,
             time: None,
             set_times: [None; 3],
             recorded: None,
@@ -90,89 +139,32 @@ impl JjSymlink {
             .ok_or_else(|| VfsError::internal("symlink target not loaded"))
     }
 
-    /// Makes this symlink a local one with no generation: an overlay entry.
-    /// Needs the target loaded ([`Self::load_target`]).
-    pub fn become_overlay(&mut self) {
-        if let Some(target) = self.target().map(str::to_owned) {
-            self.state = JjSymlinkState::Local {
-                target,
-                generation: crate::classify::OVERLAY_GENERATION,
-            };
-        }
-    }
-
-    /// Gives a symlink that stopped being an overlay entry the real
-    /// generation `generation`. Does nothing for any other symlink.
-    pub fn heal_generation(&mut self, generation: u64) {
-        if let JjSymlinkState::Local {
-            generation: own, ..
-        } = &mut self.state
-            && *own == crate::classify::OVERLAY_GENERATION
-        {
-            *own = generation;
-        }
-    }
-
-    /// Makes this local symlink an overlay entry (an ignored one): it takes
-    /// no generation any more. Returns its target; `None` for a symlink from
-    /// the tree, which stays as it is.
-    pub fn demote_to_overlay(&mut self) -> Option<String> {
-        let JjSymlinkState::Local { target, generation } = &mut self.state else {
-            return None;
-        };
-        *generation = crate::classify::OVERLAY_GENERATION;
-        Some(target.clone())
-    }
-
-    /// The target of a clean symlink, read now if the tree did not inline it;
-    /// `None` when it cannot be read.
-    pub fn clean_target(&mut self, context: &FsContext<'_>) -> Option<String> {
-        SymlinkBackend::getattr(self, context).ok()?;
-        self.target().map(str::to_owned)
-    }
-
-    /// Makes this clean symlink an overlay entry: its target, read now if
-    /// the tree did not inline it, is what the overlay keeps, and the
-    /// committed tree keeps its own copy. Returns the target; `None` for a
-    /// symlink that is not clean or whose target cannot be read.
-    pub fn demote_clean_to_overlay(&mut self, context: &FsContext<'_>) -> Option<String> {
-        if !matches!(self.state, JjSymlinkState::Clean { .. }) {
-            return None;
-        }
-        SymlinkBackend::getattr(self, context).ok()?;
-        let JjSymlinkState::Clean { target, .. } = &self.state else {
-            return None;
-        };
-        let target = target.clone()?;
-        self.state = JjSymlinkState::Local {
-            target: target.clone(),
-            generation: crate::classify::OVERLAY_GENERATION,
-        };
-        Some(target)
-    }
-
     pub fn state(&self) -> &JjSymlinkState {
         &self.state
     }
 
+    pub(super) fn state_mut(&mut self) -> &mut JjSymlinkState {
+        &mut self.state
+    }
+
+    /// See [`JjSymlinkState::become_overlay`].
+    pub fn become_overlay(&mut self) {
+        self.state.become_overlay();
+    }
+
+    /// See [`JjSymlinkState::is_dirty`].
     pub fn is_dirty(&self) -> bool {
-        matches!(self.state, JjSymlinkState::Local { .. })
+        self.state.is_dirty()
     }
 
-    /// The `gen` counter value of its creation; `None` while clean.
+    /// See [`JjSymlinkState::generation`].
     pub fn generation(&self) -> Option<u64> {
-        match self.state {
-            JjSymlinkState::Local { generation, .. } => Some(generation),
-            JjSymlinkState::Clean { .. } => None,
-        }
+        self.state.generation()
     }
 
-    /// The target, if known without a call.
+    /// See [`JjSymlinkState::target`].
     pub fn target(&self) -> Option<&str> {
-        match &self.state {
-            JjSymlinkState::Clean { target, .. } => target.as_deref(),
-            JjSymlinkState::Local { target, .. } => Some(target),
-        }
+        self.state.target()
     }
 
     /// The path in the committed tree; `None` for a local symlink.

@@ -95,11 +95,8 @@ use std::time::SystemTime;
 use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsResult;
 use core_vfs_reimpl::fs_context::FsContext;
-use core_vfs_reimpl::inode::InodeKind;
-use core_vfs_reimpl::locking::LockedInodes;
 use core_vfs_reimpl::types::INodeNo;
 
-use crate::backends::jj_file::JjFile;
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::PageTokens;
@@ -109,6 +106,7 @@ use crate::classify::Classifier;
 use crate::content::HoldSlots;
 use crate::control::DirtySignal;
 use crate::manifest;
+use crate::nodes::Reachable;
 use crate::overlay_index;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
@@ -2632,10 +2630,10 @@ impl Overlay {
     /// Removes in the store the parent links of the queued detachments (see
     /// [`Self::take_detached`]). Runs under the snapshot's or checkout's
     /// `lock_all`.
-    pub fn settle_detached(&self, locked: &mut LockedInodes<'_>) {
+    pub fn settle_detached(&self, nodes: &mut impl Reachable) {
         for (ino, parent) in self.take_detached() {
-            if let Ok(inode) = locked.get_mut(ino) {
-                let _ = inode.add_remove_parent(None, Some(parent));
+            nodes.detach(ino, parent);
+            if let Some(reach) = nodes.reach_of(ino) {
                 // A name of it is gone: its link count changed, which the
                 // kernel may still show from before.
                 self.invalidations
@@ -2646,7 +2644,7 @@ impl Overlay {
                 // Its last name went this way: the cleanup of closed,
                 // unlinked inodes takes it (and its bytes, once no record
                 // names them).
-                if inode.parents.is_empty() {
+                if !reach.named {
                     self.add_orphan(ino);
                 }
             }
@@ -2656,35 +2654,22 @@ impl Overlay {
     /// Deletes the staging files of queued orphans that no entry and no
     /// handle reaches any more, and re-queues those still open. Runs under
     /// the snapshot's or checkout's `lock_all`.
-    pub fn clean_orphans(&self, locked: &mut LockedInodes<'_>) {
+    pub fn clean_orphans(&self, nodes: &mut impl Reachable) {
         for ino in self.take_orphans() {
-            let Ok(inode) = locked.get_mut(ino) else {
+            let Some(reach) = nodes.reach_of(ino) else {
                 self.classifier.forget(ino);
                 continue;
             };
-            if !inode.parents.is_empty() {
+            if reach.named {
                 // Renamed, not removed.
                 continue;
             }
-            if !matches!(&inode.kind, InodeKind::File { open_count, .. } if *open_count > 0) {
-                self.classifier.forget(ino);
-            }
-            let InodeKind::File {
-                backend,
-                open_count,
-                ..
-            } = &mut inode.kind
-            else {
-                continue;
-            };
-            if *open_count > 0 {
+            if reach.open {
                 self.add_orphan(ino);
                 continue;
             }
-            if let Some(file) = backend
-                .as_any_mut()
-                .and_then(|any| any.downcast_mut::<JjFile>())
-            {
+            self.classifier.forget(ino);
+            if let Some(file) = nodes.unreached_file(ino) {
                 file.discard_unreachable_staging();
             }
         }

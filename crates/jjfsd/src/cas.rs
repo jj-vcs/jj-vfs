@@ -227,6 +227,8 @@ pub(crate) enum BadPage {
     Empty,
     /// The first name of a page does not sort after the last one before it.
     OutOfOrder { last: String, first: String },
+    /// Inside a page, a name does not sort after the one before it.
+    Unsorted { name: String, next: String },
 }
 
 impl std::fmt::Display for BadPage {
@@ -239,6 +241,9 @@ impl std::fmt::Display for BadPage {
             ),
             Self::OutOfOrder { last, first } => {
                 write!(formatter, "gave a page with {first:?} first after {last:?}")
+            }
+            Self::Unsorted { name, next } => {
+                write!(formatter, "gave a page with {next:?} right after {name:?}")
             }
         }
     }
@@ -253,6 +258,13 @@ impl PageTokens {
     /// Goes on from `page`, the one just read. Returns whether
     /// [`Self::current`] names another one.
     pub(crate) fn advance(&mut self, page: &TreePage) -> Result<bool, BadPage> {
+        let names = page.entries.iter().map(|entry| &entry.name);
+        if let Some((name, next)) = names.clone().zip(names.skip(1)).find(|(a, b)| a >= b) {
+            return Err(BadPage::Unsorted {
+                name: name.clone(),
+                next: next.clone(),
+            });
+        }
         if let (Some(last), Some(first)) = (&self.last, page.entries.first())
             && first.name <= *last
         {

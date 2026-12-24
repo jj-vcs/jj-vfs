@@ -731,6 +731,16 @@ impl FileState {
         self.lock()?.file.start_sync()
     }
 
+    /// Panics under the lock.
+    #[cfg(test)]
+    pub(super) fn poison(self: Arc<Self>) {
+        let panics = std::thread::spawn(move || {
+            let _inner = self.lock().unwrap();
+            panic!("expected by the test");
+        });
+        panics.join().unwrap_err();
+    }
+
     /// Gives the file other content, as a checkout will.
     #[cfg(test)]
     pub(super) fn replace(&self, tree: TreeFile) {
@@ -738,6 +748,35 @@ impl FileState {
         // Changed now, so never the time of the old one, stored or not.
         inner.file = clean(tree);
         inner.content_replaced();
+    }
+
+    /// The entry that the file can be made from again, with all it shows, or
+    /// `None` if something is only here. A new field has to be named: what may
+    /// be lost with it, a change above all, must answer `None`.
+    pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeFile>> {
+        let inner = self.lock()?;
+        let Inner {
+            file,
+            unlinked,
+            opens,
+            // Of a state that goes.
+            version: _,
+            replaced: _,
+            // Only for speed, or gone by the last close.
+            pieces: _,
+            window: _,
+            content: _,
+            read_end: _,
+            // The next read finds out.
+            failed: _,
+            fetches: _,
+            fetching: _,
+            // Of a request that runs, and so has a reference.
+            prepared: _,
+            asked_mode: _,
+        } = &*inner;
+        let same = *opens == 0 && !unlinked && file.is_as_from_tree();
+        Ok(inner.tree().filter(|_| same))
     }
 
     /// The time that is not stored yet, if any, and the entry it is for. Call

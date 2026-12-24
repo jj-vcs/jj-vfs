@@ -775,3 +775,29 @@ fn a_directory_whose_change_panicked_says_so() {
     assert_eq!(directory.check_whole().unwrap_err().errno(), libc::EIO);
     assert_eq!(f.names(ROOT), ["a", "b", "c", "d", "good", "bad"]);
 }
+
+/// Each says something that another read of the tree would not.
+#[test]
+fn a_directory_with_more_than_its_tree_is_not_made_again() {
+    let tree = TreeDirectory {
+        tree_id: TreeId::new(vec![1]),
+        origin_path: "dir".to_owned(),
+    };
+    let made_again = |change: &dyn Fn(&mut Inner)| {
+        let state = DirectoryState::new(tree.clone(), None);
+        change(&mut state.lock().unwrap());
+        state.made_again_from().unwrap()
+    };
+    assert_eq!(made_again(&|_| {}), Some(tree.clone()));
+    let changes: [&dyn Fn(&mut Inner); 6] = [
+        &|inner| inner.listing = Listing::Broken,
+        &|inner| inner.half_changed = true,
+        &|inner| inner.unlinked = true,
+        &|inner| inner.mode = 0o700,
+        &|inner| inner.times = Some(Times::all(SystemTime::UNIX_EPOCH)),
+        &|inner| inner.tree = None,
+    ];
+    for change in changes {
+        assert_eq!(made_again(change), None);
+    }
+}

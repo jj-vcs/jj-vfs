@@ -116,6 +116,8 @@ use super::inode_states::InodeStates;
 use super::inode_states::Node;
 use super::names::NAME_MAX;
 use super::order::Held as HeldLock;
+use super::retire::Search;
+use super::retire::Uses;
 use super::symlink::SymlinkState;
 use super::turns::ContentTurns;
 use crate::cas::CasClient;
@@ -154,7 +156,7 @@ pub struct ObjectSource {
     pub(super) workspace: WorkspaceRef,
     /// For the descriptors of large files.
     pub(super) slots: Arc<HoldSlots>,
-    runtime: tokio::runtime::Handle,
+    pub(super) runtime: tokio::runtime::Handle,
     /// A read takes one before it downloads anything.
     pub(super) turns: ContentTurns,
     /// Fires once nobody can receive an answer any more.
@@ -353,12 +355,19 @@ pub struct AttrChanges {
 
 /// A workspace that is served through one core.
 pub struct Workspace {
-    guard: WorkspaceGuard,
+    pub(super) guard: WorkspaceGuard,
     core: GuardedCore,
-    states: Arc<InodeStates>,
+    pub(super) states: Arc<InodeStates>,
+    pub(super) uses: Uses,
     pub(super) source: ObjectSource,
     /// The inode of each open file handle.
     handles: Mutex<HashMap<FileHandle, InodeId>>,
+    /// Between a backend that lacks something and the look for its node.
+    #[cfg(test)]
+    pub(super) seam: super::test_support::Seam,
+    /// How long each turn of [`super::retire`] held the guard.
+    #[cfg(test)]
+    pub(super) turns: Mutex<Vec<std::time::Duration>>,
 }
 
 /// Held during a change. If that panics, it was the last one.
@@ -434,11 +443,18 @@ impl Workspace {
             guard: WorkspaceGuard::default(),
             core: GuardedCore(core),
             states,
+            uses: Uses::default(),
             source,
             handles: Mutex::default(),
+            #[cfg(test)]
+            seam: Default::default(),
+            #[cfg(test)]
+            turns: Mutex::default(),
         })
     }
 
+    /// Every answer with an entry gives one reference to its inode, which stays
+    /// in memory until all are taken back with [`Self::forgotten`].
     pub fn lookup(
         self: &Arc<Self>,
         op: &OpContext,
@@ -449,10 +465,16 @@ impl Workspace {
             return Reply::Ready(Err(VfsError::from_errno(libc::ENAMETOOLONG)));
         }
         let (op, name) = (*op, OsString::from(name));
+        let search = Search::new(self);
         self.serve(move |workspace| {
-            let found = workspace.shared(|core| core.lookup(&op, parent, &name))?;
+            let found = workspace.shared(|core| {
+                let found = core.lookup(&op, parent, &name);
+                search.note(parent, &found);
+                found
+            })?;
             if let LookupResult::Found(entry) = &found {
-                workspace.states.record_time(entry.attr.ino)?;
+                let recorded = workspace.states.record_time(entry.attr.ino);
+                recorded.inspect_err(|_| search.withdraw(entry.attr.ino))?;
             }
             Ok(found)
         })
@@ -509,12 +531,16 @@ impl Workspace {
         flags: OpenFlags,
     ) -> Reply<(EntryResult, FileHandle)> {
         let (op, name) = (*op, OsString::from(name));
+        let search = Search::new(self);
         self.serve(move |workspace| {
             let made = workspace.change(|core| {
                 let entry = core.mknod(&op, parent, &name, libc::S_IFREG | mode & 0o7777)?;
                 // A new file is empty, so nothing of it can be missing.
                 match workspace.open_in(core, &op, entry.attr.ino, flags) {
-                    Ok(opened) => Ok((entry, opened.fh)),
+                    Ok(opened) => {
+                        search.give(&entry);
+                        Ok((entry, opened.fh))
+                    }
                     Err(error) => {
                         core.unlink(&op, parent, &name)?;
                         Err(error)
@@ -527,11 +553,19 @@ impl Workspace {
                         && !flags.contains(libc::O_EXCL) => {}
                 made => return made,
             }
-            let found = workspace.shared(|core| core.lookup(&op, parent, &name))?;
+            let found = workspace.shared(|core| {
+                let found = core.lookup(&op, parent, &name);
+                search.note(parent, &found);
+                found
+            })?;
             let LookupResult::Found(entry) = found else {
                 return Err(VfsError::from_errno(libc::ENOENT));
             };
-            let opened = workspace.open(&op, entry.attr.ino, flags)?;
+            let opened = workspace.open(&op, entry.attr.ino, flags);
+            let opened = opened.inspect_err(|_| search.withdraw(entry.attr.ino))?;
+            // The answer shows it, so a restart must show the same. If it can't
+            // be stored, the inode keeps it.
+            workspace.states.record_time(entry.attr.ino)?;
             Ok((entry, opened.fh))
         })
     }
@@ -545,7 +579,7 @@ impl Workspace {
         mode: u32,
     ) -> Reply<EntryResult> {
         let (op, name) = (*op, OsString::from(name));
-        self.serve(move |workspace| workspace.change(|core| core.mknod(&op, parent, &name, mode)))
+        self.make(move |core| core.mknod(&op, parent, &name, mode))
     }
 
     /// Makes the symlink `name` in `parent`. `EINVAL` if `target` is not UTF-8.
@@ -557,9 +591,7 @@ impl Workspace {
         target: &OsStr,
     ) -> Reply<EntryResult> {
         let (op, name, target) = (*op, OsString::from(name), OsString::from(target));
-        self.serve(move |workspace| {
-            workspace.change(|core| core.symlink(&op, parent, &name, &target))
-        })
+        self.make(move |core| core.symlink(&op, parent, &name, &target))
     }
 
     /// Makes the empty directory `name` in `parent`.
@@ -571,7 +603,18 @@ impl Workspace {
         mode: u32,
     ) -> Reply<EntryResult> {
         let (op, name) = (*op, OsString::from(name));
-        self.serve(move |workspace| workspace.change(|core| core.mkdir(&op, parent, &name, mode)))
+        self.make(move |core| core.mkdir(&op, parent, &name, mode))
+    }
+
+    /// Answers with the new entry of `call`, which gives one reference to it.
+    fn make(
+        self: &Arc<Self>,
+        call: impl Fn(&VfsCore) -> VfsResult<EntryResult> + Send + 'static,
+    ) -> Reply<EntryResult> {
+        let search = Search::new(self);
+        self.serve(move |workspace| {
+            workspace.change(|core| call(core).inspect(|entry| search.give(entry)))
+        })
     }
 
     /// Removes the directory `name` from `parent`: `ENOTEMPTY` if anything is
@@ -702,8 +745,13 @@ impl Workspace {
 
     /// The handle is gone here before the core releases it. So for each handle
     /// in the table the file counts an open.
-    pub fn release(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
-        self.shared(|core| {
+    pub fn release(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+    ) -> VfsResult<()> {
+        let released = self.shared(|core| {
             {
                 let mut handles = self.handles();
                 if handles.get(&fh) != Some(&ino) {
@@ -712,7 +760,9 @@ impl Workspace {
                 handles.remove(&fh);
             }
             core.release(op, ino, fh)
-        })
+        });
+        self.file_closed(ino);
+        released
     }
 
     /// Reads the tree of the directory, so that `readdir` finds it here.
@@ -723,7 +773,13 @@ impl Workspace {
         flags: OpenFlags,
     ) -> Reply<OpendirResult> {
         let op = *op;
-        self.serve(move |workspace| workspace.shared(|core| core.opendir(&op, ino, flags)))
+        self.serve(move |workspace| {
+            workspace.shared(|core| {
+                let opened = core.opendir(&op, ino, flags)?;
+                workspace.uses.open_directory(ino);
+                Ok(opened)
+            })
+        })
     }
 
     /// The entries after `offset`, at most `limit` of them; none at the end.
@@ -756,9 +812,16 @@ impl Workspace {
         })
     }
 
-    pub fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+    pub fn releasedir(
+        self: &Arc<Self>,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+    ) -> VfsResult<()> {
         check_directory_handle(fh)?;
-        self.shared(|core| core.releasedir(op, ino, fh))
+        let released = self.shared(|core| core.releasedir(op, ino, fh));
+        self.directory_closed(ino);
+        released
     }
 
     /// Success means that every write answered before survives a power cut, and
@@ -854,12 +917,28 @@ impl Workspace {
 
     /// Lists the directory `path`, if there is one.
     fn list(self: &Arc<Self>, op: &OpContext, path: &str) -> VfsResult<()> {
+        let mut found = Vec::new();
+        let listed = self.list_below(op, path, &mut found);
+        for ino in found {
+            self.forgotten(ino, 1);
+        }
+        listed
+    }
+
+    /// The same. Adds what it has a reference to then to `found`.
+    fn list_below(
+        self: &Arc<Self>,
+        op: &OpContext,
+        path: &str,
+        found: &mut Vec<InodeId>,
+    ) -> VfsResult<()> {
         let mut ino = InodeId::ROOT;
         for name in path.split('/').filter(|name| !name.is_empty()) {
             match self.lookup(op, ino, OsStr::new(name)).wait()? {
                 LookupResult::Found(entry) => ino = entry.attr.ino,
                 LookupResult::NotFound { .. } => return Ok(()),
             }
+            found.push(ino);
         }
         let opened = self.opendir(op, ino, OpenFlags::new(libc::O_RDONLY));
         let handle = opened.wait()?.directory_handle;
@@ -1017,6 +1096,8 @@ impl Workspace {
             let Some(NotLocal { ino, missing }) = NotLocal::of(&error) else {
                 return Step::Done(Err(error));
             };
+            #[cfg(test)]
+            self.seam.pass(ino);
             return match (missing, self.states.node(ino)) {
                 (Missing::Size, Some(Node::File(state))) => Step::Fetch(Fetch::Size(state)),
                 (Missing::Target, Some(Node::Symlink(state))) => Step::Fetch(Fetch::Target(state)),
@@ -1058,8 +1139,10 @@ impl Workspace {
                         Err(error) => Step::Done(Err(error)),
                     }
                 }
-                // The node left the store meanwhile.
-                _ => Step::Done(Err(error)),
+                // The node left the store meanwhile. The core says what that
+                // means: a name gets a new inode, a number has none any more.
+                (_, None) => continue,
+                (_, Some(_)) => Step::Done(Err(error)),
             };
         }
         Step::Done(Err(gave_up()))

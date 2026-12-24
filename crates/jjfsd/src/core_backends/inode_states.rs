@@ -31,9 +31,8 @@
 //!   that exist. A number is free again only when its entry is gone.
 //! * **What evicting needs:** exclusive access to the workspace, and an inode
 //!   with no open handle and no kernel reference, that is as in the tree: the
-//!   store has the only state of any other. Nothing here checks that. A read or
-//!   a release through a handle that was still open fails with `ENOENT`, and a
-//!   lookup that runs at the same time can fail with `EIO`.
+//!   store has the only state of any other. Nothing here checks that:
+//!   [`super::retire`] does, and is the only one that evicts.
 //! * **Two steps.** A staged node has a number and an entry and is in no store:
 //!   no lookup finds it, and dropping it undoes everything. Publishing cannot
 //!   fail. Give the inode a name only after that.
@@ -69,6 +68,7 @@ use super::file::FileBinding;
 use super::file::FileState;
 use super::file::TreeFile;
 use super::marker::marker_inodes;
+use super::retire::give_back_room;
 use super::symlink::SymlinkBinding;
 use super::symlink::SymlinkState;
 use super::symlink::TreeSymlink;
@@ -146,6 +146,57 @@ impl WeakNode {
             Self::Symlink(state) => state.upgrade().map(Node::Symlink),
             Self::Directory(state) => state.upgrade().map(Node::Directory),
         }
+    }
+}
+
+impl TreeNode {
+    pub(super) fn origin_path(&self) -> &str {
+        match self {
+            Self::File(file) => &file.origin_path,
+            Self::Symlink(symlink) => &symlink.origin_path,
+            Self::Directory(tree) => &tree.origin_path,
+        }
+    }
+
+    /// Whether both are the same object at the same path. A size or a target
+    /// that only one of them says makes no difference.
+    pub(super) fn is_same_object(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(one), Self::File(other)) => {
+                let TreeFile {
+                    file_id,
+                    origin_path,
+                    executable,
+                    size: _,
+                } = one;
+                *file_id == other.file_id
+                    && *origin_path == other.origin_path
+                    && *executable == other.executable
+            }
+            (Self::Symlink(one), Self::Symlink(other)) => {
+                let TreeSymlink {
+                    symlink_id,
+                    origin_path,
+                    target: _,
+                } = one;
+                *symlink_id == other.symlink_id && *origin_path == other.origin_path
+            }
+            (Self::Directory(one), Self::Directory(other)) => one == other,
+            _ => false,
+        }
+    }
+}
+
+impl Node {
+    /// What the node can be made from again, as it is now. `None` if anything
+    /// would be lost: the node must stay in memory then. The parent has to say
+    /// that it has the same (see [`DirectoryState::makes`]).
+    pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeNode>> {
+        Ok(match self {
+            Self::File(state) => state.made_again_from()?.map(TreeNode::File),
+            Self::Symlink(state) => state.made_again_from()?.map(TreeNode::Symlink),
+            Self::Directory(state) => state.made_again_from()?.map(TreeNode::Directory),
+        })
     }
 }
 
@@ -272,6 +323,24 @@ impl InodeStates {
         // takes the lock.
         drop(entries);
         node
+    }
+
+    pub(super) fn inode(&self, ino: InodeId) -> Option<Arc<Mutex<Inode>>> {
+        self.store.get_inode(ino)
+    }
+
+    /// Takes the inode `ino` below `parent` out of the store. The caller has
+    /// the exclusive guard and has checked that nobody needs it (see
+    /// [`super::retire`]). Returns the number for the next inode of its name:
+    /// the same one, unless somebody still looks at the old inode.
+    pub(super) fn evict(
+        self: &Arc<Self>,
+        ino: InodeId,
+        parent: InodeId,
+    ) -> VfsResult<Registration> {
+        // Its backend goes with it, and ends the entry.
+        drop(self.store.remove_inode(ino));
+        self.register(ino).or_else(|_taken| self.reserve(parent))
     }
 
     /// Whether the store has the inode `ino`.
@@ -525,7 +594,9 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(states) = self.states.upgrade() {
-            states.entries().remove(&self.ino);
+            let mut entries = states.entries();
+            entries.remove(&self.ino);
+            give_back_room(&mut entries);
         }
     }
 }

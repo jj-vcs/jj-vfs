@@ -50,6 +50,10 @@ impl FileState {
         let awaited = inner.is_awaited();
         let old = inner.tree();
         let same = old.is_some_and(|old| old.file_id == tree.file_id);
+        if inner.has_moved_since(&tree) {
+            // It was for the old path.
+            inner.failed = None;
+        }
         let TreeFile {
             file_id,
             origin_path,

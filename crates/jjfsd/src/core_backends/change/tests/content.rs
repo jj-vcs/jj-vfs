@@ -155,6 +155,29 @@ fn a_change_after_a_read_fetches_what_it_keeps() {
     }
 }
 
+/// A checkout moves the file, with the same content, while a write fetches it
+/// at the old path, which fails: it asks at the new one.
+#[test]
+fn a_write_to_a_file_that_moves_during_the_fetch_asks_at_the_new_path() {
+    for name in [TOLD, UNTOLD] {
+        let files = Files::new();
+        let file = files.open(name);
+        let error = VfsError::permission_denied("no access to the old path");
+        let daemon = &files.f.daemon;
+        daemon.fake.inject_error_at(Rpc::ReadFile, name, error);
+        let state = files.f.states.file(file.ino).unwrap();
+        let tree = files.f.tree_file("new", CONTENT, name == TOLD);
+        let moved = AtomicBool::new(false);
+        daemon.meanwhile(move || {
+            if !moved.swap(true, Ordering::SeqCst) {
+                state.retire(tree.clone(), None).unwrap();
+            }
+        });
+        assert_eq!(file.write(0, b"J").unwrap(), 1, "{name}");
+        assert_eq!(file.read(), b"J123456789", "{name}");
+    }
+}
+
 /// Never a file cut short, padded with zeros, or with bytes that are not its.
 #[test]
 fn a_reply_of_the_wrong_length_changes_nothing() {

@@ -166,6 +166,8 @@ struct State {
     calls: CallCounts,
     log: Vec<CallRecord>,
     errors: HashMap<Rpc, VfsError>,
+    /// How long each `ReadTree` takes.
+    read_tree_delay: Duration,
     /// Errors injected for calls at one repo path only.
     path_errors: HashMap<(Rpc, String), VfsError>,
     /// The repo path whose tree is cut off by a repeated page token.
@@ -300,6 +302,7 @@ impl FakeCas {
                 calls: CallCounts::default(),
                 log: Vec::new(),
                 errors: HashMap::new(),
+                read_tree_delay: Duration::ZERO,
                 path_errors: HashMap::new(),
                 repeat_page_token: None,
                 page_cycle: None,
@@ -444,6 +447,11 @@ impl FakeCas {
         self.state().errors.insert(rpc, error);
     }
 
+    /// Makes every later `ReadTree` take `delay`, also if it fails then.
+    pub fn delay_read_tree(&self, delay: Duration) {
+        self.state().read_tree_delay = delay;
+    }
+
     /// Stops failing `rpc`, at every path.
     pub fn clear_error(&self, rpc: Rpc) {
         let mut state = self.state();
@@ -515,6 +523,10 @@ impl CasClient for FakeCas {
         page_token: &str,
         page_size: u32,
     ) -> VfsResult<TreePage> {
+        let delay = self.state().read_tree_delay;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut state = self.begin(Rpc::ReadTree, Some(workspace), Some(repo_path))?;
         let mut cycles = false;
         if let Some((path, pages)) = &mut state.page_cycle

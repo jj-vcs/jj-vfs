@@ -231,7 +231,8 @@ The external fuser trait and the local Filesystem trait have separate rows.
 * [ReadOperations](../crates/core_vfs_fuse/src/read_only.rs)
   * [VfsCore of the target core in read_only.rs](../crates/core_vfs_fuse/src/read_only.rs)
   * [MountedWorkspace in mounted.rs](../crates/jjfsd-core-vfs/src/mounted.rs)
-* [WriteOperations](../crates/core_vfs_fuse/src/read_write.rs), implemented by tests only so far
+* [WriteOperations](../crates/core_vfs_fuse/src/read_write.rs)
+  * [MountedWorkspace in mounted.rs](../crates/jjfsd-core-vfs/src/mounted.rs)
 * [fuser::Filesystem](../crates/core_vfs_fuse/src/dispatch.rs)
   * [Dispatch in dispatch.rs](../crates/core_vfs_fuse/src/dispatch.rs)
 

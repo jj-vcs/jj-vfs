@@ -428,6 +428,12 @@ impl Workspace {
         self.shared(|core| core.releasedir(op, ino, fh))
     }
 
+    /// Fails: what an earlier jjfsd left may not be on the disk yet, and
+    /// nothing here puts it there.
+    pub fn fsync(&self, _op: &OpContext, _ino: InodeId) -> VfsResult<()> {
+        Err(super::read_only())
+    }
+
     /// Lists the directories of the ignored files that have several names, so
     /// that each shows all of them in its link count from the first look on.
     /// To be called before the workspace is served. Waits for jj-daemon, but

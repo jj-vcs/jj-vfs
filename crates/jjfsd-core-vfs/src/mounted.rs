@@ -39,6 +39,7 @@ use core_vfs_fuse::Answer;
 use core_vfs_fuse::DirectoryEntry;
 use core_vfs_fuse::ReadOperations;
 use core_vfs_fuse::Wait;
+use core_vfs_fuse::WriteOperations;
 use jjfsd::core_backends::PendingKind;
 use jjfsd::core_backends::Reply;
 use jjfsd::core_backends::Workspace;
@@ -151,6 +152,28 @@ impl ReadOperations for MountedWorkspace {
 
     fn connection_ended(&self) {
         self.workspace.cancel_pending();
+    }
+}
+
+/// Every change is refused, as the defaults do.
+impl WriteOperations for MountedWorkspace {
+    /// No write was taken, so none can have failed.
+    fn flush(&self, _op: &OpContext, _ino: InodeId, _fh: FileHandle) -> Answer<()> {
+        Answer::Ready(Ok(()))
+    }
+
+    fn fsync(&self, op: &OpContext, ino: InodeId, _fh: FileHandle, _datasync: bool) -> Answer<()> {
+        Answer::Ready(self.workspace.fsync(op, ino))
+    }
+
+    fn fsyncdir(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        _fh: FileHandle,
+        _datasync: bool,
+    ) -> Answer<()> {
+        Answer::Ready(self.workspace.fsync(op, ino))
     }
 }
 

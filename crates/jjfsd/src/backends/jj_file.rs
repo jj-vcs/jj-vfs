@@ -454,6 +454,27 @@ impl JjFile {
         }
     }
 
+    /// Takes the mode recorded for this clean file's path and content (see
+    /// `mode_store`), unless a mode is set already. Called when the node is
+    /// made, and when a checkout gives it other content, so that every later
+    /// use (a stat, a checkout that keeps it as an ignored file) sees it.
+    pub fn adopt_mode(&mut self, modes: &crate::mode_store::ModeStore) {
+        if let JjFileState::Clean {
+            file_id,
+            origin_path,
+        } = &self.state
+            && self.local.perm.is_none()
+        {
+            self.local.perm = modes.get(origin_path, file_id, self.executable);
+        }
+    }
+
+    /// The permission bits set on the file, if any (else it shows 644 or
+    /// 755).
+    pub fn mode(&self) -> Option<u16> {
+        self.local.perm
+    }
+
     pub fn state(&self) -> &JjFileState {
         &self.state
     }

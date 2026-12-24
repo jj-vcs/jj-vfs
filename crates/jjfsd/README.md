@@ -141,6 +141,55 @@ same mtime and build tools do not rebuild it. A file whose content changed (a
 checkout, a revert, an edit) gets the clock again, never an older time. Losing
 this file costs only rebuilds, never data.
 
+### File modes across a restart
+
+jj records only the executable bit, so jjfsd keeps the other permission bits
+of tracked files itself, in `modes` in the state directory. After a restart a
+clean tracked file shows the mode it showed before, if that mode was set by a
+`chmod` while the file was clean, or was carried through the checkout that
+made it clean (a new or edited file committed, a renamed file, a file a rule
+stopped ignoring). A record names the path, content id and executable bit, so
+a mode never shows on other content; without one the file shows 644 or 755.
+
+* A `chmod` of a clean tracked file rewrites the whole file (a temporary file,
+  `fsync`, rename, a sync of the directory) before it answers. If a step fails
+  it is refused (`ENOSPC`, `EDQUOT`, `EROFS`, else `EIO`) and the mode stays as
+  it was; only when the directory sync fails is the new file already in place,
+  so a restart before the next write can show the refused mode. A `chmod` to
+  the mode on record writes nothing, unless an earlier checkout's write
+  failed: then every `chmod` writes. A checkout rewrites the file once, before
+  it changes any file; a snapshot never writes it.
+* Cost: the rewrite runs under the inode lock, so every other request of the
+  mount waits for it. Measured on a Linux VM (btrfs, release build, median of
+  3 runs): a single `chmod` takes about 1.3 ms with few records and 7 ms with
+  10,000 (p99 12 ms); `chmod -R go-r` then `go+r` over 10,000 clean tracked
+  files takes about 126 s for both passes together (64 s + 62 s in the
+  median run; 0.8 s without the store), and other file access stalls up to
+  about 0.25 s meanwhile.
+* Limitations: a file committed and then lost to a jjfsd stop before the
+  checkout that follows its snapshot comes back 644/755, or at the mode of a
+  record on file for the same path and content; a path remembers the mode of
+  one version, so `jj undo`, `jj restore` or a checkout of an older commit
+  shows an older version of a file at 644/755 if a newer version of that path
+  took a mode (as on `main` and in stock jj, which gives every file a checkout
+  writes 644/755); a checkout whose write fails (a full disk) keeps its modes
+  in memory until the next write that succeeds; a checkout retried after its
+  apply pass failed repeats the move of unread directories, so after an
+  exchange a file with the same content at the same place in both can show
+  the other one's mode; a `chmod` through a handle of a file the user has
+  since unlinked or replaced is recorded for the path the file had, replacing
+  the record of the file now there (which then comes back 644/755); records
+  of paths that no longer exist are never pruned. A `chmod` repairs each case. Only regular files are covered:
+  directories show the mode they show on `main`. Set-id and sticky bits are
+  kept like the others, as for ignored files in the overlay index.
+* Format: a `jjfsd-modes 2` line, then one line per path, sorted:
+  `<path>\t<content id in hex>\t<f|x>\t<octal mode>`, the path escaped as in
+  `clean-times` (`\\`, `\t`, `\n`, `\r`); the mode has an execute bit
+  exactly when the flag is `x`. jjfsd does not start with a `modes`
+  file it cannot read in full; the error names the file. To start anyway, move
+  it aside: every tracked file then shows 644 or 755. Files written by earlier
+  test builds of this feature (`version 1`) fall under this rule.
+
 ## Registration With jj-daemon
 
 jj-daemon today has `serve [--socket] [--registry]` and

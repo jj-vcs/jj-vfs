@@ -59,6 +59,7 @@ pub mod fake_cas;
 pub mod ignore;
 pub mod manifest;
 pub mod marker;
+pub mod mode_store;
 pub mod overlay;
 pub mod overlay_index;
 pub mod read_only;

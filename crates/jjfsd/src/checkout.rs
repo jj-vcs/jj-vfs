@@ -340,6 +340,8 @@ pub fn checkout_keeping(
             apply: false,
             recording: false,
             kept: HashSet::new(),
+            mode_changes: Vec::new(),
+            moves: Vec::new(),
             kept_at: HashSet::new(),
             trees: HashMap::new(),
             uploads: HashMap::new(),
@@ -365,6 +367,11 @@ pub fn checkout_keeping(
         // files still know them (a later deletion is then reported).
         merge.recording = true;
         let recorded = merge.merge_root(root_tree_id);
+        if recorded.is_ok() {
+            // The modes of the files about to be retired, on disk before any
+            // is (a write that fails stays in memory; see `mode_store`).
+            overlay.modes().checkout(&merge.mode_changes, &merge.moves);
+        }
         merge.recording = false;
         merge.apply = true;
         overlay.clean_times().begin_batch();
@@ -592,6 +599,13 @@ struct Merge<'l, 'a, 'c> {
     recording: bool,
     /// The entries that pass made overlay entries.
     kept: HashSet<INodeNo>,
+    /// The modes of the files the apply pass will retire with a kept mode,
+    /// collected by the recording pass and written before the apply pass.
+    mode_changes: Vec<crate::mode_store::FileMode>,
+    /// Directories nobody listed that the checkout shows at a new path with
+    /// the tree they had, as `(from, to)`: their files have no nodes to carry
+    /// their modes, so the records below `from` are copied below `to`.
+    moves: Vec<(String, String)>,
     /// Tree paths where the apply pass kept a change or an entry and did not
     /// look further: while there is any, the clean-time store keeps all its
     /// moved-away paths (see `CleanTimes::placed_again`).
@@ -683,6 +697,15 @@ impl Merge<'_, '_, '_> {
         // read again; its cached failure must not stop the checkout halfway.
         let failed = directory.read_failed();
         let unread = directory.not_hydrated().cloned();
+        if self.recording
+            && let (Some(tree_id), Some(state)) = (new_tree, &unread)
+            && state.origin_path != path
+            && state.tree_id == *tree_id
+        {
+            self.moves
+                .push((state.origin_path.clone(), path.to_owned()));
+        }
+        let directory = self.directory(ino)?;
         if failed || unread.is_some() {
             if let Some(tree_id) = new_tree
                 && (failed
@@ -1015,6 +1038,7 @@ impl Merge<'_, '_, '_> {
             (FileType::RegularFile, new) => {
                 let keep = self.keep;
                 let apply = self.apply;
+                let recording = self.recording;
                 let upload = self.uploads.get(&ino).cloned();
                 let overlay = self.overlay;
                 let Some(file) = self.file(ino)? else {
@@ -1048,6 +1072,9 @@ impl Merge<'_, '_, '_> {
                     JjFileState::Dirty { .. } => (false, false),
                 };
                 let unchanged = same_content && same_path && file.executable() == *executable;
+                let mode_change = (!unchanged && recording)
+                    .then(|| file.mode_change(file_id, path, *executable, upload.as_ref()))
+                    .flatten();
                 if !unchanged && apply {
                     // The executable bit shows in the mode the kernel caches.
                     let attr_changed = !same_content || file.executable() != *executable;
@@ -1060,11 +1087,17 @@ impl Merge<'_, '_, '_> {
                     }
                     file.retire(file_id.clone(), path.to_owned(), *executable, *size);
                     file.persist_time(overlay.clean_times());
+                    // One that keeps no mode takes the one on record for its
+                    // new content.
+                    file.adopt_mode(overlay.modes());
                     if as_uploaded {
                         self.invalidations.attributes.insert(ino);
                     } else if attr_changed {
                         self.invalidations.inodes.insert(ino);
                     }
+                }
+                if let Some(change) = mode_change {
+                    self.mode_changes.push(change);
                 }
                 Ok(Outcome::Merged { kept: false })
             }
@@ -1275,12 +1308,9 @@ impl Merge<'_, '_, '_> {
                 // A new node: whatever time was shown at this path for other
                 // content must not come back for this one.
                 self.overlay.clean_times().forget(path);
-                NewChild::File(Box::new(JjFile::clean(
-                    file_id,
-                    path.to_owned(),
-                    executable,
-                    size,
-                )))
+                let mut file = JjFile::clean(file_id, path.to_owned(), executable, size);
+                file.adopt_mode(self.overlay.modes());
+                NewChild::File(Box::new(file))
             }
             TreeEntryKind::Symlink { symlink_id, target } => {
                 // As for a file: no older time may come back for a new node.

@@ -252,7 +252,7 @@ pub struct CleanTimes {
     inner: Mutex<Inner>,
 }
 
-fn escape(field: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn escape(field: &str) -> std::borrow::Cow<'_, str> {
     if !field.contains(['\\', '\t', '\n', '\r']) {
         return std::borrow::Cow::Borrowed(field);
     }
@@ -284,7 +284,7 @@ fn unescape(field: &str) -> String {
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -294,7 +294,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     // `is_ascii` first: slicing a multi-byte character by byte offset panics.
     if text.is_empty() || !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;

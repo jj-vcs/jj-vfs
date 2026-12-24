@@ -1770,6 +1770,68 @@ fn jjfsd_mount_keeps_an_untracked_ignored_file_on_disk() {
     assert!(!tracked());
 }
 
+/// Modes that jj does not record (it keeps only the executable bit) survive a
+/// restart of jjfsd: a key made 600 after it was written, a file created 640,
+/// an ignored 600 file that the rules stop ignoring, and a committed file
+/// made 600 later. The workspace stays clean.
+#[test]
+fn jjfsd_mount_keeps_file_modes_across_a_restart() {
+    let Some((daemon, mut jjfsd)) = mounted("jjfsd_mount_keeps_file_modes_across_a_restart") else {
+        return;
+    };
+    let mount = daemon.mount.clone();
+    let mode = |name: &str| {
+        std::fs::metadata(mount.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    let chmod = |name: &str, mode: u32| {
+        std::fs::set_permissions(mount.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::write(mount.join(".gitignore"), "*.env\n").unwrap();
+    std::fs::write(mount.join("public"), "public\n").unwrap();
+    daemon.jj_ok(&["commit", "-m", "ignores *.env"]);
+    std::fs::write(mount.join("id_key"), "key\n").unwrap();
+    chmod("id_key", 0o600);
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut secret = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(mount.join("secret"))
+            .unwrap();
+        secret.write_all(b"s\n").unwrap();
+    }
+    std::fs::write(mount.join("local.env"), "SECRET=1\n").unwrap();
+    chmod("local.env", 0o600);
+    std::fs::write(mount.join(".gitignore"), "").unwrap();
+    daemon.jj_ok(&["commit", "-m", "adds the files"]);
+    chmod("public", 0o600);
+    let before: Vec<u32> = ["id_key", "secret", "local.env", "public"]
+        .iter()
+        .map(|name| mode(name))
+        .collect();
+    assert_eq!(before, [0o600, 0o640, 0o600, 0o600], "before the restart");
+
+    jjfsd.terminate();
+    let _jjfsd = Jjfsd::start(&daemon);
+    eventually("jj status after the restart", || daemon.jj_try(&["status"]));
+    let after: Vec<u32> = ["id_key", "secret", "local.env", "public"]
+        .iter()
+        .map(|name| mode(name))
+        .collect();
+    assert_eq!(after, before, "after the restart");
+    let status = daemon.jj_ok(&["status"]);
+    assert!(
+        status.contains("The working copy has no changes"),
+        "{status}"
+    );
+}
+
 /// jj-daemon snapshots on `WorkspaceDirty` at most once every 2 s, so 30
 /// saves in quick succession make a few snapshot operations, the last of
 /// which records the last save. A save that leaves the content as it was is

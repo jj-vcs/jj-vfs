@@ -89,6 +89,10 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
             let cas = Arc::clone(context.extensions.require::<Arc<dyn CasClient>>()?);
             let workspace = context.extensions.require::<WorkspaceRef>()?;
             let allocator = context.extensions.require::<InodeAllocator>()?;
+            let modes = context
+                .extensions
+                .get::<Arc<crate::overlay::Overlay>>()
+                .map(|overlay| overlay.modes());
             let now = context.clock.now();
             let attr = BackendAttr {
                 atime: now,
@@ -125,7 +129,7 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
                         continue;
                     }
                     let origin_path = join_path(&state.origin_path, &entry.name);
-                    let (kind, child) = tree_child(entry.kind, origin_path, attr);
+                    let (kind, child) = tree_child(entry.kind, origin_path, attr, modes);
                     directory.insert_new_child(
                         OsString::from(entry.name),
                         allocator.next_for_workspace(None),
@@ -152,11 +156,13 @@ impl Hydrator<JjNotHydrated, VirtualDirectory> for JjHydrator {
     }
 }
 
-/// The node for the tree entry `kind` at `origin_path`.
+/// The node for the tree entry `kind` at `origin_path`; a file takes its
+/// recorded mode from `modes`.
 pub(crate) fn tree_child(
     kind: TreeEntryKind,
     origin_path: String,
     attr: BackendAttr,
+    modes: Option<&crate::mode_store::ModeStore>,
 ) -> (FileType, NewChild) {
     match kind {
         TreeEntryKind::Tree { tree_id } => {
@@ -173,7 +179,10 @@ pub(crate) fn tree_child(
             executable,
             size,
         } => {
-            let file = JjFile::clean(file_id, origin_path, executable, size);
+            let mut file = JjFile::clean(file_id, origin_path, executable, size);
+            if let Some(modes) = modes {
+                file.adopt_mode(modes);
+            }
             (FileType::RegularFile, NewChild::File(Box::new(file)))
         }
         TreeEntryKind::Symlink { symlink_id, target } => {

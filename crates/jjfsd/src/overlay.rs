@@ -213,6 +213,8 @@ pub struct Overlay {
     next_file: AtomicU64,
     /// The times clean files showed, kept across restarts.
     clean_times: crate::clean_times::CleanTimes,
+    /// The modes of clean files, which a restart must not forget.
+    modes: crate::mode_store::ModeStore,
     /// Hard links after a restart: the directories that hold records of a
     /// bytes file other records name too, not hydrated yet for them; see
     /// `snapshot::restore_links`.
@@ -1344,6 +1346,9 @@ impl Overlay {
     pub fn new(state_dir: &Path, root_tree_id: TreeId, signal: DirtySignal) -> io::Result<Self> {
         create_state_dir(state_dir)?;
         let lock = lock_state_dir(state_dir)?;
+        // A start that forgot modes would show a private key as 644: an
+        // unreadable store fails it, before anything is changed.
+        let modes = crate::mode_store::ModeStore::open(state_dir)?;
         let [staging_name, pins_name] = LEFTOVER_DIRS;
         let staging_dir = state_dir.join(staging_name);
         let pins_dir = state_dir.join(pins_name);
@@ -1452,6 +1457,7 @@ impl Overlay {
             deferred_links: Mutex::new(Vec::new()),
             link_inodes: Mutex::new(HashMap::new()),
             clean_times: crate::clean_times::CleanTimes::open(state_dir),
+            modes,
             _lock: lock,
         })
     }
@@ -1459,6 +1465,11 @@ impl Overlay {
     /// The times clean files showed, which a restart must not forget.
     pub fn clean_times(&self) -> &crate::clean_times::CleanTimes {
         &self.clean_times
+    }
+
+    /// The modes clean files show, which a restart must not forget.
+    pub fn modes(&self) -> &crate::mode_store::ModeStore {
+        &self.modes
     }
 
     fn state(&self) -> MutexGuard<'_, OverlayState> {

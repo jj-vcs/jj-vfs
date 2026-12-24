@@ -863,6 +863,14 @@ impl Journal {
         self.append(&format!("mv\t{}\t{}\n", escape(old), escape(new)))
     }
 
+    /// The records that [`Self::del`] would remove.
+    pub fn records_below(&self, path: &str) -> Vec<(String, Persist)> {
+        std::iter::once(path.to_owned())
+            .chain(below(&self.entries, path))
+            .filter_map(|path| self.entries.get(&path).cloned().map(|entry| (path, entry)))
+            .collect()
+    }
+
     /// Removes the path alone, not what is below it.
     pub fn rm(&mut self, path: &str) -> io::Result<()> {
         let removed = apply_rm(&mut self.entries, path);

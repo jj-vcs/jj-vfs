@@ -25,6 +25,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use core_vfs_reimpl::types::FileType;
 use jjfsd::cas::TreeId;
 use jjfsd::control::ControlHandler as _;
 use write_support_dirs::Mount;
@@ -287,6 +289,152 @@ fn a_full_disk_removes_nothing() {
         again.unwrap();
         assert_eq!(lost(state_dir(&m)), []);
         let m = m.crash(root);
+        m.handler().snapshot().unwrap();
+        let dir = state_dir(&m);
+        assert_eq!(lost_at(dir, path), [expected], "{path}: {:?}", lost(dir));
+    }
+}
+
+/// A checkout brings something else for each of these names. `(what was there,
+/// where, as [`lost_at`] shows it)`.
+const TAKEN: [(Fill, &str, &str); 5] = [
+    (|m| m.symlink("x.env", "T"), "x.env", "-> T"),
+    (|m| m.write("y.env", b"H"), "y.env", "H"),
+    (
+        |m| {
+            m.mkdir("z.env");
+            m.symlink("z.env/link", "T");
+        },
+        "z.env/link",
+        "-> T",
+    ),
+    (
+        |m| {
+            m.mkdir("z.env");
+            m.mkdir("z.env/sub");
+            m.write("z.env/sub/file", b"H");
+        },
+        "z.env/sub/file",
+        "H",
+    ),
+    // One file with two names below.
+    (
+        |m| {
+            m.mkdir("z.env");
+            m.write("z.env/one", b"H");
+            m.link("z.env/one", "z.env/two").unwrap();
+        },
+        "z.env/two",
+        "H",
+    ),
+];
+
+/// With what `fill` makes, and a tree that has something else for each name.
+fn about_to_be_taken(fill: Fill) -> (Mount, [TreeId; 2]) {
+    let (cas, root) = write_support_dirs::fixture_with_rules(RULES);
+    let other = cas.insert_tree(vec![
+        write_support_dirs::file(".gitignore", cas.insert_file(RULES.as_bytes())),
+        write_support_dirs::file("x.env", cas.insert_file(b"x")),
+        write_support_dirs::tree("y.env", {
+            cas.insert_tree(vec![write_support_dirs::file("in", cas.insert_file(b"y"))])
+        }),
+        write_support_dirs::file("z.env", cas.insert_file(b"z")),
+    ]);
+    let m = Mount::new(cas, root.clone());
+    fill(&m);
+    m.handler().snapshot().unwrap();
+    (m, [root, other])
+}
+
+/// What is at `path` now, as [`lost_at`] shows it.
+fn in_place(m: &Mount, path: &str) -> Option<String> {
+    let mut at = String::new();
+    for name in path.split('/') {
+        if !at.is_empty() && m.attr(&at).kind != FileType::Directory {
+            return None;
+        }
+        if !m.list(&at).contains(&name.to_owned()) {
+            return None;
+        }
+        at = if at.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{at}/{name}")
+        };
+    }
+    let ino = m.ino(path);
+    match m.attr(path).kind {
+        FileType::Symlink => {
+            let target = m.fs.readlink(write_support::owner(), ino).unwrap();
+            Some(format!("-> {}", target.to_str().unwrap()))
+        }
+        FileType::RegularFile => Some(String::from_utf8(m.read(path)).unwrap()),
+        _ => None,
+    }
+}
+
+/// jjfsd is killed at each step of a checkout that takes the place. The next
+/// start is on the old commit or on the new one.
+#[test]
+fn a_kill_in_a_checkout_that_takes_a_place_loses_neither_bytes_nor_path() {
+    for (fill, path, expected) in TAKEN {
+        let (m, roots) = about_to_be_taken(fill);
+        let copies = Arc::new(Mutex::new(Vec::new()));
+        let (made, from) = (copies.clone(), state_dir(&m).to_owned());
+        m.env.overlay.set_test_hook(Some(Arc::new(move |point| {
+            if point.starts_with("lose:") {
+                let copy = [(); 2].map(|()| {
+                    let copy = tempfile::tempdir().unwrap();
+                    copy_dir(&from, copy.path());
+                    copy
+                });
+                made.lock().unwrap().push((point.to_owned(), copy));
+            }
+        })));
+        m.handler().checkout(&roots[1], None).unwrap();
+        m.env.overlay.set_test_hook(None);
+        assert_eq!(lost_at(state_dir(&m), path), [expected], "{path}");
+        let copies = std::mem::take(&mut *copies.lock().unwrap());
+        assert!(copies.len() >= 3, "{path}: {}", copies.len());
+        for (point, copy) in copies {
+            for (root, copy) in roots.iter().zip(copy) {
+                let m = Mount::over(m.env.cas.clone(), root.clone(), copy);
+                m.handler().snapshot().unwrap();
+                let mut kept = lost_at(state_dir(&m), path);
+                let there = in_place(&m, path);
+                let what = format!(
+                    "{path}, {point}, {root:?}: {there:?}, {:?}",
+                    lost(state_dir(&m))
+                );
+                // The new commit can have a file of its own there.
+                if root == &roots[0] {
+                    assert!(
+                        there.as_deref().is_none_or(|there| there == expected),
+                        "{what}"
+                    );
+                }
+                kept.extend(there.filter(|there| there == expected));
+                assert!(!kept.is_empty(), "{what}");
+                assert!(kept.iter().all(|kept| kept == expected), "{what}");
+            }
+        }
+    }
+}
+
+/// Nothing can be put into `lost-*` during the checkout. The next start with
+/// room does it.
+#[test]
+fn a_checkout_on_a_full_disk_that_takes_a_place_loses_nothing() {
+    for (fill, path, expected) in TAKEN {
+        let (m, [_, other]) = about_to_be_taken(fill);
+        jjfsd::overlay::fail_lost_dirs(true);
+        let done = m.handler().checkout(&other, None);
+        let after = m.handler().snapshot();
+        jjfsd::overlay::fail_lost_dirs(false);
+        done.unwrap();
+        assert_eq!(after.unwrap().entries, [], "{path}");
+        assert_eq!(lost(state_dir(&m)), [], "{path}");
+        let m = m.crash(other);
         m.handler().snapshot().unwrap();
         let dir = state_dir(&m);
         assert_eq!(lost_at(dir, path), [expected], "{path}: {:?}", lost(dir));

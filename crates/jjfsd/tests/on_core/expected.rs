@@ -21,14 +21,11 @@ use std::sync::RwLock;
 
 use Why::ByHand;
 use Why::Documented;
-use Why::Undecided;
 
 /// Why a test fails here.
 pub enum Why {
     /// It is meant, and `docs/vfs-integration.md` says so.
     Documented(&'static str),
-    /// Nobody has decided yet whether it is meant.
-    Undecided(&'static str),
     /// The test looks at what only the default dispatcher has. What it guards
     /// needs a test of its own here.
     ByHand(&'static str),
@@ -38,7 +35,6 @@ impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Documented(why) => write!(f, "meant: {why}"),
-            Undecided(why) => write!(f, "not decided: {why}"),
             ByHand(why) => write!(f, "only the default dispatcher has it: {why}"),
         }
     }
@@ -80,11 +76,11 @@ const NO_WAITING: Why = ByHand(
     "a name whose directory could not be read at the start comes back with the first call that \
      can read it. The default dispatcher keeps it waiting. See `by_hand`",
 );
-const ONE_FETCH: Why = Undecided(
+const ONE_FETCH: Why = Documented(
     "one fetch at a time for each file: a second read of it waits, also one of other bytes. The \
      default dispatcher lets both ask",
 );
-const UNREADABLE: Why = Undecided(
+const UNREADABLE: Why = Documented(
     "a directory in which an earlier jjfsd left something fails the snapshot while it cannot be \
      read. The default dispatcher leaves out what it holds",
 );
@@ -170,7 +166,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_restart::a_restored_file_recreated_under_a_rule_before_a_snapshot_stays_tracked", Documented("a new `.gitignore` is served again after a restart, so the file is ignored. See `by_hand`")),
     ("write_overlay_restart::an_entry_that_became_visible_is_not_brought_back_as_ignored", Documented("a new file that no snapshot has taken is served again")),
     ("write_overlay_write_ahead::a_link_that_fails_after_its_line_was_written_takes_the_line_back", NO_ROLLBACK),
-    ("write_overlay_write_ahead::a_rename_of_an_ignored_file_to_a_visible_name_writes_only_a_removal_on_a_full_disk", Undecided("`ENOSPC`: a file that is not ignored has a record here, which needs room. The default dispatcher makes the rename")),
+    ("write_overlay_write_ahead::a_rename_of_an_ignored_file_to_a_visible_name_writes_only_a_removal_on_a_full_disk", Documented("`ENOSPC`: a file that is not ignored has a record here, which needs room. The default dispatcher makes the rename")),
     ("write_overlay_write_ahead::a_rename_refused_after_removing_its_target_puts_the_target_back", ONE_APPEND),
     ("write_overlay_write_ahead::a_split_on_a_full_disk_is_reported_and_loses_nothing", Documented("the snapshot fails and names the path if a name can't get a file of its own")),
     ("write_overlay_write_ahead::a_target_removed_from_the_index_is_recorded_again_on_a_full_disk", NO_ROLLBACK),
@@ -187,7 +183,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("read_concurrent::two_readers_of_one_file_fetch_at_once", ONE_FETCH),
     ("read_concurrent::a_descriptor_for_a_path_a_checkout_moved_the_file_from_is_not_kept", Documented("an answer for the old path of a file that moved serves the read: it has the same id. The default dispatcher asks again")),
     ("read_concurrent::a_read_file_not_kept_for_its_path_leaves_the_descriptor_unasked", Documented("an answer for the old path of a file that moved serves the read: it has the same id. The default dispatcher asks again")),
-    ("read_concurrent::a_failed_read_file_is_served_by_a_descriptor_kept_meanwhile", Undecided("a read whose fetch fails is `EIO`, also if another read has got a descriptor meanwhile")),
+    ("read_concurrent::a_failed_read_file_is_served_by_a_descriptor_kept_meanwhile", ByHand("needs a second read that asks for a descriptor during the first fetch. Here one asks at a time. See `file/tests.rs`: `a_failed_fetch_fails_no_read_whose_bytes_are_here`")),
     ("read_concurrent::a_read_file_for_a_size_a_checkout_changed_is_not_kept", ByHand("one content with two sizes, which no store has. The read shows as much as the new size says")),
     ("read_concurrent::a_write_while_a_descriptor_is_asked_for_drops_it", ByHand("counts the slot of a descriptor from the question on, here from the answer on. See `file/tests.rs`: `content_replaced_during_the_fetch_is_never_mixed`")),
     ("write_checkout::a_checkout_after_the_shutdown_closed_checkouts_retires_nothing", LAYOUT),
@@ -207,7 +203,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_classify::an_overlay_entry_a_checkout_displaced_is_unlinked_in_the_store_too", ByHand("reads the parents of an inode in the store. See `checkout/tests`: `a_name_that_becomes_another_kind_is_another_inode`")),
     ("write_classify::ignored_files_in_a_removed_directory_are_not_unchecked", ByHand("asks the overlay of the default dispatcher whether a stop may end early. See `a_mount_may_end_if_only_ignored_files_were_left`")),
     ("write_classify::ignored_files_in_an_unreadable_directory_stay_unchecked", UNREADABLE),
-    ("write_classify::the_count_at_a_stop_never_calls_jj_daemon", Undecided("the count after a start is unknown until something has listed what was left. The default dispatcher counts without it")),
+    ("write_classify::the_count_at_a_stop_never_calls_jj_daemon", Documented("the count after a start is unknown until something has listed what was left. The default dispatcher counts without it")),
     ("write_clean_times::a_restart_that_discards_a_new_file_does_not_keep_the_directory_time", Documented("a new file that no snapshot has taken is served again")),
     ("write_clean_times::a_time_set_on_a_removed_symlink_is_not_recorded_for_its_path", ByHand("sets the time of a symlink that nobody has open and the kernel has forgotten. See `by_hand`")),
     ("write_overlay_kinds::a_displaced_entry_deleted_after_the_next_checkout_stays_deleted", LISTED_BEFORE),
@@ -288,7 +284,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_untrack_keep::an_untrack_that_meets_a_lost_tree_fails_and_changes_nothing", LAYOUT),
     ("write_untrack_keep::copies_of_a_failed_attempt_are_all_removed", LAYOUT),
     ("write_untrack_keep::an_unlinked_kept_file_keeps_its_bytes_until_its_removal_is_on_disk", ByHand("counts the writes that fail. The removal is written again before the bytes go. See `core_state_directory`: `the_bytes_stay_as_long_as_the_removal_cannot_be_recorded`")),
-    ("write_untrack_keep::keeping_a_file_open_after_a_partial_read_fetches_it_whole", Undecided("a failed fetch of an open file stands for a second, also for the next checkout. The default dispatcher asks again at once")),
+    ("write_untrack_keep::keeping_a_file_open_after_a_partial_read_fetches_it_whole", Documented("a failed fetch of an open file stands for a second, also for the next checkout. The default dispatcher asks again at once")),
 ];
 
 /// Held alone by a test that starts a process. Until the child execs, it has

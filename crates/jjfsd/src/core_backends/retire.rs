@@ -177,7 +177,7 @@ impl Uses {
         table.running
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn is_quiet(&self) -> bool {
         let table = self.table();
         table.queue.is_empty() && !table.running

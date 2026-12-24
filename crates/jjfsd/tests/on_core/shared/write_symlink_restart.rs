@@ -1,0 +1,1 @@
+../../write_symlink_restart.rs

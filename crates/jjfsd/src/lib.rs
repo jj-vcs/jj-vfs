@@ -17,7 +17,7 @@
 //! jjfsd opens no repository: jj-daemon owns it. It links jj-lib only for the
 //! `.gitignore` matcher in `ignore` (so its answers equal stock jj's), and
 //! `settings::JJ_LIB_VERSION` is the version it links, which jj-daemon's must
-//! equal. It builds on `core_vfs_reimpl` for the FUSE layer and talks to
+//! equal. It builds on `core_vfs` and `core_vfs_fuse` and talks to
 //! jj-daemon over `jjfsd.v1alpha` (crate `jjfsd-proto`), as the gRPC client of
 //! jj-daemon's Unix socket. See `README.md` in this crate for the command line,
 //! the `.jj` marker and permissions.
@@ -28,10 +28,9 @@
 //!   excludes are the classifier's base rules, applied in order with the
 //!   requests of the stream.
 //! * **Ids** are opaque bytes minted by jj-daemon; jjfsd never parses them.
-//! * **Writes** stay in local staging files and an in-memory dirty set until
-//!   jj-daemon asks for a snapshot. There is no write-ahead log yet: a crash
-//!   before a snapshot loses them from the workspace, and the next start moves
-//!   them to `lost-*` with the paths `manifest` recorded.
+//! * **Writes** stay in local files in the state directory until a commit has
+//!   them. After a crash the next start shows new and edited files again.
+//!   Renames and deletions of files that jj has are in memory only.
 //! * **Snapshot and checkout** follow the proto's "Snapshot semantics":
 //!   snapshotting clears nothing; a checkout with `keep_entries_after_gen`
 //!   retires what the snapshot saw.
@@ -39,9 +38,11 @@
 //!   tokio runtime; `Control` handlers run on tokio and move to
 //!   `spawn_blocking` before they touch inodes. No lock is held across a call
 //!   that waits on jj-daemon's command flow.
-//! * **Two dispatchers.** The daemon runs on `core_vfs_reimpl` with `backends`.
-//!   `core_backends` holds the backends for `core_vfs`, which the separate
-//!   binary `jjfsd-core-vfs` mounts for reading only.
+//! * **Two dispatchers.** The daemon runs on `core_vfs` with `core_backends`.
+//!   `backends` are those for `core_vfs_reimpl`. Only `jjfsd-legacy` mounts
+//!   them, the jjfsd of before (its writes go to `lost-*` instead), which tests
+//!   compare with. Comments that speak of the default jjfsd mean that one. Both
+//!   go together.
 //!
 //! Module owners: `cas`, `fake_cas` and the types in `control` are
 //! contracts; `cas_grpc` and `control` are A4; `marker`, `cli` and the binary

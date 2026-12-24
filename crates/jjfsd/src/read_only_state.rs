@@ -27,8 +27,7 @@
 //!   each kind where the bytes are and what a start for writing does with them.
 //!   Files that the index names are shown again, those without a path go to
 //!   `lost-*`. Its own start code says which are which. Leftovers are shown
-//!   again as far as possible by a jjfsd on core_vfs, and all go to `lost-*`
-//!   with the default jjfsd.
+//!   again as far as possible, and the rest goes to `lost-*`.
 //! * **`lost-*` is no reason to refuse:** no jjfsd shows what is in there, and
 //!   it stays until the user deletes it. A start warns of it.
 //! * **When in doubt, refuse:** an index that is damaged, unreadable or of a
@@ -233,10 +232,9 @@ fn leftovers(state_dir: &Path) -> io::Result<Option<String>> {
     }
     let state_dir = state_dir.display();
     Ok(Some(format!(
-        "unsaved changes ({}) of a jjfsd that ended before they were in a commit.{text} \
-         `jjfsd-core-vfs` without `--read-only` shows new and edited files again, and moves what \
-         it cannot show to {state_dir}/lost-<seconds>, to copy back by hand. The default `jjfsd` \
-         moves all of it there.",
+        "unsaved changes ({}) of a jjfsd that ended before they were in a commit.{text} `jjfsd` \
+         without `--read-only` shows new and edited files again, and moves what it cannot show to \
+         {state_dir}/lost-<seconds>, to copy back by hand.",
         names.join(", "),
     )))
 }

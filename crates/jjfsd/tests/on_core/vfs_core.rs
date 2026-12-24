@@ -15,7 +15,7 @@
 //! A mount without a kernel: a `core_backends::Workspace` behind the
 //! `Filesystem` trait of the default dispatcher, which the tests call.
 //!
-//! It does what `jjfsd-core-vfs` does between the kernel and the workspace,
+//! It does what `jjfsd` does between the kernel and the workspace,
 //! and at its start and its stop. It also does what the kernel does with a file
 //! that lost its last name: once nobody has it open, it forgets it. Only then
 //! may its bytes go. See [`References`].

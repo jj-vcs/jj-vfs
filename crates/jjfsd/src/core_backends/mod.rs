@@ -14,9 +14,8 @@
 
 //! jjfsd's node backends for the `core_vfs` dispatcher.
 //!
-//! * **Not used by the default `jjfsd`,** whose mounts the legacy backends in
-//!   [`crate::backends`] serve. The binary `jjfsd-core-vfs` mounts these. A
-//!   mount uses one dispatcher for its whole life.
+//! * **What `jjfsd` mounts.** The legacy backends in [`crate::backends`] serve
+//!   the mounts of `jjfsd-legacy`, which only tests use.
 //! * **No transport types.** Nothing here knows `fuser`, the kernel or the
 //!   legacy dispatcher, so another transport can serve the same backends.
 //! * **Ownership.** `core_vfs`'s inode store owns the inodes and is the only
@@ -28,7 +27,7 @@
 //!   in for every transport, fetches that with no lock held and calls the core
 //!   again.
 //! * **Changes made here** are in an [`crate::overlay::Overlay`], in the format
-//!   that the default jjfsd has, so each can go on after the other. [`restore`]
+//!   that `jjfsd-legacy` has, so each can go on after the other. [`restore`]
 //!   brings back what is there. Files can change (see [`file`]), and entries be
 //!   made and removed (see [`names`]) and renamed (see [`rename`]).
 //! * **Lock order:** the workspace's guard (see [`guard`]), the turn of one

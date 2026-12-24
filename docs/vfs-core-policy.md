@@ -80,8 +80,8 @@ macOS is not covered either. The workspace builds on a Mac (`cargo build
 --workspace`), but its tests were not run there, and CI has no macOS job.
 
 A test that calls the dispatcher skips the kernel, so these cases are required
-on a mount. The [candidate](../crates/jjfsd-core-vfs/tests/mount/main.rs)
-covers the second one, and its [tests with the kernel caches](../crates/jjfsd-core-vfs/tests/mount/writable_caches.rs)
+on a mount. The [candidate](../crates/jjfsd/tests/mount/main.rs)
+covers the second one, and its [tests with the kernel caches](../crates/jjfsd/tests/mount/writable_caches.rs)
 the last two. The first one needs tests before rollout.
 
 | Kernel behavior | Required result |

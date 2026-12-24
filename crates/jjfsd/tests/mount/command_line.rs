@@ -52,7 +52,7 @@ fn the_version_names_the_dispatcher() {
     assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8(output.stdout).unwrap();
     let expected = format!(
-        "jjfsd-core-vfs {}\ndispatcher: core_vfs\njj-lib: {}\n",
+        "jjfsd {}\ndispatcher: core_vfs\njj-lib: {}\n",
         env!("CARGO_PKG_VERSION"),
         jjfsd::settings::JJ_LIB_VERSION
     );
@@ -197,7 +197,7 @@ fn the_defaults_that_the_help_prints_are_accepted() {
     assert!(!text.contains("is not supported"), "{text}");
 }
 
-/// Cargo builds the default jjfsd only when it is asked to.
+/// Cargo builds `jjfsd-legacy` only when it is asked to.
 #[test]
 fn a_default_jjfsd_from_older_sources_is_not_used() {
     let dir = tempfile::tempdir().unwrap();
@@ -217,4 +217,46 @@ fn a_default_jjfsd_from_older_sources_is_not_used() {
     set(&sources.join("backends/file.rs"), 30);
     let why = check().unwrap_err();
     assert!(why.contains("backends/file.rs"), "{why}");
+}
+
+/// Nobody can start the jjfsd of before by accident: what it mounts with is
+/// not in the program at all, so no option and no variable can lead there.
+#[test]
+fn the_program_has_nothing_that_mounts_with_the_legacy_dispatcher() {
+    // Its mount, its backends, its gate for changes and its `Control` handler.
+    const LEGACY: [&str; 4] = [
+        "fuser_adapter",
+        "jj_directory",
+        "GatedFilesystem",
+        "JjControlHandler",
+    ];
+    let found = |which: Which| {
+        let program = fs::read(which.binary()).unwrap();
+        LEGACY.map(|name| {
+            let name = name.as_bytes();
+            program.windows(name.len()).any(|part| part == name)
+        })
+    };
+    // The names can be found, if they are there.
+    assert_eq!(found(Which::Legacy), [true; 4]);
+    assert_eq!(found(Which::CoreVfs), [false; 4], "{LEGACY:?}");
+}
+
+/// `cargo build -p jjfsd` and an installation make this program only.
+#[test]
+fn the_package_builds_one_program() {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = fs::read_to_string(package.join("Cargo.toml")).unwrap();
+    let lines: Vec<_> = manifest.lines().collect();
+    let programs = lines.iter().filter(|line| **line == "[[bin]]").count();
+    assert_eq!(programs, 1, "{manifest}");
+    assert!(
+        manifest.contains("[[bin]]\nname = \"jjfsd\"\n"),
+        "{manifest}"
+    );
+    // Cargo makes a program of each entry here, and of `src/main.rs`.
+    let entries = fs::read_dir(package.join("src/bin")).unwrap();
+    let names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, ["jjfsd"]);
+    assert!(!package.join("src/main.rs").exists());
 }

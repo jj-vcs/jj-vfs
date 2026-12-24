@@ -9,7 +9,7 @@ build = "build.rs"
 
 [[bin]]
 name = "jjfsd"
-path = "src/main.rs"
+path = "src/bin/jjfsd/main.rs"
 
 [features]
 # Interleaving hooks for deterministic race tests; never enabled in a build of
@@ -20,6 +20,7 @@ test-hooks = []
 async-trait = { workspace = true }
 clap = { workspace = true }
 core_vfs = { workspace = true }
+core_vfs_fuse = { workspace = true }
 core_vfs_reimpl = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
@@ -47,5 +48,5 @@ expected-failures = { workspace = true }
 fuser = { workspace = true }
 jjfsd = { path = ".", features = ["test-hooks"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 tokio = { workspace = true, features = ["test-util"] }

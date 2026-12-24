@@ -410,7 +410,7 @@ A command that takes the lock before or after the reconcile finds no mount.
 It changes nothing and can be run again. No daemon test covers this window.
 
 At shutdown, test both a prompt acknowledgement and a missing reply.
-The [shutdown loop](../crates/jjfsd/src/main.rs) can exit when writes
+The [shutdown loop](../crates/jjfsd/src/settling.rs) can exit when writes
 settle. Check elapsed time and pending work if it waits the full interval.
 jjfsd reserves `.jj` at the root. Test daemon rejection of snapshot paths
 containing `.git` or `.jj` separately. The default jjfsd reports files

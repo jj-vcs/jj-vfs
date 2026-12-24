@@ -20,6 +20,7 @@
 //! 4. [`stopped`] gives the exit status.
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,16 +35,30 @@ use crate::startup::Signals;
 
 /// Who knows the changes that a stop would leave behind.
 pub trait CountsChanges: Send + Sync {
-    /// See [`ChangesLeft`]. Asks jj-daemon for nothing, but may wait for a lock
-    /// that a checkout holds while it does.
-    fn changes_left(&self) -> VfsResult<ChangesLeft>;
+    /// See [`ChangesLeft`]. `None` if only jj-daemon could help to tell. Asks
+    /// it for nothing, but may wait for a lock that a checkout holds while it
+    /// does.
+    fn changes_left(&self) -> VfsResult<Option<ChangesLeft>>;
+
+    /// What becomes of them.
+    fn at_the_next_start(&self) -> NextStart;
+}
+
+/// What the next start does with the changes that a stop left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextStart {
+    /// It moves them to `lost-*`.
+    MovesThem,
+    /// It shows new and edited files at their places again.
+    ShowsThem,
 }
 
 /// The exit status of a stop that left changes behind: ones that no checkout
 /// has retired, whether jj-daemon did not snapshot them, or did but its
 /// checkout did not come; ones whose checkout's answer was lost; or ignored
 /// files that a checkout may have made changes and no snapshot could check.
-/// The next start moves changes to `lost-*`, and shows ignored files in place.
+/// The next start moves changes to `lost-*` or shows them again, see
+/// [`NextStart`], and shows ignored files in place.
 ///
 /// Status 0 means that none of these is left: every change is in a commit that
 /// a checkout brought back, or was undone, and that checkout's answer has left.
@@ -262,9 +277,13 @@ async fn give_up(
              snapshot had seen, or before its answer left: jj-daemon keeps that operation, \
              unpublished, and merges it when the next jjfsd attaches; an older jj-daemon drops \
              it, and the writes it retired may be lost. What is left stays in {staging}, and the \
-             next jjfsd start moves it to {lost}.",
+             next jjfsd start {moves_it} {lost}.",
             tree = checkout_tree(overlay),
             staging = state_dir.join("staging").display(),
+            moves_it = match handler.at_the_next_start() {
+                NextStart::MovesThem => "moves it to",
+                NextStart::ShowsThem => "shows it again, or moves it to",
+            },
             lost = state_dir.join("lost-<unix seconds>").display(),
         );
         overlay.note_told(overlay.current_generation());
@@ -278,7 +297,7 @@ async fn give_up(
     // count of none is worth nothing once something was written since.
     if reason == SECOND_SIGNAL {
         let known = known.filter(|left| left.count > 0 || overlay.writes_retired());
-        return report_left(overlay, state_dir, known, reason);
+        return report_left(handler, overlay, state_dir, known, reason);
     }
     say_what_is_left(handler, overlay, state_dir, reason).await
 }
@@ -295,13 +314,14 @@ async fn say_what_is_left(
         counted = count_changes(handler) => counted,
         () = tokio::time::sleep(FINAL_COUNT_WAIT) => None,
     };
-    report_left(overlay, state_dir, left, reason)
+    report_left(handler, overlay, state_dir, left, reason)
 }
 
 /// Warns about what a stop leaves behind, if anything; returns whether nothing
 /// is left. The count says nothing of ignored files that no snapshot could
 /// check, so those are never "nothing".
 fn report_left(
+    handler: &Arc<dyn CountsChanges>,
     overlay: &Overlay,
     state_dir: &Path,
     left: Option<ChangesLeft>,
@@ -313,7 +333,8 @@ fn report_left(
     }
     // "An unknown number of changes" covers what was written until now.
     overlay.note_told(left.map_or_else(|| overlay.current_generation(), |left| left.generation));
-    warn_left_behind(left, unchecked, reason, state_dir);
+    let next_start = handler.at_the_next_start();
+    warn_left_behind(left, unchecked, reason, state_dir, next_start);
     false
 }
 
@@ -455,9 +476,15 @@ pub async fn close_for_good(
         }
     }
     // A checkout may have come between the settle's last look and the close
-    // above, and have made a change of an ignored file.
+    // above, and have made a change of an ignored file. And a program can have
+    // written, if the end of the session was not waited for.
     if settled && !overlay.nothing_to_snapshot() {
-        return say_what_is_left(handler, overlay, state_dir, CHECKOUT_AT_THE_END).await;
+        let reason = if overlay.writes_retired() {
+            CHECKOUT_AT_THE_END
+        } else {
+            WRITTEN_AFTER_THE_WAIT
+        };
+        return say_what_is_left(handler, overlay, state_dir, reason).await;
     }
     // A process that still used the mount wrote after the settle gave up. The
     // session is over, so this is the last word on what is left.
@@ -482,6 +509,7 @@ const APPLY_WAIT: Duration = Duration::from_secs(5);
 const SECOND_SIGNAL: &str = "a second signal cut the wait short";
 const TIMED_OUT: &str = "jj-daemon did not snapshot them in time";
 const CHECKOUT_AT_THE_END: &str = "a checkout came when the wait was over";
+const WRITTEN_AFTER_THE_WAIT: &str = "they came when the wait was over";
 const WRITTEN_AT_THE_END: &str = "some came after the first count";
 
 /// How long the count after an unsuccessful wait may take.
@@ -498,7 +526,13 @@ fn changes(count: Option<usize>) -> String {
 
 /// Says how many changes leave the workspace, and where their bytes go, and
 /// whether ignored files are `unchecked`. One message, whatever is left.
-fn warn_left_behind(left: Option<ChangesLeft>, unchecked: bool, reason: &str, state_dir: &Path) {
+fn warn_left_behind(
+    left: Option<ChangesLeft>,
+    unchecked: bool,
+    reason: &str,
+    state_dir: &Path,
+    next_start: NextStart,
+) {
     const MAYBE: &str = "a checkout may have made some of them changes, and no snapshot could \
                          tell. They stay in place, and the next jjfsd start shows them there";
     if unchecked && left.is_some_and(|left| left.count == 0) {
@@ -510,7 +544,7 @@ fn warn_left_behind(left: Option<ChangesLeft>, unchecked: bool, reason: &str, st
         Some(left) => changes(Some(left.count)),
     };
     let mut also = match left {
-        Some(left) if left.kept_in_place > 0 => format!(
+        Some(left) if left.kept_in_place > 0 && next_start == NextStart::MovesThem => format!(
             " Except {kept} of them, in files that were ignored until the last checkout: those \
              stay in place, and the next jjfsd start shows them there.",
             kept = left.kept_in_place,
@@ -522,27 +556,52 @@ fn warn_left_behind(left: Option<ChangesLeft>, unchecked: bool, reason: &str, st
             " Also, ignored files could not be checked: {MAYBE}."
         ));
     }
+    let lost = state_dir.join("lost-<unix seconds>");
+    let lost = lost.display();
+    let what_follows = match next_start {
+        NextStart::MovesThem => format!(
+            "; they leave the workspace. The written bytes stay in {staging}, and the next jjfsd \
+             start moves them to {lost} where they can be put back by hand:",
+            staging = state_dir.join("staging").display(),
+        ),
+        NextStart::ShowsThem => format!(
+            ".{bytes} The next jjfsd start shows new and edited files again; what has no place \
+             any more is kept in {lost}. Renames and deletions of files that jj has may be \
+             undone. If anything goes to {lost},",
+            bytes = where_bytes_are(state_dir),
+        ),
+    };
     // At error level: jjfsd's default log filter shows nothing less.
     tracing::error!(
-        "unmounting with {count} that jj-daemon has not snapshotted and checked out ({reason}); \
-         they leave the workspace. The written bytes stay in {staging}, and the next jjfsd start \
-         moves them to {lost} where they can be put back by hand: `{manifest}` there lists the \
-         changes with their paths, deletions and renames included, and `{origins}` the path of \
-         each staging file.{also}",
-        staging = state_dir.join("staging").display(),
-        lost = state_dir.join("lost-<unix seconds>").display(),
+        "unmounting with {count} that jj-daemon has not snapshotted and checked out \
+         ({reason}){what_follows} `{manifest}` there lists the changes with their paths, \
+         deletions and renames included, and `{origins}` the path of each staging file.{also}",
         manifest = crate::manifest::MANIFEST,
         origins = crate::manifest::ORIGINS,
     );
 }
 
-/// The changes a snapshot would report now, or `None` if the walk failed.
+/// Names the directories of the state directory that hold bytes, if any do. A
+/// new or edited file has them in the first one, if it may stay at its place.
+fn where_bytes_are(state_dir: &Path) -> String {
+    let holds_any =
+        |dir: &PathBuf| std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    let dirs = ["overlay/data", "staging"].map(|dir| state_dir.join(dir));
+    let dirs = dirs.iter().filter(|dir| holds_any(dir));
+    let dirs: Vec<_> = dirs.map(|dir| dir.display().to_string()).collect();
+    if dirs.is_empty() {
+        return String::new();
+    }
+    format!(" The written bytes stay in {}.", dirs.join(" and "))
+}
+
+/// The changes a snapshot would report now, or `None` if nobody can tell.
 /// The walk keeps its blocking thread if the caller stops waiting.
 async fn count_changes(handler: &Arc<dyn CountsChanges>) -> Option<ChangesLeft> {
     let handler = Arc::clone(handler);
     // The walk locks the inode store, so it leaves the runtime threads.
     match tokio::task::spawn_blocking(move || handler.changes_left()).await {
-        Ok(Ok(left)) => Some(left),
+        Ok(Ok(left)) => left,
         Ok(Err(error)) => {
             tracing::error!(%error, "cannot count the changes left");
             None
@@ -567,6 +626,8 @@ mod tests {
     use crate::cas::CasClient;
     use crate::cas::WorkspaceRef;
     use crate::checkout::JjControlHandler;
+    use crate::core_backends::test_support::Fixture;
+    use crate::core_backends::test_support::changed_fixture;
 
     /// What a stop works on, with no mount and no jj-daemon.
     struct Stop {
@@ -577,35 +638,57 @@ mod tests {
         overlay: Arc<Overlay>,
         handler: Arc<dyn CountsChanges>,
         signals: Signals,
+        /// The runtime of the workspace of [`Self::on_core_vfs`].
+        _workspace: Option<Fixture>,
     }
 
     impl Stop {
-        fn new() -> Self {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let state_dir = tempfile::tempdir().unwrap();
+        /// One of the default jjfsd, and one of that on `core_vfs`.
+        fn both() -> [Self; 2] {
+            [Self::on_the_reimplementation(), Self::on_core_vfs()]
+        }
+
+        fn on_the_reimplementation() -> Self {
             let cas = Arc::new(crate::fake_cas::FakeCas::new());
             let root = cas.insert_tree(vec![]);
-            let workspace = WorkspaceRef::new("repo", "default");
-            let client: Arc<dyn CasClient> = cas;
+            Self::with(root.clone(), |overlay, runtime| {
+                let workspace = WorkspaceRef::new("repo", "default");
+                let client: Arc<dyn CasClient> = cas;
+                let mut extensions = root_extensions(client.clone(), workspace.clone(), None);
+                extensions.insert(Arc::clone(overlay));
+                let core = Arc::new(VfsCore::new(
+                    Box::new(root_directory(root)),
+                    UserContext::new(1000, 1000),
+                    extensions,
+                    Arc::new(RealClock),
+                    runtime.handle().clone(),
+                ));
+                let handler = JjControlHandler::new(core, Arc::clone(overlay), client, workspace);
+                (Arc::new(handler), None)
+            })
+        }
+
+        fn on_core_vfs() -> Self {
+            let root = crate::fake_cas::FakeCas::new().insert_tree(vec![]);
+            Self::with(root, |overlay, _| {
+                let fixture = changed_fixture(overlay, |_| vec![]);
+                (fixture.workspace.clone(), Some(fixture))
+            })
+        }
+
+        fn with(
+            root: crate::cas::TreeId,
+            make: impl FnOnce(
+                &Arc<Overlay>,
+                &tokio::runtime::Runtime,
+            ) -> (Arc<dyn CountsChanges>, Option<Fixture>),
+        ) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let state_dir = tempfile::tempdir().unwrap();
             let (attach_state, receiver) = DirtySignal::new();
-            let overlay = Arc::new(
-                Overlay::new(state_dir.path(), root.clone(), attach_state.clone()).unwrap(),
-            );
-            let mut extensions = root_extensions(client.clone(), workspace.clone(), None);
-            extensions.insert(Arc::clone(&overlay));
-            let core = Arc::new(VfsCore::new(
-                Box::new(root_directory(root)),
-                UserContext::new(1000, 1000),
-                extensions,
-                Arc::new(RealClock),
-                runtime.handle().clone(),
-            ));
-            let handler = Arc::new(JjControlHandler::new(
-                core,
-                Arc::clone(&overlay),
-                client,
-                workspace,
-            ));
+            let overlay = Overlay::new(state_dir.path(), root, attach_state.clone());
+            let overlay = Arc::new(overlay.unwrap());
+            let (handler, workspace) = make(&overlay, &runtime);
             let signals = {
                 let _guard = runtime.enter();
                 Signals::install().unwrap()
@@ -618,6 +701,7 @@ mod tests {
                 overlay,
                 handler,
                 signals,
+                _workspace: workspace,
             }
         }
 
@@ -640,23 +724,24 @@ mod tests {
     /// ignored file that no snapshot has checked: the stop is not clean.
     #[test]
     fn a_checkout_after_the_last_look_is_not_overlooked() {
-        let stop = Stop::new();
-        stop.add_ignored_file();
-        let mut signals = stop.signals;
-        let mut close = || {
-            stop.runtime.block_on(close_for_good(
-                &stop.handler,
-                &stop.overlay,
-                &stop.attach_state,
-                stop.state_dir.path(),
-                true,
-                &mut signals,
-            ))
-        };
-        assert!(close());
-        // What a checkout does that brings other rules.
-        stop.overlay.classifier().mark_rules_changed();
-        assert!(!close());
+        for stop in Stop::both() {
+            stop.add_ignored_file();
+            let mut signals = stop.signals;
+            let mut close = || {
+                stop.runtime.block_on(close_for_good(
+                    &stop.handler,
+                    &stop.overlay,
+                    &stop.attach_state,
+                    stop.state_dir.path(),
+                    true,
+                    &mut signals,
+                ))
+            };
+            assert!(close());
+            // What a checkout does that brings other rules.
+            stop.overlay.classifier().mark_rules_changed();
+            assert!(!close());
+        }
     }
 
     /// An ignored file that a checkout made a change while a program had it
@@ -664,35 +749,36 @@ mod tests {
     /// stop is not clean, although the count finds nothing.
     #[test]
     fn a_file_released_before_the_stop_is_not_overlooked() {
-        let stop = Stop::new();
-        let ino = core_vfs_reimpl::types::INodeNo::from(100);
-        let classifier = stop.overlay.classifier();
-        classifier.mark_ignored(
-            ino,
-            core_vfs_reimpl::types::INodeNo::ROOT,
-            "x.o".into(),
-            crate::overlay_index::Persist {
-                kind: crate::overlay_index::PersistKind::File { executable: false },
-                data: "bytes".to_owned(),
-                perm: None,
-            },
-        );
-        assert!(classifier.hold(ino));
-        assert!(!classifier.unmark(ino), "it waits for its handle");
-        // The end of the last handle.
-        assert!(classifier.release_hold(ino));
-        stop.overlay.record_mutation();
-        let (attach_state, mut signals) = (&stop.attach_state, stop.signals);
-        let settled = stop.runtime.block_on(settle_before_unmount(Settle {
-            handler: &stop.handler,
-            overlay: &stop.overlay,
-            attach_state,
-            state_dir: stop.state_dir.path(),
-            wait: Duration::from_secs(60),
-            detached: NOT_ATTACHED,
-            signals: &mut signals,
-        }));
-        assert!(!settled, "nobody has snapshotted the file");
+        for stop in Stop::both() {
+            let ino = core_vfs_reimpl::types::INodeNo::from(100);
+            let classifier = stop.overlay.classifier();
+            classifier.mark_ignored(
+                ino,
+                core_vfs_reimpl::types::INodeNo::ROOT,
+                "x.o".into(),
+                crate::overlay_index::Persist {
+                    kind: crate::overlay_index::PersistKind::File { executable: false },
+                    data: "bytes".to_owned(),
+                    perm: None,
+                },
+            );
+            assert!(classifier.hold(ino));
+            assert!(!classifier.unmark(ino), "it waits for its handle");
+            // The end of the last handle.
+            assert!(classifier.release_hold(ino));
+            stop.overlay.record_mutation();
+            let (attach_state, mut signals) = (&stop.attach_state, stop.signals);
+            let settled = stop.runtime.block_on(settle_before_unmount(Settle {
+                handler: &stop.handler,
+                overlay: &stop.overlay,
+                attach_state,
+                state_dir: stop.state_dir.path(),
+                wait: Duration::from_secs(60),
+                detached: NOT_ATTACHED,
+                signals: &mut signals,
+            }));
+            assert!(!settled, "nobody has snapshotted the file");
+        }
     }
 
     /// A checkout during the wait that raises the question about ignored files
@@ -700,42 +786,44 @@ mod tests {
     /// would ask for a snapshot in the middle of it.
     #[test]
     fn a_notice_after_a_checkout_waits_for_its_answer() {
-        let stop = Stop::new();
-        stop.add_ignored_file();
-        let (overlay, attach_state) = (&*stop.overlay, &stop.attach_state);
-        let (mut receiver, mut signals) = (stop.receiver, stop.signals);
-        // The question is there from the start, and a request is running.
-        overlay.classifier().mark_rules_changed();
-        attach_state.attach_for_tests(1);
-        let settle = settle_before_unmount(Settle {
-            handler: &stop.handler,
-            overlay,
-            attach_state,
-            state_dir: stop.state_dir.path(),
-            wait: Duration::from_secs(60),
-            detached: NOT_ATTACHED,
-            signals: &mut signals,
-        });
-        let script = async {
-            // The first notice: the wait has begun.
-            assert!(receiver.recv().await);
-            // The checkout has raised the question again, its answer is out not
-            // before `attach_for_tests(0)`.
+        for stop in Stop::both() {
+            stop.add_ignored_file();
+            let (overlay, attach_state) = (&*stop.overlay, &stop.attach_state);
+            let (mut receiver, mut signals) = (stop.receiver, stop.signals);
+            // The question is there from the start, and a request is running.
             overlay.classifier().mark_rules_changed();
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert_eq!(receiver.try_recv(), None, "a notice before the answer");
-            attach_state.attach_for_tests(0);
-            let notice = tokio::time::timeout(Duration::from_secs(30), receiver.recv());
-            assert_eq!(notice.await, Ok(true), "no notice after the answer");
-        };
-        stop.runtime.block_on(async {
-            // Biased, so that the wait has seen every tick of the sleep first.
-            tokio::select! {
-                biased;
-                settled = settle => panic!("the wait ended: {settled}"),
-                () = script => {}
-            }
-        });
+            attach_state.attach_for_tests(1);
+            let settle = settle_before_unmount(Settle {
+                handler: &stop.handler,
+                overlay,
+                attach_state,
+                state_dir: stop.state_dir.path(),
+                wait: Duration::from_secs(60),
+                detached: NOT_ATTACHED,
+                signals: &mut signals,
+            });
+            let script = async {
+                // The first notice: the wait has begun.
+                assert!(receiver.recv().await);
+                // The checkout has raised the question again, its answer is out
+                // not before `attach_for_tests(0)`.
+                overlay.classifier().mark_rules_changed();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(receiver.try_recv(), None, "a notice before the answer");
+                attach_state.attach_for_tests(0);
+                let notice = tokio::time::timeout(Duration::from_secs(30), receiver.recv());
+                assert_eq!(notice.await, Ok(true), "no notice after the answer");
+            };
+            stop.runtime.block_on(async {
+                // Biased, so that the wait has seen every tick of the sleep
+                // first.
+                tokio::select! {
+                    biased;
+                    settled = settle => panic!("the wait ended: {settled}"),
+                    () = script => {}
+                }
+            });
+        }
     }
 
     /// Status 3 tells the user that there are changes to put back: an unmount

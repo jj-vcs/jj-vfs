@@ -35,12 +35,12 @@ use grpc_common::Daemon;
 use grpc_common::SettingsReply;
 use jjfsd::settings::JJ_LIB_VERSION;
 use jjfsd_guard::Jjfsd;
+use jjfsd_guard::can_mount;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::TreeEntry;
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
-use read_support::can_mount;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()

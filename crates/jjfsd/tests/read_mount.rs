@@ -18,6 +18,7 @@
 //! Skipped (with a notice) when FUSE is unavailable, unless
 //! `JJ_VFS_REQUIRE_E2E=1`, which makes a missing FUSE a failure.
 
+mod jjfsd_guard;
 mod read_support;
 
 use std::collections::BTreeMap;
@@ -40,8 +41,8 @@ use jjfsd::cas::CasClient;
 use jjfsd::cas::WorkspaceRef;
 use jjfsd::fake_cas::FakeCas;
 use jjfsd::marker::MarkerConfig;
+use jjfsd_guard::can_mount;
 use read_support::Node;
-use read_support::can_mount;
 use read_support::fixture;
 
 fn walk_mount(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Node>) {

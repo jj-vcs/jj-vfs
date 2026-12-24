@@ -296,6 +296,7 @@ fn serve(
             "cannot use --state-dir {}: {error}",
             state_dir.display()
         ))
+        .with_source(error)
     })?;
     // Never dropped: the lock goes with the process. A stop that is cut short
     // returns from here while the session still answers and notes file times,

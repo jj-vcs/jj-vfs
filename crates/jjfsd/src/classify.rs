@@ -559,6 +559,17 @@ pub(crate) struct RenamedEntry {
     pub(crate) replaced: Option<INodeNo>,
 }
 
+/// What left the overlay because the tree has something else in its place. The
+/// index still has its records, so that it can be kept elsewhere first.
+#[derive(Default)]
+#[must_use = "the records have to go"]
+pub struct Taken {
+    /// Each entry once, with one path.
+    pub entries: Vec<(String, Persist)>,
+    /// The records at these paths and below are to go.
+    pub gone: Vec<String>,
+}
+
 impl Classifier {
     pub fn new() -> Self {
         Self {
@@ -1763,6 +1774,22 @@ impl Classifier {
         Self::journal_set(&mut state, Some(path.to_owned()), entry);
     }
 
+    /// The records at `paths` and below them.
+    pub fn records_below(&self, paths: &[String]) -> BTreeMap<String, Persist> {
+        let state = self.state();
+        let journal = state.journal.iter();
+        journal
+            .flat_map(|journal| paths.iter().flat_map(|path| journal.records_below(path)))
+            .collect()
+    }
+
+    /// Whether the record at `path` is `entry`.
+    pub fn has_record(&self, path: &str, entry: &Persist) -> bool {
+        let state = self.state();
+        let journal = state.journal.as_ref();
+        journal.is_some_and(|journal| journal.record_at(path) == Some(entry))
+    }
+
     /// Whether the record at `path` is `entry` and the only one that names
     /// its bytes file.
     pub fn is_last_record(&self, path: &str, entry: &Persist) -> bool {
@@ -2158,6 +2185,12 @@ impl Classifier {
     /// goes, the bytes stay with the others) and nothing is returned;
     /// otherwise as [`Self::take_subtree`].
     pub fn take_name(&self, ino: INodeNo, dir: INodeNo, name: &OsStr) -> Vec<(String, Persist)> {
+        self.without_records(self.take_name_first(ino, dir, name))
+    }
+
+    /// [`Self::take_name`], but the records of what is taken stay: see
+    /// [`Taken`].
+    pub fn take_name_first(&self, ino: INodeNo, dir: INodeNo, name: &OsStr) -> Taken {
         {
             let mut state = self.state();
             if let Some(node) = state.ignored.get_mut(&ino)
@@ -2171,16 +2204,29 @@ impl Classifier {
                 }
                 let path = Self::child_path(&state, parent, &name);
                 Self::journal_del(&mut state, path);
-                return Vec::new();
+                return Taken::default();
             }
         }
-        self.take_subtree(ino)
+        self.take_subtree_first(ino)
     }
 
     /// Takes `ino` and everything below it out of the overlay for good, with
     /// their paths and index entries, and removes them from the index: the
     /// tree has an entry of another kind there, so the tree wins.
     pub fn take_subtree(&self, ino: INodeNo) -> Vec<(String, Persist)> {
+        self.without_records(self.take_subtree_first(ino))
+    }
+
+    fn without_records(&self, taken: Taken) -> Vec<(String, Persist)> {
+        for path in &taken.gone {
+            self.forget_path(path);
+        }
+        taken.entries
+    }
+
+    /// [`Self::take_subtree`], but the records of what is taken stay: see
+    /// [`Taken`].
+    pub fn take_subtree_first(&self, ino: INodeNo) -> Taken {
         let mut state = self.state();
         let top = state
             .ignored
@@ -2229,10 +2275,7 @@ impl Classifier {
                     .collect()
             })
             .unwrap_or_default();
-        Self::journal_del(&mut state, top);
-        for path in others {
-            Self::journal_del(&mut state, path);
-        }
+        let gone = std::iter::once(top).chain(others).flatten().collect();
         let mut taken = Vec::new();
         for (at, path, entry) in found {
             // A file with a hard link outside the subtree stays there: only
@@ -2261,7 +2304,10 @@ impl Classifier {
             state.kids.remove(&at);
             taken.push((path.unwrap_or_default(), entry));
         }
-        taken
+        Taken {
+            entries: taken,
+            gone,
+        }
     }
 
     /// A checkout removed entries from the directory `dir` behind the
@@ -2273,6 +2319,12 @@ impl Classifier {
         dir: INodeNo,
         present: &HashSet<INodeNo>,
     ) -> Vec<(String, Persist)> {
+        self.without_records(self.drop_gone_kids_first(dir, present))
+    }
+
+    /// [`Self::drop_gone_kids`], but the records of what is taken stay: see
+    /// [`Taken`].
+    pub fn drop_gone_kids_first(&self, dir: INodeNo, present: &HashSet<INodeNo>) -> Taken {
         let gone: Vec<INodeNo> = self
             .state()
             .kids
@@ -2282,7 +2334,7 @@ impl Classifier {
             .filter(|kid| !present.contains(kid))
             .copied()
             .collect();
-        let mut taken = Vec::new();
+        let mut taken = Taken::default();
         for kid in gone {
             // A file with hard links elsewhere only loses its names here.
             let mut state = self.state();
@@ -2307,7 +2359,9 @@ impl Classifier {
                 continue;
             }
             drop(state);
-            taken.extend(self.take_subtree(kid));
+            let below = self.take_subtree_first(kid);
+            taken.entries.extend(below.entries);
+            taken.gone.extend(below.gone);
         }
         taken
     }

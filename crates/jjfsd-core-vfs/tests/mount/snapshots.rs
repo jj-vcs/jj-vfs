@@ -34,16 +34,22 @@ use jjfsd_proto::v1alpha::SnapshotResult;
 use jjfsd_proto::v1alpha::changed_entry::Kind;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
 use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use rustix::fs::CWD;
+use rustix::fs::RenameFlags;
 use rustix::process::Pid;
 use rustix::process::Signal;
 use rustix::process::kill_process;
 
+use crate::checkouts::checkout;
+use crate::checkouts::end_which;
+use crate::checkouts::start_which;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::grpc_common::Session;
 use crate::grpc_common::SettingsReply;
 use crate::naming::change_names;
 use crate::remote::RemoteDaemon;
+use crate::state_directory::lost;
 use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
@@ -309,6 +315,64 @@ fn what_is_not_ignored_any_more_is_still_there_after_a_kill() {
     let ours = start(&place, &server);
     is_there("after the kill");
     stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
+}
+
+/// After a restart a name of the tree is a file again that was a directory,
+/// with an ignored file in it. That file goes to `lost-*`, and nothing fails:
+/// not the first snapshot, not one after it, and not a checkout.
+#[test]
+fn what_was_below_a_file_of_the_tree_holds_nothing_up_as_with_the_default_jjfsd() {
+    if !can_mount() {
+        return;
+    }
+    let tree = Tree::new()
+        .file(".gitignore", "*.env\n")
+        .file("a.txt", "alpha")
+        .file("src/main.rs", "main");
+    let make: fn(&Path) = |mount| {
+        fs::remove_file(mount.join("a.txt")).unwrap();
+        fs::create_dir(mount.join("a.txt")).unwrap();
+        fs::write(mount.join("a.txt/h.env"), "H").unwrap();
+    };
+    let exchange: fn(&Path) = |mount| {
+        fs::write(mount.join("src/h.env"), "H").unwrap();
+        let (file, dir) = (mount.join("a.txt"), mount.join("src"));
+        rustix::fs::renameat_with(CWD, &file, CWD, &dir, RenameFlags::EXCHANGE).unwrap();
+    };
+    for which in [Which::Legacy, Which::CoreVfs] {
+        for (how, change) in [("made", make), ("exchanged", exchange)] {
+            for snapshots in [3, 0] {
+                let case = format!("{which:?}, {how}, {snapshots} snapshots");
+                let mut server = Server::new(&tree);
+                let place = Place::new();
+                let jjfsd = start_which(which, &place, &server);
+                change(&place.mount());
+                kill(jjfsd);
+                let jjfsd = start_which(which, &place, &server);
+                let mut session = attached(&mut server);
+                let taken: Vec<_> = (0..snapshots)
+                    .map(|_| match snapshot(&server, &mut session) {
+                        Ok(result) => format!("{:?}", result.entries),
+                        Err(error) => error.message,
+                    })
+                    .collect();
+                assert_eq!(taken, vec!["[]"; snapshots], "{case}");
+                let next = tree.clone().without("a.txt").file("a.txt", "beta");
+                let root = next.load(&server.daemon.fake);
+                let done = checkout(&server, &mut session, &root, None, &[]);
+                done.unwrap_or_else(|e| panic!("{case}, checkout: {e:?}"));
+                assert_eq!(fs::read(place.mount().join("a.txt")).unwrap(), b"beta");
+                let [dir] = &lost(&place.state())[..] else {
+                    panic!("{case}: not one lost-*");
+                };
+                let origins = fs::read_to_string(dir.join("origins")).unwrap();
+                let (file, _) = origins.split_once('\t').unwrap();
+                assert_eq!(origins, format!("{file}\tat\ta.txt/h.env\n"), "{case}");
+                assert_eq!(fs::read(dir.join(file)).unwrap(), b"H", "{case}");
+                end_which(which, jjfsd);
+            }
+        }
+    }
 }
 
 /// What two snapshots report, one with `my.secret` ignored by the excludes of

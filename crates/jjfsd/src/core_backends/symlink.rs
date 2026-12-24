@@ -35,7 +35,7 @@ use super::inode_states::Registration;
 use super::order::NodeGuard;
 use super::order::NodeState;
 use super::read_only;
-use super::workspace::ObjectSource;
+use super::workspace::RequestSource;
 use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::SymlinkId;
 
@@ -117,14 +117,14 @@ impl SymlinkState {
     }
 
     /// Asks jj-daemon for the target, unless it is known by now.
-    pub(super) fn fetch_target(&self, source: &ObjectSource) -> VfsResult<()> {
+    pub(super) fn fetch_target(&self, source: &RequestSource<'_>) -> VfsResult<()> {
         let Some(tree) = self.lock()?.tree() else {
             return Ok(());
         };
         if tree.target.is_some() {
             return Ok(());
         }
-        let target = source.fetch(source.cas.read_symlink(
+        let target = source.wait(source.cas.read_symlink(
             &source.workspace,
             &tree.origin_path,
             &tree.symlink_id,

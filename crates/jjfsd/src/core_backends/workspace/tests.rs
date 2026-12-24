@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -30,6 +30,8 @@ use super::super::*;
 use super::*;
 use crate::cas::FileId;
 use crate::cas::SymlinkId;
+use crate::cas::TreeEntry;
+use crate::cas::TreeEntryKind;
 use crate::clean_times::CleanTimes;
 use crate::fake_cas::Rpc;
 
@@ -437,13 +439,6 @@ fn a_pending_answer_that_runs_after_the_cancel_fails_whatever_is_here() {
 /// waits for its own call. A cancel ends that one all the same.
 #[test]
 fn a_cancel_ends_a_fetch_whose_result_another_request_has_brought() {
-    /// Holds the first call only.
-    fn first_only(f: &Fixture) -> Hold {
-        let first = AtomicBool::new(true);
-        f.daemon
-            .hold(move |_, _| first.swap(false, Ordering::SeqCst))
-    }
-
     let f = fixture();
     let ino = f.add_file(f.tree_file("f", b"hello", false));
     let hold = first_only(&f);
@@ -462,6 +457,168 @@ fn a_cancel_ends_a_fetch_whose_result_another_request_has_brought() {
         "f"
     );
     cancel_ends(&f, &waits);
+}
+
+/// Holds the first call only.
+fn first_only(f: &Fixture) -> Hold {
+    first_calls(f, 1)
+}
+
+/// Holds the first `count` calls only.
+fn first_calls(f: &Fixture, count: usize) -> Hold {
+    let calls = AtomicUsize::new(0);
+    f.daemon
+        .hold(move |_, _| calls.fetch_add(1, Ordering::SeqCst) < count)
+}
+
+fn read(f: &Fixture, ino: InodeId) -> Pending<Vec<u8>> {
+    let flags = OpenFlags::new(libc::O_RDONLY);
+    let fh = f.workspace.open(&f.op, ino, flags).unwrap().fh;
+    pending(f.workspace.read(&f.op, ino, fh, 0, 100))
+}
+
+/// The end of a session cancels what it asked for. Another transport still
+/// waits for its answers.
+#[test]
+fn a_cancel_of_one_answer_leaves_the_others_running() {
+    let f = fixture();
+    let [one, two] = ["one", "two"].map(|name| f.add_file(f.tree_file(name, b"hello", true)));
+    let hold = f.daemon.hold(|_, _| true);
+    let (one, two) = (read(&f, one), read(&f, two));
+    let cancel = one.canceller();
+    let (one, two) = (start(one), start(two));
+    hold.wait_for(2);
+    cancel();
+    assert_cancelled(soon(&one));
+    assert!(two.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(hold);
+    assert_eq!(soon(&two).unwrap(), b"hello");
+}
+
+#[test]
+fn an_answer_that_was_cancelled_before_it_runs_asks_for_nothing() {
+    let f = fixture();
+    let ino = f.add_file(f.tree_file("f", b"hello", true));
+    let late = read(&f, ino);
+    late.canceller()();
+    assert_cancelled(late.run());
+    assert!(f.daemon.fake.call_log().is_empty());
+    assert_eq!(read(&f, ino).run().unwrap(), b"hello");
+}
+
+/// Several wait for one fetch, and the one that makes it is cancelled. The next
+/// one fetches again, and its answer is no failure.
+#[test]
+fn a_cancelled_fetch_hands_over_to_the_next_that_waits() {
+    fn check<T: Send + PartialEq + std::fmt::Debug + 'static>(
+        f: &Fixture,
+        ask: impl Fn() -> Pending<T>,
+        expected: T,
+    ) {
+        let hold = first_only(f);
+        let first = ask();
+        let cancel = first.canceller();
+        let first = start(first);
+        hold.wait_for(1);
+        let next = start(ask());
+        assert!(next.recv_timeout(Duration::from_millis(100)).is_err());
+        cancel();
+        assert_cancelled(soon(&first));
+        assert_eq!(soon(&next).unwrap(), expected);
+        // The one that was given up, and the one after it.
+        assert_eq!(f.daemon.fake.call_log().len(), 2);
+    }
+
+    let f = fixture();
+    let ino = f.add_file(f.tree_file("f", b"hello", true));
+    check(&f, || read(&f, ino), b"hello".to_vec());
+
+    let f = tree_fixture(|_| Vec::new());
+    let list = || {
+        let flags = OpenFlags::new(libc::O_RDONLY);
+        let opened = f.workspace.opendir(&f.op, InodeId::ROOT, flags);
+        pending(opened)
+    };
+    let hold = first_only(&f);
+    let first = list();
+    let cancel = first.canceller();
+    let first = start(first);
+    hold.wait_for(1);
+    let next = start(list());
+    cancel();
+    assert_cancelled(soon(&first));
+    soon(&next).unwrap();
+}
+
+/// A checkout replaces what is fetched. Who waits does not wait for the old
+/// answer, and gets the new content, not an error.
+#[test]
+fn a_fetch_ends_when_its_content_is_replaced() {
+    for sized in [true, false] {
+        let f = fixture();
+        let ino = f.add_file(f.tree_file("f", b"old", sized));
+        // One of them fetches the content, but each asks for a missing size.
+        let calls = if sized { 1 } else { 2 };
+        let hold = first_calls(&f, calls);
+        let waits = (0..2).map(|_| start(read(&f, ino))).collect::<Vec<_>>();
+        hold.wait_for(calls);
+        let Some(Node::File(state)) = f.states.node(ino) else {
+            panic!("no file");
+        };
+        state.replace(f.tree_file("f", b"new bytes", sized));
+        for read in &waits {
+            assert_eq!(soon(read).unwrap(), b"new bytes");
+        }
+        // Still held: nothing waited for it.
+        drop(hold);
+    }
+}
+
+#[test]
+fn a_listing_ends_when_its_tree_is_replaced() {
+    let f = tree_fixture(|_| Vec::new());
+    let hold = first_only(&f);
+    let op = f.op;
+    let looked = f.workspace.lookup(&op, InodeId::ROOT, "new".as_ref());
+    let looked = start(pending(looked));
+    hold.wait_for(1);
+    let Some(Node::Directory(root)) = f.states.node(InodeId::ROOT) else {
+        panic!("no directory");
+    };
+    let fake = &f.daemon.fake;
+    let entry = TreeEntry {
+        name: "new".to_owned(),
+        kind: TreeEntryKind::File {
+            file_id: fake.insert_file(b"new"),
+            executable: false,
+            size: Some(3),
+        },
+    };
+    root.replace(TreeDirectory {
+        tree_id: fake.insert_tree(vec![entry]),
+        origin_path: String::new(),
+    });
+    assert_eq!(found(soon(&looked)).1, 3);
+    drop(hold);
+}
+
+/// jjfsd's own work, as at the start and later when it settles at the stop.
+#[test]
+fn work_of_no_session_goes_on_after_the_end_of_one() {
+    let f = tree_fixture(|_| Vec::new());
+    let hold = f.daemon.hold(|_, _| true);
+    let flags = OpenFlags::new(libc::O_RDONLY);
+    let of_session = pending(f.workspace.opendir(&f.op, InodeId::ROOT, flags));
+    let cancel = of_session.canceller();
+    let (workspace, op) = (f.workspace.clone(), f.op);
+    let own = aside(move || workspace.list(&op, ""));
+    hold.wait_for(1);
+    let of_session = start(of_session);
+    cancel();
+    assert_cancelled(soon(&of_session));
+    assert!(own.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(hold);
+    own.recv_timeout(SOON).unwrap().unwrap();
 }
 
 /// Runs `call` on a thread of its own.

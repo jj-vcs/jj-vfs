@@ -54,6 +54,7 @@ use core_vfs::core_vfs::types::BackendAttr;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::OpenAccessMode;
 use core_vfs::core_vfs::types::OpenFlags;
+use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
@@ -62,6 +63,7 @@ use super::order::NodeGuard;
 use super::order::NodeState;
 use super::read_only;
 use super::workspace::ObjectSource;
+use super::workspace::RequestSource;
 use crate::cas::FileId;
 use crate::content::Content;
 use crate::content::FAILURE_HOLD;
@@ -106,6 +108,8 @@ struct Inner {
     /// Counts the replacements of `body`. What was fetched for one version is
     /// never used for another.
     version: u64,
+    /// Fires when `body` is replaced.
+    replaced: CancellationToken,
     /// Every time field: the clock at the first `getattr`, then fixed.
     time: Option<SystemTime>,
     /// The time that is stored for after a restart.
@@ -146,6 +150,7 @@ pub(super) struct ContentFetch {
     tree: TreeFile,
     size: u64,
     version: u64,
+    replaced: CancellationToken,
     /// The read.
     offset: u64,
     len: usize,
@@ -342,6 +347,7 @@ impl FileState {
                 Inner {
                     body,
                     version: 0,
+                    replaced: CancellationToken::new(),
                     time,
                     recorded: time,
                     opens: 0,
@@ -366,19 +372,22 @@ impl FileState {
     /// Asks jj-daemon for the size, unless it is known by now. An answer for
     /// content that was replaced meanwhile is dropped, a failure too: the
     /// caller asks the core again and finds what is missing then.
-    pub(super) fn fetch_size(&self, source: &ObjectSource) -> VfsResult<()> {
-        let (tree, version) = {
+    pub(super) fn fetch_size(&self, source: &RequestSource<'_>) -> VfsResult<()> {
+        let (tree, version, replaced) = {
             let inner = self.lock()?;
             match inner.tree() {
-                Some(tree) if tree.size.is_none() => (tree.clone(), inner.version),
+                Some(tree) if tree.size.is_none() => {
+                    (tree.clone(), inner.version, inner.replaced.clone())
+                }
                 _ => return Ok(()),
             }
         };
-        let size = source.fetch(source.cas.stat_file(
-            &source.workspace,
-            &tree.origin_path,
-            &tree.file_id,
-        ))?;
+        let stat = source
+            .cas
+            .stat_file(&source.workspace, &tree.origin_path, &tree.file_id);
+        let Some(size) = source.fetch(&replaced, stat)? else {
+            return Ok(());
+        };
         let mut inner = self.lock()?;
         if inner.version == version
             && let Body::Tree(tree) = &mut inner.body
@@ -412,6 +421,7 @@ impl FileState {
             tree: tree.clone(),
             size,
             version: inner.version,
+            replaced: inner.replaced.clone(),
             offset,
             len,
             ask_descriptor: is_large(size) && matches!(*inner.content, Content::Unasked),
@@ -434,7 +444,7 @@ impl FileState {
     pub(super) fn fetch_content(
         &self,
         plan: ContentFetch,
-        source: &ObjectSource,
+        source: &RequestSource<'_>,
         wanted: impl Fn() -> bool,
     ) -> VfsResult<Vec<Arc<Piece>>> {
         let fetching = Arc::clone(&self.lock()?.fetching);
@@ -450,7 +460,9 @@ impl FileState {
             ReadPlan::Content(plan) if plan.version != version => return Ok(Vec::new()),
             ReadPlan::Content(plan) => plan,
         };
-        let fetched = source.fetch(plan.run(source))?;
+        let Some(fetched) = source.fetch(&plan.replaced, plan.run(source))? else {
+            return Ok(Vec::new());
+        };
         let mut inner = self.lock()?;
         if inner.version != plan.version {
             // Of other content, a failure too.
@@ -495,6 +507,7 @@ impl FileState {
         inner.body = Body::Tree(tree);
         inner.version += 1;
         inner.fetching = Arc::default();
+        std::mem::take(&mut inner.replaced).cancel();
         // Changed now, so never the time of the old one, stored or not.
         (inner.time, inner.recorded) = (None, None);
         inner.pieces.clear();

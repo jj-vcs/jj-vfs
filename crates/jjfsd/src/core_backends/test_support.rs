@@ -93,7 +93,8 @@ impl Daemon {
         *self.meanwhile.lock().unwrap() = None;
     }
 
-    /// Holds each later call that `which` picks, until the [`Hold`] goes.
+    /// Holds the answer of each later call that `which` picks, until the
+    /// [`Hold`] goes. The call counts, also if jjfsd gives it up meanwhile.
     pub fn hold(&self, which: impl Fn(Rpc, &str) -> bool + Send + Sync + 'static) -> Hold {
         let (arrives, arrived) = mpsc::channel();
         let (open, opened) = watch::channel(());
@@ -108,7 +109,7 @@ impl Daemon {
         }
     }
 
-    async fn before(&self, rpc: Rpc, path: &str) {
+    async fn held(&self, rpc: Rpc, path: &str) {
         let mut opened = match &*self.held.lock().unwrap() {
             Some(held) if (held.which)(rpc, path) => {
                 let _ = held.arrives.send(());
@@ -179,15 +180,16 @@ impl CasClient for Daemon {
         token: &str,
         size: u32,
     ) -> VfsResult<TreePage> {
-        self.before(Rpc::ReadTree, path).await;
         let answer = self.fake.read_tree(workspace, path, id, token, size).await;
+        self.held(Rpc::ReadTree, path).await;
         let scripted = self.pages.lock().unwrap().as_ref().map(|page| page(token));
         self.after(scripted.unwrap_or(answer))
     }
 
     async fn stat_file(&self, workspace: &WorkspaceRef, path: &str, id: &FileId) -> VfsResult<u64> {
-        self.before(Rpc::StatFile, path).await;
-        self.after(self.fake.stat_file(workspace, path, id).await)
+        let answer = self.fake.stat_file(workspace, path, id).await;
+        self.held(Rpc::StatFile, path).await;
+        self.after(answer)
     }
 
     async fn read_file(
@@ -198,9 +200,10 @@ impl CasClient for Daemon {
         offset: u64,
         length: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
-        self.before(Rpc::ReadFile, path).await;
         let read = self.fake.read_file(workspace, path, id, offset, length);
-        self.after(read.await)
+        let answer = read.await;
+        self.held(Rpc::ReadFile, path).await;
+        self.after(answer)
     }
 
     async fn read_file_sized(
@@ -212,10 +215,10 @@ impl CasClient for Daemon {
         length: Option<u64>,
         size: Option<u64>,
     ) -> VfsResult<Vec<u8>> {
-        self.before(Rpc::ReadFile, path).await;
         let fake = &self.fake;
         let read = fake.read_file_sized(workspace, path, id, offset, length, size);
         let answer = read.await;
+        self.held(Rpc::ReadFile, path).await;
         let deadline = *self.stands_still.lock().unwrap();
         if let Some(deadline) = deadline {
             tokio::time::sleep(deadline).await;
@@ -242,8 +245,9 @@ impl CasClient for Daemon {
         id: &FileId,
         size: u64,
     ) -> VfsResult<Option<std::fs::File>> {
-        self.before(Rpc::OpenContent, path).await;
-        self.after(self.fake.open_content(workspace, path, id, size).await)
+        let answer = self.fake.open_content(workspace, path, id, size).await;
+        self.held(Rpc::OpenContent, path).await;
+        self.after(answer)
     }
 
     async fn read_symlink(
@@ -252,8 +256,9 @@ impl CasClient for Daemon {
         path: &str,
         id: &SymlinkId,
     ) -> VfsResult<String> {
-        self.before(Rpc::ReadSymlink, path).await;
-        self.after(self.fake.read_symlink(workspace, path, id).await)
+        let answer = self.fake.read_symlink(workspace, path, id).await;
+        self.held(Rpc::ReadSymlink, path).await;
+        self.after(answer)
     }
 
     async fn write_symlink(

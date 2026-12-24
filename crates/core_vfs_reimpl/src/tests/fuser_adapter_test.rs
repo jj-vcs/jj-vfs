@@ -126,7 +126,10 @@ fn a_failed_fetch_is_a_warning_and_an_absent_name_is_not() {
 }
 
 /// The rule fuser applies itself since 0.19: `ECONNABORTED` ends a session
-/// cleanly. A copy of the workaround the adapter carried for fuser 0.18; the
+/// cleanly. It hides nothing that was reported before: an abort through
+/// `/sys/fs/fuse/connections` ends with `ENODEV` unless `FUSE_ABORT_ERROR` is
+/// asked for, which this adapter does not, and fuser always took `ENODEV` for a
+/// clean end. A copy of the workaround the adapter carried for fuser 0.18; the
 /// next two tests check this copy only. The behavior is covered by
 /// `a_session_aborted_by_the_kernel_after_a_lazy_unmount_ends_cleanly` in
 /// `tests/mount.rs`.

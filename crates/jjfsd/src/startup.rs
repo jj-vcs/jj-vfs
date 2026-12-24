@@ -174,10 +174,18 @@ fn default_state_dir(workspace: &WorkspaceRef) -> VfsResult<PathBuf> {
 }
 
 /// Whether `mountpoint` is listed in `/proc/self/mountinfo`. That goes by path,
-/// so a mount of someone else there counts, too.
+/// so a mount of someone else there counts, too. Without that file, so anywhere
+/// but on Linux, the answer is always yes, and nobody notices an unmount from
+/// outside.
 pub fn is_mounted(mountpoint: &Path) -> bool {
     // As bytes: any mount of the machine may have a path that is not UTF-8.
-    std::fs::read("/proc/self/mountinfo").map_or(true, |mounts| lists_mount(&mounts, mountpoint))
+    mounted_in(Path::new("/proc/self/mountinfo"), mountpoint)
+}
+
+/// [`is_mounted`] with the table at `table`. One that cannot be read counts as
+/// mounted.
+fn mounted_in(table: &Path, mountpoint: &Path) -> bool {
+    std::fs::read(table).map_or(true, |mounts| lists_mount(&mounts, mountpoint))
 }
 
 fn lists_mount(mountinfo: &[u8], mountpoint: &Path) -> bool {
@@ -360,5 +368,23 @@ mod tests {
         assert!(!listed(b"/mnt/\xfe"));
         assert!(!listed("/mnt/\u{fffd}".as_bytes()));
         assert!(!listed(b"/mnt"));
+    }
+
+    /// The table is read as bytes: a mount elsewhere whose path is not UTF-8
+    /// does not make every path look mounted.
+    #[test]
+    fn a_table_with_a_path_that_is_not_utf8_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("mountinfo");
+        std::fs::write(&table, b"40 1 0:30 / /mnt/\xff rw - tmpfs x rw\n").unwrap();
+        assert!(mounted_in(
+            &table,
+            Path::new(OsStr::from_bytes(b"/mnt/\xff"))
+        ));
+        assert!(!mounted_in(&table, Path::new("/mnt/ours")));
+        assert!(mounted_in(
+            &dir.path().join("missing"),
+            Path::new("/mnt/ours")
+        ));
     }
 }

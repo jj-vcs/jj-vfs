@@ -135,8 +135,8 @@ fn wait_for_exit(child: &mut Child, within: Duration) -> std::process::ExitStatu
 
 fn is_mounted(mount: &Path) -> bool {
     let canonical = fs::canonicalize(mount).unwrap();
-    fs::read_to_string("/proc/self/mountinfo")
-        .unwrap()
+    // Not a string: any mount of the machine may have a path that is not UTF-8.
+    String::from_utf8_lossy(&fs::read("/proc/self/mountinfo").unwrap())
         .lines()
         .any(|line| line.split(' ').nth(4) == canonical.to_str())
 }

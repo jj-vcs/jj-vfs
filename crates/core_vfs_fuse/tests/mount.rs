@@ -343,6 +343,34 @@ fn a_session_whose_connection_is_aborted_ends_cleanly() {
     f.assert_ended();
 }
 
+/// Without `FUSE_ABORT_ERROR` a sysfs abort fails the reads of `/dev/fuse` with
+/// `ENODEV`, which ends the session cleanly too, also while requests are in
+/// flight on several workers.
+#[test]
+fn a_session_aborted_without_abort_error_ends_cleanly() {
+    if !can_mount() {
+        return;
+    }
+    let f = Fixture::new();
+    let mut config = config(4);
+    config.kernel.abort_error = false;
+    let session =
+        Session::mount(Arc::new(f.hello()), &f.mnt, &config, &Invalidator::new()).unwrap();
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let hello = f.mnt.join("hello");
+            std::thread::spawn(move || while read_direct(&hello).is_ok() {})
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    abort_connection(&f.mnt);
+    session.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    f.assert_ended();
+}
+
 #[test]
 fn every_worker_serves_requests_at_the_same_time() {
     if !can_mount() {

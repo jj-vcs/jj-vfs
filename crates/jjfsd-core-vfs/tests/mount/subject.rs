@@ -135,7 +135,9 @@ pub fn check_fresh(binary: &Path, directories: &[PathBuf]) -> Result<(), String>
 
 /// The source of the mount at `path`, if there is one.
 pub fn mounted_source(path: &Path) -> Option<String> {
-    let table = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // Any mount of the machine may have a path that is not UTF-8.
+    let table = fs::read("/proc/self/mountinfo").unwrap();
+    let table = String::from_utf8_lossy(&table);
     table.lines().find_map(|line| {
         let (mount, filesystem) = line.split_once(" - ")?;
         let at = mount.split(' ').nth(4)?;

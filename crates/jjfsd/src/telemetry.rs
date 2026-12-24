@@ -243,6 +243,21 @@ impl Injector for MetadataInjector<'_> {
     }
 }
 
+/// Runs `run` with `subscriber`, which then gets every line of it.
+///
+/// With only one subscriber in the process, a line that another test's thread
+/// reaches first is off for all of them: tracing asks only the subscriber of
+/// that thread. So there is a second one here.
+#[cfg(test)]
+pub(crate) fn with_test_subscriber<T>(
+    subscriber: impl Into<tracing::Dispatch>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let subscriber = subscriber.into();
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    tracing::dispatcher::with_default(&subscriber, run)
+}
+
 #[cfg(test)]
 mod tests {
     use opentelemetry::trace::SpanId;
@@ -270,7 +285,7 @@ mod tests {
                 .with_tracer(provider.tracer("test"))
                 .with_filter(export_filter()),
         );
-        let sent = tracing::subscriber::with_default(subscriber, || {
+        let sent = with_test_subscriber(subscriber, || {
             request_span("snapshot", 7, &carrier(TRACEPARENT)).in_scope(|| {
                 tracing::info_span!(target: "jjfsd::snapshot", "walk", path = "secret/file")
                     .in_scope(|| {});
@@ -326,7 +341,7 @@ mod tests {
                     .with_tracer(provider.tracer("test"))
                     .with_filter(export_filter()),
             );
-        let sent = tracing::subscriber::with_default(subscriber, || {
+        let sent = with_test_subscriber(subscriber, || {
             request_span("snapshot", 7, &carrier(TRACEPARENT)).in_scope(|| {
                 tracing::info_span!(target: "jjfsd::snapshot", "walk")
                     .in_scope(|| with_trace_context(tonic::Request::new(())).unwrap())
@@ -374,7 +389,7 @@ mod tests {
             .build();
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
-        tracing::subscriber::with_default(subscriber, || {
+        with_test_subscriber(subscriber, || {
             for trace_context in [HashMap::new(), carrier("00-not-a-trace-01")] {
                 request_span("checkout", 1, &trace_context).in_scope(|| {});
             }

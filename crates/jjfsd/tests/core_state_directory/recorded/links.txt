@@ -1,0 +1,193 @@
+# one.o -> free.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "free.o" RegularFile 644 2 "one.o", ignored
++ "one.o" RegularFile 644 2 "one.o", ignored
+# one.o -> target/free: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "one.o" RegularFile 644 2 "one.o", ignored
++ "target/free" RegularFile 644 2 "one.o", ignored
+# one.o -> target/sub/free.txt: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "one.o" RegularFile 644 2 "one.o", ignored
++ "target/sub/free.txt" RegularFile 644 2 "one.o", ignored
+# one.o -> src/deep/free.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "one.o" RegularFile 644 2 "one.o", ignored
++ "src/deep/free.o" RegularFile 644 2 "one.o", ignored
+# one.o -> newdir/free.o: 0, a change: false
+- "one.o" RegularFile 644 1 "one.o", ignored
++ "newdir/free.o" RegularFile 644 2 "one.o", ignored
++ "one.o" RegularFile 644 2 "one.o", ignored
+# one.o -> free.txt: 1, a change: false
+# one.o -> two.o: 17, a change: false
+# one.o -> a.txt: 17, a change: false
+# one.o -> target: 17, a change: false
+# one.o -> .gitignore: 17, a change: false
+# one.o -> target/.gitignore: 1, a change: false
+# one.o -> newdir/.gitignore: 1, a change: false
+# one.o -> one.o: 17, a change: false
+# soft.o -> free.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
++ "free.o" Symlink 777 2 "x", ignored
++ "soft.o" Symlink 777 2 "x", ignored
+# soft.o -> target/free: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
++ "soft.o" Symlink 777 2 "x", ignored
++ "target/free" Symlink 777 2 "x", ignored
+# soft.o -> target/sub/free.txt: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
++ "soft.o" Symlink 777 2 "x", ignored
++ "target/sub/free.txt" Symlink 777 2 "x", ignored
+# soft.o -> src/deep/free.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
++ "soft.o" Symlink 777 2 "x", ignored
++ "src/deep/free.o" Symlink 777 2 "x", ignored
+# soft.o -> newdir/free.o: 0, a change: false
+- "soft.o" Symlink 777 1 "x", ignored
++ "newdir/free.o" Symlink 777 2 "x", ignored
++ "soft.o" Symlink 777 2 "x", ignored
+# soft.o -> free.txt: 1, a change: false
+# soft.o -> two.o: 17, a change: false
+# soft.o -> a.txt: 17, a change: false
+# soft.o -> target: 17, a change: false
+# soft.o -> .gitignore: 17, a change: false
+# soft.o -> target/.gitignore: 1, a change: false
+# soft.o -> newdir/.gitignore: 1, a change: false
+# soft.o -> one.o: 17, a change: false
+# target/out -> free.o: 0, a change: false
+- "target/out" RegularFile 644 1 "target/out", ignored
++ "free.o" RegularFile 644 2 "target/out", ignored
++ "target/out" RegularFile 644 2 "target/out", ignored
+# target/out -> target/free: 0, a change: false
+- "target/out" RegularFile 644 1 "target/out", ignored
++ "target/free" RegularFile 644 2 "target/out", ignored
++ "target/out" RegularFile 644 2 "target/out", ignored
+# target/out -> target/sub/free.txt: 0, a change: false
+- "target/out" RegularFile 644 1 "target/out", ignored
++ "target/out" RegularFile 644 2 "target/out", ignored
++ "target/sub/free.txt" RegularFile 644 2 "target/out", ignored
+# target/out -> src/deep/free.o: 0, a change: false
+- "target/out" RegularFile 644 1 "target/out", ignored
++ "src/deep/free.o" RegularFile 644 2 "target/out", ignored
++ "target/out" RegularFile 644 2 "target/out", ignored
+# target/out -> newdir/free.o: 0, a change: false
+- "target/out" RegularFile 644 1 "target/out", ignored
++ "newdir/free.o" RegularFile 644 2 "target/out", ignored
++ "target/out" RegularFile 644 2 "target/out", ignored
+# target/out -> free.txt: 1, a change: false
+# target/out -> two.o: 17, a change: false
+# target/out -> a.txt: 17, a change: false
+# target/out -> target: 17, a change: false
+# target/out -> .gitignore: 17, a change: false
+# target/out -> target/.gitignore: 1, a change: false
+# target/out -> newdir/.gitignore: 1, a change: false
+# target/out -> one.o: 17, a change: false
+# src/keep.o -> free.o: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "free.o" RegularFile 644 2 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 2 "src/keep.o", ignored
+# src/keep.o -> target/free: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 2 "src/keep.o", ignored
++ "target/free" RegularFile 644 2 "src/keep.o", ignored
+# src/keep.o -> target/sub/free.txt: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 2 "src/keep.o", ignored
++ "target/sub/free.txt" RegularFile 644 2 "src/keep.o", ignored
+# src/keep.o -> src/deep/free.o: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/deep/free.o" RegularFile 644 2 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 2 "src/keep.o", ignored
+# src/keep.o -> newdir/free.o: 0, a change: false
+- "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "newdir/free.o" RegularFile 644 2 "src/keep.o", ignored
++ "src/keep.o" RegularFile 644 2 "src/keep.o", ignored
+# src/keep.o -> free.txt: 1, a change: false
+# src/keep.o -> two.o: 17, a change: false
+# src/keep.o -> a.txt: 17, a change: false
+# src/keep.o -> target: 17, a change: false
+# src/keep.o -> .gitignore: 17, a change: false
+# src/keep.o -> target/.gitignore: 1, a change: false
+# src/keep.o -> newdir/.gitignore: 1, a change: false
+# src/keep.o -> one.o: 17, a change: false
+# target -> free.o: 1, a change: false
+# target -> target/free: 1, a change: false
+# target -> target/sub/free.txt: 1, a change: false
+# target -> src/deep/free.o: 1, a change: false
+# target -> newdir/free.o: 1, a change: false
+# target -> free.txt: 1, a change: false
+# target -> target/.gitignore: 1, a change: false
+# target -> newdir/.gitignore: 1, a change: false
+# new.txt -> free.o: 1, a change: false
+# new.txt -> target/free: 1, a change: false
+# new.txt -> target/sub/free.txt: 1, a change: false
+# new.txt -> src/deep/free.o: 1, a change: false
+# new.txt -> newdir/free.o: 1, a change: false
+# new.txt -> free.txt: 1, a change: false
+# new.txt -> two.o: 17, a change: false
+# new.txt -> a.txt: 17, a change: false
+# new.txt -> target: 17, a change: false
+# new.txt -> .gitignore: 17, a change: false
+# new.txt -> target/.gitignore: 1, a change: false
+# new.txt -> newdir/.gitignore: 1, a change: false
+# new.txt -> one.o: 17, a change: false
+# soft -> free.o: 1, a change: false
+# soft -> target/free: 1, a change: false
+# soft -> target/sub/free.txt: 1, a change: false
+# soft -> src/deep/free.o: 1, a change: false
+# soft -> newdir/free.o: 1, a change: false
+# soft -> free.txt: 1, a change: false
+# soft -> two.o: 17, a change: false
+# soft -> a.txt: 17, a change: false
+# soft -> target: 17, a change: false
+# soft -> .gitignore: 17, a change: false
+# soft -> target/.gitignore: 1, a change: false
+# soft -> newdir/.gitignore: 1, a change: false
+# soft -> one.o: 17, a change: false
+# a.txt -> free.o: 1, a change: false
+# a.txt -> target/free: 1, a change: false
+# a.txt -> target/sub/free.txt: 1, a change: false
+# a.txt -> src/deep/free.o: 1, a change: false
+# a.txt -> newdir/free.o: 1, a change: false
+# a.txt -> free.txt: 1, a change: false
+# a.txt -> two.o: 17, a change: false
+# a.txt -> a.txt: 17, a change: false
+# a.txt -> target: 17, a change: false
+# a.txt -> .gitignore: 17, a change: false
+# a.txt -> target/.gitignore: 1, a change: false
+# a.txt -> newdir/.gitignore: 1, a change: false
+# a.txt -> one.o: 17, a change: false
+# link -> free.o: 1, a change: false
+# link -> target/free: 1, a change: false
+# link -> target/sub/free.txt: 1, a change: false
+# link -> src/deep/free.o: 1, a change: false
+# link -> newdir/free.o: 1, a change: false
+# link -> free.txt: 1, a change: false
+# link -> two.o: 17, a change: false
+# link -> a.txt: 17, a change: false
+# link -> target: 17, a change: false
+# link -> .gitignore: 17, a change: false
+# link -> target/.gitignore: 1, a change: false
+# link -> newdir/.gitignore: 1, a change: false
+# link -> one.o: 17, a change: false
+# src/lib.rs -> free.o: 1, a change: false
+# src/lib.rs -> target/free: 1, a change: false
+# src/lib.rs -> target/sub/free.txt: 1, a change: false
+# src/lib.rs -> src/deep/free.o: 1, a change: false
+# src/lib.rs -> newdir/free.o: 1, a change: false
+# src/lib.rs -> free.txt: 1, a change: false
+# src/lib.rs -> two.o: 17, a change: false
+# src/lib.rs -> a.txt: 17, a change: false
+# src/lib.rs -> target: 17, a change: false
+# src/lib.rs -> .gitignore: 17, a change: false
+# src/lib.rs -> target/.gitignore: 1, a change: false
+# src/lib.rs -> newdir/.gitignore: 1, a change: false
+# src/lib.rs -> one.o: 17, a change: false
+# src -> free.o: 1, a change: false
+# src -> target/free: 1, a change: false
+# src -> target/sub/free.txt: 1, a change: false
+# src -> src/deep/free.o: 1, a change: false
+# src -> newdir/free.o: 1, a change: false
+# src -> free.txt: 1, a change: false
+# src -> target/.gitignore: 1, a change: false
+# src -> newdir/.gitignore: 1, a change: false

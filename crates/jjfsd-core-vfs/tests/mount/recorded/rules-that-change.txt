@@ -1,0 +1,205 @@
+# ignored
+.gitignore 100644 1 "*.log\nbuild/\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+build 40755 1 ""
+build/deep 40755 1 ""
+build/deep/out 100644 1 "build/deep/out"
+build/three 100755 4 "z.user"
+committed.log 100644 1 "changed"
+four.log 100755 4 "z.user"
+plain 100644 1 "plain"
+soft.user 120777 1 "nowhere"
+sub 40755 1 ""
+sub/.gitignore 100644 1 "*.tmp\n"
+sub/f 100644 1 "f"
+sub/two.both 100755 4 "z.user"
+sub/y.tmp 100644 1 "sub/y.tmp"
+x.log 100644 1 "x.log"
+z.user 100755 4 "z.user"
+reported: "committed.log": ("changed", false)
+reported: "plain": ("plain", false)
+
+# fewer excludes
+.gitignore 100644 1 "*.log\nbuild/\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+build 40755 1 ""
+build/deep 40755 1 ""
+build/deep/out 100644 1 "build/deep/out"
+build/three 100755 3 "z.user"
+committed.log 100644 1 "changed"
+four.log 100755 3 "z.user"
+plain 100644 1 "plain"
+soft.user 120777 1 "nowhere"
+sub 40755 1 ""
+sub/.gitignore 100644 1 "*.tmp\n"
+sub/f 100644 1 "f"
+sub/two.both 100755 3 "z.user"
+sub/y.tmp 100644 1 "sub/y.tmp"
+x.log 100644 1 "x.log"
+z.user 100755 1 "z.user"
+reported: "committed.log": ("changed", false)
+reported: "plain": ("plain", false)
+reported: "soft.user": ("-> nowhere", false)
+reported: "z.user": ("z.user", true)
+
+# both written
+.gitignore 100644 1 "*.log\nbuild/\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+build 40755 1 ""
+build/deep 40755 1 ""
+build/deep/out 100644 1 "build/deep/out"
+build/three 100755 3 "through an ignored one"
+committed.log 100644 1 "changed"
+four.log 100755 3 "through an ignored one"
+plain 100644 1 "plain"
+soft.user 120777 1 "nowhere"
+sub 40755 1 ""
+sub/.gitignore 100644 1 "*.tmp\n"
+sub/f 100644 1 "f"
+sub/two.both 100755 3 "through an ignored one"
+sub/y.tmp 100644 1 "sub/y.tmp"
+x.log 100644 1 "x.log"
+z.user 100755 1 "through the tracked name"
+reported: "committed.log": ("changed", false)
+reported: "plain": ("plain", false)
+reported: "soft.user": ("-> nowhere", false)
+reported: "z.user": ("through the tracked name", true)
+
+# fewer rules
+.gitignore 100644 1 "build/\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+build 40755 1 ""
+build/deep 40755 1 ""
+build/deep/out 100644 1 "build/deep/out"
+build/three 100755 2 "through an ignored one"
+committed.log 100644 1 "changed"
+four.log 100755 1 "through an ignored one"
+plain 100644 1 "plain"
+soft.user 120777 1 "nowhere"
+sub 40755 1 ""
+sub/.gitignore 100644 1 "*.tmp\n"
+sub/f 100644 1 "f"
+sub/two.both 100755 2 "through an ignored one"
+sub/y.tmp 100644 1 "sub/y.tmp"
+x.log 100644 1 "x.log"
+z.user 100755 1 "through the tracked name"
+reported: ".gitignore": ("build/\n", false)
+reported: "committed.log": ("changed", false)
+reported: "four.log": ("through an ignored one", true)
+reported: "plain": ("plain", false)
+reported: "soft.user": ("-> nowhere", false)
+reported: "x.log": ("x.log", false)
+reported: "z.user": ("through the tracked name", true)
+
+# other rules
+.gitignore 100644 1 "*.log\n*.new\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+build 40755 1 ""
+build/deep 40755 1 ""
+build/deep/out 100644 1 "build/deep/out"
+build/three 100755 1 "through an ignored one"
+committed.log 100644 1 "changed"
+four.log 100755 1 "through an ignored one"
+late.log 100644 1 "late"
+late.new 100644 1 "late"
+plain 100644 1 "plain"
+soft.user 120777 1 "nowhere"
+sub 40755 1 ""
+sub/.gitignore 100644 1 ""
+sub/f 100644 1 "f"
+sub/two.both 100755 1 "through an ignored one"
+sub/y.tmp 100644 1 "sub/y.tmp"
+x.log 100644 1 "x.log"
+z.user 100755 1 "through the tracked name"
+reported: ".gitignore": ("*.log\n*.new\n", false)
+reported: "build/deep/out": ("build/deep/out", false)
+reported: "build/three": ("through an ignored one", true)
+reported: "committed.log": ("changed", false)
+reported: "four.log": ("through an ignored one", true)
+reported: "plain": ("plain", false)
+reported: "soft.user": ("-> nowhere", false)
+reported: "sub/.gitignore": ("", false)
+reported: "sub/y.tmp": ("sub/y.tmp", false)
+reported: "x.log": ("x.log", false)
+reported: "z.user": ("through the tracked name", true)
+
+# more excludes
+.gitignore 100644 1 "*.log\n*.new\n"
+.jj 40555 1 ""
+.jj/daemon.sock 120777 1 (socket)
+.jj/repo 40555 1 ""
+.jj/repo/store 40555 1 ""
+.jj/repo/store/type 100444 1 "jj_daemon"
+.jj/working_copy 40555 1 ""
+.jj/working_copy/type 100444 1 "jj_daemon"
+.jj/working_copy/workspace 100444 1 "repository_id = \"repo\"\nworkspace_name = \"ws\"\n"
+a.txt 100644 1 "alpha"
+build 40755 1 ""
+build/deep 40755 1 ""
+build/deep/out 100644 1 "build/deep/out"
+build/three 100755 1 "through an ignored one"
+committed.log 100644 1 "changed"
+four.log 100755 1 "through an ignored one"
+late.log 100644 1 "late"
+late.new 100644 1 "late"
+plain 100644 1 "plain"
+soft.user 120777 1 "nowhere"
+sub 40755 1 ""
+sub/.gitignore 100644 1 ""
+sub/f 100644 1 "f"
+sub/two.both 100755 1 "through an ignored one"
+sub/y.tmp 100644 1 "sub/y.tmp"
+x.log 100644 1 "x.log"
+z.user 100755 1 "through the tracked name"
+reported: ".gitignore": ("*.log\n*.new\n", false)
+reported: "build/deep/out": ("build/deep/out", false)
+reported: "build/three": ("through an ignored one", true)
+reported: "committed.log": ("changed", false)
+reported: "four.log": ("through an ignored one", true)
+reported: "plain": ("plain", false)
+reported: "soft.user": ("-> nowhere", false)
+reported: "sub/.gitignore": ("", false)
+reported: "sub/y.tmp": ("sub/y.tmp", false)
+reported: "x.log": ("x.log", false)
+reported: "z.user": ("through the tracked name", true)
+

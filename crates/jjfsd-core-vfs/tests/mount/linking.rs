@@ -18,16 +18,18 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
+use crate::checkouts::lines;
 use crate::fixture::workspace_tree;
 use crate::subject::Left;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::answers;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::end_default;
 use crate::subject::stop_with;
 use crate::writable::command;
-use crate::writable::shown;
 use crate::writable::start;
 
 /// What each attempt gave: an errno, or 0.
@@ -85,7 +87,7 @@ fn files_are_linked_as_with_the_default_jjfsd_and_stay_so_after_a_kill() {
         };
         let mut jjfsd = begin();
         let results = link_all(&place.mount());
-        let now = shown(&place);
+        let now = answers(&results) + &lines(&server, &place);
         jjfsd.kill().unwrap();
         drop(jjfsd);
 
@@ -107,8 +109,7 @@ fn files_are_linked_as_with_the_default_jjfsd_and_stay_so_after_a_kill() {
                 jjfsd,
             );
         }
-        seen.push((results, now));
+        seen.push(now);
     }
-    assert_eq!(seen[1].0, seen[0].0);
-    assert_eq!(seen[1].1, seen[0].1);
+    both_as_recorded("names-that-are-linked", &seen[0], &seen[1]);
 }

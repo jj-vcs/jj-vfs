@@ -1,0 +1,59 @@
+newdir/m.log: ignored true
+newdir/m.txt: ignored false
+newdir/m.o: ignored true
+newdir/m: ignored false
+newdir/far/m.log: ignored true
+newdir/far/m.txt: ignored true
+newdir/far/m.o: ignored true
+newdir/far/m: ignored false
+target/m.log: ignored true
+target/m.txt: ignored true
+target/m.o: ignored true
+target/m: ignored true
+target/sub/m.log: ignored true
+target/sub/m.txt: ignored true
+target/sub/m.o: ignored true
+target/sub/m: ignored true
++ ".gitignore" RegularFile 644 1 "*.o\ntarget/\n"
++ "a.txt" RegularFile 644 1 "alpha"
++ "empty" Directory 755 1 ""
++ "link" Symlink 777 1 "a.txt"
++ "new.txt" RegularFile 644 1 "new.txt"
++ "new2.txt" RegularFile 644 1 "new2.txt"
++ "newdir" Directory 755 1 ""
++ "newdir/.gitignore" RegularFile 644 1 "*.log\n"
++ "newdir/far" Directory 755 1 ""
++ "newdir/far/.gitignore" RegularFile 644 1 "*.txt\n", ignored
++ "newdir/far/deep" RegularFile 644 1 "target/sub/deep", ignored
++ "newdir/far/m" RegularFile 644 1 "made"
++ "newdir/far/m.log" RegularFile 644 1 "made", ignored
++ "newdir/far/m.o" RegularFile 644 1 "made", ignored
++ "newdir/far/m.txt" RegularFile 644 1 "made", ignored
++ "newdir/in.o" RegularFile 644 1 "newdir/in.o", ignored
++ "newdir/in.txt" RegularFile 644 1 "newdir/in.txt"
++ "newdir/m" RegularFile 644 1 "made"
++ "newdir/m.log" RegularFile 644 1 "made", ignored
++ "newdir/m.o" RegularFile 644 1 "made", ignored
++ "newdir/m.txt" RegularFile 644 1 "made"
++ "one.o" RegularFile 644 1 "one.o", ignored
++ "soft" Symlink 777 1 "x"
++ "soft.o" Symlink 777 1 "x", ignored
++ "src" Directory 755 1 ""
++ "src/deep" Directory 755 1 ""
++ "src/deep/x" RegularFile 644 1 "x"
++ "src/keep.o" RegularFile 644 1 "src/keep.o", ignored
++ "src/lib.rs" RegularFile 644 1 "src/lib.rs"
++ "src/main.rs" RegularFile 644 1 "main"
++ "target" Directory 755 1 "", ignored
++ "target/empty" Directory 755 1 "", ignored
++ "target/m" RegularFile 644 1 "made", ignored
++ "target/m.log" RegularFile 644 1 "made", ignored
++ "target/m.o" RegularFile 644 1 "made", ignored
++ "target/m.txt" RegularFile 644 1 "made", ignored
++ "target/out" RegularFile 644 1 "target/out", ignored
++ "target/sub" Directory 755 1 ""
++ "target/sub/m" RegularFile 644 1 "made", ignored
++ "target/sub/m.log" RegularFile 644 1 "made", ignored
++ "target/sub/m.o" RegularFile 644 1 "made", ignored
++ "target/sub/m.txt" RegularFile 644 1 "made", ignored
++ "two.o" RegularFile 644 1 "two.o", ignored

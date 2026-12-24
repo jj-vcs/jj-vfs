@@ -16,7 +16,9 @@
 //! trees and files, read through both. Nothing is mounted.
 
 mod read_support;
+mod recorded;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
@@ -240,6 +242,12 @@ impl Target {
     }
 }
 
+/// Compares both answers with the recording `name`.
+#[track_caller]
+fn both_as_recorded(name: &str, default: &str, ours: &str) {
+    recorded::both_as_recorded("tests/core_workspace/recorded", name, default, ours);
+}
+
 /// The bytes of one read through the legacy backend, which stops at the end of
 /// a window.
 fn legacy_read(env: &Env, file: &mut JjFile, offset: usize, len: usize) -> Vec<u8> {
@@ -316,6 +324,7 @@ fn both_dispatchers_show_the_same_attributes_and_targets() {
     let env = Env::new(Arc::new(FakeCas::new()));
     let target = Target::new(&env);
     let file_id = env.cas.insert_file(SCRIPT);
+    let mut texts = [String::new(), String::new()];
     for executable in [false, true] {
         for size in [None, Some(SCRIPT.len() as u64)] {
             let path = "run.sh".to_owned();
@@ -330,10 +339,13 @@ fn both_dispatchers_show_the_same_attributes_and_targets() {
             let new = wait(target.workspace.getattr(&target.op, ino))
                 .unwrap()
                 .attr;
-            assert_eq!(
+            let shown = [
+                (old.size, old.perm, old.blksize),
                 (new.size, new.perm, new.blksize),
-                (old.size, old.perm, old.blksize)
-            );
+            ];
+            for (text, shown) in texts.iter_mut().zip(shown) {
+                *text += &format!("file, executable {executable}, size {size:?}: {shown:?}\n");
+            }
         }
     }
     let symlink_id = env.cas.insert_symlink("../a/target");
@@ -344,18 +356,24 @@ fn both_dispatchers_show_the_same_attributes_and_targets() {
         let ino = target.symlink(TreeSymlink {
             symlink_id: symlink_id.clone(),
             origin_path: path,
-            target: inline,
+            target: inline.clone(),
         });
         let new = wait(target.workspace.getattr(&target.op, ino))
             .unwrap()
             .attr;
-        assert_eq!(
+        let targets = [
+            legacy.readlink().unwrap(),
+            wait(target.workspace.readlink(&target.op, ino)).unwrap(),
+        ];
+        let shown = [
+            (old.size, old.perm, old.blksize),
             (new.size, new.perm, new.blksize),
-            (old.size, old.perm, old.blksize)
-        );
-        let shown = wait(target.workspace.readlink(&target.op, ino)).unwrap();
-        assert_eq!(shown, legacy.readlink().unwrap());
+        ];
+        for ((text, shown), to) in texts.iter_mut().zip(shown).zip(targets) {
+            *text += &format!("symlink, known {inline:?}: {shown:?} to {to:?}\n");
+        }
     }
+    both_as_recorded("attributes", &texts[0], &texts[1]);
 }
 
 /// The kinds of the two dispatchers are one type, so they compare.
@@ -393,6 +411,10 @@ fn both_dispatchers_fail_alike_for_a_missing_object() {
     let old = legacy.getattr(&env.context()).unwrap_err();
     let new = wait(target.workspace.readlink(&target.op, ino)).unwrap_err();
     assert_eq!((new.kind(), new.errno()), (old.kind(), old.errno()));
+    assert_eq!(
+        (new.kind(), new.errno()),
+        (VfsErrorKind::DataLoss, libc::EIO)
+    );
 }
 
 /// The same nodes, for the same calls to jj-daemon.
@@ -424,9 +446,12 @@ fn both_dispatchers_show_the_same_tree() {
         let calls = calls.into_iter().map(|call| (call.rpc, call.repo_path));
         calls.collect::<Vec<_>>()
     };
-    for page_size in [None, Some(1), Some(2)] {
-        assert_eq!(run(true, page_size), run(false, page_size));
-    }
+    let text = |target: bool| {
+        let sizes = [None, Some(1), Some(2)].map(|size| (size, run(target, size)));
+        let calls = sizes.map(|(size, calls)| format!("# pages of {size:?}\n{calls:#?}\n"));
+        calls.concat()
+    };
+    both_as_recorded("calls-for-a-tree", &text(false), &text(true));
 }
 
 #[test]
@@ -465,7 +490,16 @@ fn both_dispatchers_show_the_same_marker() {
     let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
     read_support::walk(&mut env.root(root.clone()), &env.context(), "", &mut old);
     Target::with_root(&env, root).walk(InodeId::ROOT, "", &mut new);
+    let line = |(path, node): (&String, &Node)| match node {
+        Node::File { content, perm, .. } => {
+            let content = String::from_utf8_lossy(content);
+            format!("{path} {perm:o} {content:?}\n")
+        }
+        other => format!("{path} {other:?}\n"),
+    };
+    let [default, ours] = [&old, &new].map(|shown| shown.iter().map(line).collect::<String>());
     assert_eq!(new, old);
+    both_as_recorded("marker", &default, &ours);
     assert!(new.contains_key(".jj/working_copy/workspace"));
 }
 
@@ -519,23 +553,32 @@ fn errno<T>(result: VfsResult<T>) -> Option<i32> {
     result.err().map(|error| error.errno())
 }
 
-/// Two dispatchers with the same tree.
+/// Two dispatchers with the same tree, and what they answered.
 struct Both<'a> {
     old: &'a LegacyCore,
     new: &'a Target,
+    texts: RefCell<[String; 2]>,
 }
 
 impl Both<'_> {
+    /// Notes what both answered to `what`, which has to be equal.
+    fn note<T: std::fmt::Debug + PartialEq>(&self, what: &str, old: T, new: T) {
+        assert_eq!(new, old, "{what}");
+        for (text, answer) in self.texts.borrow_mut().iter_mut().zip([old, new]) {
+            *text += &format!("{what}: {answer:?}\n");
+        }
+    }
+
     /// Compares the node at `path`, whose numbers are `old` and `new`, and
     /// everything below it. Returns the number of nodes.
     fn compare(&self, path: &str, old: LegacyIno, new: InodeId) -> usize {
         let (fs, ws, op) = (self.old, &self.new.workspace, &self.new.op);
         let attr = wait(ws.getattr(op, new)).unwrap().attr;
         let legacy = fs.getattr(user(), old, None).unwrap();
-        assert_eq!(
-            shown!(&attr, noon()),
+        self.note(
+            &format!("# {path}/"),
             shown!(&legacy, legacy_time(path)),
-            "{path}"
+            shown!(&attr, noon()),
         );
         assert_eq!(attr.ino, new, "{path}");
         if attr.kind != FileType::Directory {
@@ -567,7 +610,7 @@ impl Both<'_> {
         ws.releasedir(op, new, fh).unwrap();
         let ours: Vec<_> = entries.iter().map(|e| (&e.name, e.kind)).collect();
         let theirs: Vec<_> = listed.iter().map(|e| (&e.0, e.1)).collect();
-        assert_eq!(ours, theirs, "{path}");
+        self.note("listed", theirs, ours);
         assert_eq!((listed[0].2, entries[0].ino), (old, new), "{path}");
         // With the tree here: a change of a cold directory needs it first.
         self.compare_changes(path, old, new);
@@ -603,7 +646,7 @@ impl Both<'_> {
         let check = |what: &str, ours: Option<i32>, theirs: &dyn Fn() -> Option<i32>| {
             let expected = if marker { theirs() } else { Some(libc::EROFS) };
             assert!(expected.is_some(), "{what} {path}");
-            assert_eq!(ours, expected, "{what} {path}");
+            self.note(what, expected, ours);
         };
         let perm = core_vfs_reimpl::filesystem::SetAttrRequest {
             perm: Some(0o700),
@@ -672,7 +715,7 @@ impl Both<'_> {
             ),
         ];
         for (what, ours, theirs) in pairs {
-            assert_eq!((what, ours), (what, theirs));
+            self.note(what, theirs, ours);
         }
     }
 }
@@ -736,7 +779,10 @@ fn both_dispatchers_agree_on_every_node() {
     let both = Both {
         old: &old,
         new: &new,
+        texts: RefCell::default(),
     };
     let nodes = both.compare("", LegacyIno::ROOT, InodeId::ROOT);
     assert!(nodes > expected.len() + 1, "{nodes} nodes, no marker");
+    let [default, ours] = both.texts.into_inner();
+    both_as_recorded("every-node", &default, &ours);
 }

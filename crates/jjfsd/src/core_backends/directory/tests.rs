@@ -34,7 +34,6 @@ use crate::control::DirtySignal;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 use crate::marker_tree::MarkerConfig;
-use crate::overlay::Overlay;
 
 const ROOT: InodeId = InodeId::ROOT;
 const PAST_FAILURE_HOLD: Duration = FAILURE_HOLD.saturating_add(Duration::from_millis(100));
@@ -753,16 +752,20 @@ fn a_directory_whose_change_panicked_says_so() {
     let overlay = Arc::new(overlay);
     let f = changed_fixture(&overlay, files);
     let directory = f.state(ROOT);
-    let unlink = |name: &str| wait(f.workspace.unlink(&f.op, ROOT, name.as_ref()));
-    unlink("b").unwrap();
+    let create = |name: &str| {
+        let flags = OpenFlags::new(libc::O_RDWR | libc::O_CREAT);
+        let made = f.workspace.create(&f.op, ROOT, name.as_ref(), 0o644, flags);
+        wait(made).map(drop)
+    };
+    create("good").unwrap();
     directory.check_whole().unwrap();
     overlay.set_test_hook(Some(Arc::new(|point| {
-        assert!(point != "remove:listed", "on purpose");
+        assert!(point != "create:listed", "on purpose");
     })));
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
     tracing::subscriber::with_default(subscriber.finish(), || {
-        assert_eq!(unlink("c").unwrap_err().errno(), libc::EIO);
+        assert_eq!(create("bad").unwrap_err().errno(), libc::EIO);
     });
     let log = std::fs::read_to_string(log.path()).unwrap();
     assert!(log.contains("a change of a name in it panicked"), "{log}");
@@ -770,5 +773,5 @@ fn a_directory_whose_change_panicked_says_so() {
     overlay.set_test_hook(None);
     assert!(f.states.changes_ended());
     assert_eq!(directory.check_whole().unwrap_err().errno(), libc::EIO);
-    assert_eq!(f.names(ROOT), ["a", "d"]);
+    assert_eq!(f.names(ROOT), ["a", "b", "c", "d", "good", "bad"]);
 }

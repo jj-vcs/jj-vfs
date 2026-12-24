@@ -114,7 +114,6 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     assert_eq!(shown(&place), expected);
     let mut attempts = attempts(&place.mount());
     attempts.extend([
-        ("create an ignored file", fs::write(target.join("new"), "")),
         (
             "rename an ignored file",
             fs::rename(target.join("out"), target.join("moved")),

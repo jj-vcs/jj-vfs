@@ -28,6 +28,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::InodeId;
@@ -633,13 +634,38 @@ fn a_panic_in_a_change_loses_nothing_after_a_restart() {
     }
 }
 
+const NEW: i32 = libc::O_RDWR | libc::O_CREAT;
+
 impl Target {
-    fn unlink(&self, path: &str) -> VfsResult<()> {
+    fn split<'a>(&self, path: &'a str) -> (InodeId, &'a OsStr) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        wait(
-            self.workspace
-                .unlink(&self.op, self.ino(dir), name.as_ref()),
-        )
+        (self.ino(dir), name.as_ref())
+    }
+
+    fn create_with(&self, path: &str, mode: u32, flags: i32) -> VfsResult<InodeId> {
+        let (dir, name) = self.split(path);
+        let flags = OpenFlags::new(flags);
+        let created = self.workspace.create(&self.op, dir, name, mode, flags);
+        let (entry, fh) = wait(created)?;
+        self.workspace.release(&self.op, entry.attr.ino, fh)?;
+        Ok(entry.attr.ino)
+    }
+
+    fn create(&self, path: &str, data: &[u8]) {
+        self.create_with(path, 0o644, NEW).unwrap();
+        if !data.is_empty() {
+            self.write(path, 0, data);
+        }
+    }
+
+    fn unlink(&self, path: &str) -> VfsResult<()> {
+        let (dir, name) = self.split(path);
+        wait(self.workspace.unlink(&self.op, dir, name))
+    }
+
+    fn is_ignored(&self, path: &str) -> bool {
+        let ino = self.ino(path).into();
+        self.overlay.classifier().is_ignored_node(ino)
     }
 
     fn generation(&self) -> u64 {
@@ -647,8 +673,44 @@ impl Target {
     }
 }
 
+/// How many bytes files a state directory has.
+fn bytes_files(state: &Path) -> usize {
+    fs::read_dir(state.join("overlay/data")).unwrap().count()
+}
+
 fn errno<T>(result: VfsResult<T>) -> i32 {
     result.err().expect("an error").errno()
+}
+
+#[test]
+fn a_new_file_is_there_after_a_crash_in_both() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    target.create("target/debug/new.o", b"ignored");
+    target.create("src/deep/too.env", b"");
+    target.create("new.txt", b"visible");
+    target.create("src/empty", b"");
+    target.create_with("src/run", 0o4755, NEW).unwrap();
+    target.create_with("target/run2", 0o1700, NEW).unwrap();
+    for (path, ignored) in [
+        ("target/debug/new.o", true),
+        ("src/deep/too.env", true),
+        ("target/run2", true),
+        ("new.txt", false),
+        ("src/empty", false),
+    ] {
+        assert_eq!(target.is_ignored(path), ignored, "{path}");
+    }
+    let killed = copy(state.path());
+    let shown = same_in_both(&cas, &root, killed.path());
+    assert_eq!(shown, target.show());
+    let of = |path: &str| (shown[path].1, &shown[path].3[..]);
+    assert_eq!(of("target/debug/new.o"), (0o644, &b"ignored"[..]));
+    assert_eq!(of("new.txt"), (0o644, &b"visible"[..]));
+    assert_eq!(of("src/empty"), (0o644, &b""[..]));
+    assert_eq!(of("src/run").0, 0o4755);
+    assert_eq!(of("target/run2").0, 0o1700);
+    assert!(lost(killed.path()).is_empty());
 }
 
 /// No record says that a tracked name went: it is back as in the tree, never
@@ -657,14 +719,21 @@ fn errno<T>(result: VfsResult<T>) -> i32 {
 fn a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it() {
     let (cas, root, state) = left_by_legacy();
     let target = Target::start(&cas, &root, state.path());
+    target.create("new.txt", b"new");
+    target.create("target/new.o", b"new");
     target.write("a.txt", 0, b"EDIT");
-    // The last one has three names.
-    let gone = ["target/secret", "target/latest", "target/top.o"];
+    let gone = [
+        "new.txt",
+        "target/new.o",
+        "target/secret",
+        "target/latest",
+        // One of three names.
+        "target/top.o",
+    ];
     for path in gone.iter().chain(&["a.txt", "link", "src/lib.rs"]) {
         target.unlink(path).unwrap();
         assert_eq!(errno(target.unlink(path)), libc::ENOENT, "{path}");
     }
-    assert_eq!(errno(target.unlink("src")), libc::EISDIR);
     let now = target.show();
     assert!(!now.contains_key("a.txt") && !now.contains_key("target/top.o"));
     assert_eq!(now["target/debug/top-again.o"].2, 2);
@@ -677,43 +746,155 @@ fn a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it() {
     assert_eq!(shown, now);
 }
 
-/// Its path may be another file's by then.
+/// Its path may be another file's by now, whose record it must not replace.
 #[test]
 fn a_file_without_a_name_changes_no_record() {
-    let (cas, root) = write_support_dirs::fixture();
-    let state = tempfile::tempdir().unwrap();
-    let target = Target::start(&cas, &root, state.path());
-    let (ws, op) = (&target.workspace, &target.op);
-    let flags = OpenFlags::new(libc::O_RDWR);
-    let ino = target.ino("a.txt");
-    let fh = ws.open(op, ino, flags).unwrap().fh;
-    target.unlink("a.txt").unwrap();
-    wait(ws.write(op, ino, fh, 0, b"AL", flags)).unwrap();
-    let mode = AttrChanges {
-        perm: Some(0o700),
-        ..Default::default()
-    };
-    wait(ws.setattr(op, ino, Some(fh), mode)).unwrap();
-    assert_eq!(wait(ws.read(op, ino, fh, 0, 10)).unwrap(), b"ALpha");
-    let shown = same_in_both(&cas, &root, copy(state.path()).path());
-    let (_, mode, _, bytes) = &shown["a.txt"];
-    assert_eq!((*mode, &bytes[..]), (0o644, &b"alpha"[..]));
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in ["a.txt", "new.txt", "new.o"] {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        let (ws, op) = (&target.workspace, &target.op);
+        if path != "a.txt" {
+            target.create(path, b"alpha");
+        }
+        let flags = OpenFlags::new(libc::O_RDWR);
+        let old = target.ino(path);
+        let fh = ws.open(op, old, flags).unwrap().fh;
+        target.unlink(path).unwrap();
+        target.create(path, b"other");
+        assert_ne!(target.ino(path), old);
+
+        wait(ws.write(op, old, fh, 0, b"AL", flags)).unwrap();
+        let mode = AttrChanges {
+            perm: Some(0o700),
+            ..Default::default()
+        };
+        wait(ws.setattr(op, old, Some(fh), mode)).unwrap();
+        assert_eq!(wait(ws.read(op, old, fh, 0, 10)).unwrap(), b"ALpha");
+        assert_eq!(target.read(path).unwrap(), b"other");
+        ws.release(op, old, fh).unwrap();
+        let shown = same_in_both(&cas, &root, copy(state.path()).path());
+        let (_, mode, _, bytes) = &shown[path];
+        assert_eq!((*mode, &bytes[..]), (0o644, &b"other"[..]), "{path}");
+    }
 }
 
-/// At each step, as a kill leaves it and as a panic does. What is listed can be
-/// looked up, and the other way round.
 #[test]
-fn an_unlink_that_ends_early_happens_or_not() {
-    // With the step from which on it is gone for the next jjfsd.
-    const STEPS: [&str; 3] = ["remove:begin", "remove:listed", "remove:recorded"];
-    for path in ["target/secret", "a.txt"] {
-        for (at, step) in STEPS.iter().enumerate() {
-            let (cas, root, state) = left_by_legacy();
+fn a_name_is_refused_as_by_the_default_jjfsd() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let excl = NEW | libc::O_EXCL;
+    for path in ["a.txt", "src", "link"] {
+        assert_eq!(errno(target.create_with(path, 0o644, excl)), libc::EEXIST);
+    }
+    // Without `O_EXCL` it opens what is there.
+    let there = target.create_with("a.txt", 0o600, NEW | libc::O_TRUNC);
+    assert_eq!(there.unwrap(), target.ino("a.txt"));
+    assert_eq!(target.read("a.txt").unwrap(), b"");
+    for flags in [NEW, excl] {
+        assert_eq!(errno(target.create_with(".jj", 0o644, flags)), libc::EPERM);
+    }
+    target.create(&"n".repeat(255), b"");
+    let longer = target.create_with(&"n".repeat(256), 0o644, NEW);
+    assert_eq!(errno(longer), libc::ENAMETOOLONG);
+    target.create("src/.jj", b"only the root has one");
+    assert_eq!(errno(target.unlink("src")), libc::EISDIR);
+    let mknod = |mode| {
+        let made = target
+            .workspace
+            .mknod(&target.op, InodeId::ROOT, "n".as_ref(), mode);
+        wait(made)
+    };
+    assert_eq!(errno(mknod(libc::S_IFIFO | 0o644)), libc::ENOTSUP);
+    let made = mknod(libc::S_IFREG | 0o600).unwrap();
+    assert_eq!((made.attr.ino, made.attr.perm), (target.ino("n"), 0o600));
+}
+
+#[test]
+fn rules_apply_from_the_moment_they_change() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    // The rules of the tree are read for the first new name.
+    target.create("src/deep/x.o", b"");
+    assert!(target.is_ignored("src/deep/x.o"));
+    target.create("src/.gitignore", b"*.tmp\n!keep.o\n");
+    target.create("src/deep/a.tmp", b"");
+    target.create("src/deep/keep.o", b"");
+    target.create("b.tmp", b"");
+    assert!(target.is_ignored("src/deep/a.tmp"));
+    assert!(!target.is_ignored("src/deep/keep.o"));
+    assert!(!target.is_ignored("b.tmp"));
+    target.unlink("src/.gitignore").unwrap();
+    target.create("src/deep/b.tmp", b"");
+    assert!(!target.is_ignored("src/deep/b.tmp"));
+    target.write(".gitignore", 0, b"*.q");
+    target.create("src/c.o", b"");
+    target.create("src/c.q", b"");
+    assert!(!target.is_ignored("src/c.o"));
+    assert!(target.is_ignored("src/c.q"));
+    // What the tree has is a change whatever the rules say.
+    target.write(".gitignore", 0, b"*  ");
+    target.unlink("src/main.rs").unwrap();
+    target.create("src/main.rs", b"");
+    assert!(!target.is_ignored("src/main.rs"));
+
+    // The next one applies the rules it finds.
+    let left = copy(state.path());
+    let next = Target::start(&cas, &root, left.path());
+    next.create("src/later", b"");
+    assert!(next.is_ignored("src/later"));
+}
+
+#[test]
+fn a_name_that_cannot_be_recorded_does_not_change() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.create("there.o", b"");
+    let before = (target.show(), bytes_files(state.path()));
+    let generation = target.generation();
+    for path in ["new.txt", "src/new.o"] {
+        target.overlay.short_index_appends(1);
+        assert_eq!(errno(target.create_with(path, 0o644, NEW)), libc::ENOSPC);
+        target.overlay.short_index_appends(0);
+        assert_eq!((target.show(), bytes_files(state.path())), before);
+        assert_eq!(target.generation(), generation);
+        let left = copy(state.path());
+        assert_eq!(same_in_both(&cas, &root, left.path()), before.0, "{path}");
+    }
+    target.create("new.txt", b"now");
+    assert_eq!(target.read("new.txt").unwrap(), b"now");
+}
+
+/// At each step of a change, as a kill leaves it and as a panic does. What is
+/// listed can be looked up, and the other way round, and is as before the
+/// change or as after it.
+#[test]
+fn a_change_of_a_name_that_ends_early_happens_or_not() {
+    // With the step from which on the name has changed here, and after a
+    // restart.
+    const CREATE: [&str; 4] = [
+        "create:kept",
+        "create:recorded",
+        "create:published",
+        "create:listed",
+    ];
+    const REMOVE: [&str; 3] = ["remove:begin", "remove:listed", "remove:recorded"];
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let create = |target: &Target, path: &str| target.create_with(path, 0o644, NEW).map(drop);
+    for path in ["src/new.txt", "src/new.o", "src/old.txt", "src/old.o"] {
+        let is_new = path.contains("new");
+        let steps = if is_new { &CREATE[..] } else { &REMOVE[..] };
+        let (here_from, kept_from) = if is_new { (3, 1) } else { (1, 2) };
+        for (at, step) in steps.iter().enumerate() {
+            let state = tempfile::tempdir().unwrap();
             let target = Target::start(&cas, &root, state.path());
-            target.write("a.txt", 0, b"EDIT");
+            target.create("src/old.txt", b"old");
+            target.create("src/old.o", b"old");
             target.write("src/lib.rs", 0, b"L");
-            let mut others = target.show();
-            let was = others.remove(path).unwrap();
+            let before = target.show();
             let killed = Arc::new(Mutex::new(None));
             target.overlay.set_test_hook(Some(Arc::new({
                 let (killed, state) = (killed.clone(), state.path().to_owned());
@@ -724,72 +905,49 @@ fn an_unlink_that_ends_early_happens_or_not() {
                     }
                 }
             })));
-            assert_eq!(errno(target.unlink(path)), libc::EIO, "{path} {step}");
+            let failed = if is_new {
+                create(&target, path)
+            } else {
+                target.unlink(path)
+            };
+            assert_eq!(errno(failed), libc::EIO, "{path} {step}");
             target.overlay.set_test_hook(None);
 
             // `show` looks up each name that is listed.
             let mut shown = target.show();
-            assert_eq!(shown.remove(path).is_some(), at == 0, "{path} {step}");
+            let listed = shown.remove(path).is_some();
+            assert_eq!(listed, is_new == (at >= here_from), "{path} {step}");
+            let (dir, name) = target.split(path);
+            let found = wait(target.workspace.lookup(&target.op, dir, name)).unwrap();
+            assert_eq!(matches!(found, LookupResult::Found(_)), listed);
+            let mut others = before.clone();
+            others.remove(path);
             assert_eq!(shown, others, "{path} {step}");
+            assert_eq!(
+                target.list("src").unwrap().len(),
+                5 + usize::from(is_new && listed) - usize::from(!is_new && !listed)
+            );
+            // No further change, there or elsewhere.
+            assert_eq!(errno(create(&target, "src/more")), libc::EROFS);
+            assert_eq!(errno(create(&target, "more")), libc::EROFS);
             assert_eq!(errno(target.unlink("src/lib.rs")), libc::EROFS);
             drop(target);
 
             let killed = killed.lock().unwrap().take().unwrap();
             for left in [killed.path(), state.path()] {
                 let mut shown = same_in_both(&cas, &root, left);
-                let kept = shown.remove(path);
-                if at < 2 {
-                    assert_eq!(kept.as_ref(), Some(&was), "{path} {step}");
-                } else {
-                    let tree = (path == "a.txt").then_some(&b"alpha"[..]);
-                    assert_eq!(kept.as_ref().map(|kept| &kept.3[..]), tree);
-                }
+                let kept = shown.remove(path).is_some();
+                assert_eq!(kept, is_new == (at >= kept_from), "{path} {step}");
                 assert_eq!(shown, others, "{path} {step}");
             }
         }
     }
 }
 
-#[test]
-fn what_jj_has_to_know_is_announced() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let ino = target.ino("target/secret").into();
-    target.unlink("target/secret").unwrap();
-    assert_eq!(target.generation(), 0);
-    // For a snapshot to clean up after.
-    assert_eq!(target.overlay.take_orphans(), [ino]);
-    target.unlink("src/lib.rs").unwrap();
-    assert_eq!(target.generation(), 1);
-}
-
-/// `rm -r` removes what it has read and goes on from there.
-#[test]
-fn a_listing_goes_on_while_names_go() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let mut names = target.list("target").unwrap();
-    names.retain(|name| !["debug", "none"].contains(&&name[..]));
-    assert!(names.len() > 6);
-    let (ws, op, dir) = (&target.workspace, &target.op, target.ino("target"));
-    let fh = wait(ws.opendir(op, dir, READ)).unwrap().directory_handle;
-    let mut offset = 0;
-    while let Some(entry) = wait(ws.readdir(op, dir, fh, offset, 1)).unwrap().pop() {
-        offset = entry.offset;
-        let name = entry.name.to_str().unwrap();
-        if names.iter().any(|other| other == name) {
-            target.unlink(&join("target", name)).unwrap();
-        }
-    }
-    let mut left = target.list("target").unwrap();
-    left.sort();
-    assert_eq!(left, ["debug", "none"]);
-}
-
 /// `make` compares times: a file that comes back must look new.
 #[test]
 fn a_deleted_file_that_comes_back_does_not_show_its_old_time() {
-    let (cas, root) = write_support_dirs::fixture();
+    let (cas, root) = fixture_with_rules("*.o\n");
     let times = |target: &Target| {
         ["src", "src/lib.rs"].map(|path| {
             let attr = wait(target.workspace.getattr(&target.op, target.ino(path)));
@@ -810,8 +968,8 @@ fn a_deleted_file_that_comes_back_does_not_show_its_old_time() {
             })));
         }
         // The lookup shows it, too.
-        let src = target.ino("src");
-        let found = wait(target.workspace.lookup(&target.op, src, "lib.rs".as_ref())).unwrap();
+        let (dir, name) = target.split("src/lib.rs");
+        let found = wait(target.workspace.lookup(&target.op, dir, name)).unwrap();
         let LookupResult::Found(found) = found else {
             panic!("it is not there");
         };
@@ -827,5 +985,165 @@ fn a_deleted_file_that_comes_back_does_not_show_its_old_time() {
         let left = copy(state.path());
         let next = times(&Target::start(&cas, &root, left.path()));
         assert!(next[0] > src && next[1] > shown, "{meanwhile}");
+    }
+}
+
+/// A snapshot deletes the bytes, once nobody has the file open.
+#[test]
+fn what_was_deleted_is_left_for_a_snapshot_to_clean_up() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    for path in ["new.o", "new.txt", "a.txt"] {
+        target.create(path, b"");
+        let ino = target.ino(path).into();
+        target.unlink(path).unwrap();
+        assert_eq!(target.overlay.take_orphans(), [ino], "{path}");
+    }
+}
+
+#[test]
+fn what_jj_has_to_know_is_announced() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let mut target = Target::start(&cas, &root, state.path());
+    target.create("new.o", b"");
+    target.unlink("new.o").unwrap();
+    assert_eq!((target.generation(), target.signals()), (0, 0));
+    let changes: [fn(&Target); 3] = [
+        |target| target.create("new.txt", b""),
+        |target| target.unlink("new.txt").unwrap(),
+        |target| target.unlink("src/lib.rs").unwrap(),
+    ];
+    for change in changes {
+        let before = target.generation();
+        change(&target);
+        assert_eq!(target.generation(), before + 1);
+    }
+    // Once, until a snapshot asks.
+    assert_eq!(target.signals(), 1);
+}
+
+/// A change that jj can commit is better than a file that it never sees.
+#[test]
+fn a_new_name_is_not_ignored_while_nobody_can_tell() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let error = VfsError::new(VfsErrorKind::Unavailable, "away");
+    cas.inject_error(Rpc::ReadFile, error);
+    target.create("a.o", b"");
+    assert!(!target.is_ignored("a.o"));
+    cas.clear_error(Rpc::ReadFile);
+    target.create("b.o", b"");
+    assert!(target.is_ignored("b.o"));
+}
+
+#[test]
+fn a_create_that_waits_for_rules_holds_up_nobody() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let gate = cas.hold_read_file(".gitignore");
+    std::thread::scope(|scope| {
+        let create = scope.spawn(|| target.create_with("a.o", 0o644, NEW));
+        assert!(gate.wait_held(1));
+        assert_eq!(target.list("").unwrap().len(), 4);
+        target.unlink("a.txt").unwrap();
+        gate.open();
+        create.join().unwrap().unwrap();
+    });
+    assert!(target.is_ignored("a.o"));
+}
+
+/// `rm -r` removes what it has read and goes on from there.
+#[test]
+fn a_listing_goes_on_while_names_come_and_go() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let names: Vec<_> = (0..20).map(|i| format!("src/deep/f{i:02}")).collect();
+    for name in &names {
+        target.create(name, b"");
+    }
+    let (ws, op, dir) = (&target.workspace, &target.op, target.ino("src/deep"));
+    let fh = wait(ws.opendir(op, dir, READ)).unwrap().directory_handle;
+    let (mut seen, mut offset) = (Vec::new(), 0);
+    loop {
+        let page = wait(ws.readdir(op, dir, fh, offset, 3)).unwrap();
+        let Some(last) = page.last() else { break };
+        offset = last.offset;
+        for entry in &page {
+            let name = entry.name.to_str().unwrap().to_owned();
+            if !name.starts_with('.') {
+                target.unlink(&join("src/deep", &name)).unwrap();
+                seen.push(name);
+            }
+        }
+    }
+    let mut expected: Vec<_> = names.iter().map(|name| name[9..].to_owned()).collect();
+    expected.insert(0, "x".to_owned());
+    seen.sort();
+    expected.sort();
+    assert_eq!(seen, expected);
+    assert!(target.list("src/deep").unwrap().is_empty());
+}
+
+#[test]
+fn the_times_of_a_directory_tell_of_its_names() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let times = || {
+        let attr = wait(target.workspace.getattr(&target.op, target.ino("src"))).unwrap();
+        (attr.attr.mtime, attr.attr.ctime)
+    };
+    let mut last = times();
+    let changes: [&dyn Fn(); 3] = [
+        &|| target.create("src/new", b""),
+        &|| target.unlink("src/new").unwrap(),
+        &|| target.unlink("src/lib.rs").unwrap(),
+    ];
+    for change in changes {
+        std::thread::sleep(Duration::from_millis(5));
+        change();
+        let now = times();
+        assert!(now.0 > last.0 && now.1 > last.1);
+        last = now;
+    }
+}
+
+/// The line that ends the record of a deleted file is written later if the disk
+/// refuses it. By then the path may be another file's.
+#[test]
+fn a_deletion_that_was_not_recorded_does_not_take_a_later_file() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    for path in ["new.o", "new.txt", "a.txt"] {
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        if path != "a.txt" {
+            target.create(path, b"");
+        }
+        target.write(path, 0, b"old");
+        target.overlay.short_index_appends(1);
+        target.unlink(path).unwrap();
+        target.overlay.short_index_appends(0);
+        // A crash now can bring it back, but never as something else.
+        let left = copy(state.path());
+        let shown = same_in_both(&cas, &root, left.path());
+        let back = shown.get(path).map(|(.., bytes)| &bytes[..]);
+        let whole: &[u8] = if path == "a.txt" { b"oldha" } else { b"old" };
+        assert!(
+            [None, Some(whole), Some(b"alpha")].contains(&back),
+            "{path}"
+        );
+
+        target.create(path, b"later");
+        target.create("other.o", b"");
+        target.overlay.repair_index_at_shutdown();
+        for left in [copy(state.path()), copy(state.path())] {
+            let shown = same_in_both(&cas, &root, left.path());
+            assert_eq!(shown[path].3, b"later", "{path}");
+        }
     }
 }

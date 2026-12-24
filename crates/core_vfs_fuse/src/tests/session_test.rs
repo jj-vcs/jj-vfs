@@ -14,14 +14,24 @@
 
 //! What a caller hears of a session that ended with an error. No mount can be
 //! made to give each of these, so the test stands in for the session thread.
+//! And the last step of a process whose mount is still in use.
 
+use std::ffi::OsStr;
+use std::fs;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::types::InodeId;
 
+use crate::Invalidator;
+use crate::Left;
 use crate::TransportError;
+use crate::invalidate::Target;
 use crate::own_mount::on_an_older_kernel::common::FlatFs;
 use crate::own_mount::on_an_older_kernel::common::MountPoint;
 use crate::own_mount::on_an_older_kernel::common::PATIENCE;
@@ -54,5 +64,64 @@ fn an_error_that_ended_the_session_reaches_the_caller_with_its_errno() {
             }
             other => panic!("{errno:?}: {other:?}"),
         }
+    }
+}
+
+/// Stands for a kernel that forgets a name only when the mount is dead.
+struct UntilDead(PathBuf, mpsc::Sender<()>);
+
+impl Target for UntilDead {
+    fn entry(&self, _: InodeId, _: &OsStr) -> VfsResult<()> {
+        let _ = self.1.send(());
+        while fs::metadata(&self.0).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn inode(&self, _: InodeId, _: i64, _: i64) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn only_a_kernel_that_waits_costs_the_programs_their_mount() {
+    if !can_mount() {
+        return;
+    }
+    let short = Duration::from_millis(200);
+    for (waits, has_the_file) in [(false, true), (true, true), (true, false)] {
+        let case = format!("waits: {waits}, has the file: {has_the_file}");
+        let at = MountPoint::new();
+        let fs = Arc::new(FlatFs::new(at.owner, []));
+        let session = fs.mount(&at, &config(1));
+        let invalidator = Invalidator::new();
+        let (asked, waiting) = mpsc::channel();
+        let kernel = UntilDead(at.path.clone(), asked);
+        invalidator.attach(kernel).unwrap();
+        let mut leaving = session.leaving(&invalidator).unwrap();
+        if !has_the_file {
+            leaving.abort.number = u32::MAX;
+        }
+        if waits {
+            invalidator.entry(InodeId::ROOT, OsStr::new("name"));
+            waiting.recv_timeout(PATIENCE).unwrap();
+        }
+        let left = leaving.end(if has_the_file && waits {
+            PATIENCE / 4
+        } else {
+            short
+        });
+        let lives = fs::metadata(&at.path).is_ok();
+        match left {
+            Left::Free => assert!(!waits && lives, "{case}"),
+            Left::Aborted => assert!(waits && has_the_file && !lives, "{case}"),
+            Left::Stuck { by_hand, error } => {
+                assert!(waits && !has_the_file && lives, "{case}: {error}");
+                assert_eq!(error.kind(), io::ErrorKind::NotFound, "{case}");
+                assert!(by_hand.ends_with(format!("{}/abort", u32::MAX)), "{case}");
+            }
+        }
+        session.unmount().unwrap();
     }
 }

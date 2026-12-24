@@ -18,6 +18,7 @@ mod grpc_common;
 
 use std::future::Future as _;
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -29,6 +30,7 @@ use core_vfs_reimpl::error::VfsErrorKind;
 use grpc_common::CHUNK;
 use grpc_common::Daemon;
 use grpc_common::FAKE_READ_CHUNK;
+use grpc_common::MemoryDaemon;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
 use jjfsd::cas::SymlinkId;
@@ -946,18 +948,33 @@ async fn write_file_answered_before_the_end_of_the_content_is_an_error() {
     feeder.await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_file_is_not_cut_off_while_chunks_keep_coming() {
-    let daemon = Daemon::start();
-    let data = pattern(6 * FAKE_READ_CHUNK);
-    put_file(&daemon, b"f", data.clone());
-    // Six chunks of 100 ms: 600 ms in all, twice the idle deadline.
-    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(100);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_millis(300))
+/// A client of the in-memory fake, which holds `data` as the file `f`: for the
+/// tests of deadlines, on a paused clock. They count the time that the fake
+/// waits between chunks, and not how long a busy machine took for them, so a
+/// slow machine can't stretch a gap past the deadline.
+async fn paused_client(timeout: Duration, data: Vec<u8>) -> (MemoryDaemon, GrpcCasClient) {
+    let (daemon, channel) = MemoryDaemon::start().await;
+    daemon
+        .fake
+        .files
+        .lock()
+        .unwrap()
+        .insert(b"f".to_vec(), data);
+    let socket = PathBuf::from("/nonexistent/jj-daemon.sock");
+    let client = GrpcCasClient::connect_over(channel, socket, timeout)
         .await
         .unwrap();
+    (daemon, client)
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_file_is_not_cut_off_while_chunks_keep_coming() {
+    let data = pattern(6 * FAKE_READ_CHUNK);
+    let (daemon, client) = paused_client(Duration::from_millis(300), data.clone()).await;
+    // Six chunks of 100 ms: 600 ms in all, twice the idle deadline.
+    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(100);
     let id = FileId::new(b"f".to_vec());
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     assert_eq!(
         client.read_file(&ws(), "f", &id, 0, None).await.unwrap(),
         data
@@ -967,19 +984,15 @@ async fn read_file_is_not_cut_off_while_chunks_keep_coming() {
 
 /// Empty chunks carry no data but restart the idle deadline, so a reply
 /// that jj-daemon keeps alive while it waits for a download is not cut off.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn read_file_empty_chunks_restart_the_idle_deadline() {
-    let daemon = Daemon::start();
     let data = pattern(FAKE_READ_CHUNK + 10);
-    put_file(&daemon, b"f", data.clone());
+    let (daemon, client) = paused_client(Duration::from_millis(300), data.clone()).await;
     // Five empty chunks of 100 ms before the data: more than the deadline.
     *daemon.fake.read_empty_chunks.lock().unwrap() = 5;
     *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(100);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_millis(300))
-        .await
-        .unwrap();
     let id = FileId::new(b"f".to_vec());
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     assert_eq!(
         client.read_file(&ws(), "f", &id, 0, None).await.unwrap(),
         data
@@ -991,21 +1004,17 @@ async fn read_file_empty_chunks_restart_the_idle_deadline() {
 /// off: empty chunks, each within the idle deadline, for longer than 12 call
 /// deadlines plus 1 s per MiB of a 1 MiB file, and then the content. The
 /// fetch deadline (64 KiB/s) is far past that.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn read_file_empty_chunks_past_the_old_budget_still_end_with_the_content() {
-    let daemon = Daemon::start();
     let data = pattern(10);
-    put_file(&daemon, b"f", data.clone());
     let timeout = Duration::from_millis(100);
+    let (daemon, client) = paused_client(timeout, data.clone()).await;
     let size = 1 << 20;
     let old_deadline = timeout * 12 + Duration::from_secs(1);
     // 3 s of empty chunks: past the old 2.2 s, within the new 17.2 s.
     *daemon.fake.read_empty_chunks.lock().unwrap() = 100;
     *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(30);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, timeout)
-        .await
-        .unwrap();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let read = client
         .read_file_sized(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None, Some(size))
         .await
@@ -1017,18 +1026,14 @@ async fn read_file_empty_chunks_past_the_old_budget_still_end_with_the_content()
 /// Empty chunks restart the idle deadline, but not past the fetch deadline:
 /// a jj-daemon that keeps sending them fails the read with `EIO` rather
 /// than hang it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn read_file_empty_chunks_end_at_the_fetch_deadline() {
-    let daemon = Daemon::start();
-    put_file(&daemon, b"f", pattern(10));
+    let timeout = Duration::from_millis(100);
+    let (daemon, client) = paused_client(timeout, pattern(10)).await;
     // 30 s of empty chunks, each well within the idle deadline.
     *daemon.fake.read_empty_chunks.lock().unwrap() = 1000;
     *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(30);
-    let timeout = Duration::from_millis(100);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, timeout)
-        .await
-        .unwrap();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let error = client
         .read_file_sized(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None, Some(10))
         .await
@@ -1036,7 +1041,12 @@ async fn read_file_empty_chunks_end_at_the_fetch_deadline() {
         .unwrap_err();
     let elapsed = started.elapsed();
     let deadline = fetch_deadline(timeout, Some(10));
-    assert!(elapsed < deadline + timeout * 2, "{elapsed:?}");
+    // tokio rounds a timer up to the next millisecond.
+    assert!(elapsed >= deadline, "{elapsed:?}");
+    assert!(
+        elapsed <= deadline + Duration::from_millis(1),
+        "{elapsed:?}"
+    );
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
     assert_eq!(error.errno(), libc::EIO);
 }
@@ -1058,21 +1068,28 @@ fn fetch_deadline_scales_with_the_size() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn read_file_that_stalls_mid_stream_hits_the_idle_deadline() {
-    let daemon = Daemon::start();
-    put_file(&daemon, b"f", pattern(6 * FAKE_READ_CHUNK));
+    let timeout = Duration::from_millis(300);
+    let (daemon, client) = paused_client(timeout, pattern(6 * FAKE_READ_CHUNK)).await;
+    // Two chunks, 100 ms apart, and then none.
     *daemon.fake.read_stall_after.lock().unwrap() = Some(2);
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_millis(300))
-        .await
-        .unwrap();
-    let started = Instant::now();
+    *daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(100);
+    let started = tokio::time::Instant::now();
     let error = client
         .read_file(&ws(), "f", &FileId::new(b"f".to_vec()), 0, None)
         .await
         .map(|data| data.len())
         .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // One idle deadline after the second chunk: so both chunks came, and each
+    // restarted the deadline.
+    let elapsed = started.elapsed();
+    let expected = Duration::from_millis(200) + timeout;
+    assert!(elapsed >= expected, "{elapsed:?}");
+    assert!(
+        elapsed <= expected + Duration::from_millis(1),
+        "{elapsed:?}"
+    );
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
     assert_eq!(error.errno(), libc::EIO);
 }
@@ -1217,19 +1234,23 @@ async fn other_statuses_surface_as_eio() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_call_that_never_answers_hits_the_deadline() {
-    let daemon = Daemon::start();
+    let timeout = Duration::from_millis(300);
+    let (daemon, client) = paused_client(timeout, Vec::new()).await;
     *daemon.fake.hang_read_symlink.lock().unwrap() = true;
-    let client = GrpcCasClient::connect_with_timeout(&daemon.socket, Duration::from_millis(300))
+    let started = tokio::time::Instant::now();
+    // A watchdog of the test's own, far past the deadline: a call that ignores
+    // its deadline fails here instead of hanging the test.
+    let (workspace, id) = (ws(), SymlinkId::new(b"s".to_vec()));
+    let read = client.read_symlink(&workspace, "l", &id);
+    let error = tokio::time::timeout(Duration::from_secs(10), read)
         .await
-        .unwrap();
-    let started = Instant::now();
-    let error = client
-        .read_symlink(&ws(), "l", &SymlinkId::new(b"s".to_vec()))
-        .await
+        .expect("read_symlink did not end at its deadline")
         .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= timeout, "{elapsed:?}");
+    assert!(elapsed <= timeout + Duration::from_millis(1), "{elapsed:?}");
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
     assert_eq!(error.errno(), libc::EIO);
     // The client still works afterwards.

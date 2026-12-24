@@ -766,9 +766,12 @@ impl MemoryDaemon {
         });
         let links = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
         let linker = links.clone();
-        // The URI is ignored: each (re)connect gets a new pipe.
-        let channel = tonic::transport::Endpoint::from_static("http://[::]:50051")
-            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+        // The URI is ignored: each (re)connect gets a new pipe. The connect
+        // has a deadline of its own: on a paused clock it passes only if the
+        // handshake stops making progress, and then fails here, not as a hang.
+        let endpoint = tonic::transport::Endpoint::from_static("http://[::]:50051");
+        let connecting =
+            endpoint.connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
                 let (client, mut near) = tokio::io::duplex(64 * 1024);
                 let (mut far, server) = tokio::io::duplex(64 * 1024);
                 linker.lock().unwrap().spawn(async move {
@@ -779,8 +782,10 @@ impl MemoryDaemon {
                     sent.map_err(|_| std::io::Error::other("fake daemon stopped"))?;
                     Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(client))
                 }
-            }))
+            }));
+        let channel = tokio::time::timeout(Duration::from_secs(5), connecting)
             .await
+            .expect("the channel to the in-memory fake did not connect within 5 s")
             .unwrap();
         let daemon = MemoryDaemon {
             fake,

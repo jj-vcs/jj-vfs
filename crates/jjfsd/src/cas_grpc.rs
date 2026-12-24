@@ -292,6 +292,20 @@ impl GrpcCasClient {
                     with_causes(&err)
                 ))
             })?;
+        Self::connect_over(channel, socket, timeout).await
+    }
+
+    /// Like [`Self::connect_with_timeout`], over a `channel` that the caller
+    /// made, for tests that serve a fake on in-memory pipes on a paused clock.
+    /// `socket` is where a content handoff looks for the content socket.
+    /// Makes none of the checks of `connect_trusted` (the socket's directory
+    /// and the peer's uid): not for production use.
+    #[doc(hidden)]
+    pub async fn connect_over(
+        channel: Channel,
+        socket: PathBuf,
+        timeout: Duration,
+    ) -> VfsResult<Self> {
         let client = Self {
             channel,
             socket,

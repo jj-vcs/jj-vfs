@@ -219,6 +219,8 @@ pub struct Fake {
     pub attaches_answered: AtomicUsize,
     /// The major version `Hello` answers with; 0 means the real one.
     pub hello_major: Mutex<u32>,
+    /// The number of `Hello` calls so far.
+    pub hello_calls: AtomicUsize,
     /// Makes `Hello` fail with this status.
     pub hello_status: Mutex<Option<Code>>,
     pub workspaces: Mutex<Vec<WorkspaceInfo>>,
@@ -361,6 +363,7 @@ impl VfsObjects for Objects {
         request: Request<HelloRequest>,
     ) -> Result<Response<HelloResponse>, Status> {
         let _ = request;
+        self.0.hello_calls.fetch_add(1, Ordering::SeqCst);
         if *self.0.hello_hang.lock().unwrap() {
             std::future::pending::<()>().await;
         }

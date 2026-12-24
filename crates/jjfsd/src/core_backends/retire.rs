@@ -452,9 +452,15 @@ impl Workspace {
         }
     }
 
+    /// Whether bytes of removed files are left, for one because the index had
+    /// no room to say that they are removed.
+    pub(super) fn has_bytes_to_delete(&self) -> bool {
+        !self.uses.table().removed.is_empty()
+    }
+
     /// Deletes the bytes of the removed files that are out of the store. Waits
     /// for the disk, so call it without a guard.
-    fn delete_bytes(&self) {
+    pub(super) fn delete_bytes(&self) {
         let deleting = &self.uses.deleting;
         let _alone = deleting.lock().unwrap_or_else(PoisonError::into_inner);
         let files = std::mem::take(&mut self.uses.table().removed);

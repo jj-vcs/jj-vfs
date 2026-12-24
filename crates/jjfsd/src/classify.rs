@@ -1163,9 +1163,27 @@ impl Classifier {
         self.state().index_path = Some(path);
     }
 
+    /// Whether most lines of the index are dead, so that
+    /// [`Self::compact_index`] would rewrite it. `pending` counts the entries
+    /// no hydration has made yet.
+    pub fn mostly_dead_index(&self, pending: usize) -> bool {
+        Self::mostly_dead(&self.state(), pending)
+    }
+
+    fn mostly_dead(state: &State, pending: usize) -> bool {
+        let too_many = |live: usize| state.index_lines >= 2 * live + state.compact_slack;
+        // A file has at least one name, so that mostly nothing is to count.
+        too_many(state.ignored.len() + pending) && {
+            // One line per name: a file with hard links has several.
+            let names = state.ignored.values().map(|node| node.names.len().max(1));
+            too_many(names.sum::<usize>() + pending)
+        }
+    }
+
     /// Rewrites the index when most of its lines are dead: `pending` are the
-    /// entries no hydration has made yet, with their full paths.
-    pub fn compact_index(&self, pending: BTreeMap<String, Persist>) {
+    /// entries no hydration has made yet, with their full paths. `bytes_wait`:
+    /// the caller has bytes to delete once the index has their removal.
+    pub fn compact_index(&self, pending: BTreeMap<String, Persist>, bytes_wait: bool) {
         let mut state = self.state();
         // Every snapshot writes what an earlier failed append left behind,
         // in case nothing else changes before a crash.
@@ -1175,18 +1193,11 @@ impl Classifier {
             tracing::warn!("cannot write the overlay index yet: {error}");
         }
         Self::settle_discards(&mut state);
-        // One line per name: a file with hard links has several.
-        let live = state
-            .ignored
-            .values()
-            .map(|node| node.names.len().max(1))
-            .sum::<usize>()
-            + pending.len();
         // Bytes wait for lines that still do not fit (a full disk): the
         // rewrite is the way out, whatever the dead lines count.
-        let stuck = !state.discards.is_empty()
+        let stuck = (bytes_wait || !state.discards.is_empty())
             && state.journal.as_ref().is_some_and(Journal::has_unwritten);
-        if !stuck && state.index_lines < 2 * live + state.compact_slack {
+        if !stuck && !Self::mostly_dead(&state, pending.len()) {
             return;
         }
         let Some(path) = state.index_path.clone() else {

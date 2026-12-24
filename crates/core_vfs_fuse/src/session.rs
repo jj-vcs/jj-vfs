@@ -147,8 +147,8 @@ impl Session {
             .spawn(move || {
                 // Ends cleanly at an unmount and at an abort of the
                 // connection (`ENODEV` or `ECONNABORTED`). If several threads
-                // fail, this is the error of the first in fuser's order; it
-                // drops the others.
+                // fail, this is the error of the first in fuser's order, unless
+                // one of them panicked; it drops the others.
                 let result = session.run();
                 drop(device);
                 drop(running);

@@ -84,12 +84,17 @@ impl Fetches {
     /// Fetch `fetch` failed with `error`: remembered for `FAILURE_HOLD`
     /// unless a later fetch succeeded or failed already. Returns `error`.
     pub(crate) fn failed(&mut self, fetch: u64, error: VfsError) -> VfsError {
+        self.failed_for(fetch, error, FAILURE_HOLD)
+    }
+
+    /// The same, but remembered for as long as `hold`.
+    pub(crate) fn failed_for(&mut self, fetch: u64, error: VfsError, hold: Duration) -> VfsError {
         let latest = self
             .failed
             .as_ref()
             .is_none_or(|(_, _, last)| fetch > *last);
         if fetch > self.succeeded && latest {
-            self.failed = Some((error.clone(), Instant::now() + FAILURE_HOLD, fetch));
+            self.failed = Some((error.clone(), Instant::now() + hold, fetch));
         }
         error
     }

@@ -215,6 +215,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_kinds::page_tokens_that_go_round_fail_the_read_of_a_displaced_entry_that_sorts_first", LISTED_BEFORE),
     ("write_overlay_kinds::broken_pages_fail_the_read_of_a_displaced_entry", LISTED_BEFORE),
     ("write_overlay_kinds::calls_about_other_names_do_not_read_an_unreadable_tree_again_at_once", LISTED_BEFORE),
+    ("write_overlay_kinds::a_slow_failure_stands_for_as_long_as_it_took", LISTED_BEFORE),
     ("write_overlay_kinds::calls_about_other_names_read_an_unreadable_gitignore_again", LISTED_BEFORE),
     ("write_overlay_kinds::a_directory_that_kept_its_record_takes_no_part_in_a_later_exchange_once_removed", EXCHANGE_REFUSED),
     ("write_overlay_kinds::a_removed_directory_takes_no_part_in_a_later_exchange_at_its_path", EXCHANGE_REFUSED),

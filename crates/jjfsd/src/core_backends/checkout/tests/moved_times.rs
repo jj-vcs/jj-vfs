@@ -284,6 +284,39 @@ fn times_below(files: &Files, dir: &str) -> Vec<SystemTime> {
         .collect()
 }
 
+/// Where `path` is, without a look that would make its inode.
+fn is_in_memory(files: &Files, dir: InodeId, name: &str) -> bool {
+    let Some(Node::Directory(state)) = files.f.states.node(dir) else {
+        return false;
+    };
+    let ino = state.number_of(name).unwrap();
+    ino.is_some_and(|ino| files.f.store.get_inode(ino).is_some())
+}
+
+/// It gives each entry of the directory its new path. For a large one the
+/// inodes would take much memory, until somebody looks at each file.
+#[test]
+fn a_commit_leaves_no_inode_in_memory_that_nobody_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = start(dir.path(), OLD);
+    times(&files, false);
+    move_all(&files);
+    let top = files.find("m");
+    let link = files.find("m/l");
+    for path in ["m/deep/f", "m/deep", "m/f"] {
+        files.forget(files.find(path));
+        // Its listing stays, so the commit walks through it.
+        assert!(!is_in_memory(&files, top, "f") || path != "m/f");
+    }
+    commit(&files).unwrap();
+    files.wait_for_the_job();
+    let here = ["f", "deep", "l"].map(|name| is_in_memory(&files, top, name));
+    assert_eq!(here, [false, false, false]);
+    // What somebody uses stays, although the checkout has replaced it.
+    assert!(files.f.store.get_inode(link).is_some());
+    assert_eq!(files.content("m/f"), "f");
+}
+
 fn exchange(files: &Files, one: &str, other: &str) {
     let (ws, op, root) = (&files.f.workspace, &files.f.op, InodeId::ROOT);
     let flags = core_vfs::core_vfs::types::RenameFlags::EXCHANGE;

@@ -393,15 +393,18 @@ impl Workspace {
     }
 
     /// Lets go of what lost its last name without a request of the kernel for
-    /// it, as in a checkout or a snapshot. All else is queued by the end of its
-    /// last use, and so is what somebody still uses.
+    /// it, as in a checkout or a snapshot, and of what those have made for
+    /// themselves. All else is queued by the end of its last use, and so is
+    /// what somebody still uses.
     pub(super) fn retire_removed(self: &Arc<Self>) {
         let Some(overlay) = self.states.overlay() else {
             return;
         };
-        for ino in overlay.orphans() {
-            if !self.uses.is_used(ino.into()) {
-                self.unused(ino.into());
+        let made = std::mem::take(&mut *self.states.made_unasked());
+        let removed = overlay.orphans().into_iter().map(InodeId::from);
+        for ino in removed.chain(made) {
+            if !self.uses.is_used(ino) {
+                self.unused(ino);
             }
         }
     }

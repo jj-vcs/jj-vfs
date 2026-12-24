@@ -891,6 +891,15 @@ impl DirectoryState {
         Ok(tree.clone().filter(|_| same))
     }
 
+    /// The number that the listing has for `name`.
+    #[cfg(test)]
+    pub(super) fn number_of(&self, name: &str) -> VfsResult<Option<InodeId>> {
+        Ok(match &self.lock()?.listing {
+            Listing::Loaded(children) => children.get(OsStr::new(name)).map(|child| child.ino),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => None,
+        })
+    }
+
     /// How many entries are in memory.
     pub(super) fn listed(&self) -> VfsResult<usize> {
         Ok(match &self.lock()?.listing {

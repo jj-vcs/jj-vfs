@@ -190,7 +190,8 @@ impl DirectoryState {
             let (ino, parent) = (INodeNo::from(registration.ino()), INodeNo::from(dir));
             overlay.classifier().link_dir(ino, parent, name.to_owned());
         }
-        states.staged(dir, registration, node).publish(&owner);
+        let ino = states.staged(dir, registration, node).publish(&owner);
+        states.made_unasked().push(ino);
         Ok(())
     }
 

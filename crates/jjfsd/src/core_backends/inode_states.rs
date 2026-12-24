@@ -96,6 +96,9 @@ pub struct InodeStates {
     changes_ended: AtomicBool,
     /// The rename that runs, if any (see [`super::rename`]).
     renaming: Mutex<Option<Renaming>>,
+    /// What a checkout or a snapshot has made without a request for it. Its end
+    /// looks whether somebody uses them by now.
+    made_unasked: Mutex<Vec<InodeId>>,
     entries: Mutex<HashMap<InodeId, Entry>>,
     /// See [`Kept`]. It guards nothing in memory.
     kept: Mutex<()>,
@@ -244,6 +247,7 @@ impl InodeStates {
             changes: None,
             changes_ended: AtomicBool::new(false),
             renaming: Mutex::default(),
+            made_unasked: Mutex::default(),
             entries: Mutex::default(),
             kept: Mutex::default(),
         })
@@ -266,6 +270,7 @@ impl InodeStates {
             }),
             changes_ended: AtomicBool::new(false),
             renaming: Mutex::default(),
+            made_unasked: Mutex::default(),
             entries: Mutex::default(),
             kept: Mutex::default(),
         })
@@ -718,6 +723,10 @@ impl InodeStates {
 
     pub(super) fn renaming(&self) -> MutexGuard<'_, Option<Renaming>> {
         lock(&self.renaming)
+    }
+
+    pub(super) fn made_unasked(&self) -> MutexGuard<'_, Vec<InodeId>> {
+        lock(&self.made_unasked)
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<InodeId, Entry>> {

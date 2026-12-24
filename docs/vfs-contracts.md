@@ -409,11 +409,12 @@ At shutdown, test both a prompt acknowledgement and a missing reply.
 The [shutdown loop](../crates/jjfsd/src/main.rs) can exit when writes
 settle. Check elapsed time and pending work if it waits the full interval.
 jjfsd reserves `.jj` at the root. Test daemon rejection of snapshot paths
-containing `.git` or `.jj` separately. jjfsd reports files
-under `.git` today, and jj-daemon then refuses the whole snapshot. The target
-is that jjfsd keeps them as local-only files, never reported and never retired.
-Skipping them in jj-daemon would delete them, because jjfsd retires every entry
-that a snapshot saw.
+containing `.git` or `.jj` separately. The default jjfsd reports files
+under `.git`, and jj-daemon then refuses the whole snapshot. Skipping them in
+jj-daemon would delete them, because jjfsd retires every entry that a snapshot
+saw. So the core_vfs backend treats what is made at or below such a name as
+ignored, [whatever the rules and the tree say](../crates/jjfsd/tests/core_state_directory/rules.rs).
+Not covered yet: a file that the tree has below such a name, and that is changed.
 
 ## Persistence and failure review
 

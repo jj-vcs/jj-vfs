@@ -21,6 +21,8 @@ mod exchange;
 mod link;
 #[path = "core_state_directory/rename.rs"]
 mod rename;
+#[path = "core_state_directory/rules.rs"]
+mod rules;
 mod write_support;
 mod write_support_dirs;
 

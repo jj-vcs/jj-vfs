@@ -1001,6 +1001,39 @@ fn the_kernel_keeps_no_answer_to_a_change() {
     session.unmount().unwrap();
 }
 
+/// A change the kernel did not make (a checkout, another transport): the next
+/// open sees it, but a descriptor that stays open keeps the pages it read until
+/// the inode is invalidated.
+#[test]
+fn a_change_from_elsewhere_needs_an_invalidation_for_an_open_descriptor() {
+    if !can_mount() {
+        return;
+    }
+    let at = MountPoint::new();
+    let mut ino = ROOT;
+    let (session, fs, invalidator) = mount(&at, |tree| ino = tree.file(ROOT, "f", b"old!"));
+    let path = at.path.join("f");
+    let file = File::open(&path).unwrap();
+    let read = || {
+        let mut bytes = [0; 4];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    };
+    assert_eq!(&read(), b"old!");
+    // Same size, so nothing in the attributes tells the kernel.
+    fs.fs.tree().write(ino, b"new!");
+    assert_eq!(&read(), b"old!");
+    invalidator.inode(ino);
+    invalidator.flush(PATIENCE).unwrap();
+    assert_eq!(&read(), b"new!");
+    fs.fs.tree().write(ino, b"one!");
+    // An open drops the pages of every descriptor of the file.
+    assert_eq!(fs::read(&path).unwrap(), b"one!");
+    assert_eq!(&read(), b"one!");
+    drop(file);
+    session.unmount().unwrap();
+}
+
 /// A program that still has a file open after the unmount can write to it, and
 /// the session ends only after it.
 #[test]

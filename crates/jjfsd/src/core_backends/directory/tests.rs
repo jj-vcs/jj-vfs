@@ -37,6 +37,7 @@ use crate::marker_tree::MarkerConfig;
 
 mod changed_names;
 mod fetch;
+mod kept_modes;
 
 const ROOT: InodeId = InodeId::ROOT;
 const PAST_FAILURE_HOLD: Duration = FAILURE_HOLD.saturating_add(Duration::from_millis(100));
@@ -845,4 +846,22 @@ fn a_stuck_listing_holds_no_inode_lock() {
     assert!(matches!(soon(&first).unwrap(), LookupResult::Found(_)));
     assert!(matches!(soon(&more).unwrap(), LookupResult::Found(_)));
     assert_eq!(f.trees_read(), ["", "sub"]);
+}
+
+/// A listing can have very many names.
+#[test]
+fn a_listing_has_each_name_once_in_memory() {
+    let mut children = Children::default();
+    for (n, name) in ["one", "two"].into_iter().enumerate() {
+        children.add(
+            name.to_owned(),
+            InodeId::new(n as u64 + 2),
+            FileType::RegularFile,
+        );
+    }
+    for (name, offset) in &children.offsets {
+        let child = &children.entries[offset];
+        assert_eq!(name[..], child.name[..]);
+        assert_eq!(name.as_ptr(), child.name.as_ptr(), "{name} is copied");
+    }
 }

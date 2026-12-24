@@ -52,6 +52,9 @@ pub(super) enum Rank {
     /// The turn of one file, held across a call of the core and so over the
     /// lock of its inode (see [`super::file::FileState::hand_mode`]).
     Turn,
+    /// What is kept of new entries (see [`super::inode_states::Kept`]). The
+    /// core may hold inode locks, so nobody waits for one under it.
+    Kept,
     /// The state of one node.
     Node,
 }

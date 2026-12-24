@@ -57,7 +57,7 @@ impl Children {
     fn insert(&mut self, name: String, entry: TreeEntryKind, registration: Registration) {
         let kind = kind_of(&entry);
         self.push(Child {
-            name,
+            name: name.into(),
             ino: registration.ino(),
             kind,
             in_tree: Some(kind),
@@ -79,10 +79,10 @@ impl Children {
                 // Whatever the tree has under its name.
                 continue;
             }
-            let entry = entries.get(&child.name);
+            let entry = entries.get(&*child.name);
             child.in_tree = entry.map(kind_of);
             let same = child.in_tree == Some(child.kind);
-            let as_in_tree = same && !changed.contains(OsStr::new(&child.name));
+            let as_in_tree = same && !changed.contains(OsStr::new(&*child.name));
             child.entry = entry.filter(|_| as_in_tree).cloned();
         }
         self.tree_len = entries.len();
@@ -373,7 +373,7 @@ impl Rebased<'_> {
             if let Some(in_tree) = child.in_tree
                 && classifier.is_ignored_node(ino)
             {
-                let name = OsString::from(&child.name);
+                let name = OsString::from(&*child.name);
                 let gives_way = in_tree != child.kind && !self.made.contains(&name);
                 clashes.push((name, ino, gives_way));
             }

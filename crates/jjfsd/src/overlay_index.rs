@@ -53,8 +53,10 @@
 //!   [`aside_path`]), which a start gives a mount path again, or keeps in
 //!   `lost-` when no path it is ignored at is free ([`recover_set_aside`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::io::Write as _;
@@ -152,11 +154,20 @@ pub struct Persist {
 }
 
 fn escape(field: &str) -> String {
-    field
+    escaped(field).into_owned()
+}
+
+/// The same, without a copy of a field that needs no escapes, as most do not.
+fn escaped(field: &str) -> Cow<'_, str> {
+    if !field.contains(['\\', '\t', '\n', '\r']) {
+        return Cow::Borrowed(field);
+    }
+    let escaped = field
         .replace('\\', "\\\\")
         .replace('\t', "\\t")
         .replace('\n', "\\n")
-        .replace('\r', "\\r")
+        .replace('\r', "\\r");
+    Cow::Owned(escaped)
 }
 
 fn unescape(field: &str) -> String {
@@ -194,16 +205,17 @@ fn set_line(path: &str, entry: &Persist) -> String {
 
 /// A `set` or `link` line.
 fn record_line(verb: &str, path: &str, entry: &Persist) -> String {
-    let perm = entry
-        .perm
-        .map(|perm| format!("\t{perm:o}"))
-        .unwrap_or_default();
-    format!(
-        "{verb}\t{}\t{}\t{}{perm}\n",
-        escape(path),
-        kind_code(&entry.kind),
-        escape(&entry.data)
-    )
+    let (path, data) = (escaped(path), escaped(&entry.data));
+    let mut line = String::with_capacity(verb.len() + path.len() + data.len() + 10);
+    for part in [verb, "\t", &path, "\t", kind_code(&entry.kind), "\t", &data] {
+        line.push_str(part);
+    }
+    if let Some(perm) = entry.perm {
+        // Writing to a string cannot fail.
+        let _ = write!(line, "\t{perm:o}");
+    }
+    line.push('\n');
+    line
 }
 
 /// The bytes file a record names, for a file; symlinks and directories have
@@ -282,6 +294,8 @@ fn count_refs(entries: &BTreeMap<String, Persist>) -> HashMap<String, usize> {
 /// that no longer is the index.
 pub struct Journal {
     file: fs::File,
+    /// How long the file is without what a failed append left at its end.
+    length: u64,
     path: std::path::PathBuf,
     entries: BTreeMap<String, Persist>,
     /// How many of `entries` name each bytes file.
@@ -385,6 +399,7 @@ impl Journal {
                 .is_some_and(|version| version >= 2)
         });
         Ok(Self {
+            length: file.metadata()?.len(),
             file,
             versioned,
             path: path.to_owned(),
@@ -531,7 +546,6 @@ impl Journal {
     /// Writes the queued lines in order, until one fails.
     fn write_queued(&mut self) -> io::Result<()> {
         while let Some(line) = self.queued.pop_front() {
-            let length = self.file.metadata().map(|metadata| metadata.len());
             let mut written = self.write_line(&line);
             // A line that frees space may use the reserve.
             if let Err(error) = &written
@@ -541,17 +555,14 @@ impl Journal {
                 && release_reserve(&self.path)
             {
                 // Without what part of the line reached the file.
-                if length
-                    .as_ref()
-                    .is_ok_and(|length| self.file.set_len(*length).is_ok())
-                {
+                if self.file.set_len(self.length).is_ok() {
                     written = self.write_line(&line);
                 }
             }
             if let Err(error) = written {
                 // Cut off what part of the line reached the file, so it holds
                 // the lines before this one, and keep the line for later.
-                let cut = length.and_then(|length| self.file.set_len(length));
+                let cut = self.file.set_len(self.length);
                 self.queued.push_front(line);
                 if cut.is_err() {
                     self.broken = true;
@@ -593,6 +604,7 @@ impl Journal {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         self.file.write_all(line.as_bytes())?;
+        self.length += line.len() as u64;
         self.written += 1;
         #[cfg(feature = "test-hooks")]
         if let Some((left, then)) = self.after_appends.take() {
@@ -638,7 +650,9 @@ impl Journal {
         if std::mem::take(&mut self.fail_reopen) {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
-        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        let file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        self.length = file.metadata()?.len();
+        self.file = file;
         Ok(())
     }
 
@@ -700,11 +714,9 @@ impl Journal {
     fn append_ahead(&mut self, line: &str, apply: impl FnOnce(&mut Self)) -> io::Result<()> {
         self.repair()?;
         self.ensure_version_for(line)?;
-        let length = self.file.metadata().map(|metadata| metadata.len());
         if let Err(error) = self.write_line(line) {
             // Cut off what part of the line reached the file.
-            let cut = length.and_then(|length| self.file.set_len(length));
-            if cut.is_err() {
+            if self.file.set_len(self.length).is_err() {
                 self.broken = true;
             }
             return Err(error);

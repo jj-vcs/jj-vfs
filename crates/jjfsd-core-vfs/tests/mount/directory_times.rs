@@ -68,7 +68,7 @@ fn times(dir: &Path) -> (SystemTime, SystemTime) {
 /// Ends it with a signal or with `kill -9`. Nothing looks at the mount, unlike
 /// in [`crate::subject::stop_with`]: a look would store the times. What the
 /// stop leaves behind is not what these tests are about.
-fn end(which: Which, mut jjfsd: Jjfsd, is_killed: bool) {
+pub fn end(which: Which, mut jjfsd: Jjfsd, is_killed: bool) {
     match which {
         _ if is_killed => kill(jjfsd),
         Which::Legacy => end_default(jjfsd),

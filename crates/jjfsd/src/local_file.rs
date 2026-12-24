@@ -278,8 +278,9 @@ pub struct LocalFile {
     /// The times shown when the file was last offered, while it is held: a
     /// held file never shows earlier ones.
     pub(crate) floor: Option<(SystemTime, SystemTime, SystemTime)>,
-    /// Where a lent data file is set aside (`lost-`).
-    pub(crate) aside: Option<crate::overlay::LostDir>,
+    /// Where a lent data file is set aside (`lost-`). In a box, as few files
+    /// are lent and there can be very many.
+    pub(crate) aside: Option<Box<crate::overlay::LostDir>>,
 }
 
 impl LocalFile {
@@ -844,8 +845,10 @@ impl LocalFile {
     /// shows the same time of the change. Setting it costs about as much as a
     /// small write, so a time that nobody asks for is left to the kernel.
     pub(crate) fn shown_attr(&mut self, clock: &dyn Clock) -> VfsResult<BackendAttr> {
-        self.keep_time(clock);
-        let mut attr = self.dirty_attr(clock)?;
+        let mut attr = match self.keep_time(clock) {
+            Some(metadata) if self.held.is_none() => self.attr_of(clock, Some(&metadata)),
+            _ => self.dirty_attr(clock)?,
+        };
         if self.overlay_ino.is_some() {
             // It shows the times of its bytes file, which can be a changed one
             // that a restart brought back.
@@ -861,16 +864,18 @@ impl LocalFile {
     }
 
     /// Sets the time that the file shows on its bytes file, unless it is there.
-    /// Best effort: the change is made, whatever comes of this.
-    pub(crate) fn keep_time(&mut self, clock: &dyn Clock) {
+    /// Best effort: the change is made, whatever comes of this. Returns what
+    /// the bytes file is like then, if it was looked at.
+    pub(crate) fn keep_time(&mut self, clock: &dyn Clock) -> Option<fs::Metadata> {
         if self.local.kept || !self.is_dirty() || self.overlay_ino.is_some() {
-            return;
+            return None;
         }
         match self.open_staging_for_write() {
             Ok(bytes) => self.keep_time_in(clock, &bytes),
             Err(error) => {
                 tracing::warn!("cannot keep the time of a file for a restart: {error}");
                 self.local.kept = true;
+                None
             }
         }
     }
@@ -878,9 +883,9 @@ impl LocalFile {
     /// Sets the time that the file shows on `bytes`, its bytes file. The one
     /// that the kernel gives it there is of a coarser clock, so some ms older.
     /// An ignored file shows that one, so it needs nothing.
-    fn keep_time_in(&mut self, clock: &dyn Clock, bytes: &fs::File) {
+    fn keep_time_in(&mut self, clock: &dyn Clock, bytes: &fs::File) -> Option<fs::Metadata> {
         if self.overlay_ino.is_some() {
-            return;
+            return None;
         }
         // Once for each change, even if it fails.
         self.local.kept = true;
@@ -890,12 +895,12 @@ impl LocalFile {
             .mtime
             .unwrap_or_else(|| *time.get_or_insert_with(|| clock.now()));
         let kept = bytes.set_modified(shown).and_then(|()| bytes.metadata());
-        match kept {
+        match &kept {
             // The ctime is now the time of this call, so it is not shown. But
             // if what a restart shows is earlier than ours, by the clock tick,
             // it would be a time before the one that was seen.
             Ok(metadata) => {
-                let kept = ctime_of(&metadata);
+                let kept = ctime_of(metadata);
                 // If a program has set an older `mtime`, that does not help a
                 // restart. But until then no time goes back.
                 let shown = ctime_after_restart(shown, kept).max(self.local.seen.unwrap_or(kept));
@@ -908,6 +913,7 @@ impl LocalFile {
             }
             Err(error) => tracing::warn!("cannot keep the time of a file for a restart: {error}"),
         }
+        kept.ok()
     }
 
     /// Whether a `setattr` changes what jj records, so that the file becomes
@@ -1153,11 +1159,16 @@ impl LocalFile {
             Err(error) if error.kind() == io::ErrorKind::NotFound && self.local.unwritten => None,
             Err(error) => return Err(self.staging_error(error)),
         };
-        let size = metadata.as_ref().map_or(0, fs::Metadata::len);
+        Ok(self.attr_of(clock, metadata.as_ref()))
+    }
+
+    /// The attributes of a changed file that is not held, whose bytes file has
+    /// `metadata`; `None` if it was not written yet.
+    fn attr_of(&mut self, clock: &dyn Clock, metadata: Option<&fs::Metadata>) -> BackendAttr {
+        let size = metadata.map_or(0, fs::Metadata::len);
         // A file made as an overlay file shows the times of its bytes file,
         // which a restart keeps; any other shows the times jjfsd recorded.
         let from_file = metadata
-            .as_ref()
             .filter(|_| self.overlay_ino.is_some())
             .and_then(|metadata| {
                 let ctime = u32::try_from(metadata.ctime_nsec()).ok().and_then(|nanos| {
@@ -1172,7 +1183,7 @@ impl LocalFile {
                 .local
                 .perm
                 .unwrap_or(if self.executable { 0o755 } else { 0o644 });
-            return Ok(BackendAttr {
+            return BackendAttr {
                 size,
                 blksize: 4096,
                 atime: self.local.atime.unwrap_or(atime),
@@ -1180,7 +1191,7 @@ impl LocalFile {
                 ctime: self.local.ctime.or(ctime).unwrap_or(mtime),
                 perm,
                 kind: FileType::RegularFile,
-            });
+            };
         }
         let fallback = *self.time.get_or_insert_with(|| clock.now());
         let mtime = self.local.mtime.unwrap_or(fallback);
@@ -1188,7 +1199,7 @@ impl LocalFile {
             .local
             .perm
             .unwrap_or(if self.executable { 0o755 } else { 0o644 });
-        Ok(BackendAttr {
+        BackendAttr {
             size,
             blksize: 4096,
             atime: self.local.atime.unwrap_or(mtime),
@@ -1196,7 +1207,7 @@ impl LocalFile {
             ctime: self.local.ctime.unwrap_or(mtime),
             perm,
             kind: FileType::RegularFile,
-        })
+        }
     }
 
     /// Pins a dirty file's content for an upload outside the store lock: a
@@ -1387,7 +1398,7 @@ impl LocalFile {
         // mapping made then outlives jjfsd: assume it did, but only if that
         // state directory ever lent anything.
         file.lent = lent;
-        file.aside = Some(aside);
+        file.aside = Some(Box::new(aside));
         file
     }
 

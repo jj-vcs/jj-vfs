@@ -245,7 +245,15 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
             Which::Legacy => start(&place, &server),
             Which::CoreVfs => place.start(Which::Legacy, &server),
         };
-        assert_eq!(shown(&place), after, "{which:?}");
+        let mut expected = after.clone();
+        if which == Which::CoreVfs {
+            // The default one does not know the mode that ours keeps of it.
+            let dir = expected.iter_mut().find(|(path, ..)| path == "dir");
+            let mode = &mut dir.unwrap().1;
+            assert_eq!(*mode & 0o7777, 0o1777);
+            *mode = *mode & !0o7777 | 0o755;
+        }
+        assert_eq!(shown(&place), expected, "{which:?}");
         kill(other);
         seen.push((text, now, after));
     }
@@ -261,6 +269,7 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
         "src/run",
         "target/o",
         "src/a.tmp",
+        "dir",
         "dir/below",
         "dir/below/x",
         "soft",

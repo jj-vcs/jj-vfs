@@ -379,7 +379,7 @@ impl JjFile {
             });
             self.file.floor = shown;
             self.file.lent = true;
-            self.file.aside = Some(overlay.lost_dir());
+            self.file.aside = Some(Box::new(overlay.lost_dir()));
             self.file.local.unwritten = false;
             self.file.held = Some(file);
         }

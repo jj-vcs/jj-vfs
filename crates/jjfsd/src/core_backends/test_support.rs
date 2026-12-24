@@ -57,6 +57,7 @@ use crate::content::HoldSlots;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 use crate::marker_tree::MarkerConfig;
+use crate::overlay::Overlay;
 
 /// Far longer than anything takes that does not wait for a held call.
 pub const SOON: Duration = Duration::from_secs(20);
@@ -316,14 +317,37 @@ pub fn tree_fixture_with(
     f
 }
 
+/// A workspace with the changes in `overlay`, whose root is the tree that
+/// `entries` makes.
+pub fn changed_fixture(
+    overlay: &Arc<Overlay>,
+    entries: impl FnOnce(&FakeCas) -> Vec<TreeEntry>,
+) -> Fixture {
+    let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+    let owner = UserContext::new(1000, 1000);
+    let states = InodeStates::with_changes(store.clone(), overlay.clone(), owner);
+    let f = over(Arc::new(RealClock), store, states);
+    let root = TreeDirectory {
+        tree_id: f.daemon.fake.insert_tree(entries(&f.daemon.fake)),
+        origin_path: String::new(),
+    };
+    f.states.publish_root(root, None, &f.op.user).unwrap();
+    f
+}
+
 fn rootless(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fixture {
+    let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+    let states = InodeStates::new(store.clone(), times);
+    over(clock, store, states)
+}
+
+fn over(clock: Arc<dyn Clock>, store: Arc<InodeStore>, states: Arc<InodeStates>) -> Fixture {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
     let op = OpContext::new(UserContext::new(1000, 1000));
-    let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
     let daemon = Arc::new(Daemon {
         fake: FakeCas::new(),
         meanwhile: Mutex::default(),
@@ -338,7 +362,6 @@ fn rootless(clock: Arc<dyn Clock>, times: Option<Arc<CleanTimes>>) -> Fixture {
         Arc::new(Extensions::empty()),
         Arc::new(FsObservers::empty()),
     );
-    let states = InodeStates::new(store.clone(), times);
     let slots = HoldSlots::new(4);
     let source = ObjectSource::new(
         daemon.clone(),

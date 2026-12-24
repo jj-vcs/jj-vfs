@@ -11,7 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-//! Opens a committed tree as a [`Workspace`], for reading only.
+//! Opens a committed tree as a [`Workspace`], alone or with the changes that a
+//! state directory has.
 //!
 //! * **For every transport.** The FUSE binary and a caller without a mount open
 //!   a tree with the same function, so they read it the same way.
@@ -46,6 +47,7 @@ use crate::cas::WorkspaceRef;
 use crate::clean_times::CleanTimes;
 use crate::content::HoldSlots;
 use crate::marker::MarkerConfig;
+use crate::overlay::Overlay;
 use crate::overlay::default_max_held_files;
 
 /// A committed tree to serve.
@@ -67,14 +69,41 @@ impl CommittedTree {
     /// the last answer.
     pub fn open(self, runtime: &tokio::runtime::Handle) -> VfsResult<Arc<Workspace>> {
         let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+        let states = InodeStates::new(store.clone(), self.times.clone());
+        self.open_with(states, store, runtime)
+    }
+
+    /// The same with what an earlier jjfsd left in `overlay`, whose times it
+    /// shows instead of `times`. If there is anything, it is announced: it may
+    /// be a change, which only a snapshot can tell. Call
+    /// [`Workspace::restore_links`] before serving it.
+    pub fn open_with_changes(
+        self,
+        overlay: Arc<Overlay>,
+        runtime: &tokio::runtime::Handle,
+    ) -> VfsResult<Arc<Workspace>> {
+        let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+        let states = InodeStates::with_changes(store.clone(), overlay.clone(), self.owner);
+        let workspace = self.open_with(states, store, runtime)?;
+        if overlay.has_restored_pending() {
+            overlay.reannounce();
+        }
+        Ok(workspace)
+    }
+
+    fn open_with(
+        self,
+        states: Arc<InodeStates>,
+        store: Arc<InodeStore>,
+        runtime: &tokio::runtime::Handle,
+    ) -> VfsResult<Arc<Workspace>> {
         let core = VfsCore::new(
             runtime.clone(),
             Arc::new(RealClock),
-            store.clone(),
+            store,
             Arc::new(Extensions::empty()),
             Arc::new(FsObservers::empty()),
         );
-        let states = InodeStates::new(store, self.times);
         states.publish_root(
             TreeDirectory {
                 tree_id: self.root,

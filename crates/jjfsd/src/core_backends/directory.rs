@@ -34,11 +34,15 @@
 //!   it is given. The listing never changes while this state has it, so none is
 //!   skipped or comes twice. Once names can come and go, an entry has to keep
 //!   its place: a new one goes to the end, and a removed one leaves a gap.
-//! * Read-only: every change fails with `EROFS`.
+//! * **Directories without a tree** are made here or by an earlier jjfsd, and
+//!   have their listing from the start. What an earlier jjfsd left in one that
+//!   has a tree is there when its listing first shows (see [`super::restore`]).
+//! * Every change fails with `EROFS`.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -56,16 +60,19 @@ use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::user_context::UserContext;
+use core_vfs_reimpl::types::INodeNo;
 
 use super::Missing;
 use super::NotLocal;
 use super::file::TreeFile;
+use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
 use super::inode_states::Registration;
 use super::inode_states::TreeNode;
 use super::order::NodeGuard;
 use super::order::NodeState;
 use super::read_only;
+use super::restore::restore;
 use super::symlink::TreeSymlink;
 use super::workspace::ObjectSource;
 use crate::cas::TreeEntry;
@@ -132,7 +139,8 @@ pub struct DirectoryState {
 }
 
 struct Inner {
-    tree: TreeDirectory,
+    /// `None`: no tree has it.
+    tree: Option<TreeDirectory>,
     /// Counts the replacements of `tree`, as for a file.
     version: u64,
     /// The `.jj` of the root. No tree entry of that name shows there, with a
@@ -145,6 +153,7 @@ struct Inner {
     time: Option<SystemTime>,
     /// The time that is stored for after a restart.
     recorded: Option<SystemTime>,
+    mode: u16,
 }
 
 enum Listing {
@@ -152,9 +161,13 @@ enum Listing {
     Loaded(Children),
     /// The last read failed, and that stands until then.
     Failed(VfsError, Instant),
+    /// Some of what an earlier jjfsd left here may be missing, for good.
+    Broken,
 }
 
-struct Children {
+/// The entries of a directory, in the order they are listed in.
+#[derive(Default)]
+pub(super) struct Children {
     entries: Vec<Child>,
     /// The place of each name in `entries`.
     places: HashMap<String, usize>,
@@ -164,7 +177,8 @@ struct Child {
     name: String,
     ino: InodeId,
     kind: FileType,
-    /// What the inode is made from; `None` for the marker.
+    /// What the inode is made from; `None` for the marker, and for what is not
+    /// as in the tree.
     entry: Option<TreeEntryKind>,
     /// Reserves the number until the first lookup makes the inode, which has
     /// it from then on.
@@ -219,6 +233,37 @@ impl Children {
         Ok(children)
     }
 
+    /// Whether anything has the name.
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.places.contains_key(name)
+    }
+
+    /// What the tree has under `name`. Not the marker, whatever the tree has.
+    pub(super) fn tree_kind(&self, name: &str) -> Option<FileType> {
+        let child = self.entries.get(*self.places.get(name)?)?;
+        child.entry.as_ref().map(|_| child.kind)
+    }
+
+    /// Adds the inode `ino`, which the store has, under a name that is free.
+    pub(super) fn add(&mut self, name: String, ino: InodeId, kind: FileType) {
+        self.places.insert(name.clone(), self.entries.len());
+        self.entries.push(Child {
+            name,
+            ino,
+            kind,
+            entry: None,
+            reserved: None,
+        });
+    }
+
+    /// Makes the tree entry `name` one of `kind` that is not as in the tree,
+    /// and returns the number it had. The caller publishes the inode under it.
+    pub(super) fn replace(&mut self, name: &str, kind: FileType) -> Option<Registration> {
+        let child = self.get_mut(OsStr::new(name))?;
+        (child.kind, child.entry) = (kind, None);
+        child.reserved.take()
+    }
+
     fn get_mut(&mut self, name: &OsStr) -> Option<&mut Child> {
         // A name that is not UTF-8 is in no tree.
         let place = *self.places.get(name.to_str()?)?;
@@ -229,6 +274,21 @@ impl Children {
 impl DirectoryState {
     /// `time` is the one that the directory showed before a restart, if any.
     pub(super) fn new(tree: TreeDirectory, time: Option<SystemTime>) -> Self {
+        Self::with(Some(tree), Listing::Cold, time, 0o755)
+    }
+
+    /// A directory that no tree has. It shows the clock, as one that was just
+    /// made.
+    pub(super) fn local(children: Children, mode: u16) -> Self {
+        Self::with(None, Listing::Loaded(children), None, mode)
+    }
+
+    fn with(
+        tree: Option<TreeDirectory>,
+        listing: Listing,
+        time: Option<SystemTime>,
+        mode: u16,
+    ) -> Self {
         Self {
             inner: NodeState::new(
                 "directory",
@@ -236,10 +296,11 @@ impl DirectoryState {
                     tree,
                     version: 0,
                     marker: None,
-                    listing: Listing::Cold,
+                    listing,
                     fetching: Arc::default(),
                     time,
                     recorded: time,
+                    mode,
                 },
             ),
         }
@@ -257,6 +318,10 @@ impl DirectoryState {
         match &self.lock()?.listing {
             Listing::Loaded(_) => Ok(false),
             Listing::Failed(error, until) if Instant::now() < *until => Err(error.clone()),
+            Listing::Broken => Err(VfsError::eio(
+                "a directory did not get back all that the state directory has for it; the next \
+                 start tries again",
+            )),
             Listing::Cold | Listing::Failed(..) => Ok(true),
         }
     }
@@ -273,6 +338,7 @@ impl DirectoryState {
         ino: InodeId,
         states: &Arc<InodeStates>,
         source: &ObjectSource,
+        guard: &WorkspaceGuard,
     ) -> VfsResult<()> {
         let fetching = Arc::clone(&self.lock()?.fetching);
         let _alone = source.alone(&fetching)?;
@@ -285,10 +351,13 @@ impl DirectoryState {
                 // Of another tree, whose reads wait for each other.
                 return Ok(());
             }
-            (inner.tree.clone(), inner.version, inner.marker)
+            let Some(tree) = inner.tree.clone() else {
+                return Ok(());
+            };
+            (tree, inner.version, inner.marker)
         };
-        // Before the guard, so that it is dropped after it: numbers that go
-        // back take the lock of the table.
+        // Before the lock below, so that it is dropped after it: numbers that
+        // go back take the lock of the table.
         let loaded = source
             .fetch(read_whole_tree(
                 &*source.cas,
@@ -300,19 +369,60 @@ impl DirectoryState {
         if let Ok(children) = &loaded {
             states.forget_other_times(&tree.origin_path, children.places.keys());
         }
+        let error = match loaded {
+            Ok(children) => return self.show(ino, version, children, states, guard),
+            Err(error) => error,
+        };
         let mut inner = self.lock()?;
         if inner.version != version {
             return Ok(());
         }
-        match loaded {
-            Ok(children) => inner.listing = Listing::Loaded(children),
-            Err(error) => {
-                // A cancelled read says nothing about the tree.
-                if error.kind() != VfsErrorKind::Cancelled {
-                    inner.listing = Listing::Failed(error.clone(), Instant::now() + FAILURE_HOLD);
+        // A cancelled read says nothing about the tree.
+        if error.kind() != VfsErrorKind::Cancelled {
+            inner.listing = Listing::Failed(error.clone(), Instant::now() + FAILURE_HOLD);
+        }
+        Err(error)
+    }
+
+    /// Lists `children`, which were read for `version`, and what an earlier
+    /// jjfsd left here.
+    fn show(
+        &self,
+        ino: InodeId,
+        version: u64,
+        mut children: Children,
+        states: &Arc<InodeStates>,
+        guard: &WorkspaceGuard,
+    ) -> VfsResult<()> {
+        // Nothing comes to what waits, so once it is empty it stays empty.
+        if let Some(overlay) = states.overlay()
+            && overlay.has_restored_pending()
+        {
+            let _alone = guard.exclusive();
+            let path = overlay.classifier().dir_path(INodeNo::from(ino));
+            let path = path.ok_or_else(|| VfsError::internal("a directory has no path"))?;
+            {
+                let mut inner = self.lock()?;
+                if inner.version != version {
+                    return Ok(());
                 }
+                // Until all is here, also if this panics.
+                inner.listing = Listing::Broken;
+            }
+            // What was taken and did not come back is in the index alone, so it
+            // must not be rewritten from memory any more.
+            let index = ManuallyDrop::new(overlay.index_busy());
+            if let Err(error) = restore(states, overlay, ino, path, &mut children) {
+                tracing::error!("cannot bring back what the state directory has: {error}");
                 return Err(error);
             }
+            drop(ManuallyDrop::into_inner(index));
+            self.lock()?.listing = Listing::Loaded(children);
+            return Ok(());
+        }
+        let mut inner = self.lock()?;
+        if inner.version == version {
+            inner.listing = Listing::Loaded(children);
         }
         Ok(())
     }
@@ -335,7 +445,7 @@ impl DirectoryState {
         let Some(time) = inner.time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
-        Ok(Some((inner.tree.clone(), time)))
+        Ok(inner.tree.clone().map(|tree| (tree, time)))
     }
 
     /// `time` is stored now.
@@ -349,7 +459,7 @@ impl DirectoryState {
     pub(super) fn replace(&self, tree: TreeDirectory) {
         let mut inner = self.lock().unwrap();
         assert!(!matches!(inner.listing, Listing::Loaded(_)));
-        inner.tree = tree;
+        inner.tree = Some(tree);
         inner.version += 1;
         inner.listing = Listing::Cold;
         inner.fetching = Arc::default();
@@ -391,11 +501,10 @@ impl DirectoryBinding {
     fn children<'a>(&self, inner: &'a mut Inner) -> VfsResult<&'a mut Children> {
         match &mut inner.listing {
             Listing::Loaded(children) => Ok(children),
-            Listing::Cold | Listing::Failed(..) => Err(NotLocal::error(
-                self.ino(),
-                Missing::Listing,
-                &inner.tree.origin_path,
-            )),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => {
+                let path = inner.tree.as_ref().map_or("", |tree| &tree.origin_path);
+                Err(NotLocal::error(self.ino(), Missing::Listing, path))
+            }
         }
     }
 }
@@ -438,11 +547,17 @@ impl DirectoryBackend for DirectoryBinding {
                 child.ino = ino;
                 child.entry.clone()
             });
-            // Never: the core holds the lock of this inode, and a listing
-            // stays.
-            let entry = entry.ok_or_else(|| VfsError::internal("an entry is gone"))?;
-            inner.tree.child(&name.to_string_lossy(), entry)
+            // Never: the core holds the lock of this inode, a listing stays,
+            // and what is not as in the tree stays in the store.
+            let (Some(entry), Some(tree)) = (entry, &inner.tree) else {
+                return Err(VfsError::internal("an entry is gone"));
+            };
+            tree.child(&name.to_string_lossy(), entry)
         };
+        if let (TreeNode::Directory(_), Some(overlay)) = (&node, states.overlay()) {
+            let (ino, parent) = (INodeNo::from(ino), INodeNo::from(self.ino()));
+            overlay.classifier().link_dir(ino, parent, name.to_owned());
+        }
         states
             .staged(self.ino(), registration, node)
             .publish(&self.owner);
@@ -549,7 +664,7 @@ impl DirectoryBackend for DirectoryBinding {
             atime: time,
             mtime: time,
             ctime: time,
-            perm: 0o755,
+            perm: inner.mode,
             kind: FileType::Directory,
         })
     }

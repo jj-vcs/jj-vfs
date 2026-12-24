@@ -1134,6 +1134,18 @@ impl LocalFile {
         file
     }
 
+    /// Shows the times of the bytes file, which an earlier jjfsd has written.
+    /// As the time of the last access it shows the `mtime`, like any changed
+    /// file for which nobody has set one.
+    pub(crate) fn take_times_of_bytes(&mut self) -> VfsResult<()> {
+        let metadata = fs::metadata(self.staging_path()?);
+        let metadata = metadata.map_err(|error| self.staging_error(error))?;
+        // `None` on a file system without that time.
+        self.local.mtime = metadata.modified().ok();
+        self.local.ctime = Some(ctime_of(&metadata));
+        Ok(())
+    }
+
     /// How the index records this file once its bytes are at `target` (see
     /// [`Self::demote_to_overlay`]), for the line written before the move.
     pub fn overlay_entry(&self, target: &Path) -> Persist {

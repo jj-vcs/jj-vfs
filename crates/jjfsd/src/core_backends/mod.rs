@@ -27,12 +27,16 @@
 //!   with `Aborted` and says what it lacks (`NotLocal`). [`Workspace`], the way
 //!   in for every transport, fetches that with no lock held and calls the core
 //!   again.
+//! * **Changes made here** are in an [`crate::overlay::Overlay`], in the format
+//!   that the default jjfsd has, so each can go on after the other. [`restore`]
+//!   brings back what is there. Nothing here makes a change yet.
 //! * **Lock order:** the workspace's guard (see [`guard`]), inodes by ascending
 //!   number, then the state of one node (see [`order`], which checks it). The
 //!   store's shard locks and the lock of [`InodeStates`] are taken for one map
 //!   access each: the first may be held when the second is taken, never the
-//!   other way round. Under a node's state lock there is no I/O but closing a
-//!   file, no call to jj-daemon, no other lock and no call into the core.
+//!   other way round. Under a node's state lock there is no I/O but on the
+//!   node's own file in the state directory and closing a file, no call to
+//!   jj-daemon, no other lock and no call into the core.
 
 mod committed_tree;
 mod directory;
@@ -41,6 +45,7 @@ mod guard;
 mod inode_states;
 mod marker;
 mod order;
+mod restore;
 mod symlink;
 #[cfg(test)]
 mod test_support;

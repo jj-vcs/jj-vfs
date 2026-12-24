@@ -33,9 +33,9 @@ use crate::subject::Subject;
 
 const SCRIPT: &[u8] = b"#!/bin/sh\necho hi\n";
 
-/// More than the kernel reads at once, so that some of its reads reach the
-/// file system at a non-zero offset.
-const LENGTH: usize = 300_000;
+/// More than the kernel reads at once (up to 1 MiB, 256 pages), so that some of
+/// its reads reach the file system at a non-zero offset.
+const LENGTH: usize = 1_200_000;
 
 fn pattern() -> Vec<u8> {
     (0..LENGTH).map(|i| (i % 251) as u8).collect()

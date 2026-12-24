@@ -31,8 +31,8 @@ use crate::observe;
 use crate::observe::Node;
 use crate::subject::Subject;
 
-/// More than the kernel reads at once, so that some of its reads reach the
-/// file system at a non-zero offset.
+/// Long enough that a read at 200,000, done first, is past anything the kernel
+/// has read yet, so that it reaches the file system at a non-zero offset.
 const LENGTH: usize = 300_000;
 
 fn pattern() -> Vec<u8> {

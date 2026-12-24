@@ -28,6 +28,7 @@
 //!   `Control` stream (see [`crate::control::ControlOptions`]), and a signal
 //!   ends that wait. An unmount from outside is noticed within 500 ms.
 
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -175,19 +176,25 @@ fn default_state_dir(workspace: &WorkspaceRef) -> VfsResult<PathBuf> {
 /// Whether `mountpoint` is listed in `/proc/self/mountinfo`. That goes by path,
 /// so a mount of someone else there counts, too.
 pub fn is_mounted(mountpoint: &Path) -> bool {
-    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return true;
-    };
+    // As bytes: any mount of the machine may have a path that is not UTF-8.
+    std::fs::read("/proc/self/mountinfo").map_or(true, |mounts| lists_mount(&mounts, mountpoint))
+}
+
+fn lists_mount(mountinfo: &[u8], mountpoint: &Path) -> bool {
     // mountinfo escapes space, tab, newline and backslash as octal.
-    let wanted = mountpoint
-        .to_string_lossy()
-        .replace('\\', "\\134")
-        .replace(' ', "\\040")
-        .replace('\t', "\\011")
-        .replace('\n', "\\012");
+    let mut wanted = Vec::new();
+    for byte in mountpoint.as_os_str().as_bytes() {
+        match byte {
+            b'\\' => wanted.extend_from_slice(b"\\134"),
+            b' ' => wanted.extend_from_slice(b"\\040"),
+            b'\t' => wanted.extend_from_slice(b"\\011"),
+            b'\n' => wanted.extend_from_slice(b"\\012"),
+            _ => wanted.push(*byte),
+        }
+    }
     mountinfo
-        .lines()
-        .any(|line| line.split(' ').nth(4) == Some(wanted.as_str()))
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.split(|byte| *byte == b' ').nth(4) == Some(wanted.as_slice()))
 }
 
 /// A repository id or workspace name becomes a path component of the state
@@ -333,5 +340,25 @@ pub async fn wait_for_exit(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    /// A mount of somebody else says nothing about ours, whatever its path.
+    #[test]
+    fn a_mount_is_found_next_to_one_whose_path_is_not_utf8() {
+        let mounts = b"40 1 0:30 / /mnt/\xff rw - tmpfs x rw\n\
+                       41 1 0:31 / /mnt/a\\040b\\134\\011\\012c rw - fuse x rw\n";
+        let listed = |path: &[u8]| lists_mount(mounts, Path::new(OsStr::from_bytes(path)));
+        assert!(listed(b"/mnt/a b\\\t\nc"));
+        assert!(listed(b"/mnt/\xff"));
+        assert!(!listed(b"/mnt/\xfe"));
+        assert!(!listed("/mnt/\u{fffd}".as_bytes()));
+        assert!(!listed(b"/mnt"));
     }
 }

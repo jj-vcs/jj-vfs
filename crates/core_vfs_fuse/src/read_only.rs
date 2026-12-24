@@ -274,6 +274,9 @@ impl<F: ReadOperations> ReadOnly<F> {
     /// for as long as it has room. The `can_cache` of an answer does not count,
     /// since it is about changes.
     ///
+    /// Use both: with the timeouts of another configuration the kernel still
+    /// asks for each name.
+    ///
     /// [`SessionConfig::unchanging`]: crate::SessionConfig::unchanging
     pub fn unchanging(fs: F, limits: WaitLimits) -> Self {
         Self {

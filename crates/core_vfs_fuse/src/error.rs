@@ -89,3 +89,7 @@ pub fn reply_errno(op: &str, error: &VfsError) -> Errno {
     }
     Errno::from_i32(errno)
 }
+
+#[cfg(test)]
+#[path = "tests/error_test.rs"]
+mod error_test;

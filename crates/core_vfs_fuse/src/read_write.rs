@@ -61,7 +61,7 @@ use crate::pending::WaitLimits;
 use crate::read_only::ReadOnly;
 use crate::read_only::ReadOperations;
 use crate::read_only::changes;
-use crate::read_only::no_totals;
+use crate::read_only::plenty_of_room;
 use crate::read_only::read_only;
 use crate::read_only::send_empty;
 use crate::reply::AttrReply;
@@ -237,9 +237,9 @@ pub trait WriteOperations: ReadOperations {
     /// The same for the names in a directory.
     fn fsyncdir(&self, op: &OpContext, ino: InodeId, fh: FileHandle, datasync: bool) -> Answer<()>;
 
-    /// The default knows no sizes, and `df` shows none.
+    /// The default knows no sizes, and reports plenty of room.
     fn statfs(&self, op: &OpContext, ino: InodeId) -> Answer<Statfs> {
-        Answer::Ready(Ok(no_totals()))
+        Answer::Ready(Ok(plenty_of_room()))
     }
 }
 

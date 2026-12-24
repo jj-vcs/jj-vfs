@@ -620,6 +620,10 @@ impl DirectoryState {
         Ok(())
     }
 
+    pub(super) fn is_unlinked(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.unlinked)
+    }
+
     /// The entry that the directory can be made from again, or `None`; as for a
     /// file. Its listing must be exactly that of the tree, with no inode made
     /// from it: every number is reserved then.

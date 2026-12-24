@@ -1735,6 +1735,26 @@ fn calls_about_other_names_read_an_unreadable_gitignore_again() {
     assert_eq!(snapshot_paths(&m), Vec::<String>::new(), "x.o is ignored");
 }
 
+/// A failure that a call about another name met does not stand for a create
+/// at the entry: that call needs it, and asks again at once.
+#[test]
+fn a_create_at_the_entry_reads_it_again_while_a_failure_stands() {
+    let (m, _, _) = displaced_and_unreadable();
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    // A call about another name: the read fails, and the failure stands.
+    m.ino("a");
+    trees_are_back(&m);
+    let mode = core_vfs_reimpl::types::FileType::RegularFile.to_mode(0o644);
+    assert_eq!(
+        m.fs.mknod(owner(), root, "x.lnk".as_ref(), mode, 0, 0)
+            .map_err(|error| error.errno())
+            .err(),
+        Some(libc::EEXIST),
+        "a create at the entry within the hold"
+    );
+    assert_eq!(m.read("x.lnk"), b"COMMITTED");
+}
+
 /// A later checkout gives the name its entry itself; the read that was still
 /// waiting must not bring the file back once the user deleted it.
 #[test]

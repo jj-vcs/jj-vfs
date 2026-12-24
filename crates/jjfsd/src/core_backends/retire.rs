@@ -456,6 +456,12 @@ impl Workspace {
         }
     }
 
+    /// Whether bytes of removed files are left, for one because the index had
+    /// no room to say that they are removed.
+    pub(super) fn has_bytes_to_delete(&self) -> bool {
+        !self.uses.table().removed.is_empty()
+    }
+
     /// Deletes the bytes of the removed files that are out of the store. Waits
     /// for the disk, so call it without a guard.
     pub(super) fn delete_bytes(&self) {

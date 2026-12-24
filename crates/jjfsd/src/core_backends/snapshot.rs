@@ -86,6 +86,11 @@ impl Workspace {
     /// not on a thread that serves requests.
     pub fn snapshot(self: &Arc<Self>) -> VfsResult<SnapshotOutcome> {
         let overlay = self.changes_here()?;
+        // Changes of ignored files alone cause no walk, which would do it.
+        if overlay.mostly_dead_index() {
+            let _alone = self.guard.exclusive();
+            overlay.compact_index_for(self.has_bytes_to_delete());
+        }
         // Without a walk nothing else may do it for long.
         self.delete_bytes();
         if self.may_skip_the_walk()
@@ -108,6 +113,8 @@ impl Workspace {
             let walked = self.walk_for_snapshot(overlay, &lost, &answers);
             // The walk may have taken the last name of a file.
             self.retire_removed();
+            // On a full disk only the rewritten index has the removals.
+            self.delete_bytes();
             let missed = match walked? {
                 Walked::Taken(taken) => break taken,
                 Walked::Missed(missed) => missed,
@@ -179,7 +186,7 @@ impl Workspace {
             return Ok(Walked::Missed(nodes.into_missed()));
         }
         let start = overlay.begin_snapshot();
-        overlay.compact_index();
+        overlay.compact_index_for(self.has_bytes_to_delete());
         let taken = take(&mut nodes, overlay, start, |nodes| {
             reads.check()?;
             let missed = || VfsError::unavailable("a rule file, a tree or a content is not here");

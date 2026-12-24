@@ -160,6 +160,8 @@ pub(super) struct Inner {
     /// A change of a name panicked. The listing is as before it or as after it,
     /// but what else depends on the name may not fit.
     pub(super) half_changed: bool,
+    /// It was removed, so it is empty for good.
+    pub(super) unlinked: bool,
     /// Held by the one request that reads this tree.
     fetching: Arc<tokio::sync::Mutex<()>>,
     /// Fires when `tree` is replaced.
@@ -391,6 +393,7 @@ impl DirectoryState {
                 Inner {
                     table,
                     half_changed: false,
+                    unlinked: false,
                     tree,
                     version: 0,
                     marker: None,
@@ -581,6 +584,13 @@ impl DirectoryState {
         Ok(())
     }
 
+    /// Its name is gone. Nothing can be made in it, and no time may be stored
+    /// for it any more.
+    pub(super) fn unlink(&self) -> VfsResult<()> {
+        self.lock()?.unlinked = true;
+        Ok(())
+    }
+
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is. None is stored once names have
     /// changed: a restart may bring the listing of the tree back.
@@ -591,7 +601,7 @@ impl DirectoryState {
             return Ok(None);
         };
         let tree = inner.tree.clone();
-        let tree = tree.filter(|_| inner.table.changes().is_empty());
+        let tree = tree.filter(|_| inner.table.changes().is_empty() && !inner.unlinked);
         Ok(tree.map(|tree| (tree, time)))
     }
 
@@ -603,7 +613,9 @@ impl DirectoryState {
         time: SystemTime,
     ) -> VfsResult<bool> {
         let mut inner = self.lock()?;
-        let same = inner.tree.as_ref() == Some(stored) && inner.table.changes().is_empty();
+        let same = inner.tree.as_ref() == Some(stored)
+            && inner.table.changes().is_empty()
+            && !inner.unlinked;
         if same {
             inner.recorded = Some(time);
         }
@@ -805,8 +817,8 @@ impl DirectoryBackend for DirectoryBinding {
         self.change_names(|directory| directory.make_file(name, (mode & 0o7777) as u16))
     }
 
-    fn mkdir(&mut self, _context: &FsContext<'_>, _name: &OsStr, _mode: u32) -> VfsResult<InodeId> {
-        Err(read_only())
+    fn mkdir(&mut self, _context: &FsContext<'_>, name: &OsStr, mode: u32) -> VfsResult<InodeId> {
+        self.change_names(|directory| directory.make_directory(name, (mode & 0o7777) as u16))
     }
 
     fn symlink(

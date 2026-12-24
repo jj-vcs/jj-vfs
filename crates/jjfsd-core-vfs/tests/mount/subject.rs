@@ -464,3 +464,22 @@ pub fn end_with(left: Left, which: Which, place: &Place, server: &Server, jjfsd:
         Which::Legacy => end_default(jjfsd),
     }
 }
+
+/// Compares both answers with the recording `name`, see [`crate::recorded`].
+#[track_caller]
+pub fn both_as_recorded(name: &str, default: &str, ours: &str) {
+    crate::recorded::both_as_recorded("tests/mount/recorded", name, default, ours);
+}
+
+/// What each attempt gave: its errno, or 0.
+pub fn answers(results: &[(impl std::fmt::Display, i32)]) -> String {
+    let results = results.iter();
+    let lines = results.map(|(what, errno)| format!("{what}: {errno}\n"));
+    lines.collect()
+}
+
+/// Bytes as the recordings have them.
+pub fn quoted(bytes: &[u8]) -> String {
+    let text = format!("{:?}", String::from_utf8_lossy(bytes));
+    text.replace(&"\\0".repeat(1000), "(1000 zeros)")
+}

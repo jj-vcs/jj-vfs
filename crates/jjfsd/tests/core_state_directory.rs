@@ -19,6 +19,7 @@
 mod exchange;
 #[path = "core_state_directory/link.rs"]
 mod link;
+mod recorded;
 #[path = "core_state_directory/rename.rs"]
 mod rename;
 #[path = "core_state_directory/rules.rs"]
@@ -58,6 +59,8 @@ use jjfsd::fake_cas::FakeCas;
 use jjfsd::fake_cas::Rpc;
 use jjfsd::overlay::Overlay;
 use jjfsd::settings::Settings;
+use rename::as_recorded;
+use rename::shown_and_lost;
 use tempfile::TempDir;
 use write_support::owner;
 use write_support::workspace;
@@ -357,6 +360,7 @@ fn same_in_both(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> Shown {
 fn what_the_default_jjfsd_left_is_served() {
     let (cas, root, state) = left_by_legacy();
     let shown = same_in_both(&cas, &root, state.path());
+    as_recorded("left", &shown_and_lost(&shown, &[]));
     assert_eq!(shown["target/debug/app.o"].3, b"object code");
     assert_eq!(shown["target/secret"].1, 0o600);
     assert_eq!(shown["target/none"].1, 0o700);
@@ -402,6 +406,12 @@ fn what_was_left_on_another_tree_is_served_or_set_aside_as_before() {
     drop(Target::start(&cas, &root, state.path()).show());
     let set_aside = lost(state.path());
     assert!(set_aside.contains(&b"#!/bin/sh".to_vec()), "{set_aside:?}");
+    // Of a symlink the origins are kept, which name the run.
+    let bytes: Vec<_> = set_aside
+        .into_iter()
+        .filter(|bytes| !bytes.contains(&b'\t'))
+        .collect();
+    as_recorded("left-on-another-tree", &shown_and_lost(&shown, &bytes));
 }
 
 #[test]
@@ -438,11 +448,19 @@ fn a_cut_index_shows_the_same_in_both() {
     let (cas, root, state) = left_by_legacy();
     let index = state.path().join("overlay/index");
     let whole = fs::read(&index).unwrap();
-    let mut shown = Vec::new();
+    let (mut shown, mut text) = (Vec::new(), String::new());
+    // Whole lines for the recording, as their length depends on the run.
+    let lines: Vec<_> = whole.split_inclusive(|byte| *byte == b'\n').collect();
     for tenths in 1..10 {
         fs::write(&index, &whole[..whole.len() * tenths / 10]).unwrap();
         shown.push(same_in_both(&cas, &root, state.path()).len());
+        let kept = lines.len() * tenths / 10;
+        fs::write(&index, lines[..kept].concat()).unwrap();
+        let found = same_in_both(&cas, &root, state.path());
+        text += &format!("# {kept} of {} lines\n", lines.len());
+        text += &shown_and_lost(&found, &[]);
     }
+    as_recorded("left-with-a-cut-index", &text);
     assert!(shown.is_sorted() && shown[0] < shown[8], "{shown:?}");
 }
 
@@ -1727,7 +1745,9 @@ fn a_removed_file_goes_with_its_bytes_once_nobody_can_get_to_it() {
             assert!(!target.is_there(ino), "{path}");
             assert!(target.overlay.take_orphans().is_empty());
             drop(target);
-            same_in_both(&cas, &root, state.path());
+            let shown = same_in_both(&cas, &root, state.path());
+            let back = shown.get(path).map(|(.., bytes)| &bytes[..]);
+            assert_eq!(back, (path == "a.txt").then_some(&b"alpha"[..]), "{path}");
             assert!(lost(state.path()).is_empty());
         }
     }

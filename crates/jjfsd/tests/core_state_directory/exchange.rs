@@ -51,14 +51,20 @@ const OF_THE_TREE: [&str; 5] = ["src/main.rs", "a.txt", "link", "src/deep", "src
 fn every_exchange_is_as_with_the_default_jjfsd_and_survives_a_crash() {
     let (cas, root) = fixture_with_rules(RULES);
     let (mut done, mut refused, mut wrong) = (0, 0, Vec::new());
+    let mut texts = [String::new(), String::new()];
     for a in ENTRIES {
         for b in ENTRIES.into_iter().filter(|b| *b != a) {
             let legacy = Mount::new(cas.clone(), root.clone());
             let state = tempfile::tempdir().unwrap();
             let ours = Target::start(&cas, &root, state.path());
             let mut before = Shown::new();
+            let mixed = OF_THE_TREE.contains(&a) != OF_THE_TREE.contains(&b);
+            // The one difference, on purpose: the default exchanges these.
+            let on_purpose = format!("# {a} <-> {b}: only the default exchanges them\n");
+            let mut sides = texts.iter_mut();
             let seen = [&legacy as &dyn Side, &ours].map(|side| {
                 populate(side);
+                let old = lines(side);
                 before = side.view();
                 let (numbers, changes) = ([a, b].map(|it| side.number(it)), side.changes());
                 let answer = side.mv(a, b, SWAP);
@@ -67,9 +73,16 @@ fn every_exchange_is_as_with_the_default_jjfsd_and_survives_a_crash() {
                 }
                 let shown = side.view();
                 let hidden: Vec<_> = shown.keys().map(|path| side.hidden(path)).collect();
-                (answer, shown, hidden, side.changes() > changes)
+                let changed = side.changes() > changes;
+                let (text, is_ours) = (sides.next().unwrap(), sides.len() == 0);
+                if mixed && answer == if is_ours { libc::EXDEV } else { 0 } {
+                    *text += &on_purpose;
+                } else {
+                    *text += &format!("# {a} <-> {b}: {answer}, a change: {changed}\n");
+                    *text += &difference(&old, &lines(side));
+                }
+                (answer, shown, hidden, changed)
             });
-            let mixed = OF_THE_TREE.contains(&a) != OF_THE_TREE.contains(&b);
             if mixed && seen[0].0 == 0 {
                 refused += 1;
                 if (seen[1].0, &seen[1].1, seen[1].3) != (libc::EXDEV, &before, false) {
@@ -101,9 +114,12 @@ fn every_exchange_is_as_with_the_default_jjfsd_and_survives_a_crash() {
                     wrong.push(format!("{a} <-> {b}: {path} is not there after a crash"));
                 }
             }
-            same_in_both(&cas, &root, state.path());
+            let after = same_in_both(&cas, &root, state.path());
+            let after = after_a_crash(&seen[1].1, &after);
+            texts.iter_mut().for_each(|text| *text += &after);
         }
     }
+    both_as_recorded("exchanges", &texts);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     assert!(done > 80 && refused > 60, "{done}, {refused}");
 }
@@ -373,9 +389,11 @@ fn exchanged_directories_have_their_new_parents_and_rules() {
                 hidden.push((side.hidden(&path), path));
             }
         }
-        (hidden, side.view())
+        let text = ignored(&hidden) + &difference(&Lines::new(), &lines(side));
+        (hidden, side.view(), text)
     });
     assert_eq!(seen[1], seen[0]);
+    both_as_recorded("exchanged-directories", &seen.map(|(.., text)| text));
     for dir in ["newdir/far", "target/sub"] {
         let handle = core_vfs::core_vfs::types::FileHandle::new(0);
         let entries = ours
@@ -395,6 +413,7 @@ fn exchanged_directories_have_their_new_parents_and_rules() {
 #[test]
 fn a_name_of_a_hard_linked_file_is_exchanged_only_where_it_is_ignored() {
     let (cas, root, state) = left_by_legacy();
+    let mut texts = [String::new(), String::new()];
     for (a, b) in [
         ("target/top.o", "target/secret"),
         ("target/top.o", "target/debug/top-again.o"),
@@ -408,14 +427,25 @@ fn a_name_of_a_hard_linked_file_is_exchanged_only_where_it_is_ignored() {
         let legacy = Mount::over(cas.clone(), root.clone(), copy(state.path()));
         let ours = Target::start(&cas, &root, dir.path());
         let before = ours.show();
-        let answers = [legacy.mv(a, b, SWAP), ours.mv(a, b, SWAP)];
+        let mut sides = texts.iter_mut();
+        let answers = [&legacy as &dyn Side, &ours].map(|side| {
+            let old = lines(side);
+            let answer = side.mv(a, b, SWAP);
+            let text = sides.next().unwrap();
+            *text += &format!("# {a} <-> {b}: {answer}\n");
+            *text += &difference(&old, &lines(side));
+            answer
+        });
         assert_eq!(answers[1], answers[0], "{a} <-> {b}");
         assert_eq!(ours.show(), legacy.view(), "{a} <-> {b}");
         if answers[1] != 0 {
             assert_eq!(ours.show(), before, "{a} <-> {b}");
         }
-        same_in_both(&cas, &root, dir.path());
+        let after = same_in_both(&cas, &root, dir.path());
+        let after = after_a_crash(&ours.show(), &after);
+        texts.iter_mut().for_each(|text| *text += &after);
     }
+    both_as_recorded("exchanges-of-hard-links", &texts);
 }
 
 /// Rules count in the directory that the file with them is in now.
@@ -453,6 +483,7 @@ fn rules_that_are_exchanged_count_at_once() {
 /// the same side after the exchange.
 #[test]
 fn exchanged_rules_do_what_they_do_with_the_default_jjfsd() {
+    let mut texts = [String::new(), String::new()];
     for (a, b) in [
         ("newdir/.gitignore", "newdir/in.txt"),
         ("newdir/in.txt", "newdir/.gitignore"),
@@ -498,5 +529,11 @@ fn exchanged_rules_do_what_they_do_with_the_default_jjfsd() {
             (hidden, side.view())
         });
         assert_eq!(seen[1], seen[0], "{a} <-> {b}");
+        let sides = [&legacy as &dyn Side, &ours];
+        for ((text, side), (hidden, _)) in texts.iter_mut().zip(sides).zip(&seen) {
+            let shown = difference(&Lines::new(), &lines(side));
+            *text += &format!("# {a} <-> {b}\n{}{shown}", ignored(hidden));
+        }
     }
+    both_as_recorded("exchanged-rules", &texts);
 }

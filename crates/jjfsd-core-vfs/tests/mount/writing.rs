@@ -39,6 +39,7 @@ use rustix::process::Resource;
 use rustix::process::Signal;
 use rustix::process::kill_process;
 
+use crate::checkouts::lines;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
@@ -49,6 +50,7 @@ use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::end_default;
 use crate::subject::stop_with;
@@ -130,13 +132,14 @@ fn files_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
     let place = with_an_ignored_file();
     let legacy = place.start(Which::Legacy, &server);
     change_files(&place.mount());
-    let expected = shown(&place);
+    let default = lines(&server, &place);
     end_default(legacy);
 
     let place = with_an_ignored_file();
     let ours = start(&place, &server);
     change_files(&place.mount());
-    assert_eq!(shown(&place), expected);
+    let expected = shown(&place);
+    both_as_recorded("files-that-change", &default, &lines(&server, &place));
     kill(ours);
     // The mode of a file that has not changed is only in memory, in both.
     let mut expected = expected;

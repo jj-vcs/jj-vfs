@@ -159,6 +159,77 @@ impl Target {
     }
 }
 
+/// A line for each path.
+pub(super) type Lines = BTreeMap<String, String>;
+
+fn line(path: &str, (kind, mode, links, bytes): &(String, u16, u32, Vec<u8>)) -> String {
+    let bytes = String::from_utf8_lossy(bytes);
+    format!("{path:?} {kind} {mode:o} {links} {bytes:?}")
+}
+
+/// What `side` shows, and what of it is ignored.
+pub(super) fn lines(side: &dyn Side) -> Lines {
+    let shown = side.view().into_iter();
+    let lines = shown.map(|(path, it)| {
+        let ignored = if side.hidden(&path) { ", ignored" } else { "" };
+        let line = line(&path, &it) + ignored;
+        (path, line)
+    });
+    lines.collect()
+}
+
+/// What went, with `-`, and what came, with `+`.
+pub(super) fn difference(before: &Lines, after: &Lines) -> String {
+    let without = |some: &Lines, other: &Lines, sign: &str| {
+        let gone = some
+            .iter()
+            .filter(|(path, it)| other.get(*path) != Some(it));
+        gone.map(|(_, line)| format!("{sign} {line}\n"))
+            .collect::<String>()
+    };
+    without(before, after, "-") + &without(after, before, "+")
+}
+
+/// Compares what [`same_in_both`] found with the recording `name`.
+#[track_caller]
+pub(super) fn as_recorded(name: &str, found: &str) {
+    both_as_recorded(name, &[found.to_owned(), found.to_owned()]);
+}
+
+/// All that a start on `state` shows, and what it sets aside.
+pub(super) fn shown_and_lost(shown: &Shown, lost: &[Vec<u8>]) -> String {
+    let shown = shown.iter().map(|(path, it)| line(path, it) + "\n");
+    let lost = lost.iter().map(|bytes| String::from_utf8_lossy(bytes));
+    let lost = lost.map(|bytes| format!("set aside: {bytes:?}\n"));
+    shown.chain(lost).collect()
+}
+
+/// How the next start differs from what was shown last.
+pub(super) fn after_a_crash(before: &Shown, after: &Shown) -> String {
+    let [before, after] = [before, after].map(|shown| {
+        let lines = shown
+            .iter()
+            .map(|(path, it)| (path.clone(), line(path, it)));
+        lines.collect()
+    });
+    format!("after a crash:\n{}", difference(&before, &after))
+}
+
+/// A line for each path that was made.
+pub(super) fn ignored(made: &[(bool, String)]) -> String {
+    let lines = made.iter();
+    lines
+        .map(|(ignored, path)| format!("{path}: ignored {ignored}\n"))
+        .collect()
+}
+
+/// Compares the answers of both, the default first, with the recording `name`.
+#[track_caller]
+pub(super) fn both_as_recorded(name: &str, [default, ours]: &[String; 2]) {
+    let dir = "tests/core_state_directory/recorded";
+    crate::recorded::both_as_recorded(dir, name, default, ours);
+}
+
 /// Entries of every class. What was made here has its path as its content.
 pub(super) fn populate(side: &dyn Side) {
     for dir in ["target", "target/sub", "newdir", "empty", "target/empty"] {
@@ -229,13 +300,16 @@ fn every_rename_is_as_with_the_default_jjfsd_and_survives_a_crash() {
     let (cas, root) = fixture_with_rules(RULES);
     let mut done = 0;
     let mut wrong = Vec::new();
+    let mut texts = [String::new(), String::new()];
     for from in SOURCES {
         for to in TARGETS.into_iter().filter(|to| *to != from) {
             let legacy = Mount::new(cas.clone(), root.clone());
             let state = tempfile::tempdir().unwrap();
             let ours = Target::start(&cas, &root, state.path());
+            let mut sides = texts.iter_mut();
             let seen = [&legacy as &dyn Side, &ours].map(|side| {
                 populate(side);
+                let old = lines(side);
                 let (number, before) = (side.number(from), side.changes());
                 let answer = side.mv(from, to, PLAIN);
                 if answer == 0 {
@@ -243,7 +317,11 @@ fn every_rename_is_as_with_the_default_jjfsd_and_survives_a_crash() {
                 }
                 let shown = side.view();
                 let hidden: Vec<_> = shown.keys().map(|path| side.hidden(path)).collect();
-                (answer, shown, hidden, side.changes() > before)
+                let changed = side.changes() > before;
+                let text = sides.next().unwrap();
+                *text += &format!("# {from} -> {to}: {answer}, a change: {changed}\n");
+                *text += &difference(&old, &lines(side));
+                (answer, shown, hidden, changed)
             });
             let [theirs, ours_now] = &seen;
             if theirs != ours_now {
@@ -268,9 +346,12 @@ fn every_rename_is_as_with_the_default_jjfsd_and_survives_a_crash() {
                     wrong.push(format!("{from} -> {to}: {bytes:?} was set aside"));
                 }
             }
-            same_in_both(&cas, &root, state.path());
+            let after = same_in_both(&cas, &root, state.path());
+            let after = after_a_crash(&ours_now.1, &after);
+            texts.iter_mut().for_each(|text| *text += &after);
         }
     }
+    both_as_recorded("renames", &texts);
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     assert!(done > 80, "{done}");
 }
@@ -501,6 +582,7 @@ fn a_rule_file_that_moves_takes_its_rules_along() {
         ],
         &[("rules", "src/deep/.gitignore"), ("src/deep", "deep")],
     ];
+    let mut texts = [String::new(), String::new()];
     for moves in moves {
         let legacy = Mount::new(cas.clone(), root.clone());
         let state = tempfile::tempdir().unwrap();
@@ -537,8 +619,13 @@ fn a_rule_file_that_moves_takes_its_rules_along() {
             hidden
         });
         assert_eq!(seen[1], seen[0], "{moves:?}");
-        same_in_both(&cas, &root, copy(state.path()).path());
+        let after = same_in_both(&cas, &root, copy(state.path()).path());
+        let after = after_a_crash(&ours.show(), &after);
+        for (text, seen) in texts.iter_mut().zip(&seen) {
+            *text += &format!("# {moves:?}\n{}{after}", ignored(seen));
+        }
     }
+    both_as_recorded("rule-files-that-move", &texts);
 }
 
 #[test]
@@ -733,6 +820,7 @@ fn a_rename_that_waits_holds_up_nobody() {
 #[test]
 fn a_name_of_a_hard_linked_file_moves_only_where_it_is_ignored() {
     let (cas, root, state) = left_by_legacy();
+    let mut texts = [String::new(), String::new()];
     for (from, to) in [
         ("target/top.o", "target/moved.o"),
         ("target/top.o", "target/secret"),
@@ -751,11 +839,21 @@ fn a_name_of_a_hard_linked_file_moves_only_where_it_is_ignored() {
             copy(state.path()),
         );
         let ours = Target::start(&cas, &root, dir.path());
-        let seen =
-            [&legacy as &dyn Side, &ours].map(|side| (side.mv(from, to, PLAIN), side.view()));
+        let mut sides = texts.iter_mut();
+        let seen = [&legacy as &dyn Side, &ours].map(|side| {
+            let old = lines(side);
+            let answer = side.mv(from, to, PLAIN);
+            let text = sides.next().unwrap();
+            *text += &format!("# {from} -> {to}: {answer}\n");
+            *text += &difference(&old, &lines(side));
+            (answer, side.view())
+        });
         assert_eq!(seen[1], seen[0], "{from} -> {to}");
-        same_in_both(&cas, &root, dir.path());
+        let after = same_in_both(&cas, &root, dir.path());
+        let after = after_a_crash(&seen[1].1, &after);
+        texts.iter_mut().for_each(|text| *text += &after);
     }
+    both_as_recorded("renames-of-hard-links", &texts);
 }
 
 #[test]
@@ -1004,6 +1102,7 @@ fn a_file_renamed_over_that_was_looked_up_can_still_be_opened() {
 #[test]
 fn a_rule_file_that_goes_does_not_judge_what_takes_its_name() {
     let (cas, root) = fixture_with_rules("*.o\n.gitignore\n");
+    let mut texts = [String::new(), String::new()];
     // Rules in `src`, what moves, and whether it is ignored then.
     for (rules, from, to, ignored) in [
         ("*.log\n", "src/.gitignore", "src/rules.log", false),
@@ -1023,8 +1122,14 @@ fn a_rule_file_that_goes_does_not_judge_what_takes_its_name() {
             assert_eq!(side.hidden(to), ignored, "{from} -> {to}");
         }
         assert_eq!(ours.show(), legacy.view(), "{from} -> {to}");
-        same_in_both(&cas, &root, state.path());
+        let after = same_in_both(&cas, &root, state.path());
+        let after = after_a_crash(&ours.show(), &after);
+        for (text, side) in texts.iter_mut().zip([&legacy as &dyn Side, &ours]) {
+            let shown = difference(&Lines::new(), &lines(side));
+            *text += &format!("# {from} -> {to}\n{shown}{after}");
+        }
     }
+    both_as_recorded("rule-files-that-go", &texts);
 }
 
 /// An edit from before the rename. The default jjfsd sets it aside. Both show

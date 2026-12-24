@@ -17,6 +17,10 @@
 //! * **Finished or pending.** An operation answers with a [`Reply`]. It is
 //!   [`Reply::Ready`] when everything it needs is here. Otherwise it is a
 //!   [`Pending`], which the transport runs where a wait does no harm.
+//! * **Under the guard.** Every call of the core holds the workspace's guard
+//!   (see [`super::guard`]), so what takes several steps can shut out all
+//!   others. Nothing else gets at the core. A request holds it for one call,
+//!   and never while it waits for jj-daemon or writes a time.
 //! * **How an operation runs.** It calls the core. A backend that lacks
 //!   something fails at once and says what (see [`super`]). That is fetched
 //!   with no lock held and kept in the state of the node, if the node still has
@@ -86,8 +90,11 @@ use super::file::ContentFetch;
 use super::file::FileState;
 use super::file::Piece;
 use super::file::ReadPlan;
+use super::guard::Guard;
+use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
+use super::order::Held as HeldLock;
 use super::symlink::SymlinkState;
 use super::turns::ContentTurns;
 use crate::cas::CasClient;
@@ -160,6 +167,7 @@ impl ObjectSource {
     /// error says that, and nothing else, so the caller must pass it on, also
     /// if another request has brought meanwhile what this one was for.
     pub(super) fn fetch<T>(&self, fetch: impl Future<Output = T>) -> VfsResult<T> {
+        HeldLock::check_none();
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -244,11 +252,21 @@ pub struct DirectoryEntry {
 
 /// A workspace that is served through one core.
 pub struct Workspace {
-    core: VfsCore,
+    guard: WorkspaceGuard,
+    core: GuardedCore,
     states: Arc<InodeStates>,
     pub(super) source: ObjectSource,
     /// The inode of each open file handle.
     handles: Mutex<HashMap<FileHandle, InodeId>>,
+}
+
+/// The core, for those who hold the guard.
+struct GuardedCore(VfsCore);
+
+impl GuardedCore {
+    fn under(&self, _guard: &impl Guard) -> &VfsCore {
+        &self.0
+    }
 }
 
 /// Something to fetch, and the state that keeps it.
@@ -271,7 +289,8 @@ impl Workspace {
     /// `states` must be of the inode store of `core`.
     pub fn new(core: VfsCore, states: Arc<InodeStates>, source: ObjectSource) -> Arc<Self> {
         Arc::new(Self {
-            core,
+            guard: WorkspaceGuard::default(),
+            core: GuardedCore(core),
             states,
             source,
             handles: Mutex::default(),
@@ -286,7 +305,7 @@ impl Workspace {
     ) -> Reply<LookupResult> {
         let (op, name) = (*op, OsString::from(name));
         self.serve(move |workspace| {
-            let found = workspace.core.lookup(&op, parent, &name)?;
+            let found = workspace.shared(|core| core.lookup(&op, parent, &name))?;
             if let LookupResult::Found(entry) = &found {
                 workspace.states.record_time(entry.attr.ino)?;
             }
@@ -297,7 +316,7 @@ impl Workspace {
     pub fn getattr(self: &Arc<Self>, op: &OpContext, ino: InodeId) -> Reply<AttrResult> {
         let op = *op;
         self.serve(move |workspace| {
-            let attr = workspace.core.getattr(&op, ino)?;
+            let attr = workspace.shared(|core| core.getattr(&op, ino))?;
             workspace.states.record_time(ino)?;
             Ok(attr)
         })
@@ -305,13 +324,15 @@ impl Workspace {
 
     pub fn readlink(self: &Arc<Self>, op: &OpContext, ino: InodeId) -> Reply<OsString> {
         let op = *op;
-        self.serve(move |workspace| workspace.core.readlink(&op, ino))
+        self.serve(move |workspace| workspace.shared(|core| core.readlink(&op, ino)))
     }
 
     pub fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<OpenOutcome> {
-        let opened = self.core.open(op, ino, flags)?;
-        self.handles().insert(opened.fh, ino);
-        Ok(opened)
+        self.shared(|core| {
+            let opened = core.open(op, ino, flags)?;
+            self.handles().insert(opened.fh, ino);
+            Ok(opened)
+        })
     }
 
     /// All the bytes from `offset` on, up to `size` of them: fewer only at the
@@ -326,24 +347,28 @@ impl Workspace {
     ) -> Reply<Vec<u8>> {
         let op = *op;
         self.serve_as(content_kind, Some((ino, fh)), move |workspace| {
-            if !workspace.is_open(ino, fh) {
-                return Err(VfsError::from_errno(libc::EBADF));
-            }
-            workspace.core.read(&op, ino, fh, offset, size)
+            workspace.shared(|core| {
+                if !workspace.is_open(ino, fh) {
+                    return Err(VfsError::from_errno(libc::EBADF));
+                }
+                core.read(&op, ino, fh, offset, size)
+            })
         })
     }
 
     /// The handle is gone here before the core releases it. So for each handle
     /// in the table the file counts an open.
     pub fn release(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
-        {
-            let mut handles = self.handles();
-            if handles.get(&fh) != Some(&ino) {
-                return Err(VfsError::from_errno(libc::EBADF));
+        self.shared(|core| {
+            {
+                let mut handles = self.handles();
+                if handles.get(&fh) != Some(&ino) {
+                    return Err(VfsError::from_errno(libc::EBADF));
+                }
+                handles.remove(&fh);
             }
-            handles.remove(&fh);
-        }
-        self.core.release(op, ino, fh)
+            core.release(op, ino, fh)
+        })
     }
 
     /// Reads the tree of the directory, so that `readdir` finds it here.
@@ -354,7 +379,7 @@ impl Workspace {
         flags: OpenFlags,
     ) -> Reply<OpendirResult> {
         let op = *op;
-        self.serve(move |workspace| workspace.core.opendir(&op, ino, flags))
+        self.serve(move |workspace| workspace.shared(|core| core.opendir(&op, ino, flags)))
     }
 
     /// The entries after `offset`, at most `limit` of them; none at the end.
@@ -382,14 +407,20 @@ impl Workspace {
                 }
                 entries.len() >= limit
             };
-            workspace.core.readdir(&op, ino, fh, offset, &mut take)?;
+            workspace.shared(|core| core.readdir(&op, ino, fh, offset, &mut take))?;
             Ok(entries)
         })
     }
 
     pub fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
         check_directory_handle(fh)?;
-        self.core.releasedir(op, ino, fh)
+        self.shared(|core| core.releasedir(op, ino, fh))
+    }
+
+    /// Calls the core together with others. `call` may not come back here.
+    fn shared<T>(&self, call: impl FnOnce(&VfsCore) -> T) -> T {
+        let guard = self.guard.shared();
+        call(self.core.under(&guard))
     }
 
     /// Every change under the lock is one map operation, so a poisoned lock

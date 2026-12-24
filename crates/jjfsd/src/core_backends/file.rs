@@ -39,8 +39,6 @@
 
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::sync::Weak;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -60,6 +58,8 @@ use core_vfs::core_vfs::types::OpenFlags;
 use super::Missing;
 use super::NotLocal;
 use super::inode_states::Registration;
+use super::order::NodeGuard;
+use super::order::NodeState;
 use super::read_only;
 use super::workspace::ObjectSource;
 use crate::cas::FileId;
@@ -89,7 +89,7 @@ pub struct TreeFile {
 
 /// The state of one file inode.
 pub struct FileState {
-    inner: Mutex<Inner>,
+    inner: NodeState<Inner>,
 }
 
 struct Inner {
@@ -312,19 +312,22 @@ impl FileState {
     /// `time` is the one that the file showed before a restart, if any.
     pub(super) fn new(tree: TreeFile, time: Option<SystemTime>) -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                tree,
-                version: 0,
-                time,
-                recorded: time,
-                opens: 0,
-                pieces: Vec::new(),
-                window: None,
-                content: Arc::new(Content::Unasked),
-                read_end: 0,
-                failed: None,
-                fetching: Arc::default(),
-            }),
+            inner: NodeState::new(
+                "file",
+                Inner {
+                    tree,
+                    version: 0,
+                    time,
+                    recorded: time,
+                    opens: 0,
+                    pieces: Vec::new(),
+                    window: None,
+                    content: Arc::new(Content::Unasked),
+                    read_end: 0,
+                    failed: None,
+                    fetching: Arc::default(),
+                },
+            ),
         }
     }
 
@@ -481,12 +484,8 @@ impl FileState {
         Ok(())
     }
 
-    /// A panic under the lock may have left half a change, so the file fails
-    /// from then on.
-    fn lock(&self) -> VfsResult<MutexGuard<'_, Inner>> {
-        self.inner
-            .lock()
-            .map_err(|_poisoned| VfsError::internal("a file's state was left half-changed"))
+    fn lock(&self) -> VfsResult<NodeGuard<'_, Inner>> {
+        self.inner.lock()
     }
 }
 

@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The conformance test of the default jjfsd against a real jj-daemon, with
-//! this binary as a writable mount.
+//! The tests of `jjfsd` against a fake jj-daemon, with this binary: outages,
+//! refusals, and above all the end.
 
-#[path = "../../jjfsd/tests/conformance.rs"]
-mod conformance;
+#[path = "../../jjfsd/tests/read_binary.rs"]
+mod read_binary;
+#[path = "../../jjfsd/tests/read_daemon.rs"]
+mod read_daemon;

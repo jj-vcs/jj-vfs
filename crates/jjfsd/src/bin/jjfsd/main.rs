@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Entry point of `jjfsd-core-vfs`: serves a jj workspace as a FUSE mount,
-//! through the `core_vfs` dispatcher. Neither it nor the default `jjfsd` falls
-//! back to the other.
+//! Entry point of `jjfsd`: serves a jj workspace as a FUSE mount, through the
+//! `core_vfs` dispatcher.
 //!
-//! * **The options and the start of `jjfsd`**, with a help that says what
-//!   differs ([`command`]). Nothing is mounted before jj-daemon's `Settings`
-//!   have arrived and passed.
-//! * **Which one runs:** `--version` says `dispatcher: core_vfs`, and [`NAME`]
-//!   is the source of the mount and stands in the log.
+//! * **The options** are in [`command`]. Nothing is mounted before jj-daemon's
+//!   `Settings` have arrived and passed.
+//! * **Which one runs:** `--version` says `dispatcher: core_vfs`. The jjfsd of
+//!   before, on `core_vfs_reimpl`, is `jjfsd-legacy`, which only tests use.
 //! * **Changes:** the mount shows what an earlier jjfsd left in the state
 //!   directory, too. Files can change, and files, directories and symlinks can
 //!   be made, removed, renamed and linked. A snapshot reports that, and a
@@ -120,7 +118,7 @@ use crate::kernel::Kernel;
 use crate::mounted::MountedWorkspace;
 
 /// The name of the binary, also the source of its mounts in the mount table.
-const NAME: &str = "jjfsd-core-vfs";
+const NAME: &str = "jjfsd";
 
 /// How many answers of each kind may wait at a time. Each takes a thread, which
 /// starts when it is needed. The library itself lets few reads fetch at once,
@@ -161,8 +159,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The command line of `jjfsd`, so that one that works there works here, as far
-/// as it can. The help says what the options do here.
+/// The command line. Whatever worked with the jjfsd of before still does, as
+/// far as it can. The help says what the options do here.
 fn command() -> clap::Command {
     // clap keeps a `&'static str`; this runs once per process.
     let version: &'static str = version_report::<VfsCore>().leak();
@@ -174,8 +172,8 @@ fn command() -> clap::Command {
             help(
                 arg,
                 "Where the changes are kept until they are in a commit, with the ignored files \
-                 and the file times. Made private (mode 0700). `jjfsd` can use the same one, but \
-                 not at the same time. Default: the same as for `jjfsd`, under `$XDG_STATE_HOME`.",
+                 and the file times. Made private (mode 0700). Default: a directory under \
+                 `$XDG_STATE_HOME`.",
             )
         })
         .mut_arg("shutdown_wait", |arg| {
@@ -194,8 +192,8 @@ fn command() -> clap::Command {
         .mut_arg("no_passthrough", |arg| {
             help(
                 arg,
-                "Changes nothing here: this binary never asks the kernel for FUSE passthrough. \
-                 Taken, as `JJFSD_PASSTHROUGH` is, so that a command line of `jjfsd` works.",
+                "Changes nothing: jjfsd never asks the kernel for FUSE passthrough. Taken, as \
+                 `JJFSD_PASSTHROUGH` is, so that older command lines work.",
             )
         })
         .mut_arg("fuse_threads", |arg| {
@@ -462,7 +460,7 @@ fn serve(
     ended.and(result).map(|_| Stopped::Clean)
 }
 
-/// The end of a mount with local changes. As the default `jjfsd` does it (see
+/// The end of a mount with local changes. As `jjfsd-legacy` does it (see
 /// [`jjfsd::settling`]):
 ///
 /// 1. While the mount and the `Control` stream live, jj-daemon gets time to

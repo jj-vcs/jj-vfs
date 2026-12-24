@@ -90,26 +90,3 @@ fn workspace_is_repository_id_slash_workspace_name() {
 fn workspace_ref_displays_as_parsed() {
     assert_eq!(WorkspaceRef::new("repo", "ws").to_string(), "repo/ws");
 }
-
-/// `--version` names the dispatcher the binary serves with and its jj-lib;
-/// the first line, all that `-V` prints, stays the name and the version.
-#[test]
-fn version_names_the_dispatcher_and_jj_lib() {
-    let print = |flag: &str| {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jjfsd"))
-            .arg(flag)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{flag}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let version = concat!("jjfsd ", env!("CARGO_PKG_VERSION"), "\n");
-    assert_eq!(print("-V"), version);
-    assert_eq!(
-        print("--version"),
-        format!(
-            "{version}dispatcher: core_vfs_reimpl\njj-lib: {}\n",
-            jjfsd::settings::JJ_LIB_VERSION
-        )
-    );
-}

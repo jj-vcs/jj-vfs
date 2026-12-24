@@ -38,11 +38,11 @@ use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
 
-/// The binary under test. The crate of the other one runs this file, too, and
-/// then it is that one, as a writable mount.
+/// The binary under test. The crate of `jjfsd-legacy` runs this file, too,
+/// and then it is that one.
 fn jjfsd() -> Command {
     let ours = option_env!("CARGO_BIN_EXE_jjfsd");
-    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-legacy");
     match (ours, other) {
         (Some(ours), _) => Command::new(ours),
         (None, Some(other)) => Command::new(other),
@@ -623,8 +623,8 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 /// Whether the next start of the binary under test shows new and edited files
-/// at their places again. The default jjfsd moves them to `lost-*`.
-const SHOWS_CHANGES: bool = option_env!("CARGO_BIN_EXE_jjfsd").is_none();
+/// at their places again. `jjfsd-legacy` moves them to `lost-*`.
+const SHOWS_CHANGES: bool = option_env!("CARGO_BIN_EXE_jjfsd").is_some();
 
 /// Where the binary under test keeps the bytes of new and edited files.
 fn bytes_dir(state: &Path) -> std::path::PathBuf {

@@ -2,8 +2,8 @@
 
 ## Summary
 
-Two binaries can serve a workspace: the default jjfsd, built on `core_vfs_reimpl`, and
-jjfsd-core-vfs, built on `core_vfs`, which is to replace it. Both speak the same protocol with
+jjfsd is built on `core_vfs`. Before, it was built on `core_vfs_reimpl`. That one is now
+`jjfsd-legacy`, for tests only, and is called the default here. Both speak the same protocol with
 jj-daemon and use the same state directory, one at a time. Whatever a user or a program can notice
 beyond that is listed here. A difference that is not listed is a fault.
 
@@ -25,7 +25,7 @@ These five matter most to a user:
 
 ## How to read the tables
 
-*Default* is today's jjfsd, *new* is jjfsd-core-vfs. *Why* begins with one of these:
+*Default* is the jjfsd of before, now `jjfsd-legacy`. *New* is `jjfsd`. *Why* begins with one of these:
 
 * **Chosen:** the new behaviour is meant, and the old one was no fault.
 * **Old fault:** the default is wrong there and stays so.
@@ -35,7 +35,7 @@ These five matter most to a user:
 A test is named by module and function. Many run only the new binary. The default's side of those
 rows comes from its code and its own tests.
 
-* Plain names are on real mounts, in [the mount tests](../crates/jjfsd-core-vfs/tests/mount).
+* Plain names are on real mounts, in [the mount tests](../crates/jjfsd/tests/mount).
 * *state:* runs both sets of backends on one state directory, in
   [core_state_directory](../crates/jjfsd/tests/core_state_directory.rs).
 * *unit:* is next to the [backends for core_vfs](../crates/jjfsd/src/core_backends).
@@ -185,8 +185,8 @@ for a name that does not exist.
 | O1 | `--read-only` | Unknown option | Serves the committed tree alone. It does not start on a state directory with local changes or ignored files, and refuses a checkout to another tree | **Chosen** | `command_line::a_mount_takes_changes_unless_it_is_told_only_to_read`, `state_directory::unsaved_changes_of_a_killed_jjfsd_are_refused_and_can_still_be_saved` |
 | O2 | `--no-passthrough` and `JJFSD_PASSTHROUGH` | Turn passthrough off | Accepted, without effect | Follows from P1 | `command_line::both_binaries_take_the_same_options` |
 | O3 | The texts of `--help` | Speak of `staging` and `lost-*` | Say what happens here: the next start shows new and edited files again | Follows from C1 | `command_line::the_help_is_about_this_binary` |
-| O4 | The name in errors, the log and the mount table | `jjfsd` | `jjfsd-core-vfs`. **Changes later:** with the switch it takes the name `jjfsd` | The two have to be told apart until then. Scripts that look for `jjfsd` as the source of a mount don't find it | `command_line::the_version_names_the_dispatcher` |
-| O5 | `--version` | `dispatcher: core_vfs_reimpl` | `dispatcher: core_vfs` | **Chosen:** tells which one runs, also after the switch | The same |
+| O4 | The name in errors, the log and the mount table | `jjfsd` | `jjfsd` | The same since the new one is the `jjfsd` that users run. The two are told apart by O5 | `command_line::the_version_names_the_dispatcher` |
+| O5 | `--version` | `dispatcher: core_vfs_reimpl` | `dispatcher: core_vfs` | **Chosen:** tells which one runs | The same |
 
 ## Protocol with jj-daemon
 

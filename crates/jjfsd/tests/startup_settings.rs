@@ -42,11 +42,11 @@ use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
 
-/// The binary under test. The crate of the other one runs this file, too, and
-/// then it is that one, as a writable mount.
+/// The binary under test. The crate of `jjfsd-legacy` runs this file, too,
+/// and then it is that one.
 fn jjfsd() -> Command {
     let ours = option_env!("CARGO_BIN_EXE_jjfsd");
-    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-legacy");
     match (ours, other) {
         (Some(ours), _) => Command::new(ours),
         (None, Some(other)) => Command::new(other),
@@ -54,9 +54,9 @@ fn jjfsd() -> Command {
     }
 }
 
-/// What the binary under test says of a stop with unsaved changes: the default
-/// jjfsd moves them to `lost-*`, and the other one shows them again.
-const AFTER_A_STOP: &str = if option_env!("CARGO_BIN_EXE_jjfsd").is_some() {
+/// What the binary under test says of a stop with unsaved changes:
+/// `jjfsd-legacy` moves them to `lost-*`, and `jjfsd` shows them again.
+const AFTER_A_STOP: &str = if option_env!("CARGO_BIN_EXE_jjfsd").is_none() {
     "Stopping jjfsd before that snapshot moves the unsaved changes to lost-*"
 } else {
     "Stopping jjfsd before that snapshot leaves them behind: the next start shows new and edited \

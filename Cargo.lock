@@ -2296,6 +2296,7 @@ dependencies = [
  "async-trait",
  "clap",
  "core_vfs",
+ "core_vfs_fuse",
  "core_vfs_reimpl",
  "expected-failures",
  "fuser",
@@ -2323,13 +2324,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "jjfsd-core-vfs"
+name = "jjfsd-legacy"
 version = "0.1.0"
 dependencies = [
  "clap",
- "core_vfs",
- "core_vfs_fuse",
  "core_vfs_reimpl",
+ "fuser",
  "futures",
  "jjfsd",
  "jjfsd-proto",

@@ -15,7 +15,7 @@ Status: proposal for demo 3. Everything here may still change.
 ```text
 jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
       --mount <dir> [--state-dir <dir>] [--shutdown-wait <seconds>] \
-      [--no-passthrough]
+      [--fuse-threads <n>] [--read-only] [--no-passthrough]
 ```
 
 * `--daemon-socket`: jj-daemon's Unix socket. jjfsd connects, calls `Hello`,
@@ -26,25 +26,30 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 * `--workspace`: the workspace to serve, as jj-daemon registered it. Exactly
   one `/` separates the repository id from the workspace name.
 * `--mount`: an existing, empty directory to mount on.
-* `--state-dir`: where jjfsd keeps staging files for written content. The
-  default is a directory under `$XDG_STATE_HOME`.
+* `--state-dir`: where jjfsd keeps the changes until they are in a commit, with
+  the ignored files and the file times. The default is a directory under
+  `$XDG_STATE_HOME`.
 * `--shutdown-wait`: on a stop with changes no checkout has retired, how long to
   wait for jj-daemon to snapshot them and check the commit out, in seconds
   (default 5). A snapshot or checkout still running, or a snapshot answered
   whose checkout has not come yet, extends it up to three times as long. jjfsd
-  says on stderr that it is waiting; a second signal unmounts at once. A
+  says on stderr that it is waiting; a second signal ends the wait. A
   checkout can make a change of an ignored file: the new tree tracks it, or no
   longer ignores it. If no snapshot has looked since, jjfsd waits for one too,
   and the wait ends when it finds nothing. If none could tell (jj-daemon is away
   or frozen, or the rules cannot be read), jjfsd says so and exits with status
   3; the ignored files stay in place. After the wait, a snapshot that needs
   anything jjfsd has not read yet fails, and its changes are left behind.
-* `--no-passthrough`: do not ask the kernel for FUSE passthrough; jjfsd serves
-  every read and write of a locally kept file itself, for example to compare or
-  benchmark the two. The environment variable `JJFSD_PASSTHROUGH` does the same
-  with `off`, `0`, `false` or `no` (any case); `on`, `1`, `true`, `yes`, empty
-  or unset keep passthrough on, and any other value is an error at startup. The
-  flag wins over the variable.
+* `--fuse-threads`: threads that read FUSE requests, 1 to 64 (default 8).
+  Requests that wait for jj-daemon take none of them.
+* `--read-only`: serve the committed files alone. Every change is refused, and
+  so is a checkout to another tree. jjfsd does not start if the state directory
+  holds changes or ignored files.
+* `--no-passthrough`: changes nothing. jjfsd never asks the kernel for FUSE
+  passthrough. The option and the environment variable `JJFSD_PASSTHROUGH` are
+  accepted, so that older command lines work. A value of the variable other than
+  `on`, `1`, `true`, `yes`, `off`, `0`, `false`, `no` or empty is an error at
+  startup.
 
 jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an
 unmount from outside, or jj-daemon refusing the workspace on the `Control`
@@ -68,22 +73,16 @@ writes are unsnapshotted (for example, a root it cannot reconcile), jjfsd logs
 an error, keeps the mount so those files can be copied out, and asks again every
 30 s. Writes not yet snapshotted live only in jjfsd's memory and state
 directory. On a signal or an unmount from outside, jjfsd asks jj-daemon to
-snapshot them and waits for that (`--shutdown-wait`); what no checkout has
-retired when it exits, or after a crash, leaves the workspace: the next start
-moves its bytes to `lost-<unix seconds>` in the state directory, from where they
-can be copied back by hand. This is a known limitation: the acceptance suite
-asserts that such a write is kept, and records the current behavior as a known
-red (see "Acceptance Scenarios"). A file that was ignored until a checkout made
-it a change is the exception: it stays in place, and the next start shows it
-there. (Not so for one name of an ignored hard link, once a snapshot has split
-it off the others: its copy goes to `lost-*`.) Staging files have numbers, not
-names: next to them, `manifest` lists every change the last snapshot walk (or
-the count at a stop) saw, with the staging file of each written file, and
-`origins` names the path each staging file was made for, including those made
-after that walk. Both are plain text, one tab-separated line per entry. Each
-walk syncs both, and an `fsync` of a changed file syncs `origins`, so they
-survive a crash of the machine as of then; lines added to `origins` since
-survive only a crash of jjfsd.
+snapshot them and waits for that (`--shutdown-wait`). What no checkout has
+retired when it exits, or after a crash, stays in the state directory, and the
+next start shows new and edited files at their paths again, as changes. What it
+can't show goes to `lost-<unix seconds>` in the state directory, from where it
+can be copied back by hand. Renames and deletions of files that jj has may be
+undone by such a restart: the old name shows the committed file again.
+
+The bytes of changed and ignored files are in `overlay/data` in the state
+directory, under numbers. `overlay/index` says which path each belongs to.
+An `fsync` of a changed file syncs both, so it survives a crash of the machine.
 
 An ignored file loses its place if the tree has something else there after a
 restart or a checkout: a directory with its name, or a file with the name of its
@@ -115,8 +114,8 @@ state.
 With unsaved writes, keep them like this: first start the jj-daemon that
 matches the running jjfsd (the same jj-lib version) and let it take the
 snapshot; then stop jjfsd and then jj-daemon, upgrade both, and restart them
-together. Stopping jjfsd before that snapshot moves the writes to `lost-*`,
-whichever jj-daemon is running. With no unsaved writes, just upgrade both and
+together. Stopping jjfsd before that snapshot leaves the writes in
+its state directory, and the next start shows new and edited files again. With no unsaved writes, just upgrade both and
 restart them together.
 
 The write gate covers the operations that reach jjfsd as filesystem calls.
@@ -124,17 +123,6 @@ Stores into a `mmap(MAP_SHARED)` mapping of a file do not: the kernel accepts
 them into its page cache without asking jjfsd. Once the mount is read-only the
 kernel's later writeback of those pages fails with `EROFS` and the bytes are
 dropped; only a process that calls `msync` or `fsync` sees the error.
-
-Passthrough works on a writable mount as usual. While the mount is read-only no
-new file is handed to the kernel for passthrough: the open is served by jjfsd
-and a write through it fails with `EROFS`. A file handed over before the switch
-stays writable by the kernel, which bypasses jjfsd, until it is closed. A new
-open of such a file joins the existing hand-over and can write too, for as long
-as any handle of the file stays open. That is
-deliberate: passthrough applies only to ignored (overlay) files, which are never
-snapshotted, while the gate protects unsaved writes to tracked files. A
-hand-over in flight when the switch comes either completes first and counts as
-handed over, or is refused.
 
 Limitation: one jj-daemon runs per OS user and serves all of that user's mounts,
 so every mount gets the same global settings. A different `$HOME` or
@@ -210,21 +198,18 @@ and the name `.jj` at the root is reserved in every protocol message.
 
 ## Writes and Snapshots
 
-Writes go to local staging files and an in-memory dirty set. jj-daemon asks
+Writes go to local files in the state directory. jj-daemon asks
 for a snapshot over the `Control` stream, writes the commit, and then sends a
 checkout that retires what the snapshot saw (see "Snapshot semantics" in the
-proto). There is no write-ahead log yet, so a jjfsd crash before a snapshot
-loses unsnapshotted writes from the workspace: their bytes end up in `lost-*`
-(see above), under the staging file's name, with the path it was made for in
-`origins`.
+proto). After a crash before a snapshot, the next start shows new and edited
+files again (see above). Renames and deletions of files that jj has are only in
+memory until a snapshot.
 
-`fsync` and `fdatasync` on a changed file sync its staging file, the staging
-directory and `origins`, so that the bytes survive a crash of the machine too
-(in `lost-*`). That holds until a checkout retires the file and deletes its
-staging file: from then on its content is only jj-daemon's, as durable as
-jj-daemon's store makes it. On a file unchanged since the last checkout they
-do nothing. `fsync` on a directory does nothing yet: names,
-renames and deletions are only in memory until a snapshot.
+`fsync` and `fdatasync` on a changed file sync its bytes, their directory and
+the index of the state directory. That holds until a checkout retires the file
+and deletes its bytes there: from then on its content is only jj-daemon's, as
+durable as jj-daemon's store makes it. On a file unchanged since the last
+checkout they do nothing. `fsync` on a directory syncs the index.
 
 * A snapshot carries every changed path: v1alpha has no ignore filtering, so
   build outputs are committed too and never dropped by a checkout.
@@ -289,9 +274,19 @@ JJ_DAEMON_BIN=<fork>/target/debug/jj-daemon JJ_VFS_REQUIRE_DAEMON=1 \
 ```
 
 `JJ_BIN` names the fork's `jj`; by default, the `jj` next to `JJ_DAEMON_BIN`.
-Without `JJ_DAEMON_BIN`, the test passes without checking anything. The same
-tests run with `jjfsd-core-vfs` as `cargo test -p
-jjfsd-core-vfs --test conformance_as_jjfsd`.
+Without `JJ_DAEMON_BIN`, the test passes without checking anything.
+
+## The jjfsd of Before
+
+`jjfsd` runs on `core_vfs`. Until `core_vfs_reimpl` is deleted, the package
+[jjfsd-legacy](../jjfsd-legacy/Cargo.toml) builds the jjfsd that ran on it. Only
+tests use it, to compare the two. Nothing installs it, and `jjfsd` never falls
+back to it. [The differences](../../docs/jjfsd-differences.md) are listed.
+
+* **The mount tests** need it: `cargo build -p jjfsd-legacy`, then `cargo test -p
+  jjfsd --test mount`. `JJFSD_LEGACY_BIN` can name another build of it.
+* **The acceptance tests** belong to its package, as they were recorded with it.
+* **Tests that `jjfsd` passes, too:** `cargo test -p jjfsd-legacy`.
 
 ## Acceptance Scenarios
 
@@ -300,7 +295,7 @@ a FUSE mount and, over the control protocol, a fake jj-daemon. They use no
 implementation types.
 
 ```sh
-JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
+JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd-legacy --test acceptance
 ```
 
 * **`JJ_VFS_REQUIRE_E2E=1`:** a missing FUSE prerequisite fails the scenario.
@@ -310,7 +305,7 @@ JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
   `core_vfs_read_only`, the implementation the run is about. Any other value
   fails the run. See below for the one that only reads.
 * **`JJFSD_ACCEPTANCE_BIN`:** the jjfsd binary to run, by default the one cargo
-  built with the tests. `jjfsd --version` names the crate of the dispatcher the
+  built with the tests, `jjfsd-legacy`. `jjfsd --version` names the crate of the dispatcher the
   binary serves with, and the jj-lib it links. A binary that is missing, names
   no dispatcher or names another one than the implementation's fails every
   scenario, with or without `JJ_VFS_REQUIRE_E2E`. The fake jj-daemon takes the
@@ -353,16 +348,16 @@ nothing is missing and that a snapshot finds no change.
 
 ### A jjfsd That Only Reads
 
-`jjfsd-core-vfs --read-only` serves the committed tree. It refuses every change
+`jjfsd --read-only` serves the committed tree. It refuses every change
 and every checkout to another tree, and a snapshot finds no changes. The tests
 pass the option by themselves. To run what only reads:
 
 ```sh
 JJ_VFS_REQUIRE_E2E=1 \
     JJFSD_ACCEPTANCE_IMPL=core_vfs_read_only \
-    JJFSD_ACCEPTANCE_BIN=<jjfsd-core-vfs> \
+    JJFSD_ACCEPTANCE_BIN=<jjfsd> \
     JJFSD_ACCEPTANCE_MANIFEST=<new file> \
-    cargo test -p jjfsd --test acceptance
+    cargo test -p jjfsd-legacy --test acceptance
 ```
 
 A scenario runs up to its first change, or only the
@@ -381,16 +376,16 @@ jq -r 'select(.left_out) | "\(.name): \(.left_out)"' <file>
 
 The tests under `differential::` carry out the same operations on two jjfsd
 binaries, one step at a time, and compare the two mounts. Without variables both
-sides are the built jjfsd, which checks that it agrees with itself. A run with
+sides are the built `jjfsd-legacy`, which checks that it agrees with itself. A run with
 `JJFSD_ACCEPTANCE_BIN` compares that binary with the built one. A run that names
 a binary fails if both sides are the same one. To compare two binaries:
 
 ```sh
 JJ_VFS_REQUIRE_E2E=1 \
-    JJFSD_DIFF_BASELINE_BIN=<legacy jjfsd> \
-    JJFSD_DIFF_CANDIDATE_BIN=<core_vfs jjfsd> JJFSD_DIFF_CANDIDATE_IMPL=core_vfs \
+    JJFSD_DIFF_BASELINE_BIN=<jjfsd-legacy> \
+    JJFSD_DIFF_CANDIDATE_BIN=<jjfsd> JJFSD_DIFF_CANDIDATE_IMPL=core_vfs \
     JJFSD_ACCEPTANCE_MANIFEST=<new file> \
-    cargo test -p jjfsd --test acceptance -- differential::
+    cargo test -p jjfsd-legacy --test acceptance -- differential::
 ```
 
 `JJFSD_DIFF_BASELINE_IMPL` and `JJFSD_DIFF_CANDIDATE_IMPL` default to `legacy`
@@ -408,7 +403,7 @@ above.
 | `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
 
 Such a candidate runs
-`cargo test -p jjfsd --test acceptance -- differential::read_only_profile`.
+`cargo test -p jjfsd-legacy --test acceptance -- differential::read_only_profile`.
 
 * **What is compared:** after each step its result or errno, a snapshot with its
   tree, the dirty notice, and for every path its kind, mode, owner, size, bytes,

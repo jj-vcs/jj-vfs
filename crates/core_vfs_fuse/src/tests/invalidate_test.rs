@@ -155,6 +155,7 @@ fn a_refused_invalidation_fails_the_next_flush_and_only_that() {
     f.finish(Ok(()));
     let error = f.invalidator.flush(PATIENCE).unwrap_err();
     assert_eq!(error.errno(), libc::ENOMEM);
+    assert_eq!(f.invalidator.refused(), Some(A));
     f.invalidator.flush(PATIENCE).unwrap();
 }
 

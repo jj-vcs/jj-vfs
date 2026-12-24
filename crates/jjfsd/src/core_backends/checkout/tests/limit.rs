@@ -51,6 +51,14 @@ impl<T: Send> KernelCaches for Behind<T> {
         self.kernel.entry(parent, name);
     }
 
+    fn lookups(&self, parent: InodeId) {
+        self.kernel.lookups(parent);
+    }
+
+    fn refused(&self) -> Option<InodeId> {
+        self.kernel.refused()
+    }
+
     fn attributes(&self, ino: InodeId) {
         self.kernel.attributes(ino);
     }
@@ -206,4 +214,71 @@ fn a_stop_does_not_wait_for_a_checkout_that_waits_for_the_kernel() {
     assert_eq!(last.base_root_tree_id, root);
     control.answers_are_awaited(false);
     ended.recv_timeout(SOON).unwrap().unwrap();
+}
+
+/// It still has the old content then, so the checkout is not done.
+#[test]
+fn what_the_kernel_refuses_is_told_again_until_it_takes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::start(dir.path());
+    let (a, b) = (files.find("a"), files.find("dir/b"));
+    let root = files.tree(&[("a", "other")], &[("b", "other b")]);
+    let kernel = Kernel::refusing(a, 3);
+    let ws = &files.f.workspace;
+    let waits = Waits {
+        reads_may_take: SOON,
+        is_awaited: &stream_goes_late(),
+    };
+    ws.checkout(&root, None, &[], &kernel, &waits).unwrap();
+    let told = kernel.told();
+    let rounds: Vec<_> = told.split(|told| told == "flush").collect();
+    // One after each refusal, and the last flush has nothing after it.
+    assert_eq!(rounds.len(), 5, "{told:?}");
+    for round in &rounds[..4] {
+        for ino in [a, b] {
+            assert!(round.contains(&format!("inode {ino}")), "{told:?}");
+        }
+    }
+}
+
+/// The log says which file it is.
+#[test]
+fn a_checkout_is_not_done_while_the_kernel_refuses_and_ends_with_its_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::start(dir.path());
+    let b = files.find("dir/b");
+    let root = files.tree(&[("a", "old a")], &[("b", "other b")]);
+    let kernel = Kernel::refusing(b, usize::MAX);
+    let ws = &files.f.workspace;
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let logged = || std::fs::read_to_string(log.path()).unwrap();
+    let warned = || logged().contains("the kernel still has old content");
+    let late = stream_goes_late();
+    let waits = Waits {
+        reads_may_take: Duration::from_millis(20),
+        is_awaited: &|| late() && !warned(),
+    };
+    let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
+    let start = Instant::now();
+    crate::telemetry::with_test_subscriber(subscriber.finish(), || {
+        ws.checkout(&root, None, &[], &kernel, &waits).unwrap();
+    });
+    assert!(start.elapsed() < SOON, "it did not warn");
+    assert!(logged().contains("dir/b"), "{}", logged());
+}
+
+/// A lookup that runs may bring the old attributes. The kernel has no inode
+/// before it ends that it could be told of.
+#[test]
+fn the_lookups_in_a_directory_end_before_a_change_in_it_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::start(dir.path());
+    let (b, sub) = (files.find("dir/b"), files.find("dir"));
+    let root = files.tree(&[("a", "old a")], &[("b", "other b")]);
+    let kernel = Kernel::default();
+    files.checkout_with(&root, None, &[], &kernel).unwrap();
+    let told = kernel.told();
+    let at = |what: String| told.iter().position(|told| *told == what);
+    let (lookups, inode) = (at(format!("lookups {sub}")), at(format!("inode {b}")));
+    assert!(lookups.is_some() && lookups < inode, "{told:?}");
 }

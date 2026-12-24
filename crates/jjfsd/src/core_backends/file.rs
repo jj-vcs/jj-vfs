@@ -224,6 +224,20 @@ pub(super) struct HandedMode<'a> {
     _held: Held,
 }
 
+impl<'a> HandedMode<'a> {
+    /// Waits for `turn`, the one of the file or directory. The caller stores
+    /// the mode then.
+    pub(super) fn begin(turn: &'a Mutex<()>) -> Self {
+        let held = Held::take(Rank::Turn);
+        // Guards nothing itself.
+        let turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            _turn: turn,
+            _held: held,
+        }
+    }
+}
+
 /// Whether jj-daemon is asked for a descriptor of a file of `size` bytes.
 pub(super) fn is_large(size: u64) -> bool {
     size > HANDOFF_MIN_BYTES
@@ -696,14 +710,9 @@ impl FileState {
     /// core for next: the core drops the bits above `0o777`. One at a time for
     /// each file. Takes no inode lock, so call it before the core.
     pub(super) fn hand_mode(&self, mode: u16) -> VfsResult<HandedMode<'_>> {
-        let held = Held::take(Rank::Turn);
-        // Guards nothing itself.
-        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn = HandedMode::begin(&self.turn);
         self.lock()?.asked_mode = Some(mode);
-        Ok(HandedMode {
-            _turn: turn,
-            _held: held,
-        })
+        Ok(turn)
     }
 
     pub(super) fn unlink(&self) -> VfsResult<()> {

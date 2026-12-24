@@ -72,8 +72,11 @@
 //! * A tree entry that displaced an overlay entry at a checkout is read again
 //!   by the next call (`fill_missing`). While that read fails, the name still
 //!   exists: a call that names it, and a listing, fail with the store's error
-//!   (`EIO`), never as if it were absent. Every other name goes on working, and
-//!   each call tries the read again, whatever the error was.
+//!   (`EIO`), never as if it were absent, and tries the read again, whatever
+//!   the error was. Every other name goes on working: a call about one tries
+//!   again only `FAILURE_HOLD` after the last failure, since the read is of the
+//!   whole tree and may take a deadline. While a `.gitignore` is missing, every
+//!   call tries: its rules are about the other names.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -109,9 +112,11 @@ use super::JjNotHydrated;
 use crate::backends::jj_file::JjFile;
 use crate::backends::jj_file::JjFileState;
 use crate::backends::jj_symlink::JjSymlink;
+use crate::cas::CasClient;
 use crate::cas::NextPage;
 use crate::cas::PageTokens;
 use crate::cas::TreeId;
+use crate::cas::WorkspaceRef;
 use crate::classify::Classifier;
 use crate::classify::GITIGNORE_NAME;
 use crate::classify::NextClass;
@@ -121,6 +126,7 @@ use crate::classify::clean_reader;
 use crate::classify::index_error;
 use crate::classify::with_next_class;
 use crate::classify::with_next_ignored_path;
+use crate::content::Fetches;
 use crate::marker::MARKER_NAME;
 use crate::overlay::ClaimedWaiting;
 use crate::overlay::NotedSymlink;
@@ -180,6 +186,8 @@ pub struct JjDirectory {
     missing: BTreeSet<OsString>,
     /// Why the last try to add the `missing` names failed.
     missing_error: Option<VfsError>,
+    /// The reads for the `missing` names, for how long a failure stands.
+    missing_reads: Fetches,
     /// Whether the classifier knows where this directory's `.gitignore` is.
     gitignore_synced: bool,
     /// The `.gitignore` child, taken from the hydrated entries to bind its
@@ -266,6 +274,7 @@ impl JjDirectory {
             restored_injected: false,
             missing: BTreeSet::new(),
             missing_error: None,
+            missing_reads: Fetches::default(),
             gitignore_synced: false,
             stashed: None,
             replaced: None,
@@ -290,6 +299,7 @@ impl JjDirectory {
             restored_injected: false,
             missing: BTreeSet::new(),
             missing_error: None,
+            missing_reads: Fetches::default(),
             gitignore_synced: false,
             stashed: None,
             replaced: None,
@@ -450,6 +460,7 @@ impl JjDirectory {
         // waiting for one of the old tree must not come back later.
         self.missing.clear();
         self.missing_error = None;
+        self.missing_reads.forget_failure();
         // A checkout keeps an overlay entry with a generation no counter
         // value reaches, and records it here; the record must not outlive the
         // entry (it would hide a later committed file of that name), so it is
@@ -525,6 +536,7 @@ impl JjDirectory {
     /// however recent. For checkout: jj-daemon asks for one explicitly, and
     /// the tree may be back. Reads nothing itself.
     pub(crate) fn forget_failure(&mut self) {
+        self.missing_reads.forget_failure();
         if self.read_failed()
             && self.changes.is_empty()
             && let Some(base) = &self.base
@@ -853,12 +865,23 @@ impl JjDirectory {
     /// displaced at a checkout, now that a call has a context to read them.
     /// If they cannot be read, they stay `missing` with the error, for the
     /// caller to check ([`Self::unfilled`], [`Self::check_listing`]): the call
-    /// at hand may not concern them. The next call tries again.
+    /// at hand may not concern them. A later call tries again, once the failure
+    /// does not stand any more.
     fn fill_missing(&mut self, context: &FsContext<'_>) {
         if self.missing.is_empty() {
             return;
         }
-        if let Err(error) = self.try_fill_missing(context) {
+        let rules = self.missing.contains(OsStr::new(GITIGNORE_NAME));
+        if self.missing_reads.standing().is_some() && !rules {
+            return;
+        }
+        let read = self.missing_reads.start();
+        // A refusal is about who asks, and says nothing to the next one.
+        let filled = crate::overlay::jj_daemon(context).and_then(|(cas, workspace)| {
+            self.try_fill_missing(context, cas, workspace)
+                .map_err(|error| self.missing_reads.failed(read, error))
+        });
+        if let Err(error) = filled {
             tracing::warn!(
                 "cannot read the tree entries {:?} after a checkout: {error}",
                 self.missing
@@ -869,12 +892,16 @@ impl JjDirectory {
 
     /// Reads the `missing` entries, and adds them once all were found; on an
     /// error nothing changed.
-    fn try_fill_missing(&mut self, context: &FsContext<'_>) -> VfsResult<()> {
+    fn try_fill_missing(
+        &mut self,
+        context: &FsContext<'_>,
+        cas: &Arc<dyn CasClient>,
+        workspace: &WorkspaceRef,
+    ) -> VfsResult<()> {
         let base = self
             .base
             .clone()
             .ok_or_else(|| VfsError::internal("a directory without a tree misses entries"))?;
-        let (cas, workspace) = crate::overlay::jj_daemon(context)?;
         let allocator = context
             .extensions
             .require::<core_vfs_reimpl::inode_store::InodeAllocator>()?;
@@ -945,6 +972,14 @@ impl JjDirectory {
         Ok(())
     }
 
+    /// Before a call that needs the entry `name`: if it is missing, its read is
+    /// tried again now.
+    fn need(&mut self, name: &OsStr) {
+        if self.missing.contains(name) {
+            self.missing_reads.forget_failure();
+        }
+    }
+
     /// Whether the tree has entries here that are not in memory yet (see
     /// `missing`).
     pub(crate) fn misses_entries(&self) -> bool {
@@ -975,6 +1010,7 @@ impl JjDirectory {
     /// Fails while the entries in memory lack one of the tree's, for a call
     /// that answers for all of them.
     fn check_listing(&mut self, context: &FsContext<'_>) -> VfsResult<()> {
+        self.missing_reads.forget_failure();
         self.fill_missing(context);
         if self.missing.is_empty() {
             Ok(())
@@ -1789,6 +1825,7 @@ impl JjDirectory {
         }
         let overlay = context.extensions.require::<Arc<Overlay>>()?.clone();
         let capture = self.base_kinds.is_none();
+        self.need(name);
         let directory = self.ensure_hydrated(context)?;
         if capture {
             // Entries made from the overlay index are not in the base tree.
@@ -1983,6 +2020,7 @@ impl DirectoryBackend for JjDirectory {
     }
 
     fn lookup(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<LookupResult> {
+        self.need(name);
         let found = self.with_backend(context, |backend| backend.lookup(context, name));
         if let Some(error) = self.unfilled(name) {
             return Err(error);

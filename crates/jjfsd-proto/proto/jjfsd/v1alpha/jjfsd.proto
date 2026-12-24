@@ -44,7 +44,7 @@
 // - Errors: every RPC fails with a standard gRPC status. jjfsd maps it to a
 //   core_vfs_reimpl VfsErrorKind, which keeps the cause for the log, and
 //   from there to an errno:
-//     NOT_FOUND                           -> EIO (kind DataLoss)
+//     NOT_FOUND, DATA_LOSS                -> EIO (kind DataLoss)
 //     INVALID_ARGUMENT                    -> EIO (kind Internal)
 //     UNAVAILABLE, DEADLINE_EXCEEDED      -> EIO (jjfsd's deadline is 10 s)
 //     FAILED_PRECONDITION (Hello only)    -> the mount refuses to start

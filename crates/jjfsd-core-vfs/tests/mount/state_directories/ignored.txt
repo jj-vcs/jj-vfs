@@ -1,0 +1,135 @@
+# Ignored files of every kind, with odd names and modes, some renamed and removed. Then a clean stop.
+# Made by tests/mount/left_behind.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a7472656520726f6f74\tf\t1700000000\t0
+|\t747265653a7472656520726f6f74\tf\t1700000002\t0
+|target\t-\t/
+|src\t747265653a7472656520737263\tf\t1700000001\t0
+|src\t747265653a7472656520737263\tf\t1700000003\t0
+|src/beside.o\t-\t/
+|src\t747265653a7472656520737263\tf\t1700000004\t0
+f 644 1 - lock
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 1600000000 overlay/data/1700000000000000001-1
++built
+f 644 1 1600000009 overlay/data/1700000000000000001-10
++odd
+f 644 1 1600000010 overlay/data/1700000000000000001-11
++renamed
+f 644 1 1600000012 overlay/data/1700000000000000001-13
++in a directory of the tree
+f 644 1 1600000100 overlay/data/1700000000000000001-14
+|\x00\x9f\x92\x96\xff
++\x00
+f 644 1 1600000001 overlay/data/1700000000000000001-2
+f 644 1 1600000002 overlay/data/1700000000000000001-3
++secret
+f 644 1 1600000003 overlay/data/1700000000000000001-4
+|#!/bin/sh
+f 644 1 1600000004 overlay/data/1700000000000000001-5
++no more changes
+f 644 1 1600000005 overlay/data/1700000000000000001-6
+|one
+|\ttwo\\
++three
+f 644 1 1600000006 overlay/data/1700000000000000001-7
++space
+f 644 1 1600000007 overlay/data/1700000000000000001-8
++odd
+f 644 1 1600000008 overlay/data/1700000000000000001-9
++odd
+f 644 1 - overlay/index
+|version\t2
+|set\tsrc/beside.o\tf\t1700000000000000001-13\t644
+|set\ttarget\td\t\t755
+|set\ttarget/a space\tf\t1700000000000000001-7\t644
+|set\ttarget/back\\\\slash\tf\t1700000000000000001-9\t644
+|set\ttarget/before\tf\t1700000000000000001-11\t644
+|set\ttarget/binary\tf\t1700000000000000001-14\t644
+|set\ttarget/deep\td\t\t755
+|set\ttarget/deep/er\td\t\t755
+|set\ttarget/deep/er/lines\tf\t1700000000000000001-6\t640
+|set\ttarget/empty\tf\t1700000000000000001-2\t644
+|set\ttarget/fixed\tf\t1700000000000000001-5\t444
+|set\ttarget/gone\tf\t1700000000000000001-12\t644
+|set\ttarget/hollow\td\t\t755
+|set\ttarget/out\tf\t1700000000000000001-1\t644
+|set\ttarget/private\tf\t1700000000000000001-3\t600
+|set\ttarget/tab\\tand\\nnewline\tf\t1700000000000000001-8\t644
+|set\ttarget/tool\tx\t1700000000000000001-4\t755
+|set\ttarget/ünïcode-日本\tf\t1700000000000000001-10\t644
+|link\ttarget/deep/again\tf\t1700000000000000001-1\t644
+|link\tsrc/linked.o\tf\t1700000000000000001-1\t644
+|set\ttarget/latest\tl\tdeep/again
+|set\ttarget/dangling\tl\tno where\\tat all
+|rm\t
+|mv\ttarget/before\ttarget/after
+|rm\t
+|mv\ttarget/deep/er\ttarget/deep/moved
+|del\ttarget/gone
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+f 644 1 - .gitignore
+|target/
+|*.o
+|*.env
+f 644 1 - a.txt
++alpha
+l 777 1 - link
++a.txt
+f 755 1 - run.sh
+|#!/bin/sh
+d 755 1 - src
+f 644 1 1600000012 src/beside.o
++in a directory of the tree
+d 755 1 - src/deep
+f 644 1 - src/deep/mod.rs
++deep
+f 644 1 - src/lib.rs
++lib
+f 644 3 1600000000 src/linked.o
++built
+f 644 1 - src/old.rs
++old
+d 755 1 - target
+f 644 1 1600000006 target/a space
++space
+f 644 1 1600000010 target/after
++renamed
+f 644 1 1600000008 target/back\\slash
++odd
+f 644 1 1600000100 target/binary
+|\x00\x9f\x92\x96\xff
++\x00
+l 777 1 - target/dangling
++no where\tat all
+d 755 1 - target/deep
+f 644 3 1600000000 target/deep/again
++built
+d 755 1 - target/deep/moved
+f 640 1 1600000005 target/deep/moved/lines
+|one
+|\ttwo\\
++three
+f 644 1 1600000001 target/empty
+f 444 1 1600000004 target/fixed
++no more changes
+d 755 1 - target/hollow
+l 777 1 - target/latest
++deep/again
+f 644 3 1600000000 target/out
++built
+f 600 1 1600000002 target/private
++secret
+f 644 1 1600000007 target/tab\tand\nnewline
++odd
+f 755 1 1600000003 target/tool
+|#!/bin/sh
+f 644 1 1600000009 target/ünïcode-日本
++odd
+== set aside

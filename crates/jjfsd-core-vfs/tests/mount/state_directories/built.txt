@@ -1,0 +1,61 @@
+# A small build directory, with a large file. Then a clean stop.
+# Made by tests/mount/left_behind.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a7472656520726f6f74\tf\t1700000000\t0
+|\t747265653a7472656520726f6f74\tf\t1700000001\t0
+|target\t-\t/
+f 644 1 - lock
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 1600000001 overlay/data/1700000000000000001-1
++built
+f 644 1 1600000002 overlay/data/1700000000000000001-2
++mine
+f 644 1 - overlay/data/1700000000000000001-3
+*07 3145728
+f 644 1 - overlay/index
+|version\t2
+|set\ttarget\td\t\t755
+|set\ttarget/deep\td\t\t755
+|set\ttarget/deep/secret\tf\t1700000000000000001-2\t600
+|set\ttarget/out\tf\t1700000000000000001-1\t644
+|link\ttarget/deep/again\tf\t1700000000000000001-1\t644
+|set\ttarget/latest\tl\tout
+|set\ttarget/large\tf\t1700000000000000001-3\t644
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+f 644 1 - .gitignore
+|target/
+|*.o
+|*.env
+f 644 1 - a.txt
++alpha
+l 777 1 - link
++a.txt
+f 755 1 - run.sh
+|#!/bin/sh
+d 755 1 - src
+d 755 1 - src/deep
+f 644 1 - src/deep/mod.rs
++deep
+f 644 1 - src/lib.rs
++lib
+f 644 1 - src/old.rs
++old
+d 755 1 - target
+d 755 1 - target/deep
+f 644 2 1600000001 target/deep/again
++built
+f 600 1 1600000002 target/deep/secret
++mine
+f 644 1 - target/large
+*07 3145728
+l 777 1 - target/latest
++out
+f 644 2 1600000001 target/out
++built
+== set aside

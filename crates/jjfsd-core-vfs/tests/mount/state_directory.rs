@@ -13,16 +13,20 @@
 // limitations under the License.
 
 //! Start on a state directory that the default `jjfsd` has used, and the other
+//! way round. Also a read-only mount after a writable one, and that the other
 //! way round.
 
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
 
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
@@ -34,9 +38,12 @@ use crate::subject::exit_within;
 use crate::subject::expect_in_use;
 use crate::subject::mounted_source;
 use crate::subject::stop;
+use crate::subject::stop_and_hear_of;
+use crate::writable;
+use crate::writing::kill;
 
 /// Expects that ours refuses to start, says `why`, and touches nothing.
-fn expect_refused(place: &Place, server: &Server, why: &str) {
+pub fn expect_refused(place: &Place, server: &Server, why: &str) {
     let before = contents(&place.state());
     let mut command = place.command(Which::CoreVfs, server);
     let mut jjfsd = Jjfsd::spawn(&mut command, &place.mount());
@@ -299,4 +306,103 @@ fn a_control_stream_that_never_attaches_ends_the_start() {
     let status = exit_within(&mut jjfsd, Duration::from_secs(20));
     assert_eq!(status.code(), Some(1));
     assert!(!place.log().contains("mounted"), "{}", place.log());
+}
+
+/// The modification times of some names of [`workspace_tree`].
+fn times(place: &Place) -> [SystemTime; 4] {
+    ["a.txt", "src", "src/lib.rs", "link"].map(|name| {
+        let stat = fs::symlink_metadata(place.mount().join(name)).unwrap();
+        stat.modified().unwrap()
+    })
+}
+
+#[test]
+fn a_writable_mount_shows_the_times_of_the_read_only_one_before_it() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let set_aside = place.state().join("lost-1/staging/1");
+    fs::create_dir_all(set_aside.parent().unwrap()).unwrap();
+    fs::write(&set_aside, "aside").unwrap();
+
+    let read_only = place.start(Which::CoreVfs, &server);
+    let shown = times(&place);
+    stop(read_only);
+    let mut names: Vec<_> = fs::read_dir(place.state())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["clean-times", "lock", "lost-1"]);
+
+    let ours = writable::start(&place, &server);
+    assert_eq!(times(&place), shown);
+    assert!(!place.log().contains(BROUGHT_BACK), "{}", place.log());
+    stop(ours);
+    stop(place.start(Which::CoreVfs, &server));
+    assert_eq!(fs::read(&set_aside).unwrap(), b"aside");
+    assert_eq!(lost(&place.state()).len(), 1);
+}
+
+/// What a writable start says if it shows changes that no commit has.
+const BROUGHT_BACK: &str = "are at their places again";
+
+/// It leaves files of its own in the state directory. None is a change.
+#[test]
+fn a_read_only_mount_follows_a_writable_one_without_changes() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = writable::start(&place, &server);
+    let shown = times(&place);
+    let target = place.mount().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("out"), "built").unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    stop(ours);
+
+    let read_only = place.start(Which::CoreVfs, &server);
+    assert_eq!(times(&place), shown);
+    assert!(!target.exists());
+    stop(read_only);
+}
+
+#[test]
+fn a_read_only_mount_refuses_what_a_writable_one_left() {
+    if !can_mount() {
+        return;
+    }
+    for (name, is_change) in [("new", true), ("a.txt", true), ("target/out", false)] {
+        for killed in [true, false] {
+            eprintln!("{name}, killed: {killed}");
+            let server = Server::new(&workspace_tree());
+            let place = Place::new();
+            let path = place.mount().join(name);
+            let ours = writable::start(&place, &server);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "left").unwrap();
+            match (killed, is_change) {
+                (true, _) => kill(ours),
+                (false, true) => stop_and_hear_of(Left::Changes, &place, ours),
+                (false, false) => stop(ours),
+            }
+            expect_refused(&place, &server, "it holds, or may hold, local changes");
+
+            let ours = writable::start(&place, &server);
+            assert_eq!(fs::read(&path).unwrap(), b"left");
+            // It says so once, after a look that can take a moment.
+            let told = || place.log().matches(BROUGHT_BACK).count();
+            let begun = Instant::now();
+            while is_change && told() == 0 && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(told(), usize::from(is_change), "{}", place.log());
+            kill(ours);
+        }
+    }
 }

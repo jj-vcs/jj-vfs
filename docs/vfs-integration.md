@@ -771,10 +771,12 @@ Two changes end the migration, one right after the other:
 2. **Deletion:** core_vfs_reimpl and the backends written for it are deleted.
    Tests that guard behavior we keep are ported first.
 
-The switch has two gates. The Rollback row [above](#evidence-for-switching-dispatchers)
-has passed: after a stop and after a crash with unsaved changes, the old and the
-new binary each reopen a copy of the state that the other wrote. And
-[retiring an inode](#retiring-an-inode) is proven on a mount.
+The switch has two gates:
+
+1. The Rollback row [above](#evidence-for-switching-dispatchers) passes: after a
+   stop and after a crash with unsaved changes, the old and the new binary each
+   reopen a copy of the state that the other wrote.
+2. [Retiring an inode](#retiring-an-inode) is proven on a mount.
 
 There is no waiting period between the two changes. To go back, deploy an older
 commit or revert both. That is safe only because of the first gate. Benchmarks

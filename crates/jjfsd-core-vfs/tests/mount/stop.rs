@@ -379,9 +379,49 @@ fn a_look_that_fails_after_the_unmount_gives_no_advice() {
             assert_eq!(theirs.unwrap(), b"beta");
         }
         assert!(!log.contains("remove it with"), "{replaced}: {log}");
+        let left = format!("a mount may be left at {}", mount.display());
+        assert!(log.contains(&left), "{replaced}: {log}");
         assert_eq!(status.code(), Some(0), "{replaced}: {log}");
         assert!(took < Duration::from_secs(15), "{replaced}: {took:?}");
     }
+}
+
+/// The unmount is refused, and nobody may look at the path for a moment. The
+/// mount may be someone else's by then, so nobody is told to remove it.
+#[test]
+fn a_refused_unmount_and_a_look_that_fails_give_no_advice() {
+    if !can_mount() || rustix::process::getuid().is_root() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file("a.txt", "alpha"));
+    let place = Place::new();
+    let mount = place.mount();
+    let parent = mount.parent().unwrap().to_owned();
+    let helper = tempfile::tempdir().unwrap();
+    let path = write_helper(
+        helper.path(),
+        &format!(
+            "chmod 000 '{0}'; (sleep 1; chmod 700 '{0}') >/dev/null 2>&1 & exit 1",
+            parent.display()
+        ),
+    );
+    let mut command = place.command(Which::CoreVfs, &server);
+    command
+        .args(["--shutdown-wait", "5"])
+        .env("FUSERMOUNT_PATH", path);
+    let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    jjfsd.sigterm();
+    let status = exit_within(&mut jjfsd, Duration::from_secs(40));
+    let start = Instant::now();
+    while fs::read_dir(&parent).is_err() {
+        assert!(start.elapsed() < SOON, "the parent stays closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    output_of(Command::new("fusermount3").arg("-uz").arg(&mount));
+    let log = place.log();
+    assert!(!log.contains("remove it with"), "{log}");
+    assert!(log.contains("left at"), "{log}");
+    assert_ne!(status.code(), Some(0), "{log}");
 }
 
 /// The connection dies during a stop, and the unmount fails. The mount is still

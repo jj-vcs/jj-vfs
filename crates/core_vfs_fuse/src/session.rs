@@ -263,7 +263,11 @@ impl Session {
             (None, Ok(Whereabouts::Hidden)) => Err(left_behind(crate::own_mount::hidden())),
             (None, Ok(_)) => Ok(Detached::Unknown),
             (None, Err(error)) => {
-                tracing::warn!(%error, "cannot look whether the mount is gone");
+                tracing::warn!(
+                    %error,
+                    "a mount may be left at {}; look at it before you remove it",
+                    mount.path().display()
+                );
                 Ok(Detached::Unknown)
             }
         }

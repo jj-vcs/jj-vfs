@@ -20,7 +20,9 @@
 
 mod common;
 
+use std::fs;
 use std::fs::File;
+use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -50,6 +52,17 @@ fn mount() -> (MountPoint, Arc<FlatFs>, Session) {
     (at, fs, session)
 }
 
+/// A reader of the number of requests that the kernel has sent to the mount at
+/// `path` and that are not answered yet. The connection's number comes from
+/// `/proc/self/mountinfo`, which asks the mount nothing.
+fn waiting_count(path: &Path) -> impl Fn() -> u64 {
+    let entry = mount_entry(path).unwrap();
+    let device = entry.split(' ').nth(2).unwrap();
+    let connection = device.split(':').nth(1).unwrap();
+    let file = format!("/sys/fs/fuse/connections/{connection}/waiting");
+    move || fs::read_to_string(&file).unwrap().trim().parse().unwrap()
+}
+
 fn stop(session: Session) -> mpsc::Receiver<Result<(), TransportError>> {
     let (done, ended) = mpsc::channel();
     thread::spawn(move || done.send(session.unmount()));
@@ -67,6 +80,7 @@ fn a_stop_next_to_a_busy_mount_has_a_deadline() {
             let (busy_at, busy, busy_session) = mount();
             let (other_at, _other, other_session) = mount();
             let file = has_file.then(|| File::open(busy_at.path.join("file")).unwrap());
+            let waiting = waiting_count(&busy_at.path);
             busy.update(|state| state.busy = true);
             let mut stat = Command::new("stat")
                 .arg("-f")
@@ -80,6 +94,7 @@ fn a_stop_next_to_a_busy_mount_has_a_deadline() {
             } else {
                 (&other_at.path, other_session, busy_session)
             };
+            let asked = (waiting(), busy.state().calls.clone());
             let start = Instant::now();
             let ended = stop(stopped);
             // Root needs no helper.
@@ -91,6 +106,11 @@ fn a_stop_next_to_a_busy_mount_has_a_deadline() {
                 assert_eq!(kind, std::io::ErrorKind::TimedOut, "{what}");
             } else {
                 eventually("the unmount", || mount_entry(at).is_none());
+                // The stop asked the busy mount nothing: a request would wait
+                // in the kernel, and count there, until the mount answers.
+                // This holds however slow the machine is.
+                let now = (waiting(), busy.state().calls.clone());
+                assert_eq!(now, asked, "{what}");
                 assert!(start.elapsed() < Duration::from_secs(5), "{what}");
             }
             busy.update(|state| state.busy = false);

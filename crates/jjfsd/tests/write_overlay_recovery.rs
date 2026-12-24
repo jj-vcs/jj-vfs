@@ -161,6 +161,23 @@ fn a_homeless_symlink_is_kept_once() {
     assert_eq!(links.count(), 1, "{:?}", kept(&m));
 }
 
+/// A start that has nothing to keep makes no directory to keep it in, also if
+/// the index still says that there is something.
+#[test]
+fn a_symlink_that_is_kept_already_leaves_no_empty_directory() {
+    let (m, root, text) = homeless_symlink();
+    let dir = state_with(&m, &text);
+    jjfsd::overlay_index::fill_disk_for_rewrites(true);
+    let mut m = Mount::over(m.env.cas.clone(), root.clone(), dir);
+    let first = lost(m.env.state_dir.path());
+    for _ in 0..3 {
+        m = m.restart(root.clone());
+    }
+    jjfsd::overlay_index::fill_disk_for_rewrites(false);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(lost(m.env.state_dir.path()), first);
+}
+
 /// A record that stays set aside (`lost-` cannot be made) is no name in the
 /// mount: nothing restores it, or what is below it, and it counts for no
 /// hard link whose directory the start would read.

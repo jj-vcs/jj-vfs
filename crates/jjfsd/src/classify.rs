@@ -1458,6 +1458,7 @@ impl Classifier {
                  for inode {ino}"
             );
             state.moving_paths.remove(&stale);
+            state.moving_from.remove(&stale);
         }
         if let Some(old) = state.moving_paths.insert(ino, path.clone())
             && old != path
@@ -3365,5 +3366,19 @@ mod tests {
         assert_eq!(classifier.take_detached(), [(x, d)]);
         let records = crate::overlay_index::load(&dir.path().join("index")).unwrap();
         assert_eq!(records.keys().collect::<Vec<_>>(), ["b"]);
+    }
+
+    /// What is known of an inode halfway through a rename goes with it.
+    #[test]
+    fn an_inode_that_a_failed_rename_left_is_dropped_whole() {
+        let classifier = Classifier::new();
+        let mut state = classifier.state();
+        let (stale, next) = (INodeNo::new(3), INodeNo::new(4));
+        for ino in [stale, next] {
+            state.moving_from.insert(ino, (INodeNo::ROOT, "a".into()));
+            Classifier::register_moving(&mut state, ino, "a".to_owned());
+        }
+        assert_eq!(state.moving_paths.keys().collect::<Vec<_>>(), [&next]);
+        assert_eq!(state.moving_from.keys().collect::<Vec<_>>(), [&next]);
     }
 }

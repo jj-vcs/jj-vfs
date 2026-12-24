@@ -1640,6 +1640,17 @@ mod tests {
         );
     }
 
+    /// Both paths are free if what took them was removed since. The entry goes
+    /// back where it was: the other path is only for a rename that is finished
+    /// by it.
+    #[test]
+    fn a_set_aside_record_goes_back_where_it_was_if_both_paths_are_free() {
+        let aside = aside_path(6, "a", Some("b"));
+        let (entries, set_aside) = recovery(&format!("set\t{}\tl\tone\n", escape(&aside)));
+        assert_eq!(entries, pairs(&[("a", "one")]));
+        assert_eq!(set_aside.homeless, []);
+    }
+
     /// No entry is put below a file.
     #[test]
     fn a_set_aside_record_never_goes_below_a_file() {

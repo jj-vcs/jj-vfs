@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-//! Changes of files on a `--writable` mount, and what is left of them when
+//! Changes of files on a writable mount, and what is left of them when
 //! something goes wrong: every write that was answered is there again, whoever
 //! serves the state directory next.
 
@@ -400,9 +400,7 @@ fn every_answered_write_is_there_after_a_kill() {
 }
 
 fn command_on(daemon: &RemoteDaemon, place: &Place) -> Command {
-    let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
-    command.arg("--writable");
-    command
+    place.writable_command_to(&daemon.socket(), &place.state())
 }
 
 fn start_on(daemon: &RemoteDaemon, place: &Place) -> Jjfsd {

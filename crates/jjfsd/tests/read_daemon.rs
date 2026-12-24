@@ -45,11 +45,7 @@ fn jjfsd() -> Command {
     let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
     match (ours, other) {
         (Some(ours), _) => Command::new(ours),
-        (None, Some(other)) => {
-            let mut command = Command::new(other);
-            command.arg("--writable");
-            command
-        }
+        (None, Some(other)) => Command::new(other),
         (None, None) => panic!("cargo builds one of the two"),
     }
 }

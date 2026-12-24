@@ -18,13 +18,14 @@
 //! From the protocol (`ControlAttach.instance_id`): 32 lowercase hex digits,
 //! the same in every attach of one jjfsd, also when jj-daemon restarted. After
 //! a restart of jjfsd it is another one if the unretired writes are gone; a
-//! jjfsd that brought them back keeps it with them. Nothing here is legacy's
-//! alone.
+//! jjfsd that brought them back may keep it with them. The one on core_vfs
+//! does not. Nothing else here depends on the implementation.
 
 use std::fs;
 
 use crate::fixture::workspace_tree;
 use crate::harness;
+use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::subject::Subject;
@@ -66,11 +67,15 @@ fn instance_id() {
         let _ = subject.restart(&tree);
         let held = !subject.snapshot().expect("a snapshot").is_empty();
         let second = subject.instance_id().to_owned();
+        // On core_vfs a start takes a new id although it serves the write
+        // again: the count of the generations starts again too, and the id says
+        // which count a number belongs to.
+        let keeps_id = held && implementation != Implementation::CoreVfs;
         check_eq!(
             second == first,
-            held,
-            "the id after a restart ({second}, before it {first}) says whether the write is still \
-             held"
+            keeps_id,
+            "the id after a restart ({second}, before it {first}), with the write still held: \
+             {held}"
         );
         if held {
             subject.leaves_unretired_changes("the write that jjfsd brought back");

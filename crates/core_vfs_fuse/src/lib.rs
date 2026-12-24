@@ -43,6 +43,8 @@
 //! * **Panics** of the file system fail the request and spare the worker.
 //! * **Invalidation:** requests only record into the [`Invalidator`]; one that
 //!   is sent while serving a request could wait for that request.
+//! * **The end of the process** while programs still use the mount: only after
+//!   [`Leaving::end`], or it can hang for good.
 //! * **Passthrough:** only for the [`BackingFiles`] a file system offers. This
 //!   crate registers them, keeps an inode on one path, and falls back.
 //! * **Locks:** the passthrough state is locked while an open is registered and
@@ -108,4 +110,6 @@ pub use reply::Statfs;
 pub use reply::StatfsReply;
 pub use reply::WriteReply;
 pub use session::Detached;
+pub use session::Leaving;
+pub use session::Left;
 pub use session::Session;

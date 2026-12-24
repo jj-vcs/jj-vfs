@@ -366,6 +366,47 @@ fn a_failed_fetch_stands_for_a_second() {
     }
 }
 
+/// A read fails only for bytes that are not here. Nobody else can have brought
+/// them during its fetch: the others wait for it, or have what they need here
+/// and ask for nothing, also after a checkout that keeps the content.
+#[test]
+fn a_failed_fetch_fails_no_read_whose_bytes_are_here() {
+    let content = pattern(5 << 20);
+    let far = 4 << 20;
+    let file = Open::new(&content);
+    assert_eq!(file.read(0, 10).unwrap(), content[..10]);
+    let before = file.calls();
+
+    file.f
+        .daemon
+        .fake
+        .inject_error(Rpc::ReadFile, VfsError::eio("jj-server sent nothing"));
+    let hold = file.f.daemon.hold(|rpc, _| rpc == Rpc::ReadFile);
+    let read = |offset| {
+        let file = file.clone();
+        std::thread::spawn(move || file.read(offset, 10))
+    };
+    let first = read(far);
+    hold.wait_for(1);
+    let tree = file.f.tree_file("f", &content, true);
+    let executable = TreeFile {
+        executable: true,
+        ..tree
+    };
+    file.state().retire(executable, None).unwrap();
+    let here = || ready(file.start(0, 10)).unwrap();
+    assert_eq!(here(), content[..10], "during the fetch");
+    let second = read(far + 100);
+    assert!(hold.none_for(Duration::from_millis(100)), "two at a time");
+
+    drop(hold);
+    for reader in [first, second] {
+        assert_eq!(reader.join().unwrap().unwrap_err().errno(), libc::EIO);
+    }
+    assert_eq!(here(), content[..10], "while the failure stands");
+    assert_eq!(file.calls(), (before.0, before.1 + 1));
+}
+
 /// An object that the store lacks is asked for again too.
 #[test]
 fn a_missing_object_is_eio_and_can_appear_later() {

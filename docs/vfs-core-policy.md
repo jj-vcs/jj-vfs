@@ -76,8 +76,8 @@ shows caller identity, the clock or the operation origin crossing the boundary.
 It also leaves out concurrent fetches, namespace visibility, kernel backing
 loans and restart durability. Keep it out of the production dependency graph.
 
-macOS is not covered either. The current code was only checked with
-`cargo check` for macOS, on Linux. It was not built or run on a Mac.
+macOS is not covered either. The workspace builds on a Mac (`cargo build
+--workspace`), but its tests were not run there, and CI has no macOS job.
 
 A test that calls the dispatcher skips the kernel, so these cases are required
 on a mount. The [candidate](../crates/jjfsd-core-vfs/tests/mount/main.rs)

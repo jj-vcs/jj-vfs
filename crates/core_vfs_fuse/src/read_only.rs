@@ -59,6 +59,7 @@ use core_vfs::core_vfs::vfs_core::VfsCore;
 use crate::error::without_enosys;
 use crate::handles::Handles;
 use crate::handles::Opened;
+use crate::killed::is_killed;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
 use crate::pending::Answer;
@@ -283,6 +284,37 @@ impl<F: ReadOperations> ReadOnly<F> {
         }
     }
 
+    /// Ends the waits of killed programs. The kernel lets such a program go
+    /// only with its answer, and the end of the session waits for the program.
+    /// So a daemon that is to end calls this from time to time after the
+    /// unmount: once a second is often enough.
+    ///
+    /// * **Programs that live** are served as before, also those that are
+    ///   stopped or under a debugger. One that the kernel lets wait for the
+    ///   answer to a killed one, for a page or a name, asks itself then.
+    /// * **Only what changes nothing** ends: a lookup, attributes, the target
+    ///   of a symlink, a directory, bytes of a file. It must say how to cancel
+    ///   it (see [`Pending::cancelled_by`]) or not have started. A change goes
+    ///   on, and so does the open of a file, which may be one.
+    /// * **Nothing stays behind** of an answer that was ended, neither a
+    ///   reference to an inode nor a handle.
+    /// * **On Linux.** Elsewhere, and for a program in another pid namespace,
+    ///   nobody can tell, and nothing ends.
+    ///
+    /// Reads a small file of `/proc` for each program that waits.
+    ///
+    /// [`Pending::cancelled_by`]: crate::Pending::cancelled_by
+    pub fn end_waits_of_killed_programs(&self) {
+        for waiters in [
+            &self.short,
+            &self.listing,
+            &self.small_content,
+            &self.large_content,
+        ] {
+            waiters.end_waits(is_killed);
+        }
+    }
+
     pub(crate) fn fs(&self) -> &F {
         &self.fs
     }
@@ -315,6 +347,18 @@ impl<F: ReadOperations> ReadOnly<F> {
         reply: R,
         send: impl FnOnce(R, VfsResult<T>) + Send + 'static,
     ) {
+        self.send_to(None, answer, reply, send);
+    }
+
+    /// The same for an answer that changes nothing, so its wait can end with
+    /// the program that asked (see [`Self::end_waits_of_killed_programs`]).
+    fn send_to<T: 'static, R: Send + 'static>(
+        &self,
+        asker: Option<u32>,
+        answer: Answer<T>,
+        reply: R,
+        send: impl FnOnce(R, VfsResult<T>) + Send + 'static,
+    ) {
         match answer {
             Answer::Ready(result) => send(reply, result),
             Answer::Pending(mut pending) => {
@@ -325,7 +369,7 @@ impl<F: ReadOperations> ReadOnly<F> {
                     Wait::LargeContent => &self.large_content,
                 };
                 let cancel = pending.take_cancel();
-                waiters.submit(move || send(reply, pending.run()), cancel);
+                waiters.submit_for(asker, move || send(reply, pending.run()), cancel);
             }
         }
     }
@@ -435,35 +479,50 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
     fn lookup(&self, caller: &OpContext, parent: InodeId, name: &OsStr, reply: EntryReply) {
         let answer = self.fs.lookup(caller, parent, name);
         let keep = self.keep;
-        self.send(answer, reply, move |reply, result| match result {
-            Ok(LookupResult::Found(entry)) => reply.entry(&EntryResult {
-                attr: entry.attr,
-                can_cache_attr: keep,
-                can_cache_name: keep,
-            }),
-            Ok(LookupResult::NotFound { .. }) => reply.not_found(keep),
-            Err(error) => reply.error(&error),
-        });
+        self.send_to(
+            caller.user.pid,
+            answer,
+            reply,
+            move |reply, result| match result {
+                Ok(LookupResult::Found(entry)) => reply.entry(&EntryResult {
+                    attr: entry.attr,
+                    can_cache_attr: keep,
+                    can_cache_name: keep,
+                }),
+                Ok(LookupResult::NotFound { .. }) => reply.not_found(keep),
+                Err(error) => reply.error(&error),
+            },
+        );
     }
 
     fn getattr(&self, caller: &OpContext, ino: InodeId, _fh: Option<FileHandle>, reply: AttrReply) {
         let answer = self.fs.getattr(caller, ino);
         let keep = self.keep;
-        self.send(answer, reply, move |reply, result| match result {
-            Ok(found) => reply.attr(&AttrResult {
-                attr: found.attr,
-                can_cache: keep,
-            }),
-            Err(error) => reply.error(&error),
-        });
+        self.send_to(
+            caller.user.pid,
+            answer,
+            reply,
+            move |reply, result| match result {
+                Ok(found) => reply.attr(&AttrResult {
+                    attr: found.attr,
+                    can_cache: keep,
+                }),
+                Err(error) => reply.error(&error),
+            },
+        );
     }
 
     fn readlink(&self, caller: &OpContext, ino: InodeId, reply: DataReply) {
         let answer = self.fs.readlink(caller, ino);
-        self.send(answer, reply, |reply, result| match result {
-            Ok(target) => reply.data(target.as_bytes()),
-            Err(error) => reply.error(&error),
-        });
+        self.send_to(
+            caller.user.pid,
+            answer,
+            reply,
+            |reply, result| match result {
+                Ok(target) => reply.data(target.as_bytes()),
+                Err(error) => reply.error(&error),
+            },
+        );
     }
 
     fn open(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags, reply: OpenReply) {
@@ -484,10 +543,15 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
         reply: DataReply,
     ) {
         let answer = self.fs.read(caller, ino, fh, offset, size);
-        self.send(answer, reply, |reply, result| match result {
-            Ok(data) => reply.data(&data),
-            Err(error) => reply.error(&error),
-        });
+        self.send_to(
+            caller.user.pid,
+            answer,
+            reply,
+            |reply, result| match result {
+                Ok(data) => reply.data(&data),
+                Err(error) => reply.error(&error),
+            },
+        );
     }
 
     fn release(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, reply: EmptyReply) {
@@ -502,7 +566,7 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
     fn opendir(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags, reply: OpenReply) {
         let opening = self.opening(caller, true, ino, reply);
         let answer = self.fs.opendir(caller, ino, flags);
-        self.send(answer, opening, Opening::send);
+        self.send_to(caller.user.pid, answer, opening, Opening::send);
     }
 
     fn readdir(
@@ -514,17 +578,22 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
         reply: DirectoryReply,
     ) {
         let answer = self.fs.readdir(caller, ino, fh, offset);
-        self.send(answer, reply, |mut reply, result| match result {
-            Ok(entries) => {
-                for entry in entries {
-                    if reply.add(entry.ino, entry.next_offset, entry.kind, &entry.name) {
-                        break;
+        self.send_to(
+            caller.user.pid,
+            answer,
+            reply,
+            |mut reply, result| match result {
+                Ok(entries) => {
+                    for entry in entries {
+                        if reply.add(entry.ino, entry.next_offset, entry.kind, &entry.name) {
+                            break;
+                        }
                     }
+                    reply.ok();
                 }
-                reply.ok();
-            }
-            Err(error) => reply.error(&error),
-        });
+                Err(error) => reply.error(&error),
+            },
+        );
     }
 
     fn releasedir(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, reply: EmptyReply) {

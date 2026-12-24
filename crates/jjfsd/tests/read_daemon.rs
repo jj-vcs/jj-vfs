@@ -93,11 +93,12 @@ fn spawn_jjfsd(socket: &Path, mount: &Path, state: &Path) -> Jjfsd {
 }
 
 /// Waits until `mount/a.txt` reads back, or fails if jjfsd exits first.
-fn wait_until_served(child: &mut Child, mount: &Path) {
+fn wait_until_served(child: &mut Jjfsd, mount: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(content) = fs::read(mount.join("a.txt")) {
             assert_eq!(content, b"hello");
+            child.note_connection();
             return;
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -108,7 +109,10 @@ fn wait_until_served(child: &mut Child, mount: &Path) {
     }
 }
 
-fn wait_for_exit(child: &mut Child, within: Duration) -> std::process::ExitStatus {
+/// Waits for jjfsd to exit. A copy of its mount in another mount namespace
+/// would keep jjfsd waiting for the FUSE session to end: see
+/// [`Jjfsd::abort_a_foreign_copy`].
+fn wait_for_exit(child: &mut Jjfsd, within: Duration) -> std::process::ExitStatus {
     let deadline = Instant::now() + within;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -118,6 +122,7 @@ fn wait_for_exit(child: &mut Child, within: Duration) -> std::process::ExitStatu
             child.kill().unwrap();
             panic!("jjfsd did not exit in time");
         }
+        child.abort_a_foreign_copy();
         std::thread::sleep(Duration::from_millis(50));
     }
 }

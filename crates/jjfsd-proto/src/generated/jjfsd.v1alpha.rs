@@ -587,6 +587,9 @@ pub struct SnapshotResult {
 }
 /// Asks jjfsd to swap its root to another tree. jjfsd answers with
 /// CheckoutDone or ControlError.
+///
+/// jj-daemon sends none after a command that leaves the tree which jjfsd serves
+/// as it is, such as `jj new` in an unchanged mount.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CheckoutRequest {

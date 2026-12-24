@@ -21,12 +21,9 @@ use std::sync::RwLock;
 
 use Why::ByHand;
 use Why::Documented;
-use Why::Fault;
 
 /// Why a test fails here.
 pub enum Why {
-    /// It is wrong. The entry goes with the fault.
-    Fault(&'static str),
     /// It is meant, and `docs/vfs-integration.md` says so.
     Documented(&'static str),
     /// The test looks at what only the default dispatcher has. What it guards
@@ -37,7 +34,6 @@ pub enum Why {
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fault(why) => write!(f, "a fault: {why}"),
             Documented(why) => write!(f, "meant: {why}"),
             ByHand(why) => write!(f, "only the default dispatcher has it: {why}"),
         }
@@ -65,10 +61,6 @@ const ONE_APPEND: Why = ByHand(
      `a_rename_that_ends_early_happens_or_not` and \
      `an_exchange_that_is_cut_anywhere_happened_or_not`",
 );
-const NO_COMPACTION: Why = Fault(
-    "the index is only rewritten by a snapshot that walks, and changes of ignored files alone \
-     cause none. So it grows until something that is not ignored changes",
-);
 const EXCHANGE_REFUSED: Why =
     Documented("`EXDEV` for an exchange of something as in the tree with something new");
 
@@ -80,10 +72,6 @@ const EDIT_IS_BACK: Why = Documented(
 const LAYOUT: Why = ByHand(
     "every changed file has its bytes in `overlay/data` and a record in the index, so the numbers \
      and names it looks for are others. Without those checks the test passes",
-);
-const FULL_DISK: Why = Fault(
-    "no snapshot rewrites the index if only ignored files have changed, so on a full disk the \
-     bytes of removed ones stay until another file goes, or until a restart",
 );
 const LISTED_BEFORE: Why = ByHand(
     "a checkout reads what it uncovers before it ends, so no entry is left to be read later. See \
@@ -182,8 +170,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_restart::a_promoted_file_renamed_before_a_restart_comes_back_at_its_promoted_path", Documented("an edited file that was renamed is served at the new name")),
     ("write_overlay_restart::a_restored_file_recreated_under_a_rule_before_a_snapshot_stays_tracked", Documented("a new `.gitignore` is served again after a restart, so the file is ignored. See `by_hand`")),
     ("write_overlay_restart::an_entry_that_became_visible_is_not_brought_back_as_ignored", Documented("a new file that no snapshot has taken is served again")),
-    ("write_overlay_restart::clean_snapshots_do_not_starve_the_compaction", NO_COMPACTION),
-    ("write_overlay_restart::the_index_is_rewritten_when_most_of_it_is_dead", NO_COMPACTION),
     ("write_overlay_write_ahead::a_link_that_fails_after_its_line_was_written_takes_the_line_back", NO_ROLLBACK),
     ("write_overlay_write_ahead::a_rename_of_an_ignored_file_to_a_visible_name_writes_only_a_removal_on_a_full_disk", Documented("`ENOSPC`: a file that is not ignored has a record here, which needs room. The default dispatcher makes the rename")),
     ("write_overlay_write_ahead::a_rename_refused_after_removing_its_target_puts_the_target_back", ONE_APPEND),
@@ -239,8 +225,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_clean_times::a_renamed_symlink_and_a_checkout_refused_before_the_apply_pass_records_no_old_time", EDIT_IS_BACK),
     ("write_clean_times::a_symlink_renamed_twice_around_a_snapshot_does_not_record_its_time_for_its_old_path", EDIT_IS_BACK),
     ("write_clean_times::a_time_set_on_a_removed_symlink_is_not_recorded_for_its_path", ByHand("sets the time of a symlink that nobody has open and the kernel has forgotten. See `by_hand`")),
-    ("write_overlay_kinds::a_compaction_on_a_full_disk_releases_the_reserve_for_its_rewrite", FULL_DISK),
-    ("write_overlay_kinds::removing_ignored_files_on_a_full_disk_frees_their_bytes_after_a_compaction", FULL_DISK),
     ("write_overlay_kinds::a_displaced_entry_deleted_after_the_next_checkout_stays_deleted", LISTED_BEFORE),
     ("write_overlay_kinds::a_displaced_gitignore_that_is_read_late_still_ignores", LISTED_BEFORE),
     ("write_overlay_kinds::a_displaced_tree_entry_whose_read_fails_is_not_absent", LISTED_BEFORE),
@@ -261,7 +245,6 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_kinds::a_rename_whose_rollback_failed_does_not_block_a_later_one_at_its_path", NO_ROLLBACK),
     ("write_overlay_kinds::a_restored_file_the_rules_no_longer_ignore_reaches_the_first_snapshot_unlooked", Documented("a changed `.gitignore` is served again after a restart, so the file is still ignored")),
     ("write_overlay_kinds::deep_restored_files_the_rules_no_longer_ignore_reach_the_first_snapshot_unlooked", Documented("a changed `.gitignore` is served again after a restart, so the file is still ignored")),
-    ("write_overlay_links::a_compaction_keeps_the_link", NO_COMPACTION),
     ("write_overlay_links::a_rule_change_that_shows_one_name_splits_it_off", LAYOUT),
     ("write_overlay_links::a_split_that_fails_keeps_the_name_hidden_and_is_retried", Documented("the snapshot fails and names the path if a name can't get a file of its own")),
     ("write_overlay_links::a_split_whose_bytes_file_is_lost_never_becomes_an_empty_file", Documented("the snapshot fails and names the path if a name can't get a file of its own")),

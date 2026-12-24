@@ -1313,11 +1313,11 @@ fn can_mount() -> bool {
     false
 }
 
-/// The binary under test. The crate of the other one runs this file, too, and
-/// then it is that one, as a writable mount.
+/// The binary under test. The crate of `jjfsd-legacy` runs this file, too,
+/// and then it is that one.
 fn jjfsd() -> Command {
     let ours = option_env!("CARGO_BIN_EXE_jjfsd");
-    let other = option_env!("CARGO_BIN_EXE_jjfsd-core-vfs");
+    let other = option_env!("CARGO_BIN_EXE_jjfsd-legacy");
     match (ours, other) {
         (Some(ours), _) => Command::new(ours),
         (None, Some(other)) => Command::new(other),

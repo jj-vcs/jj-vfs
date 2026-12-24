@@ -56,16 +56,17 @@ pub fn can_mount() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
-    /// The default `jjfsd`, on `core_vfs_reimpl`.
+    /// `jjfsd-legacy`, the jjfsd of before on `core_vfs_reimpl`. Only tests
+    /// use it.
     Legacy,
-    /// `jjfsd-core-vfs`. The commands here start it with `--read-only`, but
+    /// `jjfsd`. The commands here start it with `--read-only`, but
     /// for [`Place::writable_command_to`].
     CoreVfs,
 }
 
 impl Which {
     pub fn binary(self) -> PathBuf {
-        let ours = PathBuf::from(env!("CARGO_BIN_EXE_jjfsd-core-vfs"));
+        let ours = PathBuf::from(env!("CARGO_BIN_EXE_jjfsd"));
         if self == Self::CoreVfs {
             return ours;
         }
@@ -73,40 +74,57 @@ impl Which {
             return chosen.into();
         }
         static BUILT: LazyLock<Result<PathBuf, String>> = LazyLock::new(|| {
-            let sibling = Path::new(env!("CARGO_BIN_EXE_jjfsd-core-vfs")).with_file_name("jjfsd");
+            let sibling = Path::new(env!("CARGO_BIN_EXE_jjfsd")).with_file_name("jjfsd-legacy");
             let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-            check_fresh(&sibling, &DEFAULT_SOURCES.map(|dir| crates.join(dir))).map(|()| sibling)
+            check_fresh(&sibling, &LEGACY_SOURCES.map(|dir| crates.join(dir))).map(|()| sibling)
         });
         match &*BUILT {
             Ok(legacy) => legacy.clone(),
             Err(why) => panic!(
-                "{why}; build it first: touch crates/jjfsd/src/main.rs && cargo build -p jjfsd"
+                "{why}; build it first: touch crates/jjfsd-legacy/src/main.rs && cargo build -p \
+                 jjfsd-legacy"
             ),
         }
     }
 
-    /// The source of its mounts in the mount table.
-    fn mount_source(self) -> &'static str {
+    /// The crate that it serves with, as `--version` has to name it.
+    fn dispatcher(self) -> &'static str {
         match self {
-            Self::Legacy => "jjfsd",
-            Self::CoreVfs => "jjfsd-core-vfs",
+            Self::Legacy => "core_vfs_reimpl",
+            Self::CoreVfs => "core_vfs",
         }
+    }
+
+    /// Fails unless `process` runs the binary of this one, and that says that
+    /// it is this one. The mounts of both have the same source.
+    fn check(self, process: u32) {
+        static SAID: LazyLock<[String; 2]> = LazyLock::new(|| {
+            [Which::Legacy, Which::CoreVfs].map(|which| {
+                let output = output_of(Command::new(which.binary()).arg("--version"));
+                String::from_utf8(output.stdout).unwrap()
+            })
+        });
+        let runs = fs::read_link(format!("/proc/{process}/exe")).unwrap();
+        assert_eq!(runs, fs::canonicalize(self.binary()).unwrap(), "{self:?}");
+        let said = &SAID[usize::from(self == Self::CoreVfs)];
+        let dispatcher = said.lines().find_map(|it| it.strip_prefix("dispatcher: "));
+        assert_eq!(dispatcher, Some(self.dispatcher()), "{self:?}: {said}");
     }
 }
 
-/// The directories, next to this package, with the sources of the default
-/// jjfsd.
-const DEFAULT_SOURCES: [&str; 6] = [
+/// The directories, next to this package, with the sources of `jjfsd-legacy`.
+const LEGACY_SOURCES: [&str; 7] = [
     "core_vfs/src",
     "core_vfs_fuse/src",
     "core_vfs_reimpl/src",
     "jjfsd/src",
+    "jjfsd-legacy/src",
     "jjfsd-proto/proto",
     "jjfsd-proto/src",
 ];
 
 /// Fails if a source in `directories` changed after `binary` was built. `cargo
-/// test -p` of this package alone does not build the default jjfsd.
+/// test -p` of this package alone does not build `jjfsd-legacy`.
 pub fn check_fresh(binary: &Path, directories: &[PathBuf]) -> Result<(), String> {
     let failed = |path: &Path, error| format!("{}: {error}", path.display());
     let changed = |path: &Path| {
@@ -299,7 +317,8 @@ impl Place {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(source) = mounted_source(&self.mount()) {
-                assert_eq!(source, which.mount_source(), "another jjfsd is mounted");
+                assert_eq!(source, "jjfsd", "something else is mounted");
+                which.check(jjfsd.id());
                 return jjfsd;
             }
             if let Some(status) = jjfsd.try_wait().unwrap() {

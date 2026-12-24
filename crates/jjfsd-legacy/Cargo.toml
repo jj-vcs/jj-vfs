@@ -1,0 +1,31 @@
+[package]
+name = "jjfsd-legacy"
+description = "For tests only: jjfsd as it was, on core_vfs_reimpl, to compare the new one with"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The acceptance tests take this binary as the one that they were recorded
+# with. Their files are with the other tests of jjfsd. None is a `main.rs`, or
+# cargo would build them there, too.
+[[test]]
+name = "acceptance"
+path = "../jjfsd/tests/acceptance/acceptance.rs"
+
+[dependencies]
+core_vfs_reimpl = { workspace = true }
+jjfsd = { path = "../jjfsd" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+clap = { workspace = true }
+futures = { workspace = true }
+fuser = { workspace = true }
+jjfsd-proto = { workspace = true }
+libc = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process"] }
+tempfile = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }

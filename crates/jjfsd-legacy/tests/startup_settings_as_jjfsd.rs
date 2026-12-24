@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The tests of the default jjfsd against a fake jj-daemon, with this binary as
-//! a writable mount: outages, refusals, and above all the end.
+//! The tests of `jjfsd` for what happens before jj-daemon's first settings
+//! arrive, with this binary.
 
-#[path = "../../jjfsd/tests/read_binary.rs"]
-mod read_binary;
-#[path = "../../jjfsd/tests/read_daemon.rs"]
-mod read_daemon;
+#[path = "../../jjfsd/tests/startup_settings.rs"]
+mod startup_settings;

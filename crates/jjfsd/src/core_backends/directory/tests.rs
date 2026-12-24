@@ -426,11 +426,12 @@ fn a_replaced_tree_is_read_once_too() {
         .collect();
     old.wait_for(1);
     std::thread::sleep(Duration::from_millis(100));
+    // Before the replacement, which may wake one of them.
+    let new = f.daemon.hold(|rpc, _| rpc == Rpc::ReadTree);
     f.state(ROOT).replace(TreeDirectory {
         tree_id: f.daemon.fake.insert_tree(vec![file(&f.daemon.fake, "new")]),
         origin_path: String::new(),
     });
-    let new = f.daemon.hold(|rpc, _| rpc == Rpc::ReadTree);
     looks.push(start(pending(f.look(ROOT, "new"))));
     new.wait_for(1);
     drop(old);

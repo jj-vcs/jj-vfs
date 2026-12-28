@@ -1190,7 +1190,12 @@ impl LocalFile {
                 Some((metadata.accessed().ok()?, metadata.modified().ok()?, ctime))
             });
         if let Some((atime, mtime, ctime)) = from_file {
-            let mtime = self.local.mtime.unwrap_or(mtime);
+            // A mapping can have stored something in a lent file after the
+            // times were recorded.
+            let later = |recorded: Option<SystemTime>, now: Option<SystemTime>| {
+                recorded.max(now.filter(|_| self.lent || recorded.is_none()))
+            };
+            let mtime = later(self.local.mtime, Some(mtime)).unwrap_or(mtime);
             let perm = self
                 .local
                 .perm
@@ -1200,7 +1205,7 @@ impl LocalFile {
                 blksize: 4096,
                 atime: self.local.atime.unwrap_or(atime),
                 mtime,
-                ctime: self.local.ctime.or(ctime).unwrap_or(mtime),
+                ctime: later(self.local.ctime, ctime).unwrap_or(mtime),
                 perm,
                 kind: FileType::RegularFile,
             };

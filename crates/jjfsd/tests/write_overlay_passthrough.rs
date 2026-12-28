@@ -321,6 +321,37 @@ fn attributes_follow_writes_that_bypass_jjfsd() {
     assert_eq!(attr.mtime, seen, "a release never takes the mtime back");
 }
 
+/// A mapping stores into the file after its last handle is gone. What the
+/// release recorded is out of date then, and a build tool that trusts it would
+/// take a new output for the old one.
+#[test]
+fn attributes_follow_a_store_through_a_mapping_after_the_release() {
+    let m = mount_with_rules("*.o\n");
+    m.write("a.o", b"seed");
+    let held = hold(&m, "a.o");
+    held.put(b"one!");
+    let mapping = held.file.try_clone().unwrap();
+    held.release(&m);
+    let ino = m.ino("a.o");
+    let before = m.fs.getattr(owner(), ino, None).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    mapping.write_all_at(b"two!", 0).unwrap();
+    let backing = mapping.metadata().unwrap().modified().unwrap();
+    assert!(backing > before.mtime);
+    let after = m.fs.getattr(owner(), ino, None).unwrap();
+    assert_eq!(after.mtime, backing);
+    assert!(after.ctime > before.ctime);
+    // A time that a program sets counts from then on, an older one too.
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let changes = SetAttrRequest {
+        mtime: Some(long_ago),
+        ..Default::default()
+    };
+    m.fs.setattr(owner(), ino, None, changes).unwrap();
+    let set = m.fs.getattr(owner(), ino, None).unwrap();
+    assert_eq!(set.mtime, long_ago);
+}
+
 // ---------------------------------------------------- class changes while held
 
 /// A `.gitignore` edit stops ignoring the file while the kernel writes to

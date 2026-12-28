@@ -43,6 +43,30 @@ impl SessionConfig {
             kernel: KernelOptions::default(),
         }
     }
+
+    /// For a file system whose answers may take long, such as [`ReadOnly`]: the
+    /// kernel must not hold back other requests behind those that wait. No
+    /// kernel caching.
+    ///
+    /// * It sends only so many reads ahead at a time (16 unless told
+    ///   otherwise), for all files together. This asks for many more.
+    /// * It sends one `lookup` or `readdir` of a directory at a time, unless
+    ///   told that they may run in parallel. A change is never parallel: a
+    ///   `mkdir` waits for the lookups of its directory that are in progress,
+    ///   and holds back every later one until it is answered itself. This is so
+    ///   on a read-only mount, too: the kernel refuses it only after that wait.
+    ///
+    /// [`ReadOnly`]: crate::ReadOnly
+    pub fn with_long_waits(fs_name: impl Into<String>, workers: NonZeroUsize) -> Self {
+        Self {
+            kernel: KernelOptions {
+                parallel_dirops: true,
+                max_background: NonZeroU16::new(512),
+                ..KernelOptions::default()
+            },
+            ..Self::new(fs_name, workers)
+        }
+    }
 }
 
 /// How long the kernel may answer from its caches. Zero, the default, makes it

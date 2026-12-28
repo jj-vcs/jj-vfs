@@ -1,0 +1,155 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The threads that answers wait on.
+
+use std::io;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
+
+use super::Waiters;
+use super::start_thread;
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn waiters(limit: usize) -> Waiters {
+    Waiters::new(NonZeroUsize::new(limit).unwrap())
+}
+
+/// Counts when it is dropped, as a reply answers then.
+struct Dropped(Arc<AtomicUsize>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn no_more_than_the_limit_run_and_the_rest_follow_in_order() {
+    let waiters = waiters(2);
+    let (started_tx, started) = mpsc::channel();
+    let mut gates = Vec::new();
+    for job in 0..5 {
+        let (gate, held) = mpsc::channel::<()>();
+        gates.push(gate);
+        let started = started_tx.clone();
+        waiters.submit(move || {
+            started.send(job).unwrap();
+            let _ = held.recv_timeout(PATIENCE);
+        });
+    }
+    let mut first = [(); 2].map(|()| started.recv_timeout(PATIENCE).unwrap());
+    first.sort();
+    assert_eq!(first, [0, 1]);
+    // Both threads are taken, so nothing else can start.
+    assert!(started.recv_timeout(Duration::from_millis(100)).is_err());
+    let mut gates = gates.into_iter();
+    for next in 2..5 {
+        drop(gates.next());
+        assert_eq!(started.recv_timeout(PATIENCE), Ok(next));
+    }
+    assert_eq!(waiters.0.queue().threads, 2);
+}
+
+#[test]
+fn a_free_thread_is_used_again() {
+    let waiters = waiters(8);
+    for _ in 0..20 {
+        let (done, finished) = mpsc::channel();
+        waiters.submit(move || done.send(()).unwrap());
+        finished.recv_timeout(PATIENCE).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while waiters.0.queue().idle == 0 {
+            assert!(Instant::now() < deadline, "the thread is not free again");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(waiters.0.queue().threads, 1);
+}
+
+#[test]
+fn a_job_that_panics_does_not_take_its_thread_with_it() {
+    let waiters = waiters(1);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let reply = Dropped(dropped.clone());
+    waiters.submit(move || {
+        let _reply = reply;
+        panic!("expected by the test");
+    });
+    let (done, finished) = mpsc::channel();
+    waiters.submit(move || done.send(()).unwrap());
+    finished.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn closing_drops_what_has_not_started_and_leaves_the_rest() {
+    let waiters = waiters(1);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started) = mpsc::channel();
+    let (gate, held) = mpsc::channel::<()>();
+    let (done, finished) = mpsc::channel();
+    waiters.submit(move || {
+        started_tx.send(()).unwrap();
+        let _ = held.recv_timeout(PATIENCE);
+        done.send(()).unwrap();
+    });
+    started.recv_timeout(PATIENCE).unwrap();
+    for _ in 0..3 {
+        let reply = Dropped(dropped.clone());
+        waiters.submit(move || {
+            let _reply = reply;
+            panic!("must not run");
+        });
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    waiters.close();
+    assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    let late = Dropped(dropped.clone());
+    waiters.submit(move || {
+        let _late = late;
+        panic!("must not run");
+    });
+    assert_eq!(dropped.load(Ordering::SeqCst), 4);
+    drop(gate);
+    finished.recv_timeout(PATIENCE).unwrap();
+}
+
+/// A program waits for the answer, so it must not stay in the queue for good.
+#[test]
+fn a_job_that_gets_no_thread_is_dropped_and_the_next_one_tries_again() {
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    let waiters = Waiters::with(NonZeroUsize::MIN, |work| {
+        if STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        start_thread(work)
+    });
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let reply = Dropped(dropped.clone());
+    waiters.submit(move || {
+        let _reply = reply;
+        panic!("must not run");
+    });
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    let (done, finished) = mpsc::channel();
+    waiters.submit(move || done.send(()).unwrap());
+    finished.recv_timeout(PATIENCE).unwrap();
+}

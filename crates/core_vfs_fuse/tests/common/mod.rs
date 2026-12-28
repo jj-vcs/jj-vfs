@@ -520,6 +520,10 @@ impl Operations for FlatFs {
     }
 
     /// The first call fails after adding entries if there is a file `failing`.
+    fn serves_readdirplus(&self) -> bool {
+        true
+    }
+
     fn readdirplus(
         &self,
         _caller: &OpContext,

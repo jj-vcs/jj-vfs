@@ -77,7 +77,8 @@ It also leaves out concurrent fetches, namespace visibility, kernel backing
 loans and restart durability. Keep it out of the production dependency graph.
 
 A test that calls the dispatcher skips the kernel. Once the candidate can
-mount, these cases are required there:
+mount, these cases are required there. The [tests of the transport](../crates/core_vfs_fuse/tests/read_only.rs)
+cover the last one for a mount that caches nothing.
 
 | Kernel behavior | Required result |
 | --- | --- |

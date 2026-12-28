@@ -9,7 +9,7 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 ## Workspace Crates and Binary Surfaces
 
 * **Core VFS ([crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs), `core_vfs_reimpl`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs_reimpl/README.md) is binding.
-* **FUSE Transport ([crates/core_vfs_fuse](crates/core_vfs_fuse/src/lib.rs), `core_vfs_fuse`):** Mounts a file system, turns kernel requests into calls of its `Operations` with owned replies, counts the kernel's references and sends cache invalidations. Depends on `core_vfs` for its types, never on jjfsd, an object store client or protobuf.
+* **FUSE Transport ([crates/core_vfs_fuse](crates/core_vfs_fuse/src/lib.rs), `core_vfs_fuse`):** Mounts a file system, turns kernel requests into calls of its `Operations` with owned replies, counts the kernel's references and sends cache invalidations. Its `ReadOnly` serves a `core_vfs` file system for reading. Depends on `core_vfs` for its types, never on jjfsd, an object store client or protobuf.
 * **Protocol ([crates/jjfsd-proto](crates/jjfsd-proto/src/lib.rs), `jjfsd-proto`):** The `jjfsd.v1alpha` gRPC protocol between jjfsd and jj-daemon.
 * **FUSE Daemon ([crates/jjfsd](crates/jjfsd/src/lib.rs), `jjfsd`):** Serves one jj workspace from jj-daemon over Linux FUSE. Links `jj_lib` only for the gitignore matcher and to know its version, never for a repository.
 * **Prototype ([crates/jjfsd-prototype](crates/jjfsd-prototype/src/lib.rs), `jjfsd-prototype`):** The earlier read-only FUSE prototype backed by `jj_lib` repositories, kept until `jjfsd` replaces it.

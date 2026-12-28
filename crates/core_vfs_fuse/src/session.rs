@@ -80,12 +80,24 @@ impl Session {
         config: &SessionConfig,
         invalidator: &Invalidator,
     ) -> Result<Self, TransportError> {
+        // Before the claim, which is for one mount.
+        if config.kernel.readdirplus && !operations.serves_readdirplus() {
+            tracing::error!("the file system serves no readdirplus, which the mount asks for");
+            return Err(TransportError::Mount(io::Error::from_raw_os_error(
+                libc::EINVAL,
+            )));
+        }
+        operations.claim().map_err(|error| {
+            tracing::error!(%error, "the file system refuses the mount");
+            TransportError::Mount(io::Error::from_raw_os_error(error.errno()))
+        })?;
         let backed = operations.backing_files().is_some().then(|| {
             Arc::new(BackedOpens {
                 operations: Arc::clone(&operations),
                 passthrough: Passthrough::new(),
             })
         });
+        let read_only = operations.read_only();
         let dispatch = Dispatch {
             operations,
             options: config.kernel,
@@ -101,6 +113,9 @@ impl Session {
             MountOption::FSName(config.fs_name.clone()),
             MountOption::DefaultPermissions,
         ];
+        if read_only {
+            options.mount_options.push(MountOption::RO);
+        }
         options.acl = SessionACL::Owner;
         options.n_threads = Some(config.workers.get());
         let path = mountpoint.canonicalize().map_err(TransportError::Mount)?;

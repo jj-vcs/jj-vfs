@@ -47,7 +47,7 @@ fn tree() -> Tree {
 
 #[test]
 fn file_content() {
-    harness::run("file_content", harness::MOUNT, |implementation| {
+    harness::run_reading("file_content", harness::MOUNT, |implementation| {
         let mut subject = Subject::start(implementation, &tree());
 
         check_eq!(

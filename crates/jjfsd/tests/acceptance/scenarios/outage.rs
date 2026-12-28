@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use crate::fixture::workspace_tree;
 use crate::harness;
+use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::observe;
@@ -32,7 +33,7 @@ const BOUND: Duration = Duration::from_secs(30);
 
 #[test]
 fn outage() {
-    harness::run("outage", harness::MOUNT, |implementation| {
+    harness::run_reading("outage", harness::MOUNT, |implementation| {
         let tree = workspace_tree();
         let mut subject = Subject::start(implementation, &tree);
 
@@ -55,21 +56,51 @@ fn outage() {
 
         subject.stop_daemon();
 
-        // Already read: served from jjfsd's cache.
+        // Already read: served from jjfsd's cache. Each answer, its content or
+        // its errno, is taken within the bound before any is judged.
+        let [a_txt, lib, src] = ["a.txt", "src/lib.rs", "src"].map(|name| {
+            let path = subject.join(name);
+            observe::within(BOUND, "a read file during the outage", move || {
+                let answer = if path.is_dir() {
+                    observe::listing(&path)
+                } else {
+                    fs::read(&path).map(|bytes| vec![String::from_utf8_lossy(&bytes).into_owned()])
+                };
+                answer.map_err(|error| observe::errno::<()>(Err(error)))
+            })
+        });
         check_eq!(
-            fs::read(subject.join("a.txt")).ok(),
-            Some(b"alpha".to_vec()),
-            "a read file during the outage"
-        );
-        check_eq!(
-            fs::read(subject.join("src/lib.rs")).ok(),
-            Some(b"lib".to_vec()),
-            "a read file in a read directory"
-        );
-        check_eq!(
-            observe::listing(&subject.join("src")).unwrap(),
-            ["deep", "lib.rs", "local.env", "main.rs"],
+            src,
+            Ok(["deep", "lib.rs", "local.env", "main.rs"]
+                .map(str::to_owned)
+                .to_vec()),
             "a read directory during the outage"
+        );
+        // The one that only reads keeps listings, but no file content yet: it
+        // answers each of the two files with EIO. Any other answer, for either,
+        // is not that.
+        harness::expect_red_for(
+            &[Implementation::CoreVfsReadOnly],
+            "the jjfsd that only reads keeps no file content it has read yet",
+            "no read file is served during the outage",
+            || {
+                check!(
+                    [&a_txt, &lib]
+                        .iter()
+                        .any(|answer| **answer != Err(Some(libc::EIO))),
+                    "no read file is served during the outage"
+                );
+                check_eq!(
+                    a_txt,
+                    Ok(vec!["alpha".to_owned()]),
+                    "a read file during the outage"
+                );
+                check_eq!(
+                    lib,
+                    Ok(vec!["lib".to_owned()]),
+                    "a read file in a read directory"
+                );
+            },
         );
         // Not read: EIO, and not a hang.
         let started = Instant::now();
@@ -92,14 +123,15 @@ fn outage() {
             "EIO was not prompt"
         );
 
-        // Writes keep working.
-        fs::write(subject.join("offline.txt"), "written offline").unwrap();
-        check_eq!(
-            fs::read(subject.join("offline.txt")).ok(),
-            Some(b"written offline".to_vec()),
-            "a file written during the outage"
-        );
-
+        if harness::takes_changes("writes during the outage") {
+            // Writes keep working.
+            fs::write(subject.join("offline.txt"), "written offline").unwrap();
+            check_eq!(
+                fs::read(subject.join("offline.txt")).ok(),
+                Some(b"written offline".to_vec()),
+                "a file written during the outage"
+            );
+        }
         subject.restart_daemon();
 
         // Recovery: jjfsd retries after a pause; wait without assuming how
@@ -122,6 +154,9 @@ fn outage() {
             Some(b"main".to_vec()),
             "an unread file after jj-daemon is back"
         );
+        if !harness::takes_changes("a snapshot after the outage") {
+            return;
+        }
         let changes = subject.snapshot().expect("snapshot after the outage");
         check_eq!(
             changes.get("offline.txt"),

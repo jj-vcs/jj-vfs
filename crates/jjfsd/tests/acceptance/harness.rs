@@ -26,6 +26,10 @@
 //! * **skipped**: a prerequisite is missing. Printed as `SKIPPED` on stderr,
 //!   past libtest's capture, so a skip is never mistaken for a pass; with
 //!   `JJ_VFS_REQUIRE_E2E=1` the scenario fails instead.
+//! * **left out**: only in a run that names an implementation that only reads
+//!   ([`Implementation::only_reads`]): the scenario changes something. Printed
+//!   as `LEFT OUT`. A scenario with a part that only reads runs that part, and
+//!   names what it left out (see [`run_reading`]).
 //! * **failed**: a `RED:` check failed (the system under test is wrong), or
 //!   anything else panicked (a harness error). A call that returned an errno
 //!   where the scenario just unwraps the result is `RED:` too, and so is a
@@ -68,10 +72,16 @@ pub enum Implementation {
     /// The implementation on `core_vfs`. Its binary is not built here:
     /// `JJFSD_ACCEPTANCE_BIN` has to name it.
     CoreVfs,
+    /// The one on `core_vfs` that serves the committed tree. It refuses every
+    /// change and every checkout to another tree, and a snapshot finds no
+    /// changes. A name of its own, so that no run about one that takes changes
+    /// leaves scenarios out; and each start checks that the mount refuses a
+    /// change.
+    CoreVfsReadOnly,
 }
 
 impl Implementation {
-    const ALL: [Self; 2] = [Self::Legacy, Self::CoreVfs];
+    const ALL: [Self; 3] = [Self::Legacy, Self::CoreVfs, Self::CoreVfsReadOnly];
 
     /// The implementation `JJFSD_ACCEPTANCE_IMPL` names, or legacy.
     pub fn from_env() -> Self {
@@ -102,14 +112,27 @@ impl Implementation {
         match self {
             Self::Legacy => "legacy",
             Self::CoreVfs => "core_vfs",
+            Self::CoreVfsReadOnly => "core_vfs_read_only",
         }
+    }
+
+    /// Whether its mount refuses every change, so that there is nothing for a
+    /// snapshot to find or for a checkout to another tree to keep.
+    pub fn only_reads(self) -> bool {
+        self == Self::CoreVfsReadOnly
+    }
+
+    /// The `--fuse-threads` to give it where `wanted` were asked for: the one
+    /// that only reads refuses more than one.
+    pub fn fuse_threads(self, wanted: u16) -> u16 {
+        if self.only_reads() { 1 } else { wanted }
     }
 
     /// The crate of its dispatcher, as `jjfsd --version` names it.
     pub fn dispatcher(self) -> &'static str {
         match self {
             Self::Legacy => "core_vfs_reimpl",
-            Self::CoreVfs => "core_vfs",
+            Self::CoreVfs | Self::CoreVfsReadOnly => "core_vfs",
         }
     }
 }
@@ -131,6 +154,7 @@ thread_local! {
     static CURRENT: RefCell<String> = const { RefCell::new(String::new()) };
     static KNOWN_RED: RefCell<Option<String>> = const { RefCell::new(None) };
     static IMPLEMENTATION: RefCell<Option<Implementation>> = const { RefCell::new(None) };
+    static LEFT_OUT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Fails the current check: the system under test does not behave as
@@ -171,20 +195,58 @@ pub(crate) use check;
 pub(crate) use check_eq;
 
 /// Runs one scenario against the implementation `JJFSD_ACCEPTANCE_IMPL`
-/// names: checks `needs`, runs `body`, prints the outcome.
+/// names: checks `needs`, runs `body`, prints the outcome. An implementation
+/// that only reads does not run it.
 pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
+    run_parts(scenario, needs, false, body);
+}
+
+/// Like [`run`], for a scenario that also makes sense without a change, or
+/// has a part that does. It asks [`takes_changes`] before every other part.
+pub fn run_reading(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
+    run_parts(scenario, needs, true, body);
+}
+
+/// Whether the scenario may go on to `what`, a part that changes the mount or
+/// asks for a snapshot or a checkout. `false` only for an implementation that
+/// only reads; the outcome then names `what` as left out.
+pub fn takes_changes(what: &str) -> bool {
+    let current = IMPLEMENTATION
+        .with(|current| *current.borrow())
+        .expect("takes_changes outside harness::run");
+    if current.only_reads() {
+        LEFT_OUT.with(|left_out| left_out.borrow_mut().push(what.to_owned()));
+    }
+    !current.only_reads()
+}
+
+fn run_parts(scenario: &str, needs: &[Need], reads: bool, body: impl FnOnce(Implementation)) {
     let implementation = Implementation::from_env();
     let full_name = format!("{scenario}::{}", implementation.name());
     CURRENT.with(|current| *current.borrow_mut() = full_name.clone());
     KNOWN_RED.with(|known| known.borrow_mut().take());
     IMPLEMENTATION.with(|current| *current.borrow_mut() = Some(implementation));
+    LEFT_OUT.with(|left_out| left_out.borrow_mut().clear());
 
     // Before anything can skip: a wrong or missing binary always fails.
     let binary = Binary::under_test(implementation);
     let record = |outcome: &str| {
-        let details = [("fuse_threads", FUSE_THREADS.to_string())];
+        let threads = implementation.fuse_threads(FUSE_THREADS);
+        let mut details = vec![("fuse_threads", threads.to_string())];
+        let left_out = left_out();
+        if !left_out.is_empty() {
+            details.push(("left_out", left_out));
+        }
         manifest::record(scenario, outcome, &[("binary", binary)], &details);
     };
+    if implementation.only_reads() && !reads {
+        takes_changes("all of it");
+        record("left out");
+        loud(&format!(
+            "LEFT OUT {full_name}: it needs a mount that takes changes"
+        ));
+        return;
+    }
     let (result, expired) = watch::watched(SCENARIO_LIMIT, || {
         let ready = prerequisites(&full_name, needs);
         if ready {
@@ -198,10 +260,16 @@ pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
             Some(message) => {
                 record("known red");
                 loud(&format!("KNOWN RED {full_name}: {message}"));
+                if !left_out().is_empty() {
+                    loud(&format!("LEFT OUT of {full_name}: {}", left_out()));
+                }
             }
             None => {
                 record("green");
-                loud(&format!("GREEN {full_name}"));
+                match left_out() {
+                    parts if parts.is_empty() => loud(&format!("GREEN {full_name}")),
+                    parts => loud(&format!("GREEN {full_name}; LEFT OUT: {parts}")),
+                }
             }
         },
         Err(message) => {
@@ -212,6 +280,11 @@ pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
             std::panic::resume_unwind(Box::new(message))
         }
     }
+}
+
+/// The parts the current scenario left out.
+fn left_out() -> String {
+    LEFT_OUT.with(|left_out| left_out.borrow().join("; "))
 }
 
 /// What a scenario's end means: its value, or the message it fails with.

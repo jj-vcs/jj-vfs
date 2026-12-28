@@ -32,13 +32,16 @@ use crate::subject::Subject;
 
 #[test]
 fn other_version() {
-    harness::run("other_version", harness::MOUNT, |implementation| {
+    harness::run_reading("other_version", harness::MOUNT, |implementation| {
         let tree = workspace_tree();
         let refused = Subject::refused_start(implementation, &tree, |fake| {
             *fake.hello_major.lock().unwrap() = 2;
         });
         check_eq!(refused, Exit::Code(1), "the exit at a start");
 
+        if !harness::takes_changes("another version while a write is held") {
+            return;
+        }
         let mut subject = Subject::start(implementation, &tree);
         fs::write(subject.join("a.txt"), "unretired").unwrap();
         *subject.fake().hello_major.lock().unwrap() = 2;

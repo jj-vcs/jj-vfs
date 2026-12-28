@@ -42,7 +42,7 @@ const RETRY_PAUSE: Duration = Duration::from_millis(1300);
 
 #[test]
 fn deadlines() {
-    harness::run("deadlines", harness::MOUNT, |implementation| {
+    harness::run_reading("deadlines", harness::MOUNT, |implementation| {
         let tree = workspace_tree();
         let subject = Subject::start(implementation, &tree);
 

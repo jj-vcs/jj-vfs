@@ -66,7 +66,7 @@ fn tree() -> Tree {
 
 #[test]
 fn fetch_errors() {
-    harness::run("fetch_errors", harness::MOUNT, |implementation| {
+    harness::run_reading("fetch_errors", harness::MOUNT, |implementation| {
         let tree = tree();
         let mut subject = Subject::start(implementation, &tree);
         check_eq!(

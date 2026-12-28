@@ -163,6 +163,22 @@ pub trait ReadOperations: Send + Sync + 'static {
 
     /// See [`Operations::forgotten`].
     fn forgotten(&self, _ino: InodeId, _references: u64) {}
+
+    /// Whether something may change the bytes and times of the file `ino` that
+    /// neither comes here nor tells an [`Invalidator`]. The kernel keeps
+    /// nothing of such a file then. Asked for each answer that has attributes,
+    /// and for each open. When it begins to be so, the kernel must be told to
+    /// forget the attributes.
+    ///
+    /// A file that was lent (see [`WriteOperations::lend`]) for reading and
+    /// writing is one: a program can have mapped it and can store something
+    /// long after its last handle is gone.
+    ///
+    /// [`Invalidator`]: crate::Invalidator
+    /// [`WriteOperations::lend`]: crate::WriteOperations::lend
+    fn changes_unseen(&self, _ino: InodeId) -> bool {
+        false
+    }
 }
 
 /// Always ready, so its backends must not wait.
@@ -242,7 +258,8 @@ impl ReadOperations for VfsCore {
 /// wait. A second mount fails with `EBUSY`, also one after a mount that failed
 /// or ended. Make a new one for it.
 pub struct ReadOnly<F> {
-    fs: F,
+    /// An answer that waits has it, too.
+    fs: Arc<F>,
     claimed: AtomicBool,
     /// Whether the kernel may keep what it got.
     keep: bool,
@@ -257,7 +274,7 @@ impl<F: ReadOperations> ReadOnly<F> {
     /// The kernel asks every time.
     pub fn new(fs: F, limits: WaitLimits) -> Self {
         Self {
-            fs,
+            fs: Arc::new(fs),
             claimed: AtomicBool::new(false),
             keep: false,
             handles: Arc::default(),
@@ -316,9 +333,12 @@ impl<F: ReadOperations> ReadOnly<F> {
         }
     }
 
-    /// Whether the kernel may keep what it got.
-    pub(crate) fn keep(&self) -> bool {
-        self.keep
+    /// What the kernel may keep.
+    pub(crate) fn keep(&self) -> Keep<F> {
+        Keep {
+            fs: Arc::clone(&self.fs),
+            keep: self.keep,
+        }
     }
 
     pub(crate) fn fs(&self) -> &F {
@@ -335,10 +355,10 @@ impl<F: ReadOperations> ReadOnly<F> {
         directory: bool,
         ino: InodeId,
         reply: OpenReply,
-    ) -> Opening {
+    ) -> Opening<F> {
         Opening {
             reply,
-            keep: self.keep,
+            keep: self.keep(),
             handles: Arc::clone(&self.handles),
             caller: *caller,
             directory,
@@ -414,18 +434,51 @@ pub(crate) fn send_empty(reply: EmptyReply, result: VfsResult<()>) {
     }
 }
 
+/// What the kernel may keep of an answer.
+pub(crate) struct Keep<F> {
+    fs: Arc<F>,
+    keep: bool,
+}
+
+impl<F: ReadOperations> Keep<F> {
+    pub(crate) fn names(&self) -> bool {
+        self.keep
+    }
+
+    /// The attributes and the pages of `ino`. To be asked once the answer is
+    /// there: what begins later tells the kernel itself.
+    pub(crate) fn content(&self, ino: InodeId) -> bool {
+        self.keep && !self.fs.changes_unseen(ino)
+    }
+
+    pub(crate) fn entry(&self, entry: EntryResult) -> EntryResult {
+        EntryResult {
+            attr: entry.attr,
+            can_cache_attr: self.content(entry.attr.ino),
+            can_cache_name: self.names(),
+        }
+    }
+
+    pub(crate) fn attr(&self, found: AttrResult) -> AttrResult {
+        AttrResult {
+            attr: found.attr,
+            can_cache: self.content(found.attr.ino),
+        }
+    }
+}
+
 /// An open that has no answer yet.
-pub(crate) struct Opening {
+pub(crate) struct Opening<F> {
     reply: OpenReply,
     /// Whether the kernel may keep the pages of a file after its last close.
-    keep: bool,
+    keep: Keep<F>,
     handles: Arc<Handles>,
     caller: OpContext,
     directory: bool,
     ino: InodeId,
 }
 
-impl Opening {
+impl<F: ReadOperations> Opening<F> {
     pub(crate) fn send(self, result: VfsResult<FileHandle>) {
         match without_enosys(result, libc::EIO) {
             Ok(fh) => {
@@ -435,7 +488,8 @@ impl Opening {
                     fh,
                 };
                 self.handles.add(opened, self.caller);
-                self.reply.opened(fh, self.keep && !self.directory);
+                let keep = !self.directory && self.keep.content(self.ino);
+                self.reply.opened(fh, keep);
             }
             Err(error) => self.reply.error(&error),
         }
@@ -493,18 +547,14 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
 
     fn lookup(&self, caller: &OpContext, parent: InodeId, name: &OsStr, reply: EntryReply) {
         let answer = self.fs.lookup(caller, parent, name);
-        let keep = self.keep;
+        let keep = self.keep();
         self.send_to(
             caller.user.pid,
             answer,
             reply,
             move |reply, result| match result {
-                Ok(LookupResult::Found(entry)) => reply.entry(&EntryResult {
-                    attr: entry.attr,
-                    can_cache_attr: keep,
-                    can_cache_name: keep,
-                }),
-                Ok(LookupResult::NotFound { .. }) => reply.not_found(keep),
+                Ok(LookupResult::Found(entry)) => reply.entry(&keep.entry(entry)),
+                Ok(LookupResult::NotFound { .. }) => reply.not_found(keep.names()),
                 Err(error) => reply.error(&error),
             },
         );
@@ -512,16 +562,13 @@ impl<F: ReadOperations> Operations for ReadOnly<F> {
 
     fn getattr(&self, caller: &OpContext, ino: InodeId, _fh: Option<FileHandle>, reply: AttrReply) {
         let answer = self.fs.getattr(caller, ino);
-        let keep = self.keep;
+        let keep = self.keep();
         self.send_to(
             caller.user.pid,
             answer,
             reply,
             move |reply, result| match result {
-                Ok(found) => reply.attr(&AttrResult {
-                    attr: found.attr,
-                    can_cache: keep,
-                }),
+                Ok(found) => reply.attr(&keep.attr(found)),
                 Err(error) => reply.error(&error),
             },
         );

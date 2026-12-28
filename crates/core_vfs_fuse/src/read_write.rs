@@ -40,13 +40,18 @@
 //!   one file one after the other, but not all: pages of a shared mapping are
 //!   written whenever it likes, and so is an `fsync` sent.
 //! * **Handles** are released once each, those of `create` too (see `handles`).
+//! * **Files can be lent to the kernel** ([`WriteOperations::lend`]), which
+//!   then reads and writes them itself. This gives back what the file system
+//!   has made for an open that fails after it.
 
 use std::ffi::OsStr;
+use std::fs::File;
 
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::types::OpenAccessMode;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::vfs_core::AttrResult;
@@ -57,6 +62,7 @@ use crate::handles::Opened;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
 use crate::operations::Writer;
+use crate::passthrough::BackingFiles;
 use crate::pending::Answer;
 use crate::pending::WaitLimits;
 use crate::read_only::ReadOnly;
@@ -238,6 +244,30 @@ pub trait WriteOperations: ReadOperations {
     /// The same for the names in a directory.
     fn fsyncdir(&self, op: &OpContext, ino: InodeId, fh: FileHandle, datasync: bool) -> Answer<()>;
 
+    /// Whether [`Self::lend`] ever lends a file. Asked at the mount: only then
+    /// the kernel is asked for passthrough, for which it counts the mount as
+    /// one level of stacked file systems, and there is no writeback cache.
+    fn lends_files(&self) -> bool {
+        false
+    }
+
+    /// A file that has the bytes of `ino`, for an open or create that was just
+    /// answered. Reads and writes of that handle do not come here then. The
+    /// rules are those of [`BackingFiles`], but for a refused open: that is
+    /// released, and forgotten if it made the file, as if the kernel had done
+    /// it. With `None`, too, the handle uses the file that other handles of
+    /// `ino` use: see [`BackingFiles::offer`].
+    ///
+    /// [`BackingFiles`]: crate::BackingFiles
+    fn lend(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Option<File> {
+        None
+    }
+
+    /// See [`BackingFiles::unused`]: it must not wait for an open.
+    ///
+    /// [`BackingFiles::unused`]: crate::BackingFiles::unused
+    fn loan_unused(&self, op: &OpContext, ino: InodeId) {}
+
     /// The default knows no sizes, and reports plenty of room.
     fn statfs(&self, op: &OpContext, ino: InodeId) -> Answer<Statfs> {
         Answer::Ready(Ok(plenty_of_room()))
@@ -289,7 +319,7 @@ impl<F: WriteOperations> ReadWrite<F> {
     fn send_entry(&self, answer: Answer<EntryResult>, reply: EntryReply) {
         let keep = self.reads.keep();
         self.send(answer, reply, move |reply, result| match result {
-            Ok(made) => reply.entry(&kept(made, keep)),
+            Ok(made) => reply.entry(&keep.entry(made)),
             Err(error) => reply.error(&error),
         });
     }
@@ -320,19 +350,37 @@ impl<F: WriteOperations> ReadWrite<F> {
     }
 }
 
-/// Without `keep` nothing tells the kernel of a later change, so it must ask
-/// again.
-fn kept(entry: EntryResult, keep: bool) -> EntryResult {
-    EntryResult {
-        attr: entry.attr,
-        can_cache_attr: keep,
-        can_cache_name: keep,
+impl<F: WriteOperations> BackingFiles for ReadWrite<F> {
+    fn offer(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags) -> Option<File> {
+        self.fs().lend(caller, ino, flags)
+    }
+
+    fn unused(&self, caller: &OpContext, ino: InodeId) {
+        self.fs().loan_unused(caller, ino);
+    }
+
+    fn refused(&self, caller: &OpContext, ino: InodeId, fh: FileHandle, created: bool) {
+        self.reads.handles().remove(Opened {
+            directory: false,
+            ino,
+            fh,
+        });
+        if let Err(error) = self.fs().release(caller, ino, fh) {
+            tracing::warn!(%ino, %error, "cannot release the handle of a refused open");
+        }
+        if created {
+            self.fs().forgotten(ino, 1);
+        }
     }
 }
 
 impl<F: WriteOperations> Operations for ReadWrite<F> {
     fn claim(&self) -> VfsResult<()> {
         self.reads.claim()
+    }
+
+    fn backing_files(&self) -> Option<&dyn BackingFiles> {
+        self.fs().lends_files().then_some(self)
     }
 
     fn connection_ended(&self) {
@@ -414,6 +462,9 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         let answer = self.fs().create(caller, parent, name, mode, umask, flags);
         let (handles, caller) = (self.reads.handles(), *caller);
         let keep = self.reads.keep();
+        // The file is lent with the answer, and what a program may map then has
+        // attributes that nothing keeps up to date.
+        let may_map = self.fs().lends_files() && flags.access_mode() == OpenAccessMode::ReadWrite;
         self.send(answer, reply, move |reply, result| match result {
             Ok(Created { entry, fh }) => {
                 let opened = Opened {
@@ -422,7 +473,10 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
                     fh,
                 };
                 handles.add(opened, caller);
-                reply.created(&kept(entry, keep), fh, keep);
+                let mut entry = keep.entry(entry);
+                let keep_pages = entry.can_cache_attr;
+                entry.can_cache_attr &= !may_map;
+                reply.created(&entry, fh, keep_pages);
             }
             Err(error) => reply.error(&error),
         });
@@ -456,10 +510,7 @@ impl<F: WriteOperations> Operations for ReadWrite<F> {
         let answer = self.fs().setattr(caller, ino, fh, changes);
         let keep = self.reads.keep();
         self.send(answer, reply, move |reply, result| match result {
-            Ok(changed) => reply.attr(&AttrResult {
-                attr: changed.attr,
-                can_cache: keep,
-            }),
+            Ok(changed) => reply.attr(&keep.attr(changed)),
             Err(error) => reply.error(&error),
         });
     }

@@ -158,8 +158,17 @@ impl Changing {
 /// change is, and how it is made.
 type Change = (&'static str, &'static str, fn(&Changing) -> io::Result<()>);
 
-/// The other methods: a `stat` shows nothing of them.
-const NO_CHANGES: [&str; 4] = ["flush", "fsync", "fsyncdir", "statfs"];
+/// The other methods: a `stat` shows nothing of them. What the kernel does with
+/// a lent file is in `lent.rs`.
+const NO_CHANGES: [&str; 7] = [
+    "flush",
+    "fsync",
+    "fsyncdir",
+    "lend",
+    "lends_files",
+    "loan_unused",
+    "statfs",
+];
 
 /// In an order in which each finds what it needs.
 const CHANGES: &[Change] = &[

@@ -202,6 +202,24 @@ fn a_live_registration_is_reused_after_passthrough_is_switched_off() {
     assert_eq!(kernel.registered, vec![1]);
 }
 
+/// The file system hears of each such open, and [`BackingFiles::offer`] tells
+/// it what its `None` means.
+#[test]
+fn an_open_without_an_offer_joins_a_live_registration() {
+    let s = setup();
+    s.open(10, 1, libc::O_RDONLY, backing());
+    assert!(s.passthrough.wants_offer(InodeId::new(10)));
+    s.open(10, 2, libc::O_RDWR, None);
+    // It counts as a user of the registration, which ends with the last one.
+    let release = |fh| s.passthrough.release(InodeId::new(10), FileHandle::new(fh));
+    assert_eq!(release(1), None);
+    assert!(s.passthrough.wants_offer(InodeId::new(10)));
+    assert_eq!(release(2), Some(InodeId::new(10)));
+    let kernel = s.kernel.borrow();
+    assert_eq!(kernel.replies, vec![Some(1), Some(1)]);
+    assert_eq!(kernel.registered, vec![1]);
+}
+
 #[test]
 fn a_different_file_offered_for_a_registered_inode_is_not_redirected() {
     let s = setup();

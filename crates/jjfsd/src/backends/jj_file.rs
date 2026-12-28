@@ -488,10 +488,7 @@ impl JjFile {
 fn cas_and_workspace<'a>(
     context: &'a FsContext<'_>,
 ) -> VfsResult<(&'a Arc<dyn CasClient>, &'a WorkspaceRef)> {
-    Ok((
-        context.extensions.require::<Arc<dyn CasClient>>()?,
-        context.extensions.require::<WorkspaceRef>()?,
-    ))
+    crate::overlay::jj_daemon(context)
 }
 
 impl JjFile {

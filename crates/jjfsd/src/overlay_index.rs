@@ -570,6 +570,11 @@ impl Journal {
         self.entries.contains_key(path)
     }
 
+    /// Whether the index holds no record.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether the index holds a record at `path` or below it.
     pub fn holds_at_or_below(&self, path: &str) -> bool {
         self.entries.contains_key(path) || !below(&self.entries, path).is_empty()

@@ -263,7 +263,7 @@ const LONG_WAIT: &str = "60";
 /// seconds there, but stays far below [`LONG_WAIT`].
 const AT_ONCE: Duration = Duration::from_secs(20);
 
-/// jjfsd's exit status when it stops with changes no snapshot has seen.
+/// jjfsd's exit status when it stops with changes no checkout has retired.
 const EXIT_CHANGES_LEFT: i32 = 3;
 
 /// A stop that left changes behind exits with [`EXIT_CHANGES_LEFT`]. On a
@@ -1446,4 +1446,1626 @@ fn a_checkout_answer_lost_with_its_stream_does_not_hold_up_a_stop() {
         stderr.contains(&jjfsd::cas::TreeId::new(b"committed".to_vec()).to_string()),
         "{stderr}"
     );
+}
+
+/// A daemon whose root tree has a committed `.gitignore` ignoring `*.log`. A
+/// checkout of such a tree leaves the overlay's re-evaluation of its ignored
+/// files pending until the next snapshot, which nothing asks for.
+fn start_daemon_with_ignore_rules(runtime: &tokio::runtime::Runtime) -> Daemon {
+    let daemon = start_daemon(runtime);
+    daemon
+        .fake
+        .files
+        .lock()
+        .unwrap()
+        .insert(b"rules".to_vec(), b"*.log\n".to_vec());
+    daemon
+        .fake
+        .trees
+        .lock()
+        .unwrap()
+        .get_mut(&b"root".to_vec())
+        .unwrap()
+        .push(TreeEntry {
+            name: ".gitignore".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id: b"rules".to_vec(),
+                executable: false,
+                size: Some(6),
+            })),
+        });
+    daemon
+}
+
+/// jj-daemon's snapshot: returns the result, which must list exactly `paths`.
+fn take_snapshot(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut grpc_common::Session,
+    request_id: u64,
+    paths: &[&str],
+) -> jjfsd_proto::v1alpha::SnapshotResult {
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+            request_id,
+            workspace: ws_ref(),
+        })),
+        ..Default::default()
+    });
+    let result = match next_answer(runtime, session) {
+        Msg::SnapshotResult(result) => result,
+        other => panic!("expected snapshot_result, got {other:?}"),
+    };
+    let mut listed: Vec<&str> = result.entries.iter().map(|e| &*e.repo_path).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, paths);
+    result
+}
+
+/// jj-daemon's checkout of the commit of `result`: the tree `from` with the
+/// snapshot's files added or replaced, stored as `to`.
+fn check_out_snapshot(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut grpc_common::Session,
+    daemon: &Daemon,
+    result: &jjfsd_proto::v1alpha::SnapshotResult,
+    request_id: u64,
+    from: &[u8],
+    to: &[u8],
+) {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::changed_entry;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    {
+        let mut trees = daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[from].clone();
+        for changed in &result.entries {
+            let Some(changed_entry::Kind::File(file)) = &changed.kind else {
+                panic!("{:?}", changed.kind);
+            };
+            let size = daemon.fake.files.lock().unwrap()[&file.file_id].len();
+            entries.retain(|entry| entry.name != changed.repo_path);
+            entries.push(TreeEntry {
+                name: changed.repo_path.clone(),
+                kind: Some(Kind::File(FileEntry {
+                    file_id: file.file_id.clone(),
+                    executable: false,
+                    size: Some(size as u64),
+                })),
+            });
+        }
+        trees.insert(to.to_vec(), entries);
+    }
+    session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id,
+            workspace: ws_ref(),
+            root_tree_id: to.to_vec(),
+            keep_entries_after_gen: Some(result.snapshot_gen),
+            keep_paths: vec![],
+        })),
+        ..Default::default()
+    });
+    match next_answer(runtime, session) {
+        Msg::CheckoutDone(done) => assert_eq!(done.request_id, request_id),
+        other => panic!("expected checkout_done, got {other:?}"),
+    }
+}
+
+/// Waits for the notice of a stop: the one marked `stopping`.
+fn wait_stopping_notice(runtime: &tokio::runtime::Runtime, session: &mut grpc_common::Session) {
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    loop {
+        match runtime.block_on(session.next()).msg {
+            Some(Msg::WorkspaceDirty(dirty)) if dirty.stopping => return,
+            Some(Msg::WorkspaceDirty(_)) => {}
+            other => panic!("expected workspace_dirty, got {other:?}"),
+        }
+    }
+}
+
+/// A jj-daemon that snapshots and checks out whenever it is told of a change,
+/// until jjfsd's stream ends. Returns the entries of the last tree whose
+/// checkout was answered: what is published.
+fn serve_until_gone(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut grpc_common::Session,
+    daemon: &Daemon,
+    from: &[u8],
+) -> Vec<TreeEntry> {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::SnapshotRequest;
+    use jjfsd_proto::v1alpha::changed_entry;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    let mut published = daemon.fake.trees.lock().unwrap()[from].clone();
+    let mut pending: Option<Vec<TreeEntry>> = None;
+    let mut id = 100;
+    let mut busy = false;
+    let mut again = false;
+    loop {
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(40), session.from_client.recv()).await
+        });
+        let Ok(message) = message else {
+            panic!("jjfsd still attached after 40 s");
+        };
+        let Some(message) = message else {
+            return published;
+        };
+        let snapshot = |id: u64| ControlFromDaemon {
+            msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+                request_id: id,
+                workspace: ws_ref(),
+            })),
+            ..Default::default()
+        };
+        match message.msg {
+            Some(Msg::WorkspaceDirty(_)) => {
+                if busy {
+                    again = true;
+                } else {
+                    busy = true;
+                    id += 1;
+                    let _ = session.to_client.send(Ok(snapshot(id)));
+                }
+            }
+            Some(Msg::SnapshotResult(result)) => {
+                if result.entries.is_empty() {
+                    busy = false;
+                    continue;
+                }
+                let mut entries = published.clone();
+                for changed in &result.entries {
+                    entries.retain(|entry| entry.name != changed.repo_path);
+                    if let Some(changed_entry::Kind::File(file)) = &changed.kind {
+                        let size = daemon.fake.files.lock().unwrap()[&file.file_id].len();
+                        entries.push(TreeEntry {
+                            name: changed.repo_path.clone(),
+                            kind: Some(Kind::File(FileEntry {
+                                file_id: file.file_id.clone(),
+                                executable: false,
+                                size: Some(size as u64),
+                            })),
+                        });
+                    }
+                }
+                id += 1;
+                let to = format!("auto-{id}").into_bytes();
+                daemon
+                    .fake
+                    .trees
+                    .lock()
+                    .unwrap()
+                    .insert(to.clone(), entries.clone());
+                pending = Some(entries);
+                let _ = session.to_client.send(Ok(ControlFromDaemon {
+                    msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+                        request_id: id,
+                        workspace: ws_ref(),
+                        root_tree_id: to,
+                        keep_entries_after_gen: Some(result.snapshot_gen),
+                        keep_paths: vec![],
+                    })),
+                    ..Default::default()
+                }));
+            }
+            Some(Msg::CheckoutDone(_)) => {
+                published = pending.take().unwrap();
+                busy = false;
+                if std::mem::take(&mut again) {
+                    busy = true;
+                    id += 1;
+                    let _ = session.to_client.send(Ok(snapshot(id)));
+                }
+            }
+            // A refused checkout: jj-daemon keeps the snapshot unpublished.
+            Some(Msg::Error(_)) => {
+                pending = None;
+                busy = false;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The content of the file `name` in a tree of [`serve_until_gone`].
+fn published_bytes(daemon: &Daemon, entries: &[TreeEntry], name: &str) -> Option<Vec<u8>> {
+    let entry = entries.iter().find(|entry| entry.name == name)?;
+    let Some(Kind::File(file)) = &entry.kind else {
+        panic!("{entry:?}");
+    };
+    Some(daemon.fake.files.lock().unwrap()[&file.file_id].clone())
+}
+
+/// How long a test lets a jjfsd that must keep waiting prove that it does:
+/// many times the 50 ms at which the wait looks whether it is settled.
+const STILL_WAITING: Duration = Duration::from_secs(1);
+
+/// What a test of the wait starts with: a mounted jjfsd with a `.gitignore`
+/// in its tree and a wait no test sits out.
+struct Stopping {
+    runtime: tokio::runtime::Runtime,
+    daemon: Daemon,
+    dir: tempfile::TempDir,
+    child: Jjfsd,
+    session: grpc_common::Session,
+}
+
+impl Stopping {
+    fn start() -> Self {
+        Self::start_waiting(LONG_WAIT)
+    }
+
+    /// With `--shutdown-wait` set to `wait` seconds.
+    fn start_waiting(wait: &str) -> Self {
+        let runtime = runtime();
+        let mut daemon = start_daemon_with_ignore_rules(&runtime);
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let mut child = spawn_jjfsd_with(
+            &daemon.socket,
+            &mount,
+            &dir.path().join("state"),
+            &["--shutdown-wait", wait],
+        );
+        wait_until_served(&mut child, &mount);
+        let mut session = runtime.block_on(daemon.next_session());
+        expect_attach(&runtime, &mut session, b"root");
+        Self {
+            runtime,
+            daemon,
+            dir,
+            child,
+            session,
+        }
+    }
+
+    fn mount(&self) -> std::path::PathBuf {
+        self.dir.path().join("mnt")
+    }
+
+    /// Writes `log.txt` and has it snapshotted and checked out as `committed`.
+    fn commit_log(&mut self) {
+        fs::write(self.mount().join("log.txt"), "before\n").unwrap();
+        let result = take_snapshot(&self.runtime, &mut self.session, 1, &["log.txt"]);
+        check_out_snapshot(
+            &self.runtime,
+            &mut self.session,
+            &self.daemon,
+            &result,
+            2,
+            b"root",
+            b"committed",
+        );
+    }
+
+    /// Writes the ignored `build.log`, then has the tree `to` checked out:
+    /// the root tree after `edit`.
+    fn check_out_over_ignored(&mut self, to: &[u8], edit: impl FnOnce(&mut Vec<TreeEntry>)) {
+        use jjfsd_proto::v1alpha::CheckoutRequest;
+        use jjfsd_proto::v1alpha::ControlFromDaemon;
+        use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+        use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+        fs::write(self.mount().join("build.log"), "precious\n").unwrap();
+        {
+            let mut trees = self.daemon.fake.trees.lock().unwrap();
+            let mut entries = trees[&b"root".to_vec()].clone();
+            edit(&mut entries);
+            trees.insert(to.to_vec(), entries);
+        }
+        self.session.send(ControlFromDaemon {
+            msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+                request_id: 1,
+                workspace: ws_ref(),
+                root_tree_id: to.to_vec(),
+                keep_entries_after_gen: None,
+                keep_paths: vec![],
+            })),
+            ..Default::default()
+        });
+        match next_answer(&self.runtime, &mut self.session) {
+            Msg::CheckoutDone(_) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            fs::read(self.mount().join("build.log")).unwrap(),
+            b"precious\n"
+        );
+    }
+
+    /// `fusermount3 -uz`: lazy, so open handles keep working.
+    fn unmount_from_outside(&self) {
+        let status = Command::new("fusermount3")
+            .arg("-uz")
+            .arg(self.mount())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// Serves jjfsd to its end, which must be a clean one that got `name`
+    /// published with the bytes `want`. Returns the published tree.
+    fn expect_published(&mut self, from: &[u8], name: &str, want: &[u8]) -> Vec<TreeEntry> {
+        let published = serve_until_gone(&self.runtime, &mut self.session, &self.daemon, from);
+        let status = wait_for_exit(&mut self.child, AT_ONCE);
+        let stderr = stderr_of(&mut self.child);
+        let got = published_bytes(&self.daemon, &published, name);
+        assert_eq!(
+            got.as_deref().map(String::from_utf8_lossy),
+            Some(String::from_utf8_lossy(want)),
+            "{name} is not published; {status}, stderr:\n{stderr}"
+        );
+        assert!(status.success(), "{status}; stderr:\n{stderr}");
+        assert!(!stderr.contains("lost-"), "{stderr}");
+        published
+    }
+
+    /// A new jjfsd on the same state directory, with the workspace at the tree
+    /// `root`, shows `name` with the bytes `want`, and sets no bytes aside.
+    fn expect_after_restart(&self, root: &[u8], name: &str, want: &[u8]) {
+        self.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root.to_vec();
+        let state = self.dir.path().join("state");
+        let mut child = spawn_jjfsd_with(&self.daemon.socket, &self.mount(), &state, &[]);
+        wait_until_served(&mut child, &self.mount());
+        assert_eq!(fs::read(self.mount().join(name)).unwrap(), want);
+        let lost: Vec<_> = names_in(&state)
+            .into_iter()
+            .filter(|name| name.starts_with("lost-"))
+            .collect();
+        // The list of changes a stop left goes there, but no file's bytes.
+        for lost in lost {
+            assert_eq!(names_in(&state.join(lost)), ["manifest"]);
+        }
+    }
+
+    /// jjfsd exits now, clean, with nothing for the next start to move aside.
+    fn expect_clean_exit(mut self) {
+        let status = wait_for_exit(&mut self.child, AT_ONCE);
+        let stderr = stderr_of(&mut self.child);
+        assert!(status.success(), "{status}; stderr:\n{stderr}");
+        assert!(!stderr.contains("lost-"), "{stderr}");
+        assert!(!is_mounted(&self.mount()));
+        let staging = self.dir.path().join("state").join("staging");
+        assert_eq!(names_in(&staging), Vec::<String>::new());
+    }
+}
+
+/// The wait ends when the checkout has retired every write, its answer has
+/// left, and a snapshot found the ignored file still ignored, not when
+/// `--shutdown-wait` runs out.
+#[test]
+fn a_stop_ends_once_every_write_is_retired() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    fs::write(stop.mount().join("build.log"), "ignored\n").unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 1, &["fresh.txt"]);
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        2,
+        b"root",
+        b"committed",
+    );
+    // The checkout may have made a change of the ignored file.
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    take_snapshot(&stop.runtime, &mut stop.session, 3, &[]);
+    assert_eq!(
+        names_in(&stop.dir.path().join("state/overlay/data")).len(),
+        1,
+        "the ignored file's bytes"
+    );
+    stop.expect_clean_exit();
+}
+
+/// A stop with nothing to snapshot does not wait, also after a checkout.
+#[test]
+fn a_stop_after_a_checkout_does_not_wait() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 1, &["fresh.txt"]);
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        2,
+        b"root",
+        b"committed",
+    );
+    send_signal(&stop.child, libc::SIGTERM);
+    stop.expect_clean_exit();
+}
+
+/// A write that lands between the snapshot and its checkout is not retired by
+/// that checkout: the wait goes on until a later snapshot and checkout take it,
+/// and a snapshot alone does not end it.
+#[test]
+fn a_stop_waits_for_a_write_made_during_the_wait() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    fs::write(stop.mount().join("first.txt"), "first\n").unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 1, &["first.txt"]);
+    fs::write(stop.mount().join("second.txt"), "second\n").unwrap();
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        2,
+        b"root",
+        b"committed",
+    );
+    std::thread::sleep(STILL_WAITING);
+    assert_still_running(&mut stop.child, "with a write no snapshot has seen");
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 3, &["second.txt"]);
+    std::thread::sleep(STILL_WAITING);
+    assert_still_running(&mut stop.child, "with a snapshot not checked out");
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        4,
+        b"committed",
+        b"committed2",
+    );
+    stop.expect_clean_exit();
+}
+
+/// A handle held across the stop can write after the wait found everything
+/// retired: the lazily detached mount keeps serving it, and the stop waits for
+/// that write too.
+#[test]
+fn a_stop_waits_for_a_later_write_through_an_open_handle() {
+    use std::io::Write as _;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    let mut handle = fs::File::create(stop.mount().join("log.txt")).unwrap();
+    handle.write_all(b"before\n").unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 1, &["log.txt"]);
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        2,
+        b"root",
+        b"committed",
+    );
+    handle.write_all(b"after\n").unwrap();
+    drop(handle);
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 3, &["log.txt"]);
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        4,
+        b"committed",
+        b"committed2",
+    );
+    let committed = stop.daemon.fake.trees.lock().unwrap()[&b"committed2".to_vec()].clone();
+    let Some(Kind::File(file)) = committed
+        .iter()
+        .find(|entry| entry.name == "log.txt")
+        .and_then(|entry| entry.kind.clone())
+    else {
+        panic!("{committed:?}");
+    };
+    assert_eq!(
+        stop.daemon.fake.files.lock().unwrap()[&file.file_id],
+        b"before\nafter\n"
+    );
+    stop.expect_clean_exit();
+}
+
+/// Makes `build.log` tracked, with other content than the ignored file's.
+fn track_build_log(entries: &mut Vec<TreeEntry>) {
+    entries.push(TreeEntry {
+        name: "build.log".to_owned(),
+        kind: Some(Kind::File(FileEntry {
+            file_id: b"f1".to_vec(),
+            executable: false,
+            size: Some(5),
+        })),
+    });
+}
+
+/// Takes the rule away that ignores `build.log`.
+fn drop_ignore_rules(entries: &mut Vec<TreeEntry>) {
+    entries.retain(|entry| entry.name != ".gitignore");
+}
+
+/// `build.log` is ignored, and a checkout goes to a tree that tracks it with
+/// other content. The mount goes on showing the user's bytes: a change that no
+/// write announced. A stop has it snapshotted.
+#[test]
+fn a_stop_saves_an_ignored_file_the_new_tree_tracks() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    stop.check_out_over_ignored(b"tracks", track_build_log);
+    send_signal(&stop.child, libc::SIGTERM);
+    let published = stop.expect_published(b"tracks", "build.log", b"precious\n");
+    let trees = &stop.daemon.fake.trees;
+    trees.lock().unwrap().insert(b"next".to_vec(), published);
+    stop.expect_after_restart(b"next", "build.log", b"precious\n");
+}
+
+/// The same for a file that the new tree no longer ignores.
+#[test]
+fn a_stop_saves_a_file_no_longer_ignored() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    stop.check_out_over_ignored(b"norules", drop_ignore_rules);
+    send_signal(&stop.child, libc::SIGTERM);
+    let published = stop.expect_published(b"norules", "build.log", b"precious\n");
+    let trees = &stop.daemon.fake.trees;
+    trees.lock().unwrap().insert(b"next".to_vec(), published);
+    stop.expect_after_restart(b"next", "build.log", b"precious\n");
+}
+
+/// What a stop says when no snapshot could tell whether a checkout made a
+/// change of an ignored file.
+const UNCHECKED: &str = "ignored files could not be checked";
+
+/// A jj-daemon that does not take such a change in time: the stop says so, and
+/// that the file stays in place, which it does. Returns the stop's stderr.
+fn an_ignored_file_made_a_change_is_told(
+    to: &[u8],
+    edit: impl FnOnce(&mut Vec<TreeEntry>),
+) -> String {
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_over_ignored(to, edit);
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    let status = wait_for_exit(&mut stop.child, AT_ONCE);
+    assert_left_changes(status, &mut stop.child);
+    let stderr = stderr_of(&mut stop.child);
+    stop.expect_after_restart(to, "build.log", b"precious\n");
+    stderr
+}
+
+#[test]
+fn a_stop_tells_of_an_ignored_file_the_new_tree_tracks() {
+    if can_mount() {
+        // The checkout knows this one for a change.
+        let stderr = an_ignored_file_made_a_change_is_told(b"tracks", track_build_log);
+        assert!(stderr.contains("unmounting with 1 change "), "{stderr}");
+        assert!(stderr.contains("Except 1 of them"), "{stderr}");
+    }
+}
+
+#[test]
+fn a_stop_tells_of_a_file_no_longer_ignored() {
+    if can_mount() {
+        // Whether this one is a change takes a snapshot to find out.
+        let stderr = an_ignored_file_made_a_change_is_told(b"norules", drop_ignore_rules);
+        assert_eq!(stderr.matches(UNCHECKED).count(), 1, "{stderr}");
+        assert!(!stderr.contains("lost-"), "{stderr}");
+    }
+}
+
+/// The checkout that the stop itself waits for makes the ignored file a
+/// change: the wait goes on for it, and tells jj-daemon.
+#[test]
+fn a_stop_saves_what_its_own_checkout_made_a_change() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    fs::write(stop.mount().join("build.log"), "precious\n").unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    let result = take_snapshot(&stop.runtime, &mut stop.session, 1, &["fresh.txt"]);
+    // What jj-daemon merges with the snapshot has no `.gitignore`.
+    {
+        let mut trees = stop.daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        drop_ignore_rules(&mut entries);
+        trees.insert(b"norules".to_vec(), entries);
+    }
+    check_out_snapshot(
+        &stop.runtime,
+        &mut stop.session,
+        &stop.daemon,
+        &result,
+        2,
+        b"norules",
+        b"committed",
+    );
+    stop.expect_published(b"committed", "build.log", b"precious\n");
+}
+
+/// `fusermount3 -uz` with a handle open: the wait finds nothing to snapshot,
+/// then the handle writes.
+#[test]
+fn an_unmount_from_outside_saves_a_later_write_through_an_open_handle() {
+    use std::io::Write as _;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    stop.commit_log();
+    let mut handle = fs::OpenOptions::new()
+        .append(true)
+        .open(stop.mount().join("log.txt"))
+        .unwrap();
+    stop.unmount_from_outside();
+    let writer = std::thread::spawn(move || {
+        // After the 500 ms poll that sees the unmount.
+        std::thread::sleep(Duration::from_millis(1500));
+        handle.write_all(b"after\n").unwrap();
+    });
+    stop.expect_published(b"committed", "log.txt", b"before\nafter\n");
+    writer.join().unwrap();
+}
+
+/// A shared mapping: its pages reach jjfsd only when the kernel writes them
+/// back, at the latest when the process ends.
+#[test]
+fn an_unmount_from_outside_saves_a_dirty_mapping() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    stop.commit_log();
+    let script = [
+        "import mmap, os, sys, time",
+        "f = open(sys.argv[1], 'r+b')",
+        "m = mmap.mmap(f.fileno(), 0)",
+        "f.close()",
+        "m[0:6] = b'mapped'",
+        "print('ready', flush=True)",
+        "time.sleep(1.5)",
+        "m[0:6] = b'MAPPED'",
+        "os._exit(0)",
+    ]
+    .join("\n");
+    let mut python = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(stop.mount().join("log.txt"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 6];
+    std::io::Read::read_exact(python.stdout.as_mut().unwrap(), &mut ready).unwrap();
+    stop.unmount_from_outside();
+    stop.expect_published(b"committed", "log.txt", b"MAPPED\n");
+    assert!(python.wait().unwrap().success());
+}
+
+/// The write comes when the whole `--shutdown-wait` is over: what is written
+/// after the session's end gets a wait of its own.
+#[test]
+fn an_unmount_from_outside_saves_a_write_after_the_whole_wait() {
+    use std::io::Write as _;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.commit_log();
+    let mut handle = fs::OpenOptions::new()
+        .append(true)
+        .open(stop.mount().join("log.txt"))
+        .unwrap();
+    stop.unmount_from_outside();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(4));
+        handle.write_all(b"after\n").unwrap();
+    });
+    let published = serve_until_gone(&stop.runtime, &mut stop.session, &stop.daemon, b"committed");
+    writer.join().unwrap();
+    let status = wait_for_exit(&mut stop.child, AT_ONCE);
+    let stderr = stderr_of(&mut stop.child);
+    let got = published_bytes(&stop.daemon, &published, "log.txt");
+    // A machine too busy for the 1 s wait may leave it behind, but not
+    // without a word.
+    if got.as_deref() == Some(b"before\nafter\n") {
+        assert!(status.success(), "{status}; stderr:\n{stderr}");
+    } else {
+        assert_eq!(status.code(), Some(EXIT_CHANGES_LEFT), "{stderr}");
+        assert!(stderr.contains("lost-"), "{stderr}");
+    }
+}
+
+/// jj-daemon snapshots such a file, but its checkout never comes: the stop
+/// counts the change and says that the file stays in place, which it does.
+#[test]
+fn a_stop_counts_a_file_no_longer_ignored_that_was_not_checked_out() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_over_ignored(b"norules", drop_ignore_rules);
+    take_snapshot(&stop.runtime, &mut stop.session, 7, &["build.log"]);
+    let stderr = stop.expect_changes_left(AT_ONCE).1;
+    assert!(stderr.contains("unmounting with 1 change "), "{stderr}");
+    assert!(stderr.contains("Except 1 of them"), "{stderr}");
+    assert!(!stderr.contains(UNCHECKED), "{stderr}");
+    stop.expect_after_restart(b"norules", "build.log", b"precious\n");
+}
+
+impl Stopping {
+    /// Has the tree `newrules` checked out over the ignored `build.log`: its
+    /// `.gitignore` holds `rules`, which jjfsd has not read.
+    fn check_out_new_rules(&mut self, rules: &str) {
+        self.daemon
+            .fake
+            .files
+            .lock()
+            .unwrap()
+            .insert(b"rules2".to_vec(), rules.as_bytes().to_vec());
+        let size = rules.len() as u64;
+        self.check_out_over_ignored(b"newrules", |entries| {
+            entries.retain(|entry| entry.name != ".gitignore");
+            entries.push(TreeEntry {
+                name: ".gitignore".to_owned(),
+                kind: Some(Kind::File(FileEntry {
+                    file_id: b"rules2".to_vec(),
+                    executable: false,
+                    size: Some(size),
+                })),
+            });
+        });
+    }
+
+    /// jj-daemon asks for a snapshot, and nobody looks at the answer.
+    fn request_snapshot(&self, request_id: u64) {
+        use jjfsd_proto::v1alpha::ControlFromDaemon;
+        use jjfsd_proto::v1alpha::SnapshotRequest;
+        use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+        self.session.send(ControlFromDaemon {
+            msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+                request_id,
+                workspace: ws_ref(),
+            })),
+            ..Default::default()
+        });
+    }
+
+    /// Waits until jjfsd asked for the content of the rule file more often than
+    /// `before`: the snapshot that needs it runs, and holds the store.
+    fn wait_rules_asked(&self, before: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.rules_asked() <= before {
+            assert!(Instant::now() < deadline, "no snapshot asks for the rules");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn rules_asked(&self) -> usize {
+        let seen = self.daemon.fake.seen.lock().unwrap();
+        let asks = |call: &&String| call.starts_with("read_file ") && call.ends_with(" .gitignore");
+        seen.iter().filter(asks).count()
+    }
+
+    /// Stops jjfsd, which must leave changes behind within `limit`. Returns how
+    /// long it took and its stderr.
+    fn expect_changes_left(&mut self, limit: Duration) -> (Duration, String) {
+        let started = Instant::now();
+        send_signal(&self.child, libc::SIGTERM);
+        self.expect_changes_left_since(started, limit)
+    }
+
+    fn expect_changes_left_since(
+        &mut self,
+        started: Instant,
+        limit: Duration,
+    ) -> (Duration, String) {
+        let status = wait_for_exit(&mut self.child, limit);
+        let took = started.elapsed();
+        let stderr = stderr_of(&mut self.child);
+        eprintln!("exit after {took:?}: {status}; stderr:\n{stderr}");
+        assert_eq!(status.code(), Some(EXIT_CHANGES_LEFT), "{stderr}");
+        (took, stderr)
+    }
+
+    /// Makes `other.log` a second name of the ignored `build.log`, and checks
+    /// out rules that ignore only `other.log`.
+    fn check_out_half_ignored_link(&mut self) {
+        let mount = self.mount();
+        fs::write(mount.join("build.log"), "precious\n").unwrap();
+        fs::hard_link(mount.join("build.log"), mount.join("other.log")).unwrap();
+        self.check_out_new_rules("other.log\n");
+    }
+}
+
+/// The new tree's rules no longer ignore `build.log`, but no snapshot during
+/// the stop can read them: the stop asks once, waits, and says what it does not
+/// know.
+#[test]
+fn a_stop_that_cannot_read_the_new_rules_says_so() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("2");
+    stop.check_out_new_rules("*.tmp\n");
+    *stop.daemon.fake.read_file_status.lock().unwrap() = Some(tonic::Code::Unavailable);
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    take_snapshot(&stop.runtime, &mut stop.session, 7, &[]);
+    let (took, stderr) = stop.expect_changes_left_since(started, AT_ONCE);
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert_eq!(stderr.matches(UNCHECKED).count(), 1, "{stderr}");
+    // No second notice: another snapshot would not have done better.
+    while let Some(message) = stop
+        .runtime
+        .block_on(async { stop.session.from_client.recv().await })
+    {
+        use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+        assert!(
+            !matches!(message.msg, Some(Msg::WorkspaceDirty(_))),
+            "asked for a second snapshot: {message:?}"
+        );
+    }
+    *stop.daemon.fake.read_file_status.lock().unwrap() = None;
+    stop.expect_after_restart(b"newrules", "build.log", b"precious\n");
+}
+
+/// The same without a jj-daemon: there is nothing to wait for.
+#[test]
+fn a_stop_without_jj_daemon_tells_of_unchecked_files() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("60");
+    stop.check_out_new_rules("*.tmp\n");
+    stop.daemon.stop();
+    std::thread::sleep(Duration::from_secs(1));
+    let (took, stderr) = stop.expect_changes_left(AT_ONCE);
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert!(stderr.contains(UNCHECKED), "{stderr}");
+}
+
+/// A snapshot could not read the new rules and reported nothing. By the time of
+/// the stop they can be read: it asks for another look instead of trusting
+/// that.
+#[test]
+fn a_stop_looks_again_after_a_snapshot_in_doubt() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    stop.check_out_new_rules("*.tmp\n");
+    *stop.daemon.fake.read_file_status.lock().unwrap() = Some(tonic::Code::Unavailable);
+    take_snapshot(&stop.runtime, &mut stop.session, 7, &[]);
+    *stop.daemon.fake.read_file_status.lock().unwrap() = None;
+    send_signal(&stop.child, libc::SIGTERM);
+    stop.expect_published(b"newrules", "build.log", b"precious\n");
+}
+
+/// jj-daemon takes 5 s to send the rules that a snapshot needs. The stop must
+/// not take a snapshot that still looks for "nothing left".
+fn stop_during_a_slow_snapshot(
+    wait: &str,
+    meanwhile: impl FnOnce(&mut Stopping),
+) -> (Duration, String) {
+    let mut stop = Stopping::start_waiting(wait);
+    stop.check_out_new_rules("*.tmp\n");
+    *stop.daemon.fake.read_delay.lock().unwrap() = Duration::from_secs(5);
+    let before = stop.rules_asked();
+    stop.request_snapshot(7);
+    stop.wait_rules_asked(before);
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    meanwhile(&mut stop);
+    stop.expect_changes_left_since(started, AT_ONCE)
+}
+
+#[test]
+fn a_snapshot_cut_by_the_deadline_is_not_nothing() {
+    if can_mount() {
+        let (_, stderr) = stop_during_a_slow_snapshot("1", |_| {});
+        assert!(stderr.contains(UNCHECKED), "{stderr}");
+    }
+}
+
+#[test]
+fn a_snapshot_cut_by_a_second_signal_is_not_nothing() {
+    if can_mount() {
+        let (_, stderr) = stop_during_a_slow_snapshot("30", |stop| {
+            std::thread::sleep(Duration::from_millis(700));
+            assert_still_running(&mut stop.child, "before the second signal");
+            send_signal(&stop.child, libc::SIGTERM);
+        });
+        assert!(stderr.contains(UNCHECKED), "{stderr}");
+    }
+}
+
+#[test]
+fn jj_daemon_killed_during_a_snapshot_is_not_nothing() {
+    if can_mount() {
+        let (_, stderr) = stop_during_a_slow_snapshot("30", |stop| {
+            std::thread::sleep(Duration::from_millis(700));
+            stop.daemon.stop();
+        });
+        assert!(stderr.contains(UNCHECKED), "{stderr}");
+    }
+}
+
+/// The bound of a stop with `--shutdown-wait 1` whose first wait gives up (see
+/// `run` in `main.rs`): 3 times 1 s, and 24.2 s.
+const STOP_BOUND: Duration = Duration::from_millis(27_200);
+
+/// jj-daemon hangs in the `ReadFile` of the new rules, which each of 6 ignored
+/// files needs. With `snapshot`, one that jj-daemon asked for before it froze
+/// holds the store meanwhile; with `busy`, a process uses the mount.
+fn stop_with_frozen_rules(snapshot: bool, busy: bool) {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    for index in 0..5 {
+        fs::write(stop.mount().join(format!("f{index}.log")), "x").unwrap();
+    }
+    stop.check_out_new_rules("*.tmp\n");
+    *stop.daemon.fake.read_stall_after.lock().unwrap() = Some(0);
+    if snapshot {
+        let before = stop.rules_asked();
+        stop.request_snapshot(7);
+        stop.wait_rules_asked(before);
+    }
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    let user = busy.then(|| {
+        let mount = stop.mount();
+        std::thread::sleep(Duration::from_millis(300));
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            let _ = fs::metadata(mount.join("not-looked-up-yet"));
+            begun.elapsed()
+        })
+    });
+    let (took, stderr) = stop.expect_changes_left_since(started, Duration::from_secs(120));
+    if let Some(user) = user {
+        eprintln!("the stat took {:?}", user.join().unwrap());
+    }
+    assert!(stderr.contains(UNCHECKED), "{stderr}");
+    // Nothing is running that could hold the store, so nothing is waited for
+    // but the wait itself.
+    let bound = if snapshot {
+        STOP_BOUND
+    } else {
+        Duration::from_secs(12)
+    };
+    assert!(took < bound, "{took:?}");
+}
+
+#[test]
+fn a_stop_with_a_frozen_jj_daemon_is_bounded() {
+    stop_with_frozen_rules(false, false);
+}
+
+#[test]
+fn a_stop_with_a_frozen_jj_daemon_and_a_busy_mount_is_bounded() {
+    stop_with_frozen_rules(false, true);
+}
+
+#[test]
+fn a_stop_during_a_frozen_snapshot_is_bounded() {
+    stop_with_frozen_rules(true, false);
+}
+
+#[test]
+fn a_stop_during_a_frozen_snapshot_with_a_busy_mount_is_bounded() {
+    stop_with_frozen_rules(true, true);
+}
+
+/// `build.log` and `other.log` are one ignored file, and the new rules ignore
+/// only `other.log`. Nothing snapshots: both names are there after a restart.
+#[test]
+fn a_link_no_longer_ignored_is_told_and_kept() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_half_ignored_link();
+    let (_, stderr) = stop.expect_changes_left(AT_ONCE);
+    assert!(stderr.contains(UNCHECKED), "{stderr}");
+    stop.expect_after_restart(b"newrules", "build.log", b"precious\n");
+    stop.expect_after_restart(b"newrules", "other.log", b"precious\n");
+}
+
+/// The same, but a snapshot does look, and cannot make the copy that splits
+/// the name off: the stop asks once, and tells.
+#[test]
+fn a_link_that_cannot_be_split_is_told() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("2");
+    stop.check_out_half_ignored_link();
+    let staging = stop.dir.path().join("state/staging");
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o500)).unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    let started = Instant::now();
+    serve_until_gone(&stop.runtime, &mut stop.session, &stop.daemon, b"newrules");
+    let (_, stderr) = stop.expect_changes_left_since(started, AT_ONCE);
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stderr.contains(UNCHECKED), "{stderr}");
+    assert_eq!(stderr.matches("cannot split").count(), 1, "{stderr}");
+}
+
+/// A write that no snapshot took, and a file that may no longer be ignored: one
+/// message tells of both.
+#[test]
+fn a_write_does_not_hide_a_file_no_longer_ignored() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_over_ignored(b"norules", drop_ignore_rules);
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    let (_, stderr) = stop.expect_changes_left(AT_ONCE);
+    assert!(stderr.contains("unmounting with 1 change "), "{stderr}");
+    assert_eq!(stderr.matches(UNCHECKED).count(), 1, "{stderr}");
+}
+
+/// New files need the rules too, for the count of what the stop leaves: it does
+/// not ask a frozen jj-daemon for them, once per file, with the store locked.
+#[test]
+fn a_stop_with_a_frozen_jj_daemon_and_new_files_is_bounded() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_new_rules("*.tmp\n");
+    *stop.daemon.fake.read_stall_after.lock().unwrap() = Some(0);
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    let _ = fs::metadata(stop.mount().join("not-looked-up-yet"));
+    let (took, stderr) = stop.expect_changes_left_since(started, Duration::from_secs(120));
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert!(stderr.contains("unmounting with 1 change "), "{stderr}");
+}
+
+/// A second signal ends the wait without a new count, and the count from before
+/// a write says nothing about it.
+#[test]
+fn a_second_signal_does_not_hide_a_write_made_during_the_wait() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    stop.check_out_over_ignored(b"norules", drop_ignore_rules);
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    wait_stopping_notice(&stop.runtime, &mut stop.session);
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    let (_, stderr) = stop.expect_changes_left_since(started, AT_ONCE);
+    assert!(
+        stderr.contains("with an unknown number of changes"),
+        "{stderr}"
+    );
+}
+
+/// A restart comes up with rules that no longer ignore `build.log`, and nothing
+/// tells jj-daemon so before the stop does.
+#[test]
+fn a_stop_after_a_restart_saves_a_file_no_longer_ignored() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start();
+    fs::write(stop.mount().join("build.log"), "precious\n").unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    let status = wait_for_exit(&mut stop.child, AT_ONCE);
+    assert!(status.success(), "{status}");
+    {
+        let mut trees = stop.daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        drop_ignore_rules(&mut entries);
+        trees.insert(b"norules".to_vec(), entries);
+    }
+    stop.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = b"norules".to_vec();
+    let state = stop.dir.path().join("state");
+    let mount = stop.mount();
+    let wait = ["--shutdown-wait", LONG_WAIT];
+    stop.child = spawn_jjfsd_with(&stop.daemon.socket, &mount, &state, &wait);
+    wait_until_served(&mut stop.child, &mount);
+    stop.session = stop.runtime.block_on(stop.daemon.next_session());
+    expect_attach(&stop.runtime, &mut stop.session, b"norules");
+    send_signal(&stop.child, libc::SIGTERM);
+    stop.expect_published(b"norules", "build.log", b"precious\n");
+}
+
+// ---- after the stop has given up, and the count's reads ----
+
+fn calls(daemon: &Daemon, rpc: &str) -> usize {
+    let seen = daemon.fake.seen.lock().unwrap();
+    seen.iter().filter(|call| call.starts_with(rpc)).count()
+}
+
+/// Checks out `edit` of the root tree as `to`.
+fn check_out(stop: &mut Stopping, to: &[u8], edit: impl FnOnce(&mut Vec<TreeEntry>)) {
+    use jjfsd_proto::v1alpha::CheckoutRequest;
+    use jjfsd_proto::v1alpha::ControlFromDaemon;
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    {
+        let mut trees = stop.daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        edit(&mut entries);
+        trees.insert(to.to_vec(), entries);
+    }
+    stop.session.send(ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
+            request_id: 50,
+            workspace: ws_ref(),
+            root_tree_id: to.to_vec(),
+            keep_entries_after_gen: None,
+            keep_paths: vec![],
+        })),
+        ..Default::default()
+    });
+    match next_answer(&stop.runtime, &mut stop.session) {
+        Msg::CheckoutDone(_) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// New rules that nobody has read, keeping the unsnapshotted write.
+fn check_out_rules_again(stop: &mut Stopping) {
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    let files = &stop.daemon.fake.files;
+    files
+        .lock()
+        .unwrap()
+        .insert(b"rules3".to_vec(), b"*.log\n#\n".to_vec());
+    {
+        let mut trees = stop.daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"root".to_vec()].clone();
+        entries.retain(|entry| entry.name != ".gitignore");
+        entries.push(TreeEntry {
+            name: ".gitignore".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id: b"rules3".to_vec(),
+                executable: false,
+                size: Some(8),
+            })),
+        });
+        trees.insert(b"again".to_vec(), entries);
+    }
+    stop.session.send(jjfsd_proto::v1alpha::ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(
+            jjfsd_proto::v1alpha::CheckoutRequest {
+                request_id: 70,
+                workspace: ws_ref(),
+                root_tree_id: b"again".to_vec(),
+                keep_entries_after_gen: Some(0),
+                keep_paths: vec![],
+            },
+        )),
+        ..Default::default()
+    });
+    match next_answer(&stop.runtime, &mut stop.session) {
+        Msg::CheckoutDone(_) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// New rules nobody read, with the directory `d` nobody read either.
+fn check_out_with_d(stop: &mut Stopping) {
+    use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    let files = &stop.daemon.fake.files;
+    files
+        .lock()
+        .unwrap()
+        .insert(b"rules4".to_vec(), b"*.log\n##\n".to_vec());
+    {
+        let mut trees = stop.daemon.fake.trees.lock().unwrap();
+        let mut entries = trees[&b"withd".to_vec()].clone();
+        entries.retain(|entry| entry.name != ".gitignore");
+        entries.push(TreeEntry {
+            name: ".gitignore".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id: b"rules4".to_vec(),
+                executable: false,
+                size: Some(9),
+            })),
+        });
+        trees.insert(b"withd2".to_vec(), entries);
+    }
+    stop.session.send(jjfsd_proto::v1alpha::ControlFromDaemon {
+        msg: Some(ToJjfsd::CheckoutRequest(
+            jjfsd_proto::v1alpha::CheckoutRequest {
+                request_id: 71,
+                workspace: ws_ref(),
+                root_tree_id: b"withd2".to_vec(),
+                keep_entries_after_gen: Some(0),
+                keep_paths: vec![],
+            },
+        )),
+        ..Default::default()
+    });
+    match next_answer(&stop.runtime, &mut stop.session) {
+        Msg::CheckoutDone(_) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Answers every notice with a snapshot for `during`; returns how many notices
+/// came and every path the snapshots listed.
+fn snapshots_for(stop: &mut Stopping, during: Duration) -> (usize, Vec<String>) {
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    let until = Instant::now() + during;
+    let (mut notices, mut listed) = (0, vec![]);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let message = stop
+            .runtime
+            .block_on(async { tokio::time::timeout(left, stop.session.from_client.recv()).await });
+        match message {
+            Err(_) | Ok(None) => return (notices, listed),
+            Ok(Some(message)) => match message.msg {
+                Some(Msg::WorkspaceDirty(_)) => {
+                    notices += 1;
+                    assert!(notices < 500, "a storm");
+                    stop.request_snapshot(1000 + notices as u64);
+                }
+                Some(Msg::SnapshotResult(result)) => {
+                    listed.extend(result.entries.into_iter().map(|entry| entry.repo_path));
+                }
+                other => eprintln!("{other:?}"),
+            },
+        }
+    }
+}
+
+/// The stop has given up, and a process still works in the mount and makes a
+/// file whose name the (readable, not yet read) rules ignore: it is an ignored
+/// file, in place after the restart.
+#[test]
+fn an_ignored_file_made_after_the_stop_gave_up_stays_in_place() {
+    use std::os::fd::AsRawFd as _;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_new_rules("*.log\n");
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    check_out_rules_again(&mut stop);
+    let dir = fs::File::open(stop.mount()).unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    let gone = Instant::now() + Duration::from_secs(20);
+    while is_mounted(&stop.mount()) {
+        assert!(Instant::now() < gone);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let inside = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    fs::write(inside.join("late.log"), "late\n").unwrap();
+    drop(dir);
+    wait_for_exit(&mut stop.child, AT_ONCE);
+    let state = stop.dir.path().join("state");
+    stop.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = b"again".to_vec();
+    let mut child = spawn_jjfsd_with(&stop.daemon.socket, &stop.mount(), &state, &[]);
+    wait_until_served(&mut child, &stop.mount());
+    assert_eq!(
+        fs::read_to_string(stop.mount().join("late.log"))
+            .ok()
+            .as_deref(),
+        Some("late\n"),
+        "an ignored file stays in place"
+    );
+}
+
+/// The stop has given up and a process still works in the mount: it reads what
+/// jjfsd has not read yet, and an ignored file it makes is in no snapshot.
+#[test]
+fn an_ignored_file_made_after_the_stop_gave_up_is_in_no_snapshot() {
+    use std::os::fd::AsRawFd as _;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.daemon.fake.trees.lock().unwrap().insert(
+        b"dtree".to_vec(),
+        vec![TreeEntry {
+            name: "x.txt".to_owned(),
+            kind: Some(Kind::File(FileEntry {
+                file_id: b"f1".to_vec(),
+                executable: false,
+                size: Some(5),
+            })),
+        }],
+    );
+    check_out(&mut stop, b"withd", |entries| {
+        entries.push(TreeEntry {
+            name: "d".to_owned(),
+            kind: Some(Kind::Tree(jjfsd_proto::v1alpha::TreeRef {
+                tree_id: b"dtree".to_vec(),
+            })),
+        });
+    });
+    stop.check_out_new_rules("*.log\n#\n");
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    let dir = fs::File::open(stop.mount()).unwrap();
+    check_out_with_d(&mut stop);
+    send_signal(&stop.child, libc::SIGTERM);
+    let gone = Instant::now() + Duration::from_secs(20);
+    while is_mounted(&stop.mount()) {
+        assert!(Instant::now() < gone);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let inside = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let read = fs::read(inside.join("d/x.txt"));
+    fs::write(inside.join("secret.log"), "secret\n").unwrap();
+    stop.request_snapshot(500);
+    let (_, listed) = snapshots_for(&mut stop, Duration::from_secs(2));
+    drop(dir);
+    wait_for_exit(&mut stop.child, AT_ONCE);
+    assert_eq!(read.unwrap(), b"hello");
+    assert!(
+        !listed.contains(&"secret.log".to_owned()),
+        "an ignored file is in the snapshot"
+    );
+}
+
+/// Clean files renamed to ignored names: a walk moves them into the overlay,
+/// which needs their content. jjfsd holds the rules and the tree's listing
+/// already, so the count can tell that the names are ignored, and must leave it
+/// at that.
+#[test]
+fn a_stop_with_a_frozen_jj_daemon_and_renamed_files_is_bounded() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    check_out(&mut stop, b"many", |entries| {
+        for index in 0..7 {
+            entries.push(TreeEntry {
+                name: format!("t{index}.txt"),
+                kind: Some(Kind::File(FileEntry {
+                    file_id: b"f1".to_vec(),
+                    executable: false,
+                    size: Some(5),
+                })),
+            });
+        }
+    });
+    let mount = stop.mount();
+    let hide = |index: usize| {
+        fs::rename(
+            mount.join(format!("t{index}.txt")),
+            mount.join(format!("t{index}.log")),
+        )
+        .unwrap();
+    };
+    hide(6);
+    take_snapshot(&stop.runtime, &mut stop.session, 1, &["t6.txt"]);
+    for index in 0..6 {
+        hide(index);
+    }
+    *stop.daemon.fake.read_stall_after.lock().unwrap() = Some(0);
+    let before = calls(&stop.daemon, "read_file");
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    let user = std::thread::spawn({
+        let mount = mount.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let begun = Instant::now();
+            let _ = fs::metadata(mount.join("not-looked-up-yet"));
+            begun.elapsed()
+        }
+    });
+    let status = wait_for_exit(&mut stop.child, Duration::from_secs(280));
+    let took = started.elapsed();
+    let reads = calls(&stop.daemon, "read_file") - before;
+    let stderr = stderr_of(&mut stop.child);
+    eprintln!("exit after {took:?} {status}; ReadFile calls {reads}; {stderr}");
+    eprintln!("the stat took {:?}", user.join().unwrap());
+    assert_eq!(status.code(), Some(EXIT_CHANGES_LEFT));
+    assert!(took < STOP_BOUND, "{took:?}");
+    assert_eq!(reads, 0, "the count read from jj-daemon");
+}
+
+/// A snapshot that jj-daemon still asks for after the stop gave up needs rules
+/// that nobody has read: it fails, once per request and without a notice that
+/// would bring the next one, and what it would have reported is still there.
+#[test]
+fn a_snapshot_refused_after_the_stop_gave_up_loses_nothing() {
+    use std::os::fd::AsRawFd as _;
+
+    use jjfsd_proto::v1alpha::control_from_jjfsd::Msg;
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_new_rules("*.log\n");
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    check_out_rules_again(&mut stop);
+    let dir = fs::File::open(stop.mount()).unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    let gone = Instant::now() + Duration::from_secs(20);
+    while is_mounted(&stop.mount()) {
+        assert!(Instant::now() < gone);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = stop.rules_asked();
+    stop.request_snapshot(500);
+    match next_answer(&stop.runtime, &mut stop.session) {
+        Msg::Error(error) => assert_eq!(error.request_id, 500, "{error:?}"),
+        other => panic!("{other:?}"),
+    }
+    // Every notice from before is taken by now: the next failure brings none.
+    stop.request_snapshot(501);
+    let next = stop.runtime.block_on(stop.session.next()).msg;
+    assert!(matches!(next, Some(Msg::Error(_))), "{next:?}");
+    let (notices, listed) = snapshots_for(&mut stop, Duration::from_secs(1));
+    assert_eq!((notices, listed), (0, vec![]));
+    assert_eq!(stop.rules_asked(), asked, "a refused read was made");
+    // The refusal is the snapshot's alone.
+    let inside = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    fs::write(inside.join("late.txt"), "late\n").unwrap();
+    assert_eq!(stop.rules_asked(), asked + 1);
+    drop(dir);
+    let status = wait_for_exit(&mut stop.child, AT_ONCE);
+    let stderr = stderr_of(&mut stop.child);
+    assert_eq!(status.code(), Some(EXIT_CHANGES_LEFT), "{stderr}");
+    let staging = stop.dir.path().join("state/staging");
+    let mut kept: Vec<_> = names_in(&staging)
+        .into_iter()
+        .map(|name| fs::read_to_string(staging.join(name)).unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["fresh\n", "late\n"]);
+    stop.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = b"again".to_vec();
+    let state = stop.dir.path().join("state");
+    let mut child = spawn_jjfsd_with(&stop.daemon.socket, &stop.mount(), &state, &[]);
+    wait_until_served(&mut child, &stop.mount());
+    assert_eq!(
+        fs::read(stop.mount().join("build.log")).unwrap(),
+        b"precious\n"
+    );
+}
+
+/// Waits until the stop has given up and detached the mount, which a process
+/// still uses through `dir`. Returns a path into it.
+fn detached(stop: &Stopping, dir: &fs::File) -> std::path::PathBuf {
+    use std::os::fd::AsRawFd as _;
+    let gone = Instant::now() + Duration::from_secs(20);
+    while is_mounted(&stop.mount()) {
+        assert!(Instant::now() < gone, "still mounted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+/// The stop gave up and said what is left: ignored files that nobody could
+/// check, or also a change. A process that still used the mount then writes:
+/// that is told too, and the manifest has its path. Without such a write
+/// nothing is said twice.
+#[test]
+fn a_write_after_the_stop_gave_up_is_told_and_in_the_manifest() {
+    if !can_mount() {
+        return;
+    }
+    for change_before in [false, true] {
+        for late in [false, true] {
+            let what = format!("change before {change_before}, late {late}");
+            let mut stop = Stopping::start_waiting("1");
+            stop.check_out_new_rules("*.tmp\n");
+            if change_before {
+                fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+            }
+            let dir = fs::File::open(stop.mount()).unwrap();
+            let started = Instant::now();
+            send_signal(&stop.child, libc::SIGTERM);
+            let inside = detached(&stop, &dir);
+            if late {
+                fs::write(inside.join("late.txt"), "late\n").unwrap();
+            }
+            drop(dir);
+            let (_, stderr) = stop.expect_changes_left_since(started, AT_ONCE);
+            let told = stderr.matches("unmounting").count();
+            assert_eq!(told, 1 + usize::from(late), "{what}: {stderr}");
+            let left = usize::from(change_before) + usize::from(late);
+            if left > 0 {
+                let changes = if left == 1 { "change " } else { "changes " };
+                let count = format!("unmounting with {left} {changes}");
+                assert!(stderr.contains(&count), "{what}: {stderr}");
+            }
+            let manifest = fs::read_to_string(stop.dir.path().join("state/manifest"));
+            let manifest = manifest.unwrap_or_default();
+            assert_eq!(manifest.contains("\tlate.txt"), late, "{what}: {manifest}");
+            assert_eq!(
+                manifest.contains("\tfresh.txt"),
+                change_before,
+                "{what}: {manifest}"
+            );
+        }
+    }
+}
+
+/// The first wait found nothing left. A process still uses the detached mount
+/// and hides six committed files, whose content the snapshot that jj-daemon
+/// asks for then needs. jj-daemon hangs in the first of these reads: the end
+/// of the mount, which needs the store that the snapshot holds, must not wait
+/// for a deadline per file.
+#[test]
+fn a_frozen_snapshot_after_a_settled_wait_does_not_hold_the_unmount_per_file() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    check_out(&mut stop, b"many", |entries| {
+        for index in 0..6 {
+            entries.push(TreeEntry {
+                name: format!("t{index}.txt"),
+                kind: Some(Kind::File(FileEntry {
+                    file_id: b"f1".to_vec(),
+                    executable: false,
+                    size: Some(5),
+                })),
+            });
+        }
+    });
+    let dir = fs::File::open(stop.mount()).unwrap();
+    send_signal(&stop.child, libc::SIGTERM);
+    let inside = detached(&stop, &dir);
+    for index in 0..6 {
+        fs::rename(
+            inside.join(format!("t{index}.txt")),
+            inside.join(format!("t{index}.log")),
+        )
+        .unwrap();
+    }
+    *stop.daemon.fake.read_stall_after.lock().unwrap() = Some(0);
+    let before = calls(&stop.daemon, "read_file");
+    stop.request_snapshot(500);
+    let asked = Instant::now() + Duration::from_secs(10);
+    while calls(&stop.daemon, "read_file") == before {
+        assert!(Instant::now() < asked, "the snapshot reads nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The last call of that process: it needs the store too.
+    let started = Instant::now();
+    let _ = fs::metadata(inside.join("not-looked-up-yet"));
+    eprintln!("the stat took {:?}", started.elapsed());
+    drop(dir);
+    let (took, stderr) = stop.expect_changes_left_since(started, Duration::from_secs(120));
+    // Two deadlines of 10 s at most, then the second wait: 3 times 1 s, and
+    // 14.2 s, as no snapshot is left that could hold the store.
+    assert!(took < Duration::from_millis(37_200), "{took:?}");
+    assert!(stderr.contains("unmounting with "), "{stderr}");
 }

@@ -28,11 +28,17 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 * `--mount`: an existing, empty directory to mount on.
 * `--state-dir`: where jjfsd keeps staging files for written content. The
   default is a directory under `$XDG_STATE_HOME`.
-* `--shutdown-wait`: on a stop with writes no snapshot has seen, how long to
-  wait for jj-daemon to snapshot them, in seconds (default 5). A snapshot or
-  checkout still running, or a snapshot answered whose checkout has not come
-  yet, extends it up to three times as long. jjfsd says on stderr that it is
-  waiting; a second signal unmounts at once.
+* `--shutdown-wait`: on a stop with changes no checkout has retired, how long to
+  wait for jj-daemon to snapshot them and check the commit out, in seconds
+  (default 5). A snapshot or checkout still running, or a snapshot answered
+  whose checkout has not come yet, extends it up to three times as long. jjfsd
+  says on stderr that it is waiting; a second signal unmounts at once. A
+  checkout can make a change of an ignored file: the new tree tracks it, or no
+  longer ignores it. If no snapshot has looked since, jjfsd waits for one too,
+  and the wait ends when it finds nothing. If none could tell (jj-daemon is away
+  or frozen, or the rules cannot be read), jjfsd says so and exits with status
+  3; the ignored files stay in place. After the wait, a snapshot that needs
+  anything jjfsd has not read yet fails, and its changes are left behind.
 * `--no-passthrough`: do not ask the kernel for FUSE passthrough; jjfsd serves
   every read and write of a locally kept file itself, for example to compare or
   benchmark the two. The environment variable `JJFSD_PASSTHROUGH` does the same
@@ -40,13 +46,18 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
   or unset keep passthrough on, and any other value is an error at startup. The
   flag wins over the variable.
 
-jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an unmount
-from outside, or jj-daemon refusing the workspace on the `Control` stream
-(`FAILED_PRECONDITION`, exit status 1) or running another jj-lib (see below)
-while no write is unsnapshotted, and unmounts when it exits. A stop that leaves
-changes no snapshot has seen exits with status 3, after an error that says where
-their bytes are. It refuses a `--mount` directory that is not empty, and creates
-the state directory with mode 0700.
+jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an
+unmount from outside, or jj-daemon refusing the workspace on the `Control`
+stream (`FAILED_PRECONDITION`, exit status 1) or running another jj-lib (see
+below) while no write is unsnapshotted, and unmounts when it exits. A stop exits
+with status 0 when no change is left: a checkout of jj-daemon's commit has
+retired each one, and the answer to it has left. It exits with status 3, after
+an error that says where the bytes are, when changes are left that no checkout
+has retired (also ones that jj-daemon snapshotted, if the checkout did not
+follow), when that answer was lost, or when ignored files could not be checked
+(see `--shutdown-wait`), also if the unmount failed or jj-daemon refused the
+workspace: that error is printed too. It refuses a `--mount` directory that is not empty, and
+creates the state directory with mode 0700.
 
 While jj-daemon is down or restarting, however long, the mount stays and jjfsd
 keeps reconnecting, at least every 2 s. Writes, and reads of what jjfsd already
@@ -54,17 +65,20 @@ holds, keep working; anything that needs jj-daemon, such as a directory or file
 not read yet, fails with EIO; and jj commands in the mount fail until jj-daemon
 is back and jjfsd has attached again. If jj-daemon refuses the workspace while
 writes are unsnapshotted (for example, a root it cannot reconcile), jjfsd logs
-an error, keeps the mount so those files can be copied out, and asks again
-every 30 s. Writes not yet snapshotted live only in jjfsd's memory and state
+an error, keeps the mount so those files can be copied out, and asks again every
+30 s. Writes not yet snapshotted live only in jjfsd's memory and state
 directory. On a signal or an unmount from outside, jjfsd asks jj-daemon to
-snapshot them and waits for that (`--shutdown-wait`); what is still not
-snapshotted when it exits, or after a crash, leaves the workspace: the next
-start moves its bytes to `lost-<unix seconds>` in the state directory, from
-where they can be copied back by hand. This is a known limitation: the acceptance suite asserts
-that such a write is kept, and records the current behavior as a known red (see
-"Acceptance Scenarios"). Staging files have numbers, not names:
-next to them, `manifest` lists every change the last snapshot walk (or the
-count at a stop) saw, with the staging file of each written file, and
+snapshot them and waits for that (`--shutdown-wait`); what no checkout has
+retired when it exits, or after a crash, leaves the workspace: the next start
+moves its bytes to `lost-<unix seconds>` in the state directory, from where they
+can be copied back by hand. This is a known limitation: the acceptance suite
+asserts that such a write is kept, and records the current behavior as a known
+red (see "Acceptance Scenarios"). A file that was ignored until a checkout made
+it a change is the exception: it stays in place, and the next start shows it
+there. (Not so for one name of an ignored hard link, once a snapshot has split
+it off the others: its copy goes to `lost-*`.) Staging files have numbers, not
+names: next to them, `manifest` lists every change the last snapshot walk (or
+the count at a stop) saw, with the staging file of each written file, and
 `origins` names the path each staging file was made for, including those made
 after that walk. Both are plain text, one tab-separated line per entry. Each
 walk syncs both, and an `fsync` of a changed file syncs `origins`, so they

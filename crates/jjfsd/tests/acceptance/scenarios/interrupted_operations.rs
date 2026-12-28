@@ -40,6 +40,7 @@ use crate::harness;
 use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
+use crate::kernel;
 use crate::observe;
 use crate::observe::Node;
 use crate::subject::Exit;
@@ -48,6 +49,15 @@ use crate::subject::Subject;
 /// A gate waits only as long as the fake takes to reach it; a loaded host
 /// needs far more than the happy path does.
 const GATE_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits until jjfsd has answered the ends of the files that were just written,
+/// which no call waits for. One that comes while legacy snapshots or checks out
+/// waits for the lock of the store, and the unmount waits for that answer. The
+/// stop then takes until the call to jj-daemon times out after 10 s, and jjfsd
+/// still answers the request, with that error.
+fn closes_are_answered(subject: &Subject) {
+    kernel::all_answered(subject.path(), GATE_WAIT);
+}
 
 #[test]
 fn interrupted_operations() {
@@ -61,6 +71,7 @@ fn interrupted_operations() {
 
         // A snapshot stops while its upload waits for the store's answer.
         fs::write(subject.join("a.txt"), "edited").unwrap();
+        closes_are_answered(&subject);
         let reply = subject.fake().write_reply.arm();
         let _pending = subject.begin_snapshot();
         let release = reply
@@ -115,6 +126,7 @@ fn interrupted_operations() {
             .clone()
             .file("a.txt", "other")
             .file("src/new.rs", "new");
+        closes_are_answered(&subject);
         let reply = subject.fake().tree_reply.arm();
         let _pending = subject.begin_checkout(&other);
         let release = reply

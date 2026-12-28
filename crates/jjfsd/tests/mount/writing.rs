@@ -740,6 +740,50 @@ fn a_restart_changes_the_time_of_no_changed_file() {
     }
 }
 
+/// The same without a pause anywhere, so with every way in which the ticks of
+/// the kernel's clock can fall between a change, a look and the kill.
+#[test]
+fn a_time_seen_right_before_a_kill_is_shown_again() {
+    const FILES: usize = 1500;
+    if !can_mount() {
+        return;
+    }
+    let tree = (0..FILES).fold(Tree::new(), |tree, n| tree.file(&format!("old{n}"), "old"));
+    let server = Server::new(&tree);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let at = |name: &str| place.mount().join(name);
+    let mut seen = Vec::new();
+    for n in 0..FILES {
+        for name in [format!("old{n}"), format!("new{n}"), format!("empty{n}")] {
+            // `fs::write` would cut the old one.
+            let file = File::options().append(true).create(true).open(at(&name));
+            let mut file = file.unwrap();
+            if !name.starts_with("empty") {
+                let first = file.metadata().unwrap().modified().unwrap();
+                file.write_all(b"new").unwrap();
+                let second = file.metadata().unwrap().modified().unwrap();
+                assert!(second >= first, "{name}: {second:?} after {first:?}");
+            }
+            seen.push((times(&at(&name)), name));
+        }
+    }
+    kill(ours);
+    let ours = start(&place, &server);
+    for (was, name) in seen {
+        let is = times(&at(&name));
+        assert_eq!(is.0, was.0, "{name}");
+        assert!(is.1 >= was.1, "{name}: {:?} is before {:?}", is.1, was.1);
+        let bytes: &[u8] = match &name[..3] {
+            "old" => b"oldnew",
+            "new" => b"new",
+            _ => b"",
+        };
+        assert_eq!(fs::read(at(&name)).unwrap(), bytes, "{name}");
+    }
+    kill(ours);
+}
+
 /// The name of a file that was renamed and then touched is given to a new one.
 /// After a restart that one shows its own time, and no other name's.
 #[test]

@@ -44,7 +44,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::types::InodeId;
@@ -53,6 +52,7 @@ use super::KernelCaches;
 use super::Waits;
 use super::holds_up;
 use crate::cas::FileId;
+use crate::coarse_clock::CoarseClock;
 use crate::control::ControlFailure;
 use crate::core_backends::change::Prepared;
 use crate::core_backends::file::FileState;
@@ -228,7 +228,7 @@ impl<'a> WriteBack<'a> {
                 local.unpin(overlay)?;
                 // It can be a copy now, with the time of that.
                 local.forget_kept_time();
-                local.keep_time(&RealClock);
+                local.keep_time(&CoarseClock);
             }
         }
         Ok(())

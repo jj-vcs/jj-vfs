@@ -36,7 +36,6 @@ use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::types::FileType;
@@ -55,6 +54,7 @@ use super::symlink::SymlinkState;
 use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::classify::index_error;
+use crate::coarse_clock::CoarseClock;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
 use crate::nodes::DirectoryNode;
@@ -375,7 +375,9 @@ impl Nodes for LockedNodes<'_> {
         let new = registration.ino().into();
         let node = match copy {
             SplitCopy::File(mut file) => {
-                let link = self.file(ino)?.map(|mut link| link.dirty_attr(&RealClock));
+                let link = self
+                    .file(ino)?
+                    .map(|mut link| link.dirty_attr(&CoarseClock));
                 let link = link.ok_or_else(|| VfsError::internal("the link is no file"))??;
                 let bytes = overlay.new_ignored_path();
                 file.move_bytes_to(bytes.clone(), (link.atime, link.mtime))?;

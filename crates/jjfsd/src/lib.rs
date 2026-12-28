@@ -58,6 +58,7 @@ pub mod checkout;
 pub mod classify;
 pub mod clean_times;
 pub mod cli;
+pub mod coarse_clock;
 pub mod content;
 pub mod control;
 pub mod core_backends;

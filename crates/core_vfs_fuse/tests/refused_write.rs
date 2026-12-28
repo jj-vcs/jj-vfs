@@ -19,6 +19,9 @@
 //! it drop them is no way out: it would write back the page first, and lose
 //! what is refused then.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::ffi::OsStr;

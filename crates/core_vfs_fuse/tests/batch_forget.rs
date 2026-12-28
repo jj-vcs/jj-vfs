@@ -16,6 +16,9 @@
 //! one request. A test binary of its own, because it reads fuser's log to see
 //! that the kernel did send one.
 
+// The mounts of these tests, and what they ask of the kernel, need Linux.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::fs;

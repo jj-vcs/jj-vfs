@@ -50,6 +50,9 @@
 //! scenario reads from the mount), one file per scenario under `scenarios/`,
 //! and `differential` (the same operations on two binaries, compared).
 
+// What the scenarios do to a mount and to its jjfsd needs Linux.
+#![cfg(target_os = "linux")]
+
 #[path = "../grpc_common/mod.rs"]
 mod grpc_common;
 

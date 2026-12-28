@@ -604,7 +604,8 @@ fn a_directory_refuses_changes() {
         for refused in [
             root.add_child(context, new.into(), a, FileType::RegularFile),
             root.remove_child(context, a_name).map(drop),
-            root.mknod(context, new, libc::S_IFREG | 0o644).map(drop),
+            root.mknod(context, new, FileType::RegularFile.to_mode(0o644))
+                .map(drop),
             root.mkdir(context, new, 0o755).map(drop),
             root.symlink(context, new, a_name).map(drop),
             root.setattr(context, None, None, None, None, Some(0))

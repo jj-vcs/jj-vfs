@@ -295,7 +295,7 @@ fn an_exchange_with_a_linked_name_moves_only_that_name() {
         "b.o".as_ref(),
         m.ino(""),
         "c.o".as_ref(),
-        core_vfs_reimpl::types::RenameFlags::new(libc::RENAME_EXCHANGE),
+        core_vfs_reimpl::types::RenameFlags::EXCHANGE,
     )
     .unwrap();
     assert_eq!(m.read("b.o"), b"other");
@@ -1273,7 +1273,12 @@ fn a_refused_rename_over_a_linked_name_the_rules_show_keeps_that_name() {
 fn a_refused_exchange_with_a_linked_name_the_rules_show_changes_nothing() {
     let (m, root) = two_links_and_a_pending_rule_change();
     assert_eq!(
-        errno(rename_at_root(&m, "c.o", "b.o", libc::RENAME_EXCHANGE)),
+        errno(rename_at_root(
+            &m,
+            "c.o",
+            "b.o",
+            core_vfs_reimpl::types::RenameFlags::EXCHANGE.bits()
+        )),
         libc::EXDEV
     );
     assert_eq!(m.read("b.o"), b"object");

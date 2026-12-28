@@ -108,6 +108,10 @@ jobs:
           restricted=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
           if [ -e "$restricted" ]; then echo 0 | sudo tee "$restricted"; fi
 
+      # The check for leftover mounts below, on a mount table of its own.
+      - name: Test the check for leftover FUSE mounts
+        run: ci/fuse-mounts-test.sh
+
       # The tests' temporary directory, where they make their mounts. Under
       # /tmp to keep Unix socket paths short (the conformance test falls back
       # to /tmp itself beyond 40 bytes).
@@ -381,6 +385,10 @@ jobs:
           cargo build -p jj-cli -p jj-daemon
           --config "patch.'https://github.com/jj-vcs/jj-vfs'.jjfsd-proto.path='$GITHUB_WORKSPACE/crates/jjfsd-proto'"
 
+      # The tests' temporary directory, where they make their mounts. Under
+      # /tmp to keep Unix socket paths short: with jj-daemon required, the
+      # conformance test fails beyond 40 bytes rather than mount in /tmp,
+      # where the check for leftover mounts doesn't look.
       - name: Make a temporary directory for the tests
         id: fuse-tmp
         run: |

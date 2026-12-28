@@ -1,0 +1,498 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The system under test: the `jjfsd` binary serving one workspace from the
+//! fake jj-daemon, mounted in a temporary directory.
+//!
+//! This is the only place that knows how to start, drive and stop jjfsd.
+//! A scenario gets the mount's path for file and directory operations, and
+//! calls the workspace operations here, which go over the real control
+//! protocol, as jj-daemon's would. Nothing here names an implementation's
+//! types; the implementation is chosen only by the arguments that
+//! [`Implementation::jjfsd_args`] gives.
+//!
+//! Lifecycle: the spawned jjfsd is owned by a [`ChildGuard`] from the spawn on,
+//! so a failed attach or start cannot leak a process or a mount. A scenario
+//! that ends without stopping jjfsd gets a stop in `Drop` that is checked like
+//! any other (exit within the timeout, status 0 or 3, mount gone); only while
+//! a panic unwinds is the cleanup best-effort (SIGKILL, lazy unmount).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
+
+use jjfsd_proto::v1alpha::ControlFromDaemon;
+use jjfsd_proto::v1alpha::SnapshotRequest;
+use jjfsd_proto::v1alpha::WorkspaceInfo;
+use jjfsd_proto::v1alpha::WorkspaceRef;
+use jjfsd_proto::v1alpha::changed_entry;
+use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+
+use crate::changes;
+use crate::fixture::Tree;
+use crate::grpc_common::Daemon;
+use crate::grpc_common::Session;
+use crate::guard::ChildGuard;
+use crate::harness::Implementation;
+
+const REPOSITORY: &str = "repo";
+const WORKSPACE: &str = "ws";
+
+/// How long jjfsd may take to mount.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long jjfsd may take to open its control stream.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long jjfsd may take to exit after SIGTERM before it counts as hung.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the mount may outlive jjfsd's exit before it counts as left behind.
+const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One path's change in a snapshot: a file with the bytes the fake
+/// jj-daemon received for it, or a subtree by its opaque id.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Change {
+    File {
+        bytes: Vec<u8>,
+        executable: bool,
+    },
+    Symlink {
+        target: String,
+    },
+    /// A clean subtree moved here (a directory rename), by the id of its
+    /// tree in jj-daemon's store.
+    Tree {
+        id: Vec<u8>,
+    },
+    Deleted,
+}
+
+impl std::fmt::Debug for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { bytes, executable } => f
+                .debug_struct("File")
+                .field("bytes", &bytes.escape_ascii().to_string())
+                .field("executable", executable)
+                .finish(),
+            Self::Symlink { target } => f.debug_struct("Symlink").field("target", target).finish(),
+            Self::Tree { id } => f
+                .debug_struct("Tree")
+                .field("id", &id.escape_ascii().to_string())
+                .finish(),
+            Self::Deleted => f.write_str("Deleted"),
+        }
+    }
+}
+
+impl Change {
+    /// A non-executable file with `bytes`.
+    pub fn file(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::File {
+            bytes: bytes.into(),
+            executable: false,
+        }
+    }
+
+    pub fn symlink(target: &str) -> Self {
+        Self::Symlink {
+            target: target.to_owned(),
+        }
+    }
+
+    /// The subtree with tree id `id`.
+    pub fn tree(id: impl Into<Vec<u8>>) -> Self {
+        Self::Tree { id: id.into() }
+    }
+}
+
+/// A workspace operation that jjfsd refused, with the code it gave.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub code: i32,
+    pub message: String,
+}
+
+/// A mounted workspace.
+pub struct Subject {
+    // Field order is drop order: jjfsd stops (in `Drop`) before the fake
+    // jj-daemon and the runtime that serves it.
+    child: Option<ChildGuard>,
+    mount: PathBuf,
+    log: PathBuf,
+    session: Session,
+    next_request: u64,
+    daemon: Daemon,
+    runtime: tokio::runtime::Runtime,
+    _dir: tempfile::TempDir,
+}
+
+impl Subject {
+    /// Serves `tree` as the workspace's root and mounts it with
+    /// `implementation`. Returns once the mount is up and jjfsd has attached.
+    pub fn start(implementation: Implementation, tree: &Tree) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut daemon = {
+            let _guard = runtime.enter();
+            Daemon::start()
+        };
+        let root = tree.load(&daemon.fake);
+        *daemon.fake.workspaces.lock().unwrap() = vec![WorkspaceInfo {
+            workspace: Some(workspace()),
+            root_tree_id: root.clone(),
+            operation_id: b"op".to_vec(),
+        }];
+
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let log = dir.path().join("jjfsd.log");
+        // Guarded from the spawn on: a panic below (no attach, a wrong root,
+        // no mount) drops the guard, which kills jjfsd and unmounts.
+        let parent = rustix::process::Pid::from_raw(std::process::id() as i32);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jjfsd"));
+        command
+            .arg("--daemon-socket")
+            .arg(&daemon.socket)
+            .arg("--workspace")
+            .arg(format!("{REPOSITORY}/{WORKSPACE}"))
+            .arg("--mount")
+            .arg(&mount)
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            // The fake checks out only when a scenario asks: no wait at
+            // the stop for a snapshot nobody will take.
+            .args(["--shutdown-wait", "0"])
+            .args(implementation.jjfsd_args())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap());
+        // SAFETY: `pre_exec` requires the closure to do only async-signal-safe
+        // work between fork and exec: no allocation, no locks, nothing that
+        // another thread of the parent could have left held in the forked copy.
+        // The closure calls `die_with_parent`, which makes two plain syscalls
+        // (prctl, getppid) through rustix, which wraps each in a bare syscall
+        // with no allocation or locking, and on failure builds an `io::Error`
+        // from an errno, which is a tagged integer and does not allocate. It
+        // touches only `parent`, a `Copy` value captured by move.
+        unsafe {
+            command.pre_exec(move || die_with_parent(parent));
+        }
+        let mut child = ChildGuard::new(command.spawn().unwrap(), &mount);
+
+        let mut session = next_session(&runtime, &mut daemon, &mut child, &log);
+        match runtime.block_on(session.next()).msg {
+            Some(FromJjfsd::Attach(attach)) => assert_eq!(
+                attach.root_tree_id, root,
+                "jjfsd attached to another root than it serves"
+            ),
+            other => panic!("expected an attach from jjfsd, got {other:?}"),
+        }
+        wait_until_mounted(&mut child, &mount, &log);
+        Subject {
+            child: Some(child),
+            mount,
+            log,
+            session,
+            next_request: 1,
+            daemon,
+            runtime,
+            _dir: dir,
+        }
+    }
+
+    /// The mount's root.
+    pub fn path(&self) -> &Path {
+        &self.mount
+    }
+
+    /// `path` below the mount's root.
+    pub fn join(&self, path: &str) -> PathBuf {
+        self.mount.join(path)
+    }
+
+    /// Asks jjfsd for a snapshot, as jj-daemon does before a command, and
+    /// returns its changes with the bytes jjfsd uploaded. Does not check out
+    /// the snapshot's tree afterwards.
+    pub fn snapshot(&mut self) -> Result<BTreeMap<String, Change>, Refused> {
+        let request_id = self.next_request;
+        self.next_request += 1;
+        self.session.send(ControlFromDaemon {
+            msg: Some(ToJjfsd::SnapshotRequest(SnapshotRequest {
+                request_id,
+                workspace: Some(workspace()),
+            })),
+            ..Default::default()
+        });
+        let result = loop {
+            match self.runtime.block_on(self.session.next()).msg {
+                Some(FromJjfsd::WorkspaceDirty(_)) => {}
+                Some(FromJjfsd::SnapshotResult(result)) => {
+                    assert_eq!(result.request_id, request_id, "answer to another request");
+                    break result;
+                }
+                Some(FromJjfsd::Error(error)) => {
+                    assert_eq!(error.request_id, request_id, "answer to another request");
+                    return Err(Refused {
+                        code: error.code,
+                        message: error.message,
+                    });
+                }
+                other => panic!("expected a snapshot result, got {other:?}"),
+            }
+        };
+        let files = self.daemon.fake.files.lock().unwrap();
+        let entries: Vec<(String, Change)> = result
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let change = match entry.kind {
+                    Some(changed_entry::Kind::File(file)) => Change::File {
+                        bytes: files.get(&file.file_id).cloned().unwrap_or_else(|| {
+                            panic!("{}: a file id jj-daemon never received", entry.repo_path)
+                        }),
+                        executable: file.executable,
+                    },
+                    Some(changed_entry::Kind::Symlink(symlink)) => Change::Symlink {
+                        target: symlink.target,
+                    },
+                    Some(changed_entry::Kind::Tree(tree)) => Change::Tree { id: tree.tree_id },
+                    Some(changed_entry::Kind::Deleted(_)) => Change::Deleted,
+                    None => panic!("{}: a change of no kind", entry.repo_path),
+                };
+                (entry.repo_path, change)
+            })
+            .collect();
+        drop(files);
+        if let Err(broken) = changes::check_order(&entries) {
+            crate::harness::red(format_args!(
+                "the snapshot's entries break the protocol's rules: {broken}\n  entries: \
+                 {entries:?}"
+            ));
+        }
+        Ok(changes::by_path(&entries))
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Subject {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            // Best effort only: the scenario has failed already, and the
+            // guard kills jjfsd and unmounts as it drops.
+            return;
+        }
+        // The stop at the end of a scenario is checked like any other: an
+        // exit of its own within the timeout, status 0 or 3, the mount gone.
+        child.terminate();
+        let Some(status) = child.wait_within(STOP_TIMEOUT) else {
+            child.kill();
+            crate::harness::red(format_args!(
+                "jjfsd did not exit within {STOP_TIMEOUT:?} of SIGTERM at the end of the \
+                 scenario; it was killed\n{}",
+                self.log_text()
+            ));
+        };
+        crate::harness::check!(
+            matches!(status.code(), Some(0 | 3)),
+            "jjfsd did not stop cleanly at the end of the scenario: {}\n{}",
+            crate::guard::describe(status),
+            self.log_text()
+        );
+        crate::harness::check!(
+            child.wait_unmounted(UNMOUNT_TIMEOUT),
+            "jjfsd exited and left {} mounted\n{}",
+            self.mount.display(),
+            self.log_text()
+        );
+    }
+}
+
+/// Waits for jjfsd to open its `Control` stream. A jjfsd that exits first
+/// fails the scenario at once, with its log, instead of after the timeout.
+fn next_session(
+    runtime: &tokio::runtime::Runtime,
+    daemon: &mut Daemon,
+    child: &mut ChildGuard,
+    log: &Path,
+) -> Session {
+    let deadline = Instant::now() + ATTACH_TIMEOUT;
+    loop {
+        let next = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), daemon.sessions.recv()).await
+        });
+        match next {
+            Ok(Some(session)) => return session,
+            Ok(None) => panic!("fake daemon stopped"),
+            Err(_) => {}
+        }
+        if let Some(status) = child.exited() {
+            panic!(
+                "jjfsd exited before it attached: {}\n{}",
+                crate::guard::describe(status),
+                fs::read_to_string(log).unwrap_or_default()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "jjfsd did not attach within {ATTACH_TIMEOUT:?}\n{}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+    }
+}
+
+/// Waits for the mount to appear. A jjfsd that exits first, or does not mount
+/// in time, fails the scenario (the guard then ends it).
+fn wait_until_mounted(child: &mut ChildGuard, mount: &Path, log: &Path) {
+    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    let log_text = || fs::read_to_string(log).unwrap_or_default();
+    while !is_mounted(mount) {
+        if let Some(status) = child.exited() {
+            panic!(
+                "jjfsd exited before mounting: {}\n{}",
+                crate::guard::describe(status),
+                log_text()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "jjfsd did not mount within {MOUNT_TIMEOUT:?}\n{}",
+            log_text()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn workspace() -> WorkspaceRef {
+    WorkspaceRef {
+        repository_id: REPOSITORY.to_owned(),
+        workspace_name: WORKSPACE.to_owned(),
+    }
+}
+
+/// Makes the child that calls it (in `pre_exec`) get SIGTERM when its parent
+/// ends, so that a test binary that is killed or aborts does not leave jjfsd
+/// and its mount behind (jjfsd then stops as an operator's SIGTERM does,
+/// unmounting). Not SIGKILL: that would leave a dead mount.
+///
+/// The kernel delivers the signal when the parent *thread* that forked
+/// exits, not the process. That is the scenario's own thread: `Subject` starts
+/// jjfsd (`start_with`, `start_again`) and drops on it, and it is not moved to
+/// another thread, so the child never outlives it by design. `parent` is the
+/// pid of the forking process: if it is gone already, the signal would never
+/// come, so the spawn fails.
+///
+/// Runs between fork and exec, so it must stay async-signal-safe: syscalls
+/// and integer errors only, no allocation (hence an errno error, not a
+/// message).
+fn die_with_parent(parent: Option<rustix::process::Pid>) -> std::io::Result<()> {
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::TERM))?;
+    if rustix::process::getppid() != parent {
+        // ESRCH: the parent is gone. No message: a String would allocate.
+        return Err(rustix::io::Errno::SRCH.into());
+    }
+    Ok(())
+}
+
+/// Whether `mount` is a mount point, from `/proc/self/mountinfo`. The path is
+/// compared by its parent's canonical form plus its own name: canonicalizing
+/// the mount itself would touch it (a dead mount fails, a hung one blocks).
+/// Fails only when the mount table cannot be read.
+pub(crate) fn mounted(mount: &Path) -> std::io::Result<bool> {
+    let table = fs::read_to_string("/proc/self/mountinfo")?;
+    let (Some(parent), Some(name)) = (mount.parent(), mount.file_name()) else {
+        return Ok(false);
+    };
+    let Ok(parent) = fs::canonicalize(parent) else {
+        return Ok(false);
+    };
+    let wanted = parent.join(name);
+    Ok(table
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .any(|point| unescape_mountinfo(point).as_slice() == wanted.as_os_str().as_bytes()))
+}
+
+/// [`mounted`] for a check: failing to read the table fails the scenario.
+pub(crate) fn is_mounted(mount: &Path) -> bool {
+    mounted(mount).expect("read /proc/self/mountinfo")
+}
+
+/// A mountinfo path field with its octal escapes (`\040` for a space, and
+/// those of tab, newline and backslash) decoded.
+fn unescape_mountinfo(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let octal = (bytes[at] == b'\\' && at + 3 < bytes.len())
+            .then(|| &bytes[at + 1..at + 4])
+            .filter(|digits| digits.iter().all(|digit| (b'0'..=b'7').contains(digit)))
+            .map(|digits| digits.iter().fold(0u32, |n, d| n * 8 + u32::from(d - b'0')));
+        match octal {
+            Some(value) => {
+                out.push(value as u8);
+                at += 4;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_escapes_are_decoded() {
+        assert_eq!(unescape_mountinfo("/a\\040b"), b"/a b");
+        assert_eq!(unescape_mountinfo("/t\\011\\134n\\012"), b"/t\t\\n\n");
+        assert_eq!(unescape_mountinfo("/plain"), b"/plain");
+        assert_eq!(unescape_mountinfo("/odd\\9"), b"/odd\\9");
+    }
+
+    #[test]
+    fn mounts_are_found_by_their_path() {
+        assert_eq!(mounted(Path::new("/proc")).ok(), Some(true));
+        assert_eq!(mounted(Path::new("/nonexistent-dir/mnt")).ok(), Some(false));
+        assert_eq!(
+            mounted(Path::new("/tmp/no-such-mount-here")).ok(),
+            Some(false)
+        );
+    }
+}

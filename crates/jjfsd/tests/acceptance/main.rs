@@ -1,0 +1,60 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Acceptance scenarios for the file system jjfsd serves, written once and
+//! run against every implementation of it.
+//!
+//! A scenario sees jjfsd only from outside: the `jjfsd` binary mounts a
+//! workspace that an in-process fake jj-daemon (`grpc_common`) serves, the
+//! scenario acts on the mount with ordinary system calls, and it asks the
+//! fake for workspace operations (snapshot, checkout) over the real control
+//! protocol. No scenario imports an implementation's types, so the same
+//! scenario runs unchanged against another implementation. One check reads
+//! legacy's state-directory layout: the harness's check of how a lost write
+//! is recovered, for the legacy implementation only.
+//!
+//! Expectations are recorded values (bytes, modes, listings, errno, snapshot
+//! entries), taken from the implementation in use today and written into the
+//! scenario. Inode identity is compared only within one run; every other
+//! observable value is the same in every run.
+//!
+//! The implementation under test is chosen explicitly by
+//! `JJFSD_ACCEPTANCE_IMPL` (see [`harness::Implementation`]); an unknown
+//! value fails the run instead of falling back to another implementation.
+//!
+//! Every scenario needs FUSE. Without it a scenario is reported as skipped
+//! (`SKIPPED <scenario>: <reason>` on stderr); with `JJ_VFS_REQUIRE_E2E=1`
+//! it fails instead. A known defect is marked with `harness::expect_red_for`.
+//!
+//! Layout: `harness` (implementation choice, prerequisites, outcomes),
+//! `fixture` (trees the fake jj-daemon serves), `subject` (the mounted
+//! system under test and its workspace operations), `changes` (a
+//! snapshot's entries checked against the protocol's paths and order),
+//! `guard` (ownership of the spawned jjfsd and its mount), `observe` (what a
+//! scenario reads from the mount), and one file per scenario under
+//! `scenarios/`.
+
+#[path = "../grpc_common/mod.rs"]
+mod grpc_common;
+
+mod changes;
+mod fixture;
+mod guard;
+mod harness;
+mod observe;
+mod subject;
+
+mod scenarios {
+    pub mod clean_read;
+}

@@ -87,7 +87,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -108,6 +107,7 @@ use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::classify::Classifier;
+use crate::content::HoldSlots;
 use crate::control::DirtySignal;
 use crate::manifest;
 use crate::overlay_index;
@@ -282,8 +282,7 @@ pub struct Overlay {
     lent_marker: Mutex<LentMarker>,
     /// Data files held open for passthrough, and content descriptors of
     /// clean files (`backends/jj_file.rs`), now, and how many may be.
-    held_files: AtomicUsize,
-    max_held_files: AtomicUsize,
+    hold_slots: Arc<HoldSlots>,
     /// Called at the points a test names with [`Overlay::test_point`].
     #[cfg(feature = "test-hooks")]
     test_hook: Mutex<Option<TestHook>>,
@@ -1828,8 +1827,7 @@ impl Overlay {
             lost: Arc::new(Mutex::new(lost)),
             lent_before_start: state_dir.join(LENT_MARKER).exists(),
             lent_marker: Mutex::new(LentMarker::default()),
-            held_files: AtomicUsize::new(0),
-            max_held_files: AtomicUsize::new(default_max_held_files()),
+            hold_slots: HoldSlots::new(default_max_held_files()),
             detached: Mutex::new(Vec::new()),
             invalidations: Mutex::new(crate::checkout::Invalidations::default()),
             #[cfg(feature = "test-hooks")]
@@ -2181,47 +2179,25 @@ impl Overlay {
         &self.state_dir
     }
 
-    /// Takes one of the slots for data files held open for passthrough, or
-    /// for a clean file's content descriptor (`backends/jj_file.rs`):
-    /// `false` when they are all taken. Each held file keeps a descriptor, and
-    /// a process at its limit fails every open, tracked files included.
+    /// The slots for data files held open for passthrough and for the content
+    /// descriptors of clean files (`backends/jj_file.rs`).
+    pub fn hold_slots(&self) -> &Arc<HoldSlots> {
+        &self.hold_slots
+    }
+
+    /// Takes one of [`Self::hold_slots`]: `false` when they are all taken.
     pub fn take_hold_slot(&self) -> bool {
-        let mut held = self.held_files.load(Ordering::SeqCst);
-        loop {
-            if held >= self.max_held_files.load(Ordering::SeqCst) {
-                return false;
-            }
-            match self.held_files.compare_exchange(
-                held,
-                held + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(now) => held = now,
-            }
-        }
+        self.hold_slots.take_raw()
     }
 
     /// Gives a slot back (see [`Self::take_hold_slot`]).
     pub fn give_back_hold_slot(&self) {
-        let mut held = self.held_files.load(Ordering::SeqCst);
-        while held > 0 {
-            match self.held_files.compare_exchange(
-                held,
-                held - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return,
-                Err(now) => held = now,
-            }
-        }
+        self.hold_slots.give_back();
     }
 
     /// Sets how many data files may be held open for passthrough at once.
     pub fn set_max_held_files(&self, max: usize) {
-        self.max_held_files.store(max, Ordering::SeqCst);
+        self.hold_slots.set_max(max);
     }
 
     /// Where this run sets aside data files the kernel may write to.

@@ -48,7 +48,6 @@
 use std::any::Any;
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -77,80 +76,11 @@ use core_vfs_reimpl::types::OpenFlags;
 use core_vfs_reimpl::virtual_dir::ChildFactory;
 use core_vfs_reimpl::virtual_dir::VirtualDirectory;
 
-use crate::cas::WorkspaceRef;
-
-/// The reserved name of the marker directory at the mount root.
-pub const MARKER_NAME: &str = ".jj";
-
-/// What the marker says: jj-daemon's socket (absolute) and the workspace.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MarkerConfig {
-    pub daemon_socket: PathBuf,
-    pub workspace: WorkspaceRef,
-}
-
-/// A node of the marker tree, before it has inodes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MarkerNode {
-    Directory(Vec<(String, MarkerNode)>),
-    File(Vec<u8>),
-    Symlink(String),
-}
-
-/// The contents of `.jj/working_copy/workspace`.
-pub fn workspace_toml(workspace: &WorkspaceRef) -> String {
-    format!(
-        "repository_id = {}\nworkspace_name = {}\n",
-        toml_string(&workspace.repository_id),
-        toml_string(&workspace.workspace_name)
-    )
-}
-
-/// A TOML basic string.
-fn toml_string(value: &str) -> String {
-    let mut out = String::from('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// The marker tree for `config`.
-pub fn marker_tree(config: &MarkerConfig) -> Vec<(String, MarkerNode)> {
-    let file = |content: &str| MarkerNode::File(content.as_bytes().to_vec());
-    vec![
-        (
-            "working_copy".to_owned(),
-            MarkerNode::Directory(vec![
-                ("type".to_owned(), file("jj_daemon")),
-                (
-                    "workspace".to_owned(),
-                    file(&workspace_toml(&config.workspace)),
-                ),
-            ]),
-        ),
-        (
-            "daemon.sock".to_owned(),
-            MarkerNode::Symlink(config.daemon_socket.to_string_lossy().into_owned()),
-        ),
-        (
-            "repo".to_owned(),
-            MarkerNode::Directory(vec![(
-                "store".to_owned(),
-                MarkerNode::Directory(vec![("type".to_owned(), file("jj_daemon"))]),
-            )]),
-        ),
-    ]
-}
+pub use crate::marker_tree::MARKER_NAME;
+pub use crate::marker_tree::MarkerConfig;
+pub use crate::marker_tree::MarkerNode;
+pub use crate::marker_tree::marker_tree;
+pub use crate::marker_tree::workspace_toml;
 
 /// The `.jj` directory.
 pub fn marker_directory(config: &MarkerConfig) -> MarkerDirectory {

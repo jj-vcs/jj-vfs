@@ -345,6 +345,35 @@ fn an_unlocked_fetch_failure_fails_the_retry_at_once_then_asks_again() {
 }
 
 /// The `ReadFile` made without the store lock gives the file's size too.
+/// It stands while the file is open, and for the content that it was about. A
+/// read right after the file was opened again asks jj-daemon.
+#[test]
+fn a_fetch_failure_does_not_outlive_the_last_handle() {
+    let cas = Arc::new(FakeCas::new());
+    let content = vec![7; (512 << 10) + 1];
+    let root = cas.insert_tree(vec![
+        sized(&cas, "a.txt", b"alpha"),
+        sized(&cas, "big", &content),
+    ]);
+    cas.serve_content(Box::new(|content| Some(cached(content))));
+    let away = VfsError::eio("jj-server sent nothing");
+    cas.inject_error(Rpc::ReadFile, away.clone());
+    cas.inject_error(Rpc::OpenContent, away);
+    let m = Mount::new(cas, root);
+    for path in ["a.txt", "big"] {
+        let (ino, fh) = open(&m, path, libc::O_RDONLY);
+        m.fs.read(owner(), ino, fh, 0, 4096).unwrap_err();
+        m.fs.release(owner(), ino, fh).unwrap();
+    }
+    m.env.cas.clear_error(Rpc::ReadFile);
+    m.env.cas.clear_error(Rpc::OpenContent);
+    for (path, want) in [("a.txt", &b"alpha"[..]), ("big", &content[..])] {
+        let (ino, fh) = open(&m, path, libc::O_RDONLY);
+        let read = m.fs.read(owner(), ino, fh, 0, 1 << 20).unwrap();
+        assert!(read == want, "{path}: {} bytes", read.len());
+    }
+}
+
 #[test]
 fn an_unlocked_read_file_is_given_the_file_size() {
     let m = Mount::fixture();

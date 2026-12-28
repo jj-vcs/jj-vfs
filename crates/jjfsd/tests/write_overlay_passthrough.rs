@@ -1392,6 +1392,50 @@ fn a_restart_still_counts_files_as_lent_when_one_was() {
     );
 }
 
+/// A mapping of the ignored `a.o`, made before a restart at which the committed
+/// tree has a file at that name, so that what was there shows as an edit of it.
+fn restart_over_a_tracked_name() -> (Mount, File) {
+    let m = mount_with_rules("*.o\n");
+    m.write("a.o", b"v1");
+    let held = hold(&m, "a.o");
+    let mapping = held.file.try_clone().unwrap();
+    held.release(&m);
+    let root = root_with(&m, "*.o\n", &[("a.o", b"of the tree")]);
+    let m = m.restart(root);
+    assert_eq!(m.read("a.o"), b"v1");
+    (m, mapping)
+}
+
+/// A store after the snapshot is in no commit, so the checkout of that one must
+/// keep the file.
+#[test]
+fn a_store_after_a_restart_over_a_tracked_name_survives_the_checkout() {
+    let (m, mapping) = restart_over_a_tracked_name();
+    let snapshot = m.handler().snapshot().unwrap();
+    mapping.write_all_at(b"v2", 0).unwrap();
+    let committed = root_with(&m, "*.o\n", &[("a.o", b"v1")]);
+    m.handler()
+        .checkout(&committed, Some(snapshot.snapshot_gen))
+        .unwrap();
+    assert_eq!(m.read("a.o"), b"v2");
+    assert_snapshots(&m, "a.o", b"v2");
+}
+
+/// The same after the checkout, which has retired the file.
+#[test]
+fn a_store_after_a_file_restored_over_a_tracked_name_is_retired_lands_in_lost() {
+    let (m, mapping) = restart_over_a_tracked_name();
+    let snapshot = m.handler().snapshot().unwrap();
+    let committed = root_with(&m, "*.o\n", &[("a.o", b"v1")]);
+    m.handler()
+        .checkout(&committed, Some(snapshot.snapshot_gen))
+        .unwrap();
+    assert_eq!(m.read("a.o"), b"v1");
+    mapping.write_all_at(b"v2", 0).unwrap();
+    let lost = lost_bytes(&m);
+    assert!(lost.contains(&b"v2".to_vec()), "{lost:?}");
+}
+
 /// Many restored files that stop being ignored and are committed share one
 /// `lost-` directory, not one each.
 #[test]

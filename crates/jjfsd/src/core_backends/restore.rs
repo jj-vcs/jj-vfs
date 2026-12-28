@@ -245,6 +245,8 @@ impl Place<'_> {
         let mode = entry.perm.unwrap_or(if executable { 0o755 } else { 0o644 });
         let bytes = self.overlay.restored_data_path(entry);
         let mut file = LocalFile::new_empty(bytes, self.overlay.record_mutation(), mode);
+        // It can have been an ignored file until now.
+        file.may_be_mapped(self.overlay.lost_dir(), self.overlay.lent_before_start());
         file.local.unwritten = false;
         file.own_bytes_by(self.overlay.classifier_handle());
         // With a later time, the restart alone would make a build run again.

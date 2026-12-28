@@ -12,31 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Identity of the user on whose behalf a filesystem operation runs.
+//! Identity of the user on whose behalf a filesystem operation runs, shared
+//! with `core_vfs`.
 
-/// The caller of a filesystem operation: its user and group, and its process
-/// when known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UserContext {
-    pub uid: u32,
-    pub gid: u32,
-    pub pid: Option<u32>,
-}
-
-impl UserContext {
-    pub fn new(uid: u32, gid: u32) -> Self {
-        Self {
-            uid,
-            gid,
-            pid: None,
-        }
-    }
-
-    pub fn with_pid(uid: u32, gid: u32, pid: u32) -> Self {
-        Self {
-            uid,
-            gid,
-            pid: Some(pid),
-        }
-    }
-}
+pub use core_vfs::core_vfs::user_context::UserContext;

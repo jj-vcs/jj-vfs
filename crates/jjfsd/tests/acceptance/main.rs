@@ -57,4 +57,13 @@ mod subject;
 
 mod scenarios {
     pub mod clean_read;
+    pub mod file_content;
+    pub mod file_handles;
+    pub mod file_modes;
+    pub mod large_file;
+    pub mod links;
+    pub mod namespace_errnos;
+    pub mod namespace_listing;
+    pub mod rename;
+    pub mod reserved_names;
 }

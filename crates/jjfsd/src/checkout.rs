@@ -38,7 +38,8 @@
 //!   (allowed like a hydration, see `core_vfs_reimpl::locking`), all of them
 //!   before anything changes, so a failed read leaves the workspace as it was.
 //!   A hydrated directory whose base already is its new tree at the same path,
-//!   with nothing changed at or below it, is skipped without a `ReadTree`.
+//!   with nothing changed at or below it, is skipped without a `ReadTree`; a
+//!   directory below it whose read failed is read again when next used.
 //! * A retired file whose content or executable bit changed is invalidated, and
 //!   a new content gets a new mtime, so tools that compare times see it. A
 //!   dirty file committed as jjfsd uploaded it (the new id is the one its
@@ -424,7 +425,10 @@ pub fn checkout_keeping(
 /// Loads every directory on `path`, and its last entry, into the store, so
 /// that the merge sees the entry to keep even where nobody looked: the
 /// directory may never have been listed. A missing entry is fine (nothing to
-/// keep). Reads trees under the lock, as a hydration does.
+/// keep). Reads trees under the lock, as a hydration does, and reads again one
+/// whose earlier read failed: the cached failure would refuse every untrack
+/// below it. A tree that still cannot be read fails the checkout, since the
+/// file to keep would otherwise be dropped unseen.
 fn hydrate_path(
     locked: &mut LockedInodes<'_>,
     context: &FsContext<'_>,
@@ -438,6 +442,12 @@ fn hydrate_path(
         let InodeKind::Directory { backend } = &mut locked.get_mut(parent)?.kind else {
             return Ok(());
         };
+        if let Some(directory) = backend
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<JjDirectory>())
+        {
+            directory.forget_failure();
+        }
         let looked_up = match backend.lookup(context, &name) {
             Ok(looked_up) => looked_up,
             Err(error) if error.errno() == libc::ENOENT => return Ok(()),
@@ -730,6 +740,9 @@ impl Merge<'_, '_, '_> {
             .base()
             .is_some_and(|base| Some(&base.tree_id) == new_tree && base.origin_path == path);
         if same_base && self.is_clean(ino)? {
+            if apply {
+                self.forget_failures_below(ino)?;
+            }
             return Ok(false);
         }
         let directory = self.directory(ino)?;
@@ -1138,6 +1151,25 @@ impl Merge<'_, '_, '_> {
             }
         }
         Ok(true)
+    }
+
+    /// Has every directory below the unchanged directory `ino` whose read
+    /// failed read its tree again at the next call that needs it.
+    fn forget_failures_below(&mut self, ino: INodeNo) -> VfsResult<()> {
+        let Some(directory) = jj_directory(self.locked, ino)? else {
+            return Ok(());
+        };
+        directory.forget_failure();
+        let Some(hydrated) = directory.hydrated() else {
+            return Ok(());
+        };
+        for (_, child, kind) in hydrated.entries() {
+            // One that vfs_core has not seen was never read.
+            if kind == FileType::Directory && self.locked.get(child).is_ok() {
+                self.forget_failures_below(child)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the directory `ino` holds a file or symlink at any depth.

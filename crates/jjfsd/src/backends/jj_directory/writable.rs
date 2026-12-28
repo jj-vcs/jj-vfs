@@ -66,8 +66,9 @@
 //!   Chosen by us; core_vfs_reimpl's README caches the failures of a broken
 //!   hydrator, and an unreachable daemon is not one. Checkout treats a
 //!   directory whose read failed like an unread one
-//!   ([`JjDirectory::read_failed`]), and `getattr` answers for it as for an
-//!   unread directory, since a stat needs no tree.
+//!   ([`JjDirectory::read_failed`]) and has it read again, also after an error
+//!   that is not transient (`forget_failure`), and `getattr` answers for it as
+//!   for an unread directory, since a stat needs no tree.
 //! * A tree entry that displaced an overlay entry at a checkout is read again
 //!   by the next call (`fill_missing`). While that read fails, the name still
 //!   exists: a call that names it, and a listing, fail with the store's error
@@ -512,7 +513,17 @@ impl JjDirectory {
                 VfsErrorKind::Unavailable | VfsErrorKind::DeadlineExceeded
             )
         });
-        if transient
+        if transient {
+            self.forget_failure();
+        }
+    }
+
+    /// If reading the tree failed, goes back to the unread tree, so the next
+    /// call that needs the entries reads it again, whatever the error was and
+    /// however recent. For checkout: jj-daemon asks for one explicitly, and
+    /// the tree may be back. Reads nothing itself.
+    pub(crate) fn forget_failure(&mut self) {
+        if self.read_failed()
             && self.changes.is_empty()
             && let Some(base) = &self.base
         {

@@ -161,8 +161,10 @@ fn an_error_is_not_kept() {
     });
     for _ in 0..2 {
         let asked = fs.calls("read");
-        // The page cache knows only one error.
-        assert_eq!(errno(read()), libc::EIO);
+        // The page cache knows only EIO on some kernels. Others give the error
+        // of the answer, as seen with 6.18.
+        let error = errno(read());
+        assert!(matches!(error, libc::EIO | libc::EHOSTUNREACH), "{error}");
         assert!(fs.calls("read") > asked);
     }
     fs.update(|state| state.broken.clear());

@@ -146,12 +146,42 @@ impl SettingsReply {
     }
 }
 
+type Release = tokio::sync::oneshot::Sender<()>;
+
+/// Hold the next matching RPC until the test drops its release handle.
+#[derive(Default)]
+pub struct ReplyGate(Mutex<Option<std::sync::mpsc::Sender<Release>>>);
+
+impl ReplyGate {
+    pub fn arm(&self) -> std::sync::mpsc::Receiver<Release> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(self.0.lock().unwrap().replace(tx).is_none());
+        rx
+    }
+
+    async fn pause(&self) {
+        let pending = self.0.lock().unwrap().take();
+        if let Some(tx) = pending {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            if tx.send(release).is_ok() {
+                let _ = wait.await;
+            }
+        }
+    }
+}
+
 /// Everything the fake serves and records.
 #[derive(Default)]
 pub struct Fake {
+    pub write_reply: ReplyGate,
+    pub tree_reply: ReplyGate,
     /// The replies to the next attaches, one per attach in order; once empty,
     /// good settings with no excludes.
     pub settings_replies: Mutex<std::collections::VecDeque<SettingsReply>>,
+    /// The reply to every attach once `settings_replies` is empty; good
+    /// settings with no excludes when `None`. A test that wants a state to last
+    /// (a version mismatch that jjfsd must not leave by asking again) sets it.
+    pub settings_default: Mutex<Option<SettingsReply>>,
     /// The number of attaches the fake has answered with a reply.
     pub attaches_answered: AtomicUsize,
     /// The major version `Hello` answers with; 0 means the real one.
@@ -328,6 +358,7 @@ impl VfsObjects for Objects {
         let request = request.into_inner();
         self.0
             .note("read_tree", &request.workspace, &request.repo_path);
+        self.0.tree_reply.pause().await;
         let delay = *self.0.read_tree_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         let trees = self.0.trees.lock().unwrap();
@@ -485,6 +516,7 @@ impl VfsObjects for Objects {
         let id = id_of(&data);
         self.0.files.lock().unwrap().insert(id.clone(), data);
         self.0.write_chunks.lock().unwrap().push(sizes);
+        self.0.write_reply.pause().await;
         let delay = *self.0.write_answer_delay.lock().unwrap();
         tokio::time::sleep_until(ended + delay).await;
         Ok(Response::new(WriteFileResponse { file_id: id }))
@@ -571,6 +603,7 @@ impl VfsControl for Control {
                         .lock()
                         .unwrap()
                         .pop_front()
+                        .or_else(|| fake.settings_default.lock().unwrap().clone())
                         .unwrap_or_else(|| SettingsReply::good(&[]));
                     fake.attaches_answered.fetch_add(1, Ordering::SeqCst);
                     let message = match reply {

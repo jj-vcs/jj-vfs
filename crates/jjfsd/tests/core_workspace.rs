@@ -17,11 +17,14 @@
 
 mod read_support;
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::InMemoryDirectoryBackend;
-use core_vfs::core_vfs::clock::RealClock;
+use core_vfs::core_vfs::clock::Clock;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::extensions::Extensions;
@@ -35,31 +38,80 @@ use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::user_context::UserContext;
+use core_vfs::core_vfs::vfs_core::LookupResult;
 use core_vfs::core_vfs::vfs_core::VfsCore;
+use core_vfs_reimpl::backends::DirectoryBackend as _;
 use core_vfs_reimpl::backends::FileBackend as _;
 use core_vfs_reimpl::backends::SymlinkBackend as _;
+use core_vfs_reimpl::filesystem::Filesystem as _;
+use jjfsd::backends::jj_directory::root_directory;
+use jjfsd::backends::jj_directory::root_extensions;
 use jjfsd::backends::jj_file::JjFile;
 use jjfsd::backends::jj_symlink::JjSymlink;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
 use jjfsd::cas::SymlinkId;
+use jjfsd::cas::TreeEntry;
+use jjfsd::cas::TreeEntryKind;
+use jjfsd::cas::TreeId;
+use jjfsd::cas::WorkspaceRef;
 use jjfsd::content::HoldSlots;
 use jjfsd::core_backends::InodeStates;
 use jjfsd::core_backends::ObjectSource;
 use jjfsd::core_backends::Reply;
+use jjfsd::core_backends::TreeDirectory;
 use jjfsd::core_backends::TreeFile;
 use jjfsd::core_backends::TreeSymlink;
 use jjfsd::core_backends::Workspace;
 use jjfsd::fake_cas::FakeCas;
+use jjfsd::marker::MarkerConfig;
 use read_support::Env;
+use read_support::Node;
+use read_support::PagingCas;
 use read_support::SCRIPT;
 use read_support::pattern;
 
 const WINDOW: usize = 4 << 20;
 
+/// The clock of both dispatchers: it is always noon.
+struct Noon;
+
+fn noon() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(43_200)
+}
+
+impl Clock for Noon {
+    fn now(&self) -> SystemTime {
+        noon()
+    }
+}
+
+/// The legacy dispatcher over the jj-daemon of `env`, with the tree `root`.
+fn legacy_core(env: &Env, root: TreeId) -> LegacyCore {
+    let client = env.extensions.require::<Arc<dyn CasClient>>().unwrap();
+    let marker = env.extensions.get::<MarkerConfig>().cloned();
+    LegacyCore::new(
+        Box::new(root_directory(root)),
+        user(),
+        root_extensions(client.clone(), env.workspace.clone(), marker),
+        Arc::new(Noon),
+        env.rt.handle().clone(),
+    )
+}
+
+type LegacyCore = core_vfs_reimpl::vfs_core::VfsCore;
+type LegacyUser = core_vfs_reimpl::user_context::UserContext;
+type LegacyIno = core_vfs_reimpl::types::INodeNo;
+
+fn user() -> LegacyUser {
+    LegacyUser::new(1000, 1000)
+}
+
 /// The target dispatcher over the jj-daemon of `env`.
 struct Target {
     workspace: Arc<Workspace>,
+    /// Over the same inodes, for the changes that `Workspace` does not offer.
+    core: VfsCore,
     states: Arc<InodeStates>,
     op: OpContext,
 }
@@ -72,9 +124,10 @@ fn wait<T>(reply: Reply<T>) -> VfsResult<T> {
 }
 
 impl Target {
+    /// With an empty root in memory, for nodes that a test makes itself.
     fn new(env: &Env) -> Self {
-        let op = OpContext::new(UserContext::new(1000, 1000));
-        let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+        let (target, store) = Self::rootless(env);
+        let op = &target.op;
         let root = InMemoryDirectoryBackend::new(InodeId::ROOT, 0o755, SystemTime::UNIX_EPOCH);
         store.store_inode(Inode::new(
             &op.user,
@@ -85,14 +138,35 @@ impl Target {
             },
             FileType::Directory,
         ));
-        let core = VfsCore::new(
-            env.rt.handle().clone(),
-            Arc::new(RealClock),
-            store.clone(),
-            Arc::new(Extensions::empty()),
-            Arc::new(FsObservers::empty()),
-        );
-        let states = InodeStates::new(store, None);
+        target
+    }
+
+    /// With the tree `root` as its root.
+    fn with_root(env: &Env, root: TreeId) -> Self {
+        let (target, _) = Self::rootless(env);
+        let tree = TreeDirectory {
+            tree_id: root,
+            origin_path: String::new(),
+        };
+        let marker = env.extensions.get::<MarkerConfig>();
+        let published = target.states.publish_root(tree, marker, &target.op.user);
+        assert_eq!(published.unwrap(), InodeId::ROOT);
+        target
+    }
+
+    fn rootless(env: &Env) -> (Self, Arc<InodeStore>) {
+        let op = OpContext::new(UserContext::new(1000, 1000));
+        let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+        let core = || {
+            VfsCore::new(
+                env.rt.handle().clone(),
+                Arc::new(Noon),
+                store.clone(),
+                Arc::new(Extensions::empty()),
+                Arc::new(FsObservers::empty()),
+            )
+        };
+        let states = InodeStates::new(store.clone(), None);
         let client = env.extensions.require::<Arc<dyn CasClient>>().unwrap();
         let source = ObjectSource::new(
             client.clone(),
@@ -100,10 +174,58 @@ impl Target {
             HoldSlots::new(16),
             env.rt.handle().clone(),
         );
-        Self {
-            workspace: Workspace::new(core, states.clone(), source),
+        let target = Self {
+            workspace: Workspace::new(core(), states.clone(), source),
+            core: core(),
             states,
             op,
+        };
+        (target, store)
+    }
+
+    /// Everything below the directory `ino`, as `read_support::walk` finds it.
+    fn walk(&self, ino: InodeId, prefix: &str, out: &mut BTreeMap<String, Node>) {
+        let (ws, op) = (&self.workspace, &self.op);
+        let flags = OpenFlags::new(libc::O_RDONLY);
+        let fh = wait(ws.opendir(op, ino, flags)).unwrap().directory_handle;
+        // After the two dot entries, three at a time.
+        let (mut offset, mut entries) = (2, Vec::new());
+        loop {
+            let some = wait(ws.readdir(op, ino, fh, offset, 3)).unwrap();
+            let Some(last) = some.last() else { break };
+            offset = last.offset;
+            entries.extend(some);
+        }
+        ws.releasedir(op, ino, fh).unwrap();
+        for entry in entries {
+            let path = format!("{prefix}{}", entry.name.to_str().unwrap());
+            let found = wait(ws.lookup(op, ino, &entry.name)).unwrap();
+            let LookupResult::Found(found) = found else {
+                panic!("{path} is listed but not there");
+            };
+            let attr = found.attr;
+            assert_eq!((attr.ino, attr.kind), (entry.ino, entry.kind), "{path}");
+            let node = match attr.kind {
+                FileType::Directory => {
+                    self.walk(attr.ino, &format!("{path}/"), out);
+                    Node::Dir
+                }
+                FileType::Symlink => {
+                    let target = wait(ws.readlink(op, attr.ino)).unwrap();
+                    Node::Symlink(target.into_string().unwrap())
+                }
+                _ => {
+                    let fh = ws.open(op, attr.ino, flags).unwrap().fh;
+                    let content = wait(ws.read(op, attr.ino, fh, 0, 1 << 20)).unwrap();
+                    ws.release(op, attr.ino, fh).unwrap();
+                    Node::File {
+                        content,
+                        size: attr.size,
+                        perm: attr.perm,
+                    }
+                }
+            };
+            out.insert(path, node);
         }
     }
 
@@ -271,4 +393,280 @@ fn both_dispatchers_fail_alike_for_a_missing_object() {
     let old = legacy.getattr(&env.context()).unwrap_err();
     let new = wait(target.workspace.readlink(&target.op, ino)).unwrap_err();
     assert_eq!((new.kind(), new.errno()), (old.kind(), old.errno()));
+}
+
+/// The same nodes, for the same calls to jj-daemon.
+#[test]
+fn both_dispatchers_show_the_same_tree() {
+    let run = |target: bool, page_size: Option<u32>| {
+        let cas = Arc::new(FakeCas::new());
+        let env = match page_size {
+            None => Env::new(cas),
+            Some(page_size) => {
+                let paging = PagingCas {
+                    inner: cas.clone(),
+                    page_size,
+                    read_tree_delay: Duration::ZERO,
+                };
+                Env::with_client(cas, Arc::new(paging), None)
+            }
+        };
+        let (root, expected) = read_support::fixture(&env.cas);
+        let mut found = BTreeMap::new();
+        if target {
+            Target::with_root(&env, root).walk(InodeId::ROOT, "", &mut found);
+        } else {
+            read_support::walk(&mut env.root(root), &env.context(), "", &mut found);
+        }
+        assert_eq!(found, expected);
+        let mut calls: Vec<_> = env.cas.call_log().into_iter().collect();
+        calls.sort_by_key(|call| (call.rpc as u8, call.repo_path.clone()));
+        let calls = calls.into_iter().map(|call| (call.rpc, call.repo_path));
+        calls.collect::<Vec<_>>()
+    };
+    for page_size in [None, Some(1), Some(2)] {
+        assert_eq!(run(true, page_size), run(false, page_size));
+    }
+}
+
+#[test]
+fn both_dispatchers_fail_alike_for_a_missing_tree() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let root = TreeId::new(b"gone".to_vec());
+    let context = env.context();
+    let mut legacy = env.root(root.clone());
+    let old = legacy.lookup(&context, "a".as_ref()).err().unwrap();
+    let target = Target::with_root(&env, root);
+    let (ws, op) = (&target.workspace, &target.op);
+    let new = wait(ws.lookup(op, InodeId::ROOT, "a".as_ref())).unwrap_err();
+    assert_eq!((new.kind(), new.errno()), (old.kind(), old.errno()));
+    assert_eq!(
+        (new.kind(), new.errno()),
+        (VfsErrorKind::DataLoss, libc::EIO)
+    );
+}
+
+/// The root has a `.jj` of its own, which neither shows.
+#[test]
+fn both_dispatchers_show_the_same_marker() {
+    let marker = MarkerConfig {
+        daemon_socket: "/run/jj/daemon.sock".into(),
+        workspace: WorkspaceRef::new("repo", "ws"),
+    };
+    let env = Env::with_marker(Arc::new(FakeCas::new()), Some(marker));
+    let kind = TreeEntryKind::Tree {
+        tree_id: env.cas.insert_tree(vec![]),
+    };
+    let entry = |name: &str| TreeEntry {
+        name: name.to_owned(),
+        kind: kind.clone(),
+    };
+    let root = env.cas.insert_tree(vec![entry(".jj"), entry("a")]);
+    let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
+    read_support::walk(&mut env.root(root.clone()), &env.context(), "", &mut old);
+    Target::with_root(&env, root).walk(InodeId::ROOT, "", &mut new);
+    assert_eq!(new, old);
+    assert!(new.contains_key(".jj/working_copy/workspace"));
+}
+
+/// Every directory has one link, the root too.
+#[test]
+fn both_dispatchers_count_the_same_links() {
+    let env = Env::new(Arc::new(FakeCas::new()));
+    let (root, _) = read_support::fixture(&env.cas);
+    let user = user();
+    let legacy = legacy_core(&env, root.clone());
+    let target = Target::with_root(&env, root);
+    let (ws, op) = (&target.workspace, &target.op);
+    let old_root = LegacyIno::ROOT;
+    let old = legacy.getattr(user, old_root, None).unwrap().nlink;
+    let new = wait(ws.getattr(op, InodeId::ROOT)).unwrap().attr.nlink;
+    assert_eq!((new, old), (1, 1));
+    for name in ["sub", "a.txt"] {
+        let old = legacy.lookup(user, old_root, name.as_ref()).unwrap().nlink;
+        let found = wait(ws.lookup(op, InodeId::ROOT, name.as_ref())).unwrap();
+        let LookupResult::Found(new) = found else {
+            panic!("{name} is there");
+        };
+        assert_eq!((new.attr.nlink, old), (1, 1), "{name}");
+    }
+}
+
+/// The time that the legacy dispatcher shows for a node, when it has no stored
+/// ones: none for the root and the `.jj` in it.
+fn legacy_time(path: &str) -> SystemTime {
+    if path.is_empty() || path == "/.jj" {
+        SystemTime::UNIX_EPOCH
+    } else {
+        noon()
+    }
+}
+
+/// All that a `stat` shows, but the inode number, which each dispatcher
+/// chooses. Every time field must be `$time`.
+macro_rules! shown {
+    ($attr:expr, $time:expr) => {{
+        let a = $attr;
+        (
+            (a.kind, a.size, a.blocks, u64::from(a.blksize), a.perm),
+            (a.nlink, a.uid, a.gid, a.rdev),
+            [a.atime, a.mtime, a.ctime].map(|time| time == $time),
+        )
+    }};
+}
+
+fn errno<T>(result: VfsResult<T>) -> Option<i32> {
+    result.err().map(|error| error.errno())
+}
+
+/// Two dispatchers with the same tree.
+struct Both<'a> {
+    old: &'a LegacyCore,
+    new: &'a Target,
+}
+
+impl Both<'_> {
+    /// Compares the node at `path`, whose numbers are `old` and `new`, and
+    /// everything below it. Returns the number of nodes.
+    fn compare(&self, path: &str, old: LegacyIno, new: InodeId) -> usize {
+        let (fs, ws, op) = (self.old, &self.new.workspace, &self.new.op);
+        let attr = wait(ws.getattr(op, new)).unwrap().attr;
+        let legacy = fs.getattr(user(), old, None).unwrap();
+        assert_eq!(
+            shown!(&attr, noon()),
+            shown!(&legacy, legacy_time(path)),
+            "{path}"
+        );
+        assert_eq!(attr.ino, new, "{path}");
+        if attr.kind != FileType::Directory {
+            self.compare_changes(path, old, new);
+            let below = fs.lookup(user(), old, "x".as_ref());
+            let expected = Some(libc::ENOTDIR);
+            assert_eq!(errno(below), expected, "{path}");
+            assert_eq!(errno(wait(ws.lookup(op, new, "x".as_ref()))), expected);
+            return 1;
+        }
+
+        let absent = "no such name";
+        let missing = fs.lookup(user(), old, absent.as_ref());
+        assert_eq!(errno(missing), Some(libc::ENOENT), "{path}");
+        let missing = wait(ws.lookup(op, new, absent.as_ref())).unwrap();
+        assert!(matches!(missing, LookupResult::NotFound { .. }), "{path}");
+
+        let mut listed = Vec::new();
+        let flags = OpenFlags::new(libc::O_RDONLY);
+        let fh = fs.opendir(user(), old, flags).unwrap().fh;
+        let mut take = |ino, _offset, kind, name: &OsStr| {
+            listed.push((name.to_owned(), kind, ino));
+            false
+        };
+        fs.readdir(user(), old, fh, 0, &mut take).unwrap();
+        fs.releasedir(user(), old, fh).unwrap();
+        let fh = wait(ws.opendir(op, new, flags)).unwrap().directory_handle;
+        let entries = wait(ws.readdir(op, new, fh, 0, usize::MAX)).unwrap();
+        ws.releasedir(op, new, fh).unwrap();
+        let ours: Vec<_> = entries.iter().map(|e| (&e.name, e.kind)).collect();
+        let theirs: Vec<_> = listed.iter().map(|e| (&e.0, e.1)).collect();
+        assert_eq!(ours, theirs, "{path}");
+        assert_eq!((listed[0].2, entries[0].ino), (old, new), "{path}");
+        // With the tree here: a change of a cold directory needs it first.
+        self.compare_changes(path, old, new);
+        let mut nodes = 1;
+        for (theirs, ours) in listed.iter().zip(&entries).skip(2) {
+            let path = format!("{path}/{}", ours.name.display());
+            let found = fs.lookup(user(), old, &theirs.0).unwrap();
+            let LookupResult::Found(entry) = wait(ws.lookup(op, new, &ours.name)).unwrap() else {
+                panic!("{path} is listed but not there");
+            };
+            assert_eq!(
+                shown!(&entry.attr, noon()),
+                shown!(&found, legacy_time(&path)),
+                "{path}"
+            );
+            assert_eq!((entry.attr.ino, found.ino), (ours.ino, theirs.2), "{path}");
+            if ours.kind == FileType::Directory {
+                let up = wait(ws.readdir(op, ours.ino, fh, 0, 2)).unwrap();
+                assert_eq!((up[0].ino, up[1].ino), (ours.ino, new), "{path}");
+            }
+            nodes += self.compare(&path, found.ino, entry.attr.ino);
+        }
+        nodes
+    }
+
+    /// Both refuse a change of the marker alike. The tree can be changed
+    /// through the legacy dispatcher alone.
+    fn compare_changes(&self, path: &str, old: LegacyIno, new: InodeId) {
+        let marker = path.starts_with("/.jj");
+        let (fs, core, op) = (self.old, &self.new.core, &self.new.op);
+        let is_directory = core.getattr(op, new).unwrap().attr.kind == FileType::Directory;
+        let name: &OsStr = "new".as_ref();
+        let check = |what: &str, ours: Option<i32>, theirs: &dyn Fn() -> Option<i32>| {
+            let expected = if marker { theirs() } else { Some(libc::EROFS) };
+            assert!(expected.is_some(), "{what} {path}");
+            assert_eq!(ours, expected, "{what} {path}");
+        };
+        let perm = core_vfs_reimpl::filesystem::SetAttrRequest {
+            perm: Some(0o700),
+            ..Default::default()
+        };
+        check(
+            "chmod",
+            errno(core.setattr(
+                op,
+                new,
+                Some(0o700),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )),
+            &|| errno(fs.setattr(user(), old, None, perm)),
+        );
+        if is_directory {
+            check(
+                "mknod",
+                errno(core.mknod(op, new, name, 0o100_644)),
+                &|| errno(fs.mknod(user(), old, name, 0o100_644, 0, 0)),
+            );
+            check("mkdir", errno(core.mkdir(op, new, name, 0o755)), &|| {
+                errno(fs.mkdir(user(), old, name, 0o755, 0))
+            });
+            let target: &OsStr = "to".as_ref();
+            check(
+                "symlink",
+                errno(core.symlink(op, new, name, target)),
+                &|| errno(fs.symlink(user(), old, name, target)),
+            );
+        } else if core.getattr(op, new).unwrap().attr.kind == FileType::RegularFile {
+            for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_RDONLY | libc::O_TRUNC] {
+                let flags = OpenFlags::new(flags);
+                check("open", errno(core.open(op, new, flags)), &|| {
+                    errno(fs.open(user(), old, flags))
+                });
+            }
+        }
+    }
+}
+
+/// Whole attributes of every node, listings with their dot entries, a name
+/// that is absent, and every change that is refused.
+#[test]
+fn both_dispatchers_agree_on_every_node() {
+    let marker = MarkerConfig {
+        daemon_socket: "/run/jj/daemon.sock".into(),
+        workspace: WorkspaceRef::new("repo", "ws"),
+    };
+    let env = Env::with_marker(Arc::new(FakeCas::new()), Some(marker));
+    let (root, expected) = read_support::fixture(&env.cas);
+    let old = legacy_core(&env, root.clone());
+    let new = Target::with_root(&env, root);
+    let both = Both {
+        old: &old,
+        new: &new,
+    };
+    let nodes = both.compare("", LegacyIno::ROOT, InodeId::ROOT);
+    assert!(nodes > expected.len() + 1, "{nodes} nodes, no marker");
 }

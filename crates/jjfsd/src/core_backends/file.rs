@@ -227,6 +227,10 @@ impl Inner {
 }
 
 impl ContentFetch {
+    pub(super) fn is_large(&self) -> bool {
+        is_large(self.size)
+    }
+
     /// Asks jj-daemon, with no lock held and in turn: for the descriptor if
     /// the read may have it, else for each range. `None` without asking if the
     /// read is not `wanted` any more once it has its turn.
@@ -352,7 +356,7 @@ impl FileState {
             &source.workspace,
             &tree.origin_path,
             &tree.file_id,
-        ));
+        ))?;
         let mut inner = self.lock()?;
         if inner.version == version && inner.tree.size.is_none() {
             inner.tree.size = Some(size?);
@@ -406,7 +410,7 @@ impl FileState {
         wanted: impl Fn() -> bool,
     ) -> VfsResult<Vec<Arc<Piece>>> {
         let fetching = Arc::clone(&self.lock()?.fetching);
-        let _alone = source.alone(&fetching);
+        let _alone = source.alone(&fetching)?;
         if !wanted() {
             return Ok(Vec::new());
         }
@@ -418,7 +422,7 @@ impl FileState {
             ReadPlan::Content(plan) if plan.version != version => return Ok(Vec::new()),
             ReadPlan::Content(plan) => plan,
         };
-        let fetched = source.fetch(plan.run(source, wanted));
+        let fetched = source.fetch(plan.run(source, wanted))?;
         let mut inner = self.lock()?;
         if inner.version != plan.version {
             // Of other content, a failure too.

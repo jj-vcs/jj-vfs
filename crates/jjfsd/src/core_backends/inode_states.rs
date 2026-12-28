@@ -29,6 +29,10 @@
 //!   away when it is dropped, with the staged node or with the backend. So
 //!   evicting needs no call here, and the table is as large as the set of nodes
 //!   that exist. A number is free again only when its entry is gone.
+//! * **What evicting needs:** exclusive access to the workspace, and an inode
+//!   with no open handle and no kernel reference. Nothing here checks that. A
+//!   read or a release through a handle that was still open fails with
+//!   `ENOENT`, and a lookup that runs at the same time can fail with `EIO`.
 //! * **Two steps.** A staged node has a number and an entry and is in no store:
 //!   no lookup finds it, and dropping it undoes everything. Publishing cannot
 //!   fail. Give the inode a name only after that.
@@ -53,13 +57,18 @@ use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::user_context::UserContext;
 
+use super::directory::DirectoryBinding;
+use super::directory::DirectoryState;
+use super::directory::TreeDirectory;
 use super::file::FileBinding;
 use super::file::FileState;
 use super::file::TreeFile;
+use super::marker::marker_inodes;
 use super::symlink::SymlinkBinding;
 use super::symlink::SymlinkState;
 use super::symlink::TreeSymlink;
 use crate::clean_times::CleanTimes;
+use crate::marker_tree::MarkerConfig;
 
 #[cfg(test)]
 mod tests;
@@ -86,11 +95,20 @@ enum Entry {
 pub(super) enum Node {
     File(Arc<FileState>),
     Symlink(Arc<SymlinkState>),
+    Directory(Arc<DirectoryState>),
+}
+
+/// A node as its tree entry describes it.
+pub(super) enum TreeNode {
+    File(TreeFile),
+    Symlink(TreeSymlink),
+    Directory(TreeDirectory),
 }
 
 enum WeakNode {
     File(Weak<FileState>),
     Symlink(Weak<SymlinkState>),
+    Directory(Weak<DirectoryState>),
 }
 
 impl Node {
@@ -98,6 +116,7 @@ impl Node {
         match self {
             Self::File(state) => WeakNode::File(Arc::downgrade(state)),
             Self::Symlink(state) => WeakNode::Symlink(Arc::downgrade(state)),
+            Self::Directory(state) => WeakNode::Directory(Arc::downgrade(state)),
         }
     }
 }
@@ -107,6 +126,7 @@ impl WeakNode {
         match self {
             Self::File(state) => state.upgrade().map(Node::File),
             Self::Symlink(state) => state.upgrade().map(Node::Symlink),
+            Self::Directory(state) => state.upgrade().map(Node::Directory),
         }
     }
 }
@@ -127,7 +147,7 @@ impl InodeStates {
     pub fn file(&self, ino: InodeId) -> Option<Arc<FileState>> {
         match self.node(ino)? {
             Node::File(state) => Some(state),
-            Node::Symlink(_) => None,
+            Node::Symlink(_) | Node::Directory(_) => None,
         }
     }
 
@@ -150,17 +170,18 @@ impl InodeStates {
         node
     }
 
+    /// Whether the store has the inode `ino`.
+    pub(super) fn is_in_store(&self, ino: InodeId) -> bool {
+        self.store.get_inode(ino).is_some()
+    }
+
     /// Makes a new file below `parent`; see [`StagedNode`].
     pub fn stage_file(
         self: &Arc<Self>,
         parent: InodeId,
         file: TreeFile,
     ) -> VfsResult<StagedNode<'_>> {
-        let time = self
-            .times
-            .as_ref()
-            .and_then(|times| times.get(&file.origin_path, &file.file_id, file.executable));
-        self.stage(parent, Node::File(Arc::new(FileState::new(file, time))))
+        Ok(self.staged(parent, self.reserve(parent)?, TreeNode::File(file)))
     }
 
     /// Makes a new symlink below `parent`; see [`StagedNode`].
@@ -169,14 +190,68 @@ impl InodeStates {
         parent: InodeId,
         symlink: TreeSymlink,
     ) -> VfsResult<StagedNode<'_>> {
-        let time = self
-            .times
-            .as_ref()
-            .and_then(|times| times.get_symlink(&symlink.origin_path, &symlink.symlink_id));
-        self.stage(
+        Ok(self.staged(parent, self.reserve(parent)?, TreeNode::Symlink(symlink)))
+    }
+
+    /// Puts the root directory into the store, whose number is fixed, with the
+    /// `.jj` that `marker` describes. Fails if the store has a root. Every node
+    /// found below it belongs to `owner` too.
+    pub fn publish_root(
+        self: &Arc<Self>,
+        tree: TreeDirectory,
+        marker: Option<&MarkerConfig>,
+        owner: &UserContext,
+    ) -> VfsResult<InodeId> {
+        let root = InodeId::ROOT;
+        if self.store.get_inode(root).is_some() {
+            return Err(taken(root));
+        }
+        // Its own parent, as `..` says. So it has one link, like every
+        // directory.
+        let staged = self.staged(root, self.register(root)?, TreeNode::Directory(tree));
+        if let (Some(config), Node::Directory(state)) = (marker, &staged.node) {
+            let inodes = marker_inodes(self, root, config, owner)?;
+            if let Some(marker) = inodes.first() {
+                state.set_marker(marker.id)?;
+            }
+            // Nothing can fail from here on.
+            for inode in inodes {
+                self.store.store_inode(inode);
+            }
+        }
+        Ok(staged.publish(owner))
+    }
+
+    /// The node `tree` below `parent`, under a number that is reserved.
+    pub(super) fn staged(
+        &self,
+        parent: InodeId,
+        registration: Registration,
+        tree: TreeNode,
+    ) -> StagedNode<'_> {
+        let times = self.times.as_ref();
+        let node = match tree {
+            TreeNode::File(file) => {
+                let time =
+                    times.and_then(|t| t.get(&file.origin_path, &file.file_id, file.executable));
+                Node::File(Arc::new(FileState::new(file, time)))
+            }
+            TreeNode::Symlink(symlink) => {
+                let time =
+                    times.and_then(|t| t.get_symlink(&symlink.origin_path, &symlink.symlink_id));
+                Node::Symlink(Arc::new(SymlinkState::new(symlink, time)))
+            }
+            TreeNode::Directory(tree) => {
+                let time = times.and_then(|t| t.get_directory(&tree.origin_path, &tree.tree_id));
+                Node::Directory(Arc::new(DirectoryState::new(tree, time)))
+            }
+        };
+        StagedNode {
+            states: self,
             parent,
-            Node::Symlink(Arc::new(SymlinkState::new(symlink, time))),
-        )
+            node,
+            registration,
+        }
     }
 
     /// Stores the time that `ino` shows, if it is a new one, so that it shows
@@ -200,26 +275,27 @@ impl InodeStates {
                     state.time_recorded(time)?;
                 }
             }
+            Some(Node::Directory(state)) => {
+                if let Some((tree, time)) = state.time_to_record()? {
+                    times.put_directory(&tree.origin_path, &tree.tree_id, time);
+                    state.time_recorded(time)?;
+                }
+            }
             None => {}
         }
         Ok(())
     }
 
-    /// Takes a number for `node`. Fails if the store's allocator hands out a
-    /// number that is reserved or in use: publishing under it would replace an
-    /// inode, with whatever it holds.
-    fn stage(self: &Arc<Self>, parent: InodeId, node: Node) -> VfsResult<StagedNode<'_>> {
+    /// Takes a number for a node below `parent`. Fails if the store's
+    /// allocator hands out one that is reserved or in use: publishing under it
+    /// would replace an inode, with whatever it holds.
+    pub(super) fn reserve(self: &Arc<Self>, parent: InodeId) -> VfsResult<Registration> {
         let ino = self.store.next_inode_id(parent);
         let reserved = ino == InodeId::INVALID || ino == InodeId::ROOT;
         if reserved || self.store.get_inode(ino).is_some() {
             return Err(taken(ino));
         }
-        Ok(StagedNode {
-            registration: self.register(ino)?,
-            states: self,
-            parent,
-            node,
-        })
+        self.register(ino)
     }
 
     fn register(self: &Arc<Self>, ino: InodeId) -> VfsResult<Registration> {
@@ -233,6 +309,12 @@ impl InodeStates {
                 })
             }
         }
+    }
+
+    /// How many numbers are taken.
+    #[cfg(test)]
+    pub(super) fn taken(&self) -> usize {
+        self.entries().len()
     }
 
     /// Every change under the lock is one map operation, so a poisoned lock
@@ -255,6 +337,11 @@ pub(super) struct Registration {
 impl Registration {
     pub(super) fn ino(&self) -> InodeId {
         self.ino
+    }
+
+    /// The table, unless the workspace is gone.
+    pub(super) fn states(&self) -> Option<Arc<InodeStates>> {
+        self.states.upgrade()
     }
 }
 
@@ -301,6 +388,12 @@ impl StagedNode<'_> {
                     backend: Box::new(SymlinkBinding::new(state, registration)),
                 },
                 FileType::Symlink,
+            ),
+            Node::Directory(state) => (
+                InodeKind::Directory {
+                    backend: Box::new(DirectoryBinding::new(state, registration, *owner)),
+                },
+                FileType::Directory,
             ),
         };
         states

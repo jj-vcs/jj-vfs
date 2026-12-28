@@ -43,6 +43,13 @@ impl Connection {
     }
 }
 
+/// What is known about our mount. See `own_mount` for Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Whereabouts {
+    OnTop,
+    Gone,
+}
+
 /// The mount of a session.
 #[derive(Debug)]
 pub(crate) struct OwnMount {
@@ -96,11 +103,15 @@ impl OwnMount {
     }
 
     pub(crate) fn is_on_top(&self) -> io::Result<bool> {
-        self.is_still_on_top(false)
+        Ok(self.whereabouts(false)? == Whereabouts::OnTop)
     }
 
-    /// Goes by what `take_out` said, so `_succeeded` adds nothing.
-    pub(crate) fn is_still_on_top(&self, _succeeded: bool) -> io::Result<bool> {
-        Ok(!self.taken_out.load(Ordering::SeqCst))
+    /// Goes by what `take_out` said, so `_unmounted` adds nothing.
+    pub(crate) fn whereabouts(&self, _unmounted: bool) -> io::Result<Whereabouts> {
+        Ok(if self.taken_out.load(Ordering::SeqCst) {
+            Whereabouts::Gone
+        } else {
+            Whereabouts::OnTop
+        })
     }
 }

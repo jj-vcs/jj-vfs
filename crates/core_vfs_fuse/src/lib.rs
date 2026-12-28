@@ -98,4 +98,5 @@ pub use reply::OpenReply;
 pub use reply::Statfs;
 pub use reply::StatfsReply;
 pub use reply::WriteReply;
+pub use session::Detached;
 pub use session::Session;

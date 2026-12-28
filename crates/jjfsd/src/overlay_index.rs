@@ -485,6 +485,10 @@ impl Journal {
     /// once and takes the pages for clean, so another sync of this file would
     /// succeed without them.
     pub fn sync_ended(&mut self, unsynced: &Unsynced, failed: bool) {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.syncs_made += 1;
+        }
         if unsynced.which != self.which {
             // That says nothing of the file that is the index now.
         } else if failed {
@@ -500,13 +504,8 @@ impl Journal {
     /// file syncs the new one itself.
     pub fn sync_later(&mut self) -> io::Result<Unsynced> {
         self.repair()?;
-        let file = self.file.try_clone()?;
-        #[cfg(feature = "test-hooks")]
-        {
-            self.syncs_made += 1;
-        }
         Ok(Unsynced {
-            file,
+            file: self.file.try_clone()?,
             line: self.written,
             which: self.which,
             #[cfg(feature = "test-hooks")]
@@ -1385,6 +1384,30 @@ pub fn fill_disk_for_marks(reserve_helps: Option<bool>) {
     FULL_FOR_MARKS.with(|cell| cell.set(reserve_helps));
 }
 
+#[cfg(feature = "test-hooks")]
+type AtDirectorySync = Box<dyn FnMut() -> io::Result<()>>;
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static AT_DIRECTORY_SYNC: std::cell::RefCell<Option<AtDirectorySync>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Has `then` say how each [`sync_directory`] on this thread ends.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn at_directory_sync(then: Option<AtDirectorySync>) {
+    AT_DIRECTORY_SYNC.with(|cell| *cell.borrow_mut() = then);
+}
+
+/// Syncs the directory of the index, so that the index has its name after a
+/// crash of the machine.
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    AT_DIRECTORY_SYNC.with(|cell| cell.borrow_mut().as_mut().map_or(Ok(()), |then| then()))?;
+    fs::File::open(directory)?.sync_all()
+}
+
 /// Replaces the index at `path` with exactly `entries`, through a temporary
 /// file that is synced and a rename. On error a leftover temporary file is
 /// removed.
@@ -1423,7 +1446,7 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<(), N
     // the rename on a power loss, until the next `fsync` of an ignored file,
     // which syncs the directory again (`Overlay::sync_overlay_files`).
     if let Some(directory) = path.parent()
-        && let Err(error) = fs::File::open(directory).and_then(|directory| directory.sync_all())
+        && let Err(error) = sync_directory(directory)
     {
         tracing::warn!(
             "cannot sync {} after replacing the overlay index: {error}",

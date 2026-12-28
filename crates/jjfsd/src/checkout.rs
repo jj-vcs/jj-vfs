@@ -98,7 +98,6 @@ use crate::backends::jj_symlink::JjSymlink;
 use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::CasClient;
 use crate::cas::FileId;
-use crate::cas::NextPage;
 use crate::cas::PageTokens;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
@@ -659,20 +658,16 @@ impl Merge<'_, '_, '_> {
                 tokens.current(),
                 0,
             ))?;
+            let more = tokens
+                .advance(&page)
+                .map_err(|bad| VfsError::eio(format!("ReadTree of {path} {bad}")))?;
             entries.extend(
                 page.entries
                     .into_iter()
                     .map(|entry| (entry.name, entry.kind)),
             );
-            match tokens.advance(page.next_page_token) {
-                NextPage::Read => {}
-                NextPage::End => break,
-                NextPage::Repeated(token) => {
-                    return Err(VfsError::eio(format!(
-                        "ReadTree of {} repeated page token {token:?}",
-                        path
-                    )));
-                }
+            if !more {
+                break;
             }
         }
         self.trees.insert(tree_id.clone(), entries.clone());

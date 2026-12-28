@@ -116,5 +116,8 @@ fn storage_errors() {
             "the retry carries the newest bytes"
         );
         check_eq!(retry.len(), 3, "the retry's changes: {retry:?}");
+        subject.leaves_unretired_changes(
+            "the changes of the retried snapshot, which no checkout accepted",
+        );
     });
 }

@@ -40,7 +40,7 @@ fn namespace_listing() {
         for index in 0..40 {
             tree = tree.file(&format!("many/f{index:02}"), format!("{index}"));
         }
-        let subject = Subject::start(implementation, &tree);
+        let mut subject = Subject::start(implementation, &tree);
         let at = |name: &str| subject.join(name);
 
         check_eq!(
@@ -174,5 +174,6 @@ fn namespace_listing() {
                 "a directory's link count (legacy)"
             );
         }
+        subject.leaves_unretired_changes("the names it made: no checkout accepted them");
     });
 }

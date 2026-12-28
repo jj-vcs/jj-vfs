@@ -226,5 +226,6 @@ fn rename() {
                 .file("tree2/sub/two", "2"),
             "the tree the snapshot makes of its base: every moved subtree complete"
         );
+        subject.leaves_unretired_changes("the renames, which no checkout accepted");
     });
 }

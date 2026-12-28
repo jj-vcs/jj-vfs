@@ -248,5 +248,8 @@ fn namespace_errnos() {
             ],
             "the snapshot"
         );
+        subject.leaves_unretired_changes(
+            "the names it made and replaced: a snapshot reported them, no checkout accepted them",
+        );
     });
 }

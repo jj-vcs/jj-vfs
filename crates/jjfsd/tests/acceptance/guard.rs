@@ -23,42 +23,115 @@
 //! timeout and checks the status and that the mount is gone, and a failure
 //! there fails the scenario.
 
+use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::observe::HELPER_LIMIT;
+use crate::observe::output_within;
 use crate::subject::mounted;
+use crate::watch;
 
-pub struct ChildGuard {
+/// The spawned jjfsd, shared by its guard and the scenario's watchdog. Both
+/// signal it only under the lock and only while it is not reaped.
+pub struct Process {
     child: Child,
-    mount: PathBuf,
     /// Set once the child was reaped, so that no later call signals a pid
     /// that may belong to another process by now.
     status: Option<ExitStatus>,
 }
 
+impl Process {
+    /// Never fails: a panic elsewhere must not keep the cleanup from running.
+    pub fn lock(process: &Mutex<Self>) -> MutexGuard<'_, Self> {
+        process.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// SIGKILL, unless the child has exited; whether it was sent. For the
+    /// watchdog: the guard still reaps the child.
+    pub fn kill_if_running(&mut self) -> bool {
+        if self.status.is_none()
+            && let Ok(status) = self.child.try_wait()
+        {
+            self.status = status;
+        }
+        self.status.is_none() && self.child.kill().is_ok()
+    }
+}
+
+/// How long a killed child may take to end before the guard leaves it.
+const REAP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Ends `process` with `kill`, unless it has ended, and reaps it within
+/// `limit`. The lock is free between the polls, so that the watchdog can get
+/// it meanwhile. `None` when the child did not end: the kill failed, or it is
+/// blocked in a request that is never answered.
+fn kill_and_reap(
+    process: &Mutex<Process>,
+    kill: impl FnOnce(&mut Child) -> io::Result<()>,
+    limit: Duration,
+) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    let mut kill = Some(kill);
+    loop {
+        {
+            let mut process = Process::lock(process);
+            if process.status.is_none() {
+                process.status = process.child.try_wait().ok().flatten();
+            }
+            if process.status.is_some() {
+                return process.status;
+            }
+            if let Some(kill) = kill.take() {
+                // A failed kill shows as a child that does not end.
+                let _ = kill(&mut process.child);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub struct ChildGuard {
+    process: Arc<Mutex<Process>>,
+    mount: PathBuf,
+}
+
 impl ChildGuard {
-    /// Takes ownership of `child`, which serves (or will serve) `mount`.
+    /// Takes ownership of `child`, which serves (or will serve) `mount`, and
+    /// puts it under the scenario's watchdog.
     pub fn new(child: Child, mount: &Path) -> Self {
-        Self {
+        let process = Arc::new(Mutex::new(Process {
             child,
-            mount: mount.to_owned(),
             status: None,
+        }));
+        watch::adopt(&process);
+        Self {
+            process,
+            mount: mount.to_owned(),
         }
     }
 
     /// The exit status if the child has exited (reaping it), else `None`. A
     /// failed poll fails the scenario: for checked uses only, never cleanup.
     pub fn exited(&mut self) -> Option<ExitStatus> {
-        if self.status.is_none() {
-            self.status = self.child.try_wait().expect("poll jjfsd");
+        let mut process = Process::lock(&self.process);
+        if process.status.is_none() {
+            process.status = process.child.try_wait().expect("poll jjfsd");
         }
-        self.status
+        process.status
     }
 
     /// Sends SIGTERM. A child that has exited already is a failure of the
@@ -67,13 +140,51 @@ impl ChildGuard {
         if let Some(status) = self.exited() {
             panic!("jjfsd exited by itself before it was asked to stop: {status}");
         }
-        // The child was not reaped, so its pid is still its own. A failed
-        // kill is ignored, as before: the scenario then sees that jjfsd did
-        // not stop.
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_child(&self.child),
-            rustix::process::Signal::TERM,
-        );
+        self.signal(rustix::process::Signal::TERM);
+    }
+
+    /// Stops the child with SIGSTOP and waits until every thread of it has
+    /// stopped. The signal alone is not enough: until a thread runs into it,
+    /// it goes on serving requests.
+    pub fn freeze(&self) {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let process = Process::lock(&self.process);
+        assert!(process.status.is_none(), "the child has ended");
+        let pid = rustix::process::Pid::from_child(&process.child);
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP).expect("SIGSTOP");
+        let tasks = format!("/proc/{}/task", process.child.id());
+        // The state follows the name, which is in parentheses. A thread that
+        // has ended serves nothing either.
+        let is_stopped = |stat: String| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, state)| state.starts_with(['T', 't', 'Z', 'X']))
+        };
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let running = std::fs::read_dir(&tasks)
+                .expect("the child's threads")
+                .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("stat")).ok())
+                .any(|stat| !is_stopped(stat));
+            if !running {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the child did not stop within {LIMIT:?} of SIGSTOP"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Sends `signal` to a child that has not been reaped, so its pid is
+    /// still its own. A failed kill is ignored: the scenario then sees that
+    /// the signal did nothing.
+    pub fn signal(&self, signal: rustix::process::Signal) {
+        let process = Process::lock(&self.process);
+        if process.status.is_none() {
+            let pid = rustix::process::Pid::from_child(&process.child);
+            let _ = rustix::process::kill_process(pid, signal);
+        }
     }
 
     /// Waits up to `timeout` for the child to exit; `None` when it did not.
@@ -95,28 +206,23 @@ impl ChildGuard {
     /// to poll or reap fails the scenario; cleanup that must not panic (a
     /// panic is unwinding) is [`ChildGuard::kill_quietly`].
     pub fn kill(&mut self) -> ExitStatus {
-        if self.exited().is_none() {
-            let _ = self.child.kill();
-            self.status = Some(self.child.wait().expect("reap jjfsd"));
-        }
+        let status = self
+            .exited()
+            .or_else(|| kill_and_reap(&self.process, Child::kill, REAP_LIMIT));
         self.unmount();
-        self.status.expect("reaped above")
+        status.unwrap_or_else(|| {
+            crate::harness::red(format_args!(
+                "jjfsd did not end within {REAP_LIMIT:?} of SIGKILL"
+            ))
+        })
     }
 
     /// [`ChildGuard::kill`] for cleanup: reports nothing and cannot panic, so
     /// that it is safe while a panic unwinds (a second panic there aborts the
     /// whole test binary and leaks every other scenario's jjfsd and mount).
     fn kill_quietly(&mut self) {
-        if self.status.is_none() {
-            match self.child.try_wait() {
-                Ok(Some(status)) => self.status = Some(status),
-                // Still running, or not pollable: kill it and reap it, as
-                // far as that works.
-                Ok(None) | Err(_) => {
-                    let _ = self.child.kill();
-                    self.status = self.child.wait().ok();
-                }
-            }
+        if kill_and_reap(&self.process, Child::kill, REAP_LIMIT).is_none() {
+            eprintln!("jjfsd did not end within {REAP_LIMIT:?} of SIGKILL; left behind");
         }
         self.unmount();
     }
@@ -142,10 +248,13 @@ impl ChildGuard {
         if mounted(&self.mount).unwrap_or(true)
             && let Some(fusermount) = crate::harness::fusermount()
         {
-            let _ = Command::new(fusermount)
-                .arg("-uz")
-                .arg(&self.mount)
-                .status();
+            let mut command = Command::new(fusermount);
+            command.arg("-uz").arg(&self.mount);
+            match output_within(&mut command, HELPER_LIMIT) {
+                Ok((status, _)) if status.success() => {}
+                Ok((_, said)) => eprintln!("{fusermount} -uz: {said}"),
+                Err(error) => eprintln!("{fusermount} -uz: {error}"),
+            }
         }
     }
 }
@@ -212,6 +321,34 @@ mod tests {
         let status = guard.kill();
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert!(!alive(pid));
+    }
+
+    /// A kill that has no effect ends at its limit, and meanwhile the
+    /// watchdog can still kill the process.
+    #[test]
+    fn a_kill_without_effect_gives_up_and_frees_the_lock() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let guard = ChildGuard::new(child, Path::new("/nonexistent/mount"));
+        let none = |_: &mut Child| Ok(());
+        let status = kill_and_reap(&guard.process, none, Duration::from_millis(300));
+        assert_eq!(status, None, "waited past its limit");
+
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let process = guard.process.clone();
+        let reaper = std::thread::spawn(move || {
+            let none = move |_: &mut Child| {
+                begun.send(()).unwrap();
+                Ok(())
+            };
+            kill_and_reap(&process, none, Duration::from_secs(20))
+        });
+        has_begun.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            Process::lock(&guard.process).kill_if_running(),
+            "the process was not free to kill"
+        );
+        let status = reaper.join().unwrap().expect("reaped after the kill");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
 
     /// SIGTERM that ends the child is seen as its exit, with the signal.

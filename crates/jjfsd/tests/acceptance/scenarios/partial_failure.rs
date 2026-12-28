@@ -135,5 +135,6 @@ fn partial_failure() {
             tree.clone().without("src/deep").file("src/moved/x", "x"),
             "the tree the snapshot makes of its base"
         );
+        subject.leaves_unretired_changes("the rename, which no checkout accepted");
     });
 }

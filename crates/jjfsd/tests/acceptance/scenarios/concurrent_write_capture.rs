@@ -109,6 +109,9 @@ fn concurrent_write_capture() {
                 std::collections::BTreeMap::from([("a.txt".to_owned(), Change::file("AFTER!"))]),
                 "the next snapshot carries the write"
             );
+            subject.leaves_unretired_changes(
+                "the write after the capture, which no checkout accepted",
+            );
         },
     );
 }

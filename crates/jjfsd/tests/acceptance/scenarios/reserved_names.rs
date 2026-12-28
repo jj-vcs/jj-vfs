@@ -28,6 +28,7 @@ use crate::fixture::Tree;
 use crate::harness;
 use crate::harness::Implementation;
 use crate::harness::check;
+use crate::subject::Change;
 use crate::subject::Subject;
 
 #[test]
@@ -43,10 +44,23 @@ fn reserved_names() {
         fs::write(subject.join("sub/.jj/x"), "J").expect("write sub/.jj/x");
         fs::write(subject.join("sub/ok.txt"), "ok").expect("write sibling");
 
+        // All that the snapshot may hold: another wrong entry, or a sibling
+        // that is missing, is not the known defect.
+        let reported = [
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("sub/.git/config", "[core]\n"),
+            ("sub/.jj/x", "J"),
+            ("sub/ok.txt", "ok"),
+        ]
+        .map(|(path, bytes)| (path.to_owned(), Change::file(bytes)));
+        let reserved = [".git/HEAD", "sub/.git/config", "sub/.jj/x"];
         harness::expect_red_for(
             &[Implementation::Legacy],
             "legacy reports files under .git and .jj, which jj-daemon refuses",
-            "reports a reserved name",
+            &format!(
+                "the snapshot reports a reserved name jj-daemon refuses: {reserved:?}\n  entries: \
+                 {reported:?}"
+            ),
             || {
                 let snapshot = subject.snapshot_full().expect("snapshot");
                 check!(
@@ -65,5 +79,6 @@ fn reserved_names() {
                 );
             },
         );
+        subject.leaves_unretired_changes("sub/ok.txt, which no checkout accepted");
     });
 }

@@ -91,5 +91,6 @@ fn dirty_state() {
             dirty.generation,
             baseline.generation
         );
+        subject.leaves_unretired_changes("the last write, which no checkout accepted");
     });
 }

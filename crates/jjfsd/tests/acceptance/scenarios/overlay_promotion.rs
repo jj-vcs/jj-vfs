@@ -87,5 +87,8 @@ fn overlay_promotion() {
             Some(&Change::file("reported")),
             "a reported file stays dirty under a new rule"
         );
+        subject.leaves_unretired_changes(
+            "late.tmp and the new rule: a snapshot reported them, no checkout accepted them",
+        );
     });
 }

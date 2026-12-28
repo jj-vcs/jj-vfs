@@ -1100,6 +1100,39 @@ fn a_change_seen_only_by_a_later_snapshot_keeps_a_new_generation() {
     );
 }
 
+/// A store through a mapping lands while the second snapshot copies the file:
+/// after the look for unseen changes, before the copy. The copy has it, so the
+/// file is not what the first snapshot reported any more, and the checkout of
+/// that one must keep it.
+#[test]
+fn a_store_between_the_look_and_the_copy_of_a_pin_keeps_a_new_generation() {
+    let m = mount_with_rules("*.o\n");
+    m.write("a.o", b"v1");
+    let held = hold(&m, "a.o");
+    held.put(b"partial");
+    m.write(".gitignore", b"# nothing is ignored now\n");
+    let mapping = held.file.try_clone().unwrap();
+    held.release(&m);
+    let first = m.handler().snapshot().unwrap();
+    let stored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stores = stored.clone();
+    m.env.overlay.set_test_hook(Some(Arc::new(move |point| {
+        if point == "pin:looked" {
+            mapping.write_all_at(b"PARTIAL", 0).unwrap();
+            stores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    let _second = m.handler().snapshot().unwrap();
+    m.env.overlay.set_test_hook(None);
+    assert_eq!(stored.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let committed = root_with(&m, "# nothing is ignored now\n", &[("a.o", b"partial")]);
+    m.handler()
+        .checkout(&committed, Some(first.snapshot_gen))
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&m.read("a.o")), "PARTIAL");
+    assert_snapshots(&m, "a.o", b"PARTIAL");
+}
+
 /// A data file that cannot be read when a checkout looks at it counts as
 /// changed, never as unchanged: what a snapshot saw cannot be vouched for.
 #[test]

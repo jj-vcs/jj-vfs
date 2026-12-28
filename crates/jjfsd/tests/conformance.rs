@@ -1718,7 +1718,8 @@ fn jjfsd_mount_records_editor_saves_chmod_and_directory_renames() {
     assert!(status.contains("M src/lib.rs"), "{status}");
     assert!(status.contains("M bin/run.sh"), "{status}");
     assert!(status.contains("moved"), "{status}");
-    assert!(!status.contains("swp"), "{status}");
+    // With the dot: a random change id can have "swp" in it.
+    assert!(!status.contains(".swp"), "{status}");
     let recorded = daemon.jj_ok(&["file", "show", "-r", "@", "src/lib.rs"]);
     assert_eq!(recorded.as_bytes(), saved);
     assert_same_nodes(&mount_nodes(&mount), &expected);

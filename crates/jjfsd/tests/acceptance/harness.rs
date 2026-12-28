@@ -35,34 +35,50 @@ use std::panic::AssertUnwindSafe;
 use std::process::Command;
 use std::sync::OnceLock;
 
+use crate::binary::Binary;
+use crate::manifest;
+
 /// The variable that picks the implementation under test.
 pub const IMPL_VAR: &str = "JJFSD_ACCEPTANCE_IMPL";
 
 /// An implementation of the file system jjfsd serves.
 ///
-/// Only the implementation jjfsd uses today exists. Another one is added as
-/// a new variant here, a name in [`Implementation::from_env`], and its
-/// selection in [`Implementation::jjfsd_args`]; scenarios do not change.
+/// Each is a binary of its own. [`Binary`] checks that the one that runs is
+/// the implementation asked for; scenarios do not change with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Implementation {
-    /// The implementation jjfsd is built with today. The scenarios'
-    /// expectations were recorded from it.
+    /// The implementation jjfsd is built with today, on `core_vfs_reimpl`.
+    /// The scenarios' expectations were recorded from it.
     Legacy,
+    /// The implementation on `core_vfs`. Its binary is not built here:
+    /// `JJFSD_ACCEPTANCE_BIN` has to name it.
+    CoreVfs,
 }
 
 impl Implementation {
-    /// The implementation `JJFSD_ACCEPTANCE_IMPL` names: `legacy`, or unset
-    /// for `legacy`. Any other value is a harness error: a run never falls
-    /// back to another implementation than the one asked for.
+    const ALL: [Self; 2] = [Self::Legacy, Self::CoreVfs];
+
+    /// The implementation `JJFSD_ACCEPTANCE_IMPL` names, or legacy.
     pub fn from_env() -> Self {
-        match std::env::var(IMPL_VAR) {
+        Self::from_var(IMPL_VAR)
+    }
+
+    /// The implementation the variable `name` names; legacy when it is unset.
+    /// Any other value is a harness error: a run never falls back to another
+    /// implementation than the one asked for.
+    pub fn from_var(name: &str) -> Self {
+        match std::env::var(name) {
             Err(std::env::VarError::NotPresent) => Self::Legacy,
-            Ok(value) if value == "legacy" => Self::Legacy,
-            Ok(value) => panic!(
-                "{IMPL_VAR}={value:?} names no implementation in this build; the only one is \
-                 \"legacy\""
-            ),
-            Err(error) => panic!("{IMPL_VAR}: {error}"),
+            Ok(value) => Self::ALL
+                .into_iter()
+                .find(|implementation| implementation.name() == value)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}={value:?} names no implementation; use one of {:?}",
+                        Self::ALL.map(Self::name)
+                    )
+                }),
+            Err(error) => panic!("{name}: {error}"),
         }
     }
 
@@ -70,14 +86,15 @@ impl Implementation {
     pub fn name(self) -> &'static str {
         match self {
             Self::Legacy => "legacy",
+            Self::CoreVfs => "core_vfs",
         }
     }
 
-    /// The jjfsd arguments that select this implementation.
-    pub fn jjfsd_args(self) -> &'static [&'static str] {
+    /// The crate of its dispatcher, as `jjfsd --version` names it.
+    pub fn dispatcher(self) -> &'static str {
         match self {
-            // jjfsd has no choice yet: the default is the legacy one.
-            Self::Legacy => &[],
+            Self::Legacy => "core_vfs_reimpl",
+            Self::CoreVfs => "core_vfs",
         }
     }
 }
@@ -145,25 +162,49 @@ pub fn run(scenario: &str, needs: &[Need], body: impl FnOnce(Implementation)) {
     KNOWN_RED.with(|known| known.borrow_mut().take());
     IMPLEMENTATION.with(|current| *current.borrow_mut() = Some(implementation));
 
-    let missing: Vec<String> = needs.iter().filter_map(|need| missing(*need)).collect();
-    if !missing.is_empty() {
-        let what = missing.join("; ");
-        assert!(
-            std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"),
-            "JJ_VFS_REQUIRE_E2E=1 but a prerequisite of {full_name} is missing: {what}"
-        );
-        loud(&format!("SKIPPED {full_name}: {what}"));
-        return;
-    }
-
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| body(implementation)));
+    // Before anything can skip: a wrong or missing binary always fails.
+    let binary = Binary::under_test(implementation);
+    let record = |outcome: &str| manifest::record(scenario, outcome, &[("binary", binary)], &[]);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let ready = prerequisites(&full_name, needs);
+        if ready {
+            body(implementation);
+        }
+        ready
+    }));
     match result {
-        Ok(()) => match KNOWN_RED.with(|known| known.borrow_mut().take()) {
-            Some(message) => loud(&format!("KNOWN RED {full_name}: {message}")),
-            None => loud(&format!("GREEN {full_name}")),
+        Ok(false) => record("skipped"),
+        Ok(true) => match KNOWN_RED.with(|known| known.borrow_mut().take()) {
+            Some(message) => {
+                record("known red");
+                loud(&format!("KNOWN RED {full_name}: {message}"));
+            }
+            None => {
+                record("green");
+                loud(&format!("GREEN {full_name}"));
+            }
         },
-        Err(payload) => std::panic::resume_unwind(payload),
+        Err(payload) => {
+            record("failed");
+            std::panic::resume_unwind(payload)
+        }
     }
+}
+
+/// Whether everything in `needs` is there. If not, says so as `SKIPPED
+/// <name>`, or fails with `JJ_VFS_REQUIRE_E2E=1`.
+pub fn prerequisites(name: &str, needs: &[Need]) -> bool {
+    let missing: Vec<String> = needs.iter().filter_map(|need| missing(*need)).collect();
+    if missing.is_empty() {
+        return true;
+    }
+    let what = missing.join("; ");
+    assert!(
+        std::env::var("JJ_VFS_REQUIRE_E2E").as_deref() != Ok("1"),
+        "JJ_VFS_REQUIRE_E2E=1 but a prerequisite of {name} is missing: {what}"
+    );
+    loud(&format!("SKIPPED {name}: {what}"));
+    false
 }
 
 /// Marks `body` as a known defect of the `implementations` it names: for
@@ -239,11 +280,11 @@ fn missing(need: Need) -> Option<String> {
 
 /// Writes `line` to stderr directly: libtest captures only `eprintln!`, so
 /// an outcome shows even in a passing `cargo test` run.
-fn loud(line: &str) {
+pub fn loud(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         (*text).to_owned()
     } else if let Some(text) = payload.downcast_ref::<String>() {

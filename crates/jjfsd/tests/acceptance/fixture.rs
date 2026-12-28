@@ -118,6 +118,11 @@ impl Tree {
         }
     }
 
+    /// What is at each path.
+    pub fn entries(&self) -> &BTreeMap<String, Entry> {
+        &self.entries
+    }
+
     /// Stores every object of the tree in `fake`; returns the root tree id.
     pub fn load(&self, fake: &Fake) -> Vec<u8> {
         let mut root = Dir::default();

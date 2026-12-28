@@ -156,6 +156,12 @@ pub fn open_direct(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// The bytes of the small file at `path` as the file system has them, not the
+/// kernel's page cache.
+pub fn uncached(path: &Path) -> io::Result<Vec<u8>> {
+    read_block(&open_direct(path)?)
+}
+
 /// The first 4 KiB of `file`.
 pub fn read_block(file: &fs::File) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt as _;

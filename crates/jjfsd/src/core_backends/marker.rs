@@ -303,13 +303,13 @@ impl FileBackend for MarkerFile {
 }
 
 struct MarkerSymlink {
-    target: String,
+    target: OsString,
     own: Own,
 }
 
 impl SymlinkBackend for MarkerSymlink {
     fn readlink(&self) -> VfsResult<OsString> {
-        Ok(OsString::from(&self.target))
+        Ok(self.target.clone())
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {

@@ -23,6 +23,7 @@ use crate::error::VfsError;
 use crate::fuser_adapter::AdapterConfig;
 use crate::fuser_adapter::errno;
 use crate::fuser_adapter::readdirplus_ttl;
+use crate::fuser_adapter::session_end;
 
 fn config(entry: u64, attr: u64) -> AdapterConfig {
     AdapterConfig {
@@ -118,4 +119,21 @@ fn a_failed_fetch_is_a_warning_and_an_absent_name_is_not() {
         warnings_for(&VfsError::not_found_with_message("no such name")),
         (0, libc::ENOENT)
     );
+}
+
+#[test]
+fn a_session_the_kernel_aborted_at_unmount_ends_cleanly() {
+    let aborted = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+    assert!(session_end(Err(aborted)).is_ok());
+    assert!(session_end(Ok(())).is_ok());
+}
+
+#[test]
+fn any_other_end_of_session_error_is_kept() {
+    for errno in [libc::EIO, libc::EBADF, libc::ENODEV, libc::EPERM] {
+        let error = session_end(Err(std::io::Error::from_raw_os_error(errno))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(errno));
+    }
+    let no_errno = session_end(Err(std::io::Error::other("no errno"))).unwrap_err();
+    assert_eq!(no_errno.raw_os_error(), None);
 }

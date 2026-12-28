@@ -132,6 +132,14 @@ struct Inner {
     buffer: String,
     /// Tombstones appended since the last fsync that removed a held record.
     unsynced: usize,
+    /// The file was replaced, and the sync of its directory failed: a power
+    /// loss can bring the old file back. The next sync makes up for it.
+    dir_unsynced: bool,
+    /// How often the file was replaced.
+    rewrites: u64,
+    /// A sync of the file failed. The kernel can call the next one a success,
+    /// so only a new file makes up for it.
+    rewrite_owed: bool,
     /// Tree paths whose entries a rename moved away. A file or symlink still
     /// holding an origin path at or below one is no longer there, so no time
     /// is recorded for it, until a successful checkout gives the nodes it
@@ -182,6 +190,7 @@ impl Inner {
             self.file = None;
             self.buffer.clear();
             self.unsynced = 0;
+            self.rewrite_owed = false;
             discard_file(&self.path);
         }
     }
@@ -213,7 +222,10 @@ impl Inner {
 
     fn compact(&mut self) {
         match rewrite(&self.path, &self.records) {
-            Ok(()) => {
+            Ok(dir_synced) => {
+                self.dir_unsynced = !dir_synced;
+                self.rewrites += 1;
+                self.rewrite_owed = false;
                 // The rewrite holds every record, buffered ones included.
                 self.buffer.clear();
                 self.lines = self.records.len();
@@ -238,6 +250,14 @@ impl Inner {
         // In a batch the lines are still in `buffer`, not written: only the
         // `sync` that ends it can make them durable.
         if self.unsynced == 0 || (!force && (self.batching || self.unsynced < SYNC_BATCH)) {
+            return None;
+        }
+        if self.rewrite_owed {
+            self.compact();
+            if self.rewrite_owed {
+                // Tried again with the next batch.
+                self.unsynced = 1;
+            }
             return None;
         }
         self.unsynced = 0;
@@ -433,6 +453,11 @@ thread_local! {
     static FAIL_REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Makes the next [`sync_dir`] on this thread fail.
     static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the next [`sync_lines`] on this thread fail.
+    static FAIL_LINE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs in the next [`sync_dir`] on this thread, before it syncs.
+    static AT_DIR_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Opens the file of a compacted store for append.
@@ -444,7 +469,19 @@ fn reopen(path: &Path) -> Option<fs::File> {
     fs::OpenOptions::new().append(true).open(path).ok()
 }
 
+fn sync_lines(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_LINE_SYNC.with(|fail| fail.replace(false)) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    file.sync_data()
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = AT_DIR_SYNC.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     #[cfg(test)]
     if FAIL_DIR_SYNC.with(|fail| fail.replace(false)) {
         return Err(io::Error::from_raw_os_error(libc::EMFILE));
@@ -452,7 +489,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
-fn rewrite(path: &Path, records: &BTreeMap<String, Record>) -> io::Result<()> {
+/// Replaces the store's file. Returns whether its directory is synced too.
+fn rewrite(path: &Path, records: &BTreeMap<String, Record>) -> io::Result<bool> {
     let temporary: PathBuf = path.with_extension("tmp");
     let written = write_and_rename(&temporary, path, records);
     if written.is_err() {
@@ -466,7 +504,7 @@ fn write_and_rename(
     temporary: &Path,
     path: &Path,
     records: &BTreeMap<String, Record>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut out = io::BufWriter::new(fs::File::create(temporary)?);
     for (name, record) in records {
         out.write_all(line(name, record).as_bytes())?;
@@ -477,9 +515,9 @@ fn write_and_rename(
         .sync_all()?;
     fs::rename(temporary, path)?;
     // Make the rename itself durable. The file is replaced whether or not
-    // that works, so a failure is only logged: returned as an error, it
-    // would leave the append handle on the replaced file, and the tombstones
-    // written there would be lost.
+    // that works, so a failure is no error (it would leave the append handle
+    // on the replaced file, and the tombstones written there would be lost):
+    // it is logged, and the next sync tries again.
     if let Some(dir) = path.parent()
         && let Err(error) = sync_dir(dir)
     {
@@ -487,8 +525,9 @@ fn write_and_rename(
             "cannot sync {} after replacing the file time records: {error}",
             dir.display()
         );
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 impl CleanTimes {
@@ -507,14 +546,21 @@ impl CleanTimes {
             records.retain(|_, record| record.time >= cut);
             compact = true;
         }
-        if compact && let Err(error) = rewrite(&path, &records) {
-            tracing::warn!("cannot compact {}: {error}", path.display());
-            // The file may still end in a torn line, which would swallow the
-            // next record appended to it, or hold records the cap dropped.
-            discard_file(&path);
-            records.clear();
-            compact = false;
-            lines = 0;
+        let mut dir_unsynced = false;
+        if compact {
+            match rewrite(&path, &records) {
+                Ok(dir_synced) => dir_unsynced = !dir_synced,
+                Err(error) => {
+                    tracing::warn!("cannot compact {}: {error}", path.display());
+                    // The file may still end in a torn line, which would
+                    // swallow the next record appended to it, or hold records
+                    // the cap dropped.
+                    discard_file(&path);
+                    records.clear();
+                    compact = false;
+                    lines = 0;
+                }
+            }
         }
         let file = fs::OpenOptions::new()
             .create(true)
@@ -533,6 +579,9 @@ impl CleanTimes {
                 records,
                 path,
                 unsynced: 0,
+                dir_unsynced,
+                rewrites: 0,
+                rewrite_owed: false,
                 moved_away: BTreeSet::new(),
                 batching: false,
                 buffer: String::new(),
@@ -560,6 +609,9 @@ impl CleanTimes {
                 batching: false,
                 buffer: String::new(),
                 unsynced: 0,
+                dir_unsynced: false,
+                rewrites: 0,
+                rewrite_owed: false,
                 moved_away: BTreeSet::new(),
                 file: None,
                 read_only: true,
@@ -684,7 +736,7 @@ impl CleanTimes {
                 Some(_) => return,
                 // Eviction trims the map, not the file, which may hold an
                 // older time than the file shows now.
-                None => return Self::forget_locked(inner, path),
+                None => return self.forget_locked(inner, path),
             }
         }
         Self::put_locked(inner, path, record);
@@ -698,18 +750,16 @@ impl CleanTimes {
     /// It is not fsynced here: a batch of them is, outside the lock, and
     /// [`Self::sync`] ends a checkout's.
     pub fn forget(&self, path: &str) {
-        Self::forget_locked(self.inner(), path);
+        self.forget_locked(self.inner(), path);
     }
 
-    fn forget_locked(mut inner: MutexGuard<'_, Inner>, path: &str) {
+    fn forget_locked(&self, mut inner: MutexGuard<'_, Inner>, path: &str) {
         let held = inner.records.remove(path).is_some();
         inner.append(&forget_line(path));
         if held {
             inner.unsynced += 1;
         }
-        let sync = inner.take_sync(false);
-        drop(inner);
-        Self::sync_file(sync);
+        self.sync_waiting(inner, false);
     }
 
     /// [`Self::forget`] for a file that ended, unless the record is seen to
@@ -731,7 +781,7 @@ impl CleanTimes {
                 || recorded.is_some_and(|time| record.time != time)
         });
         if !is_of_another {
-            Self::forget_locked(inner, path);
+            self.forget_locked(inner, path);
         }
     }
 
@@ -744,9 +794,7 @@ impl CleanTimes {
         if removed > 0 {
             inner.unsynced += 1;
         }
-        let sync = inner.take_sync(false);
-        drop(inner);
-        Self::sync_file(sync);
+        self.sync_waiting(inner, false);
     }
 
     /// [`Self::forget_tree`] for an entry a rename moves away from `path`:
@@ -814,9 +862,7 @@ impl CleanTimes {
             inner.append(&format!("{}\t-\t/\n", escape(path)));
             inner.unsynced += 1;
         }
-        let sync = inner.take_sync(false);
-        drop(inner);
-        Self::sync_file(sync);
+        self.sync_waiting(inner, false);
     }
 
     /// Starts a batch: until [`Self::sync`], lines are collected and written
@@ -836,16 +882,45 @@ impl CleanTimes {
         let mut inner = self.inner();
         inner.batching = false;
         inner.flush();
-        let sync = inner.take_sync(true);
-        drop(inner);
-        Self::sync_file(sync);
+        self.sync_waiting(inner, true);
     }
 
-    fn sync_file(file: Option<fs::File>) {
+    /// Syncs what waits for it, outside the lock (see [`Inner::take_sync`]):
+    /// the file, and its directory if the sync after a rewrite failed.
+    fn sync_waiting(&self, mut inner: MutexGuard<'_, Inner>, force: bool) {
+        let file = inner.take_sync(force);
+        let due = force || file.is_some();
+        let dir = (due && inner.dir_unsynced)
+            .then(|| inner.path.parent().map(Path::to_owned))
+            .flatten();
+        let rewrites = inner.rewrites;
+        drop(inner);
         if let Some(file) = file
-            && let Err(error) = file.sync_data()
+            && let Err(error) = sync_lines(&file)
         {
             tracing::warn!("cannot sync the file time records: {error}");
+            // The kernel may drop what it could not write, and call the next
+            // sync of this file a success. A new file has it all.
+            let mut inner = self.inner();
+            if inner.rewrites == rewrites && inner.file.is_some() {
+                // Tried again with the next batch if this fails, too.
+                inner.unsynced = inner.unsynced.max(1);
+                inner.rewrite_owed = true;
+                inner.compact();
+            }
+        }
+        let Some(dir) = dir else {
+            return;
+        };
+        if let Err(error) = sync_dir(&dir) {
+            tracing::warn!("cannot sync {}: {error}", dir.display());
+            return;
+        }
+        // Only now: another sync meanwhile must not leave it out. And it says
+        // nothing of a file that a rewrite has put there since.
+        let mut inner = self.inner();
+        if inner.rewrites == rewrites {
+            inner.dir_unsynced = false;
         }
     }
 
@@ -1248,6 +1323,101 @@ mod tests {
         );
     }
 
+    /// The sync that failed is made up for by the next one, once.
+    #[test]
+    fn a_directory_sync_that_failed_is_tried_again() {
+        /// Whether `sync` tries to sync the directory; that try fails.
+        fn tries(store: &CleanTimes) -> bool {
+            FAIL_DIR_SYNC.with(|fail| fail.set(true));
+            store.sync();
+            !FAIL_DIR_SYNC.with(|fail| fail.replace(false))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        assert!(!tries(&store), "nothing was rewritten");
+        FAIL_DIR_SYNC.with(|fail| fail.set(true));
+        for round in 0..=SLACK_FLOOR {
+            store.forget(&format!("untracked{round}"));
+        }
+        assert!(!FAIL_DIR_SYNC.with(std::cell::Cell::get), "no compaction");
+        assert!(tries(&store), "after the compaction's");
+        assert!(tries(&store), "after a retry that failed too");
+        store.sync();
+        assert!(!tries(&store), "after one that worked");
+        drop(store);
+
+        // The rewrite of a start.
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(FILE_NAME))
+            .unwrap();
+        file.write_all(b"torn").unwrap();
+        FAIL_DIR_SYNC.with(|fail| fail.set(true));
+        let store = CleanTimes::open(dir.path());
+        assert!(!FAIL_DIR_SYNC.with(std::cell::Cell::get), "no rewrite");
+        assert!(tries(&store), "after the start's");
+    }
+
+    /// Or the second one would come back while the directory may still get the
+    /// old file after a power loss.
+    #[test]
+    fn a_sync_next_to_one_that_makes_up_for_a_failed_one_syncs_the_directory_too() {
+        for fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = std::sync::Arc::new(CleanTimes::open(dir.path()));
+            store.inner().dir_unsynced = true;
+            let (other, (tell, told)) = (store.clone(), std::sync::mpsc::channel());
+            AT_DIR_SYNC.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let next = std::thread::spawn(move || {
+                        FAIL_DIR_SYNC.with(|fail| fail.set(true));
+                        other.sync();
+                        !FAIL_DIR_SYNC.with(|fail| fail.replace(false))
+                    });
+                    tell.send(next.join().unwrap()).unwrap();
+                }));
+            });
+            FAIL_DIR_SYNC.with(|fail| fail.set(fails));
+            store.sync();
+            assert!(told.recv().unwrap(), "the next one left it out");
+            assert_eq!(store.inner().dir_unsynced, fails);
+        }
+    }
+
+    /// What a sync did for one file says nothing of the next.
+    #[test]
+    fn a_rewrite_during_the_sync_of_its_directory_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(CleanTimes::open(dir.path()));
+        store.inner().dir_unsynced = true;
+        let other = store.clone();
+        AT_DIR_SYNC.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                FAIL_DIR_SYNC.with(|fail| fail.set(true));
+                other.inner().compact();
+            }));
+        });
+        store.sync();
+        assert!(store.inner().dir_unsynced);
+    }
+
+    /// A mount without checkouts syncs only when enough records were dropped.
+    #[test]
+    fn a_directory_sync_that_failed_is_tried_again_with_a_batch_of_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        // So many that no compaction comes in between: it syncs, too.
+        for n in 0..3 * SYNC_BATCH {
+            store.put(&format!("p{n}"), &id(1), false, at(1));
+        }
+        store.inner().dir_unsynced = true;
+        for n in 0..SYNC_BATCH {
+            assert!(store.inner().dir_unsynced, "tried after {n}");
+            store.forget(&format!("p{n}"));
+        }
+        assert!(!store.inner().dir_unsynced, "not tried");
+    }
+
     /// The store's file is replaced by a directory while the store keeps its
     /// append handle, so the compaction's rename fails.
     fn store_whose_compaction_fails(dir: &Path) -> CleanTimes {
@@ -1286,5 +1456,54 @@ mod tests {
             inner.lines,
             inner.records.len()
         );
+    }
+
+    /// The kernel can drop what it failed to write, and call the next sync of
+    /// the same file a success. So only a new file has the tombstones for sure.
+    #[test]
+    fn after_a_sync_of_the_lines_that_failed_the_file_is_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        store.put("q", &id(1), false, at(1));
+        store.forget("p");
+        FAIL_LINE_SYNC.with(|fail| fail.set(true));
+        store.sync();
+        assert!(!FAIL_LINE_SYNC.with(std::cell::Cell::get), "no sync");
+        assert_eq!(store.inner().rewrites, 1);
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        store.put("r", &id(1), false, at(1));
+        let again = CleanTimes::open(dir.path());
+        assert_eq!(
+            ["p", "q", "r"].map(|path| again.get(path, &id(1), false).is_some()),
+            [false, true, true]
+        );
+    }
+
+    /// The same if there is no new file at first, as on a full disk.
+    #[test]
+    fn a_file_whose_lines_failed_to_sync_is_written_anew_as_soon_as_that_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        store.put("p", &id(1), false, at(1));
+        store.put("q", &id(1), false, at(1));
+        store.forget("p");
+        // The rewrite cannot make its temporary file.
+        let temporary = dir.path().join(FILE_NAME).with_extension("tmp");
+        fs::create_dir(&temporary).unwrap();
+        FAIL_LINE_SYNC.with(|fail| fail.set(true));
+        store.sync();
+        assert!(!FAIL_LINE_SYNC.with(std::cell::Cell::get), "no sync");
+        // The kernel would call this one a success.
+        store.sync();
+        assert_eq!(store.inner().rewrites, 0);
+        fs::remove_dir(&temporary).unwrap();
+        store.sync();
+        assert_eq!(store.inner().rewrites, 1);
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        store.sync();
+        assert_eq!(store.inner().rewrites, 1, "once is enough");
     }
 }

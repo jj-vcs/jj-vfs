@@ -529,6 +529,66 @@ fn an_edit_that_was_left_stays_in_the_index() {
     }
 }
 
+/// The ignored file that [`left_by_legacy`] gives several names.
+const NAMES: [&str; 3] = [
+    "target/top.o",
+    "target/debug/top-again.o",
+    "src/deep/top.env",
+];
+
+/// A new size and a new mode in one request, and the index has no room for the
+/// mode. The bytes are the only ones there are, so they must not go first.
+#[test]
+fn a_cut_whose_mode_cannot_be_recorded_changes_no_name_of_the_file() {
+    for size in [0, 2, 20] {
+        // Which of the lines, one for each name, has no room.
+        for room in 0..NAMES.len() {
+            let (cas, root, state) = left_by_legacy();
+            let target = Target::start(&cas, &root, state.path());
+            let before = target.show();
+            let changes = AttrChanges {
+                size: Some(size),
+                perm: Some(0o600),
+                ..Default::default()
+            };
+            let ino = target.ino(NAMES[1]);
+            let set = || wait(target.workspace.setattr(&target.op, ino, None, changes));
+            target.overlay.fail_index_appends_after(room, 1);
+            let refused = set().map(drop).unwrap_err();
+            assert_eq!(refused.errno(), libc::ENOSPC, "{size} {room}");
+            assert_eq!(target.show(), before, "{size} {room}");
+            assert_eq!(same_in_both(&cas, &root, state.path()), before);
+
+            set().unwrap();
+            let after = target.show();
+            for name in NAMES {
+                let shown = &after[name];
+                assert_eq!((shown.3.len() as u64, shown.1), (size, 0o600), "{name}");
+            }
+            assert_eq!(same_in_both(&cas, &root, state.path()), after);
+        }
+    }
+}
+
+/// The other way round: the mode is recorded, and the size is too large for any
+/// file.
+#[test]
+fn a_mode_whose_size_is_refused_changes_no_name_of_the_file() {
+    let (cas, root, state) = left_by_legacy();
+    let target = Target::start(&cas, &root, state.path());
+    let before = target.show();
+    let changes = AttrChanges {
+        size: Some(u64::MAX),
+        perm: Some(0o700),
+        ..Default::default()
+    };
+    let ino = target.ino(NAMES[0]);
+    let set = target.workspace.setattr(&target.op, ino, None, changes);
+    wait(set).map(drop).unwrap_err();
+    assert_eq!(target.show(), before);
+    assert_eq!(same_in_both(&cas, &root, state.path()), before);
+}
+
 /// Each start is cut off somewhere, by a kill or by an error.
 #[test]
 fn a_start_that_ends_early_loses_nothing() {

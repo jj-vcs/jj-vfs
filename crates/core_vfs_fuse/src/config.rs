@@ -109,7 +109,9 @@ pub struct KernelOptions {
     /// there are backing files, whose writes survive that.
     pub writeback_cache: bool,
     /// Fail reads of an aborted connection with `ECONNABORTED` instead of
-    /// `ENODEV` (`FUSE_ABORT_ERROR`). The session ends cleanly either way.
+    /// `ENODEV` (`FUSE_ABORT_ERROR`). The session ends cleanly either way:
+    /// an abort through `/sys/fs/fuse/connections` is not an error of the
+    /// session, with this or without.
     pub abort_error: bool,
     /// Background requests the kernel sends before it blocks callers; its
     /// congestion threshold becomes three quarters of it. `None` keeps the

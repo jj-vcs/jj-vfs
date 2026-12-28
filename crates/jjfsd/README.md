@@ -356,7 +356,7 @@ JJ_VFS_REQUIRE_E2E=1 \
     cargo test -p jjfsd --test acceptance
 ```
 
-It gets `--fuse-threads 1`. A scenario runs up to its first change, or only the
+A scenario runs up to its first change, or only the
 parts without one, and says what it left out; one that is about changes is left
 out whole, and so are the differential runs. Only this value of
 `JJFSD_ACCEPTANCE_IMPL` does that, and every start then checks that the mount

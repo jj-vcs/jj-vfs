@@ -1,0 +1,290 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Start on a state directory that the default `jjfsd` has used, and the other
+//! way round.
+
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::fixture::Tree;
+use crate::fixture::workspace_tree;
+use crate::jjfsd_guard::Jjfsd;
+use crate::subject::Place;
+use crate::subject::Server;
+use crate::subject::Which;
+use crate::subject::can_mount;
+use crate::subject::contents;
+use crate::subject::end;
+use crate::subject::end_default;
+use crate::subject::exit_within;
+use crate::subject::expect_in_use;
+use crate::subject::mounted_source;
+use crate::subject::stop;
+
+/// Expects that ours refuses to start, says `why`, and touches nothing.
+fn expect_refused(place: &Place, server: &Server, why: &str) {
+    let before = contents(&place.state());
+    let mut command = place.command(Which::CoreVfs, server);
+    let mut jjfsd = Jjfsd::spawn(&mut command, &place.mount());
+    let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+    let text = place.log();
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(text.contains(why), "{text}");
+    assert!(!text.contains("does not know that name"), "{text}");
+    assert_eq!(mounted_source(&place.mount()), None);
+    assert_eq!(contents(&place.state()), before);
+}
+
+/// The directories in `state` whose names start with `lost-`.
+fn lost(state: &Path) -> Vec<PathBuf> {
+    fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap();
+            name.to_str().unwrap().starts_with("lost-")
+        })
+        .collect()
+}
+
+#[test]
+fn after_a_clean_stop_of_jjfsd_it_starts_and_shows_the_same_times() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let times = || {
+        ["a.txt", "src", "src/lib.rs", "link"].map(|name| {
+            let stat = fs::symlink_metadata(place.mount().join(name)).unwrap();
+            stat.modified().unwrap()
+        })
+    };
+    let legacy = place.start(Which::Legacy, &server);
+    let shown = times();
+    end_default(legacy);
+
+    let state = || {
+        let mut state = contents(&place.state());
+        state.remove(&place.state().join("clean-times"));
+        state
+    };
+    let before = state();
+    let new = || {
+        let path = place.mount().join("src/main.rs");
+        fs::metadata(path).unwrap().modified().unwrap()
+    };
+    let core = place.start(Which::CoreVfs, &server);
+    assert_eq!(times(), shown);
+    // A file that the first one never showed.
+    let first = new();
+    stop(core);
+    // It keeps times, and nothing else.
+    assert_eq!(state(), before);
+
+    let core = place.start(Which::CoreVfs, &server);
+    assert_eq!(new(), first);
+    stop(core);
+    let legacy = place.start(Which::Legacy, &server);
+    assert_eq!(times(), shown);
+    assert_eq!(new(), first);
+    end_default(legacy);
+    assert!(lost(&place.state()).is_empty());
+}
+
+/// `make` compares times, so a file that changed must never look older than it
+/// did in between, whichever jjfsd showed it.
+#[test]
+fn a_file_that_changed_under_ours_does_not_show_its_older_time_again() {
+    if !can_mount() {
+        return;
+    }
+    let old = Server::new(&Tree::new().file("a.txt", "one"));
+    let new = Server::new(&Tree::new().file("a.txt", "two"));
+    let place = Place::new();
+    let shown = [
+        (Which::Legacy, &old),
+        (Which::CoreVfs, &new),
+        (Which::Legacy, &old),
+    ]
+    .map(|(which, server)| {
+        let jjfsd = place.start(which, server);
+        let stat = fs::metadata(place.mount().join("a.txt")).unwrap();
+        end(which, jjfsd);
+        stat.modified().unwrap()
+    });
+    assert!(shown[0] < shown[1] && shown[1] < shown[2], "{shown:?}");
+}
+
+/// The refusal says where the bytes are and what the default jjfsd does with
+/// them. Do what it says, and find them there.
+#[test]
+fn unsaved_changes_of_a_killed_jjfsd_are_refused_and_can_still_be_saved() {
+    if !can_mount() {
+        return;
+    }
+    for (what, name, bytes) in [
+        ("a new file", "new", "new"),
+        ("a changed file", "a.txt", "changed"),
+        ("an empty new file", "new", ""),
+    ] {
+        let server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let mut legacy = place.start(Which::Legacy, &server);
+        fs::write(place.mount().join(name), bytes).unwrap();
+        legacy.kill().unwrap();
+        // The guard removes the dead mount.
+        drop(legacy);
+
+        eprintln!("after {what}");
+        expect_refused(&place, &server, "unsaved changes");
+        let staging = place.state().join("staging");
+        assert!(place.log().contains(staging.to_str().unwrap()));
+        assert!(place.log().contains("lost-<seconds>"));
+        assert!(!place.log().contains("shows them: start it"));
+        end_default(place.start(Which::Legacy, &server));
+
+        let lost = lost(&place.state());
+        let [lost] = &lost[..] else {
+            panic!("{what}: {lost:?}")
+        };
+        let origins = fs::read_to_string(lost.join("origins")).unwrap();
+        let mut fields = origins.trim_end().split('\t');
+        let kept = fields.next().unwrap();
+        assert_eq!(fields.next_back(), Some(name), "{what}: {origins}");
+        // A file that nobody wrote to has no bytes file.
+        let found = fs::read_to_string(lost.join(kept));
+        assert!(found.is_ok() || bytes.is_empty(), "{what}: {found:?}");
+        assert_eq!(found.unwrap_or_default(), bytes);
+
+        // Ours starts then, and does not keep quiet about them.
+        assert!(!place.log().contains("copy back by hand what you need"));
+        let core = place.start(Which::CoreVfs, &server);
+        let shown = fs::read(place.mount().join("a.txt")).unwrap();
+        assert_eq!(shown, b"alpha");
+        assert!(place.log().contains(lost.to_str().unwrap()));
+        assert!(place.log().contains("copy back by hand what you need"));
+        stop(core);
+    }
+}
+
+/// A deletion that no snapshot has seen leaves no trace if jjfsd is killed. The
+/// default jjfsd shows the file again after a restart, too, so ours hides
+/// nothing that it would show.
+#[test]
+fn a_lost_deletion_is_shown_as_the_default_jjfsd_shows_it() {
+    if !can_mount() {
+        return;
+    }
+    let changes: [fn(&Path); 2] = [
+        |mount| fs::remove_file(mount.join("a.txt")).unwrap(),
+        |mount| fs::rename(mount.join("a.txt"), mount.join("b.txt")).unwrap(),
+    ];
+    for change in changes {
+        let server = Server::new(&workspace_tree());
+        let place = Place::new();
+        let mut legacy = place.start(Which::Legacy, &server);
+        change(&place.mount());
+        legacy.kill().unwrap();
+        drop(legacy);
+        let shown = [Which::CoreVfs, Which::Legacy].map(|which| {
+            let jjfsd = place.start(which, &server);
+            let names = ["a.txt", "b.txt"].map(|name| place.mount().join(name).exists());
+            end(which, jjfsd);
+            names
+        });
+        assert_eq!(shown[0], shown[1]);
+        assert_eq!(shown[0], [true, false]);
+    }
+}
+
+#[test]
+fn ignored_files_are_refused_and_kept() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let output = place.mount().join("target/out");
+    let legacy = place.start(Which::Legacy, &server);
+    fs::create_dir(place.mount().join("target")).unwrap();
+    fs::write(&output, "built").unwrap();
+    end_default(legacy);
+
+    expect_refused(
+        &place,
+        &server,
+        "shows them: start it with the same arguments",
+    );
+    assert!(!place.log().contains("lost-"), "{}", place.log());
+    let legacy = place.start(Which::Legacy, &server);
+    assert_eq!(fs::read(&output).unwrap(), b"built");
+    end_default(legacy);
+}
+
+#[test]
+fn a_state_directory_in_use_is_refused_both_ways() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    for (first, second) in [
+        (Which::Legacy, Which::CoreVfs),
+        (Which::CoreVfs, Which::Legacy),
+    ] {
+        let place = Place::new();
+        let running = place.start(first, &server);
+        expect_in_use(second, &server, &place.state());
+        assert_eq!(fs::read(place.mount().join("a.txt")).unwrap(), b"alpha");
+        end(first, running);
+    }
+}
+
+#[test]
+fn nothing_is_mounted_before_the_settings() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let replies = &server.daemon.fake.settings_replies;
+    let other = crate::grpc_common::SettingsReply::version("0.0.1");
+    replies.lock().unwrap().push_back(other);
+    let mut command = place.command(Which::CoreVfs, &server);
+    let mut jjfsd = Jjfsd::spawn(&mut command, &place.mount());
+    let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(1));
+    assert!(place.log().contains("0.0.1"), "{}", place.log());
+    assert!(!place.log().contains("mounted"), "{}", place.log());
+}
+
+/// Whatever fails at the first attach ends the start, instead of a process that
+/// tries again without end and serves nothing.
+#[test]
+fn a_control_stream_that_never_attaches_ends_the_start() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    *server.daemon.fake.control_fail.lock().unwrap() = Some(tonic::Code::Unavailable);
+    let place = Place::new();
+    let mut command = place.command(Which::CoreVfs, &server);
+    let mut jjfsd = Jjfsd::spawn(&mut command, &place.mount());
+    let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(1));
+    assert!(!place.log().contains("mounted"), "{}", place.log());
+}

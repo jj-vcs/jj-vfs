@@ -1,0 +1,209 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! What `core_vfs_fuse` asks of a file system, answered by jjfsd's
+//! [`Workspace`].
+//!
+//! * **The only place where the two meet.** jjfsd's library knows no transport,
+//!   and the FUSE crate knows no jj-daemon.
+//! * **Kinds of waits map one to one** ([`wait_of`]), so a stuck large file
+//!   takes no thread from a listing or a small file.
+//! * **The end of the connection** ends every wait, also one that starts later
+//!   (see [`Workspace::cancel_pending`]). The session drops the file system
+//!   when it is over, and that tells the binary.
+
+use std::convert::identity;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::sync::Arc;
+
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::op_context::OpContext;
+use core_vfs::core_vfs::types::FileHandle;
+use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::vfs_core::AttrResult;
+use core_vfs::core_vfs::vfs_core::LookupResult;
+use core_vfs_fuse::Answer;
+use core_vfs_fuse::DirectoryEntry;
+use core_vfs_fuse::ReadOperations;
+use core_vfs_fuse::Wait;
+use jjfsd::core_backends::PendingKind;
+use jjfsd::core_backends::Reply;
+use jjfsd::core_backends::Workspace;
+use tokio::sync::oneshot;
+
+/// The most entries a listing answers with at a time. More than fit in the
+/// kernel's usual buffer, so none are read for nothing twice.
+const LISTED: usize = 256;
+
+/// A workspace behind a FUSE session.
+pub struct MountedWorkspace {
+    workspace: Arc<Workspace>,
+    /// Closed by dropping it.
+    _in_use: oneshot::Sender<()>,
+}
+
+impl MountedWorkspace {
+    /// The receiver ends, with an error, when the session is over.
+    pub fn new(workspace: Arc<Workspace>) -> (Self, oneshot::Receiver<()>) {
+        let (in_use, over) = oneshot::channel();
+        let mounted = Self {
+            workspace,
+            _in_use: in_use,
+        };
+        (mounted, over)
+    }
+}
+
+fn wait_of(kind: PendingKind) -> Wait {
+    match kind {
+        PendingKind::Short => Wait::Short,
+        PendingKind::Listing => Wait::Listing,
+        PendingKind::SmallContent => Wait::SmallContent,
+        PendingKind::LargeContent => Wait::LargeContent,
+    }
+}
+
+/// The answer with the result as the session wants it.
+fn answer<T: 'static, U: 'static>(reply: Reply<T>, convert: fn(T) -> U) -> Answer<U> {
+    match reply {
+        Reply::Ready(result) => Answer::Ready(result.map(convert)),
+        Reply::Pending(pending) => {
+            Answer::pending(wait_of(pending.kind()), move || pending.run().map(convert))
+        }
+    }
+}
+
+impl ReadOperations for MountedWorkspace {
+    fn lookup(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<LookupResult> {
+        answer(self.workspace.lookup(op, parent, name), identity)
+    }
+
+    fn getattr(&self, op: &OpContext, ino: InodeId) -> Answer<AttrResult> {
+        answer(self.workspace.getattr(op, ino), identity)
+    }
+
+    fn readlink(&self, op: &OpContext, ino: InodeId) -> Answer<OsString> {
+        answer(self.workspace.readlink(op, ino), identity)
+    }
+
+    fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<FileHandle> {
+        self.workspace.open(op, ino, flags).map(|opened| opened.fh)
+    }
+
+    fn read(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> Answer<Vec<u8>> {
+        answer(self.workspace.read(op, ino, fh, offset, size), identity)
+    }
+
+    fn release(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+        self.workspace.release(op, ino, fh)
+    }
+
+    fn opendir(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
+        answer(self.workspace.opendir(op, ino, flags), |opened| {
+            opened.directory_handle
+        })
+    }
+
+    fn readdir(
+        &self,
+        op: &OpContext,
+        ino: InodeId,
+        fh: FileHandle,
+        offset: u64,
+    ) -> Answer<Vec<DirectoryEntry>> {
+        let listed = self.workspace.readdir(op, ino, fh, offset, LISTED);
+        answer(listed, |entries| {
+            entries
+                .into_iter()
+                .map(|entry| DirectoryEntry {
+                    ino: entry.ino,
+                    next_offset: entry.offset,
+                    kind: entry.kind,
+                    name: entry.name,
+                })
+                .collect()
+        })
+    }
+
+    fn releasedir(&self, op: &OpContext, ino: InodeId, fh: FileHandle) -> VfsResult<()> {
+        self.workspace.releasedir(op, ino, fh)
+    }
+
+    fn connection_ended(&self) {
+        self.workspace.cancel_pending();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core_vfs::core_vfs::user_context::UserContext;
+    use jjfsd::cas::TreeEntry;
+    use jjfsd::cas::TreeEntryKind;
+    use jjfsd::cas::WorkspaceRef;
+    use jjfsd::core_backends::CommittedTree;
+    use jjfsd::fake_cas::FakeCas;
+
+    use super::*;
+
+    /// On a mount a handle that stays shows as nothing but memory.
+    #[test]
+    fn a_released_handle_is_gone() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cas = Arc::new(FakeCas::new());
+        let file = TreeEntry {
+            name: "a".to_owned(),
+            kind: TreeEntryKind::File {
+                file_id: cas.insert_file(b"alpha"),
+                executable: false,
+                size: Some(5),
+            },
+        };
+        let owner = UserContext::new(1, 1);
+        let tree = CommittedTree {
+            root: cas.insert_tree(vec![file]),
+            cas,
+            workspace: WorkspaceRef::new("repo", "ws"),
+            marker: None,
+            times: None,
+            owner,
+        };
+        let (mounted, _over) = MountedWorkspace::new(tree.open(runtime.handle()).unwrap());
+        let op = OpContext::new(owner);
+        let flags = OpenFlags::new(libc::O_RDONLY);
+        let found = mounted.lookup(&op, InodeId::ROOT, "a".as_ref()).wait();
+        let LookupResult::Found(found) = found.unwrap() else {
+            panic!("not there");
+        };
+        let ino = found.attr.ino;
+
+        let [first, second] = [(); 2].map(|()| mounted.open(&op, ino, flags).unwrap());
+        let read = |fh| mounted.read(&op, ino, fh, 0, 10).wait();
+        mounted.release(&op, ino, first).unwrap();
+        assert_eq!(read(first).unwrap_err().errno(), libc::EBADF);
+        assert_eq!(read(second).unwrap(), b"alpha");
+        let again = mounted.release(&op, ino, first).unwrap_err();
+        assert_eq!(again.errno(), libc::EBADF);
+        mounted.release(&op, ino, second).unwrap();
+        assert_eq!(read(second).unwrap_err().errno(), libc::EBADF);
+    }
+}

@@ -1957,6 +1957,36 @@ fn a_claimed_name_keeps_the_bytes_that_a_checkout_takes_from_another_name() {
     }
 }
 
+/// The tree takes the place of the last name of a file, which waits, and just
+/// then nobody can look at its bytes. They are not gone, and `origins` has to
+/// say where they were.
+#[test]
+fn bytes_of_a_waiting_name_that_cannot_be_looked_at_keep_their_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (m, _root) = restart_with_a_waiting_name();
+    m.unlink("target/a.o");
+    let tree = tree_with_src_x(&m);
+    let generation = m.env.overlay.current_generation();
+    let data = m.env.state_dir.path().join("overlay/data");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    let checkout = m.handler().checkout(&tree, Some(generation));
+    set_mode(0o700);
+    checkout.unwrap();
+    assert_eq!(data_files(&m), [b"object".to_vec()], "{}", index(&m));
+    // The next start moves them.
+    let m = m.restart(tree);
+    assert_eq!(m.read("src/x.o"), b"tracked");
+    assert_eq!(bytes_set_aside(&m), [b"object".to_vec()]);
+    assert!(origins(&m).contains(&"src/x.o".to_owned()));
+}
+
 /// The place of a waiting name is taken just when a checkout has seen that the
 /// file has that name left, and before the record of the other name is gone.
 /// Neither may leave the bytes to the other.

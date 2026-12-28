@@ -660,3 +660,40 @@ fn a_file_that_gives_way_keeps_its_record_if_its_bytes_cannot_be_looked_at() {
     let found = findable(&m);
     assert!(found.contains("record \"x.o\""), "{found}");
 }
+
+/// The record of such a file goes when the user makes another one at its name.
+/// Then nothing but the checkout knows that the bytes are not to be deleted
+/// with the last handle.
+#[test]
+fn bytes_that_could_not_be_looked_at_outlive_their_record_and_the_last_handle() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (m, _root, cas) = mount("*.o\n");
+    m.write("x.o", b"bytes");
+    let (ino, fh) = m.open_write("x.o");
+    let generation = m.handler().snapshot().unwrap().snapshot_gen;
+    let inside = cas.insert_tree(vec![file("f", cas.insert_file(b"committed"))]);
+    let taken = vec![write_support_dirs::tree("x.o", inside)];
+    let taken = tree_of(&cas, "*.o\n", taken);
+    let data = m.env.state_dir.path().join("overlay/data");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    let checkout = m.handler().checkout(&taken, Some(generation));
+    set_mode(0o700);
+    checkout.unwrap();
+    m.unlink("x.o/f");
+    m.rmdir("x.o").unwrap();
+    m.write("x.o", b"another");
+    m.fs.release(write_support::owner(), ino, fh).unwrap();
+    m.handler().snapshot().unwrap();
+    let files = std::fs::read_dir(&data).unwrap();
+    let files = files.map(|file| std::fs::read(file.unwrap().path()).unwrap());
+    let mut files: Vec<_> = files.collect();
+    files.sort();
+    assert_eq!(files, [b"another".to_vec(), b"bytes".to_vec()]);
+}

@@ -1,0 +1,101 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! jjfsd's node backends for the `core_vfs` dispatcher.
+//!
+//! * **Not used by the daemon yet.** The legacy backends in [`crate::backends`]
+//!   serve every mount. A mount uses one dispatcher for its whole life.
+//! * **No transport types.** Nothing here knows `fuser`, the kernel or the
+//!   legacy dispatcher, so another transport can serve the same backends.
+//! * **Ownership.** `core_vfs`'s inode store owns the inodes and is the only
+//!   judge of which exist. A backend owns the state of its node.
+//!   [`InodeStates`] finds that state by inode number and owns neither.
+//! * **Backends never wait.** The core holds the inode lock across every
+//!   backend call. A backend that lacks something of jj-daemon's fails at once
+//!   with `Aborted` and says what it lacks (`NotLocal`). [`Workspace`], the way
+//!   in for every transport, fetches that with no lock held and calls the core
+//!   again.
+//! * **Lock order:** inodes by ascending number, then the state of one node.
+//!   The store's shard locks and the lock of [`InodeStates`] are taken for one
+//!   map access each: the first may be held when the second is taken, never the
+//!   other way round. Under a node's state lock there is no I/O, no call to
+//!   jj-daemon, no other lock and no call into the core.
+
+mod file;
+mod inode_states;
+mod symlink;
+#[cfg(test)]
+mod test_support;
+mod workspace;
+
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsErrorKind;
+use core_vfs::core_vfs::types::InodeId;
+pub use file::FileState;
+pub use file::TreeFile;
+pub use inode_states::InodeStates;
+pub use inode_states::StagedNode;
+pub use symlink::SymlinkState;
+pub use symlink::TreeSymlink;
+pub use workspace::ObjectSource;
+pub use workspace::Pending;
+pub use workspace::Reply;
+pub use workspace::Workspace;
+
+/// What a backend lacks: the source of the `Aborted` error it fails with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotLocal {
+    ino: InodeId,
+    missing: Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Missing {
+    /// The size of a file whose tree entry does not say it.
+    Size,
+    /// The target of a symlink whose tree entry does not say it.
+    Target,
+    /// Bytes of a file.
+    Content,
+}
+
+impl NotLocal {
+    /// The error of a backend that was asked for something jjfsd has to fetch
+    /// from jj-daemon first: `Aborted`, which no fetch fails with, and errno
+    /// `EIO`.
+    fn error(ino: InodeId, missing: Missing, origin_path: &str) -> VfsError {
+        VfsError::aborted(format!("{missing:?} of {origin_path} is not fetched yet"))
+            .with_source(Self { ino, missing })
+    }
+
+    /// What the backend that failed with `error` lacks, if that is why.
+    fn of(error: &VfsError) -> Option<Self> {
+        if error.kind() != VfsErrorKind::Aborted {
+            return None;
+        }
+        error.source_arc()?.downcast_ref().copied()
+    }
+}
+
+impl std::fmt::Display for NotLocal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "inode {} lacks {:?}", self.ino, self.missing)
+    }
+}
+
+impl std::error::Error for NotLocal {}
+
+fn read_only() -> VfsError {
+    VfsError::from_errno(libc::EROFS)
+}

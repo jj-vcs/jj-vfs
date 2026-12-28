@@ -39,6 +39,9 @@
 //!   tokio runtime; `Control` handlers run on tokio and move to
 //!   `spawn_blocking` before they touch inodes. No lock is held across a call
 //!   that waits on jj-daemon's command flow.
+//! * **Two dispatchers.** The daemon runs on `core_vfs_reimpl` with `backends`.
+//!   `core_backends` holds the backends for `core_vfs`, which nothing mounts
+//!   yet.
 //!
 //! Module owners: `cas`, `fake_cas` and the types in `control` are
 //! contracts; `cas_grpc` and `control` are A4; `marker`, `cli` and the binary
@@ -56,6 +59,7 @@ pub mod clean_times;
 pub mod cli;
 pub mod content;
 pub mod control;
+pub mod core_backends;
 pub mod fake_cas;
 pub mod ignore;
 pub mod manifest;

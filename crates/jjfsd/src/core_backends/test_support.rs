@@ -1,0 +1,351 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A workspace over a fake jj-daemon, for the unit tests here.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::SystemTime;
+
+use async_trait::async_trait;
+use core_vfs::core_vfs::backends::InMemoryDirectoryBackend;
+use core_vfs::core_vfs::clock::Clock;
+use core_vfs::core_vfs::clock::RealClock;
+use core_vfs::core_vfs::error::VfsResult;
+use core_vfs::core_vfs::extensions::Extensions;
+use core_vfs::core_vfs::fs_observer::FsObservers;
+use core_vfs::core_vfs::inode::Inode;
+use core_vfs::core_vfs::inode::InodeKind;
+use core_vfs::core_vfs::inode_id_allocator::SequentialInodeIdAllocator;
+use core_vfs::core_vfs::inode_store::InodeStore;
+use core_vfs::core_vfs::op_context::OpContext;
+use core_vfs::core_vfs::types::FileType;
+use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::user_context::UserContext;
+use core_vfs::core_vfs::vfs_core::VfsCore;
+use tokio::io::AsyncRead;
+use tokio::sync::watch;
+
+use super::*;
+use crate::cas::CasClient;
+use crate::cas::FileId;
+use crate::cas::HelloInfo;
+use crate::cas::SymlinkId;
+use crate::cas::TreeId;
+use crate::cas::TreePage;
+use crate::cas::WorkspaceInfo;
+use crate::cas::WorkspaceRef;
+use crate::fake_cas::FakeCas;
+use crate::fake_cas::Rpc;
+
+/// Far longer than anything takes that does not wait for a held call.
+const SOON: Duration = Duration::from_secs(20);
+
+type Hook = Arc<dyn Fn() + Send + Sync>;
+type Which = Box<dyn Fn(Rpc, &str) -> bool + Send + Sync>;
+
+/// `FakeCas`, with something that happens between the moment jj-daemon has its
+/// answer and the moment jjfsd gets it.
+pub struct Daemon {
+    pub fake: FakeCas,
+    meanwhile: Mutex<Option<Hook>>,
+    held: Mutex<Option<Held>>,
+}
+
+impl Daemon {
+    /// Runs `hook` in every later call that fetches an object, on the thread
+    /// that waits for it.
+    pub fn meanwhile(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.meanwhile.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    pub fn nothing_meanwhile(&self) {
+        *self.meanwhile.lock().unwrap() = None;
+    }
+
+    /// Holds each later call that `which` picks, until the [`Hold`] goes.
+    pub fn hold(&self, which: impl Fn(Rpc, &str) -> bool + Send + Sync + 'static) -> Hold {
+        let (arrives, arrived) = mpsc::channel();
+        let (open, opened) = watch::channel(());
+        *self.held.lock().unwrap() = Some(Held {
+            which: Box::new(which),
+            arrives,
+            opened,
+        });
+        Hold {
+            arrived,
+            _open: open,
+        }
+    }
+
+    async fn before(&self, rpc: Rpc, path: &str) {
+        let mut opened = match &*self.held.lock().unwrap() {
+            Some(held) if (held.which)(rpc, path) => {
+                let _ = held.arrives.send(());
+                held.opened.clone()
+            }
+            _ => return,
+        };
+        // An error: the sender is gone.
+        let _ = opened.changed().await;
+    }
+
+    fn after<T>(&self, answer: T) -> T {
+        let hook = self.meanwhile.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        answer
+    }
+}
+
+/// What a [`Daemon`] knows of a [`Hold`].
+struct Held {
+    which: Which,
+    arrives: mpsc::Sender<()>,
+    opened: watch::Receiver<()>,
+}
+
+/// Calls that do not come back.
+pub struct Hold {
+    arrived: mpsc::Receiver<()>,
+    _open: watch::Sender<()>,
+}
+
+impl Hold {
+    /// Waits until `count` more calls are held.
+    pub fn wait_for(&self, count: usize) {
+        for _ in 0..count {
+            self.arrived.recv_timeout(SOON).unwrap();
+        }
+    }
+}
+
+#[async_trait]
+impl CasClient for Daemon {
+    async fn hello(&self) -> VfsResult<HelloInfo> {
+        self.fake.hello().await
+    }
+
+    async fn list_workspaces(&self) -> VfsResult<Vec<WorkspaceInfo>> {
+        self.fake.list_workspaces().await
+    }
+
+    async fn read_tree(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        id: &TreeId,
+        token: &str,
+        size: u32,
+    ) -> VfsResult<TreePage> {
+        self.before(Rpc::ReadTree, path).await;
+        self.after(self.fake.read_tree(workspace, path, id, token, size).await)
+    }
+
+    async fn stat_file(&self, workspace: &WorkspaceRef, path: &str, id: &FileId) -> VfsResult<u64> {
+        self.before(Rpc::StatFile, path).await;
+        self.after(self.fake.stat_file(workspace, path, id).await)
+    }
+
+    async fn read_file(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+    ) -> VfsResult<Vec<u8>> {
+        self.before(Rpc::ReadFile, path).await;
+        let read = self.fake.read_file(workspace, path, id, offset, length);
+        self.after(read.await)
+    }
+
+    async fn write_file(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        length: Option<u64>,
+        content: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> VfsResult<FileId> {
+        self.fake.write_file(workspace, path, length, content).await
+    }
+
+    async fn open_content(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        id: &FileId,
+        size: u64,
+    ) -> VfsResult<Option<std::fs::File>> {
+        self.before(Rpc::OpenContent, path).await;
+        self.after(self.fake.open_content(workspace, path, id, size).await)
+    }
+
+    async fn read_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        id: &SymlinkId,
+    ) -> VfsResult<String> {
+        self.before(Rpc::ReadSymlink, path).await;
+        self.after(self.fake.read_symlink(workspace, path, id).await)
+    }
+
+    async fn write_symlink(
+        &self,
+        workspace: &WorkspaceRef,
+        path: &str,
+        target: &str,
+    ) -> VfsResult<SymlinkId> {
+        self.fake.write_symlink(workspace, path, target).await
+    }
+}
+
+/// A workspace with an empty root directory in memory.
+pub struct Fixture {
+    pub daemon: Arc<Daemon>,
+    pub workspace: Arc<Workspace>,
+    pub states: Arc<InodeStates>,
+    pub store: Arc<InodeStore>,
+    pub op: OpContext,
+    pub runtime: tokio::runtime::Runtime,
+}
+
+pub fn fixture() -> Fixture {
+    fixture_at(Arc::new(RealClock))
+}
+
+pub fn fixture_at(clock: Arc<dyn Clock>) -> Fixture {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let op = OpContext::new(UserContext::new(1000, 1000));
+    let store = Arc::new(InodeStore::new(SequentialInodeIdAllocator::new()));
+    let root = InMemoryDirectoryBackend::new(InodeId::ROOT, 0o755, SystemTime::UNIX_EPOCH);
+    store.store_inode(Inode::new(
+        &op.user,
+        InodeId::ROOT,
+        Vec::new(),
+        InodeKind::Directory {
+            backend: Box::new(root),
+        },
+        FileType::Directory,
+    ));
+    let daemon = Arc::new(Daemon {
+        fake: FakeCas::new(),
+        meanwhile: Mutex::default(),
+        held: Mutex::default(),
+    });
+    let core = VfsCore::new(
+        runtime.handle().clone(),
+        clock,
+        store.clone(),
+        Arc::new(Extensions::empty()),
+        Arc::new(FsObservers::empty()),
+    );
+    let states = InodeStates::new(store.clone());
+    let source = ObjectSource::new(
+        daemon.clone(),
+        WorkspaceRef::new("repo", "ws"),
+        runtime.handle().clone(),
+    );
+    Fixture {
+        daemon,
+        workspace: Workspace::new(core, states.clone(), source),
+        states,
+        store,
+        op,
+        runtime,
+    }
+}
+
+impl Fixture {
+    /// Names a published node in the root.
+    fn name(&self, name: &str, ino: InodeId, kind: FileType) {
+        let clock = RealClock;
+        let extensions = Extensions::empty();
+        let context = core_vfs::core_vfs::fs_context::FsContext {
+            user_context: self.op.user,
+            origin: self.op.origin,
+            inode_store: &self.store,
+            clock: &clock,
+            extensions: &extensions,
+            rt: self.runtime.handle(),
+        };
+        let root = self.store.get_inode(InodeId::ROOT).unwrap();
+        let mut root = root.lock().unwrap();
+        let root = root.try_as_dir_mut().unwrap();
+        root.add_child(&context, name.into(), ino, kind).unwrap();
+    }
+
+    pub fn add_file(&self, file: TreeFile) -> InodeId {
+        let name = file.origin_path.clone();
+        let staged = self.states.stage_file(InodeId::ROOT, file).unwrap();
+        let ino = staged.publish(&self.op.user);
+        self.name(&name, ino, FileType::RegularFile);
+        ino
+    }
+
+    pub fn add_symlink(&self, symlink: TreeSymlink) -> InodeId {
+        let name = symlink.origin_path.clone();
+        let staged = self.states.stage_symlink(InodeId::ROOT, symlink).unwrap();
+        let ino = staged.publish(&self.op.user);
+        self.name(&name, ino, FileType::Symlink);
+        ino
+    }
+
+    /// The tree entry of a file with `content`, whose size it says or not.
+    pub fn tree_file(&self, name: &str, content: &[u8], sized: bool) -> TreeFile {
+        TreeFile {
+            file_id: self.daemon.fake.insert_file(content),
+            origin_path: name.to_owned(),
+            executable: false,
+            size: sized.then_some(content.len() as u64),
+        }
+    }
+}
+
+/// The answer of an operation that must not wait.
+pub fn ready<T>(reply: Reply<T>) -> VfsResult<T> {
+    match reply {
+        Reply::Ready(result) => result,
+        Reply::Pending(_) => panic!("the operation wants to wait"),
+    }
+}
+
+/// Runs an operation on a thread of its own.
+pub fn start<T: Send + 'static>(pending: Pending<T>) -> mpsc::Receiver<VfsResult<T>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(pending.run()));
+    receiver
+}
+
+/// The result of an operation that no held call may delay.
+pub fn soon<T>(started: &mpsc::Receiver<VfsResult<T>>) -> VfsResult<T> {
+    let result = started.recv_timeout(SOON);
+    result.expect("the operation waits for something else")
+}
+
+/// An operation that must have to wait.
+pub fn pending<T>(reply: Reply<T>) -> Pending<T> {
+    match reply {
+        Reply::Ready(_) => panic!("the operation did not have to wait"),
+        Reply::Pending(pending) => pending,
+    }
+}

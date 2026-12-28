@@ -35,6 +35,7 @@ fn ignored_files() {
         let tree = workspace_tree();
         let options = StartOptions {
             excludes: vec![("global excludes".to_owned(), "*.log\n".to_owned())],
+            ..StartOptions::default()
         };
         let mut subject = Subject::start_with(implementation, &tree, &options);
         let baseline = subject

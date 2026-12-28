@@ -37,10 +37,6 @@
 # differential tests go below the new directory unless JJFSD_DIFF_OUT says
 # where: root must not write into the target directory, where later runs of the
 # calling user could not replace its files.
-#
-# Known failure: as root a stop can end with status 1, EBUSY and the mount left
-# behind (seen in the differential tests). An ordinary user's unmount falls back
-# to a lazy one, root's does not.
 
 set -eu
 

@@ -149,6 +149,8 @@ struct Inner {
     /// Open for append; `None` when it could not be opened (times then stay
     /// in memory only).
     file: Option<fs::File>,
+    /// Nothing is ever written, not even by a compaction.
+    read_only: bool,
 }
 
 impl Inner {
@@ -190,6 +192,9 @@ impl Inner {
     }
 
     fn append(&mut self, text: &str) {
+        if self.read_only {
+            return;
+        }
         if self.batching {
             self.buffer.push_str(text);
             if self.buffer.len() >= BATCH_BYTES {
@@ -532,6 +537,32 @@ impl CleanTimes {
                 batching: false,
                 buffer: String::new(),
                 file,
+                read_only: false,
+            }),
+        }
+    }
+
+    /// The store under `state_dir` for a mount that must not change the state
+    /// directory: it shows the recorded times, and keeps the times that it
+    /// shows first in memory only.
+    ///
+    /// So the invariant of the module docs does not hold across it: a path that
+    /// had other content for a while, seen by such a mount alone, can show its
+    /// older time again under the next jjfsd.
+    pub fn open_read_only(state_dir: &Path) -> Self {
+        let path = state_dir.join(FILE_NAME);
+        let (records, lines, _) = load(&path);
+        Self {
+            inner: Mutex::new(Inner {
+                records,
+                path,
+                lines,
+                batching: false,
+                buffer: String::new(),
+                unsynced: 0,
+                moved_away: BTreeSet::new(),
+                file: None,
+                read_only: true,
             }),
         }
     }

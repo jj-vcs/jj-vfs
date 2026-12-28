@@ -286,6 +286,20 @@ impl InodeStates {
         Ok(())
     }
 
+    /// Forgets the stored times below the directory `path` of the names that
+    /// are not among `names`, all that its tree has. If one comes back with
+    /// another tree, it must not show the time from before. Appends to a file,
+    /// so call it with no lock held.
+    pub(super) fn forget_other_times<'a>(
+        &self,
+        path: &str,
+        names: impl Iterator<Item = &'a String>,
+    ) {
+        if let Some(times) = &self.times {
+            times.retain_children(path, &names.cloned().collect());
+        }
+    }
+
     /// Takes a number for a node below `parent`. Fails if the store's
     /// allocator hands out one that is reserved or in use: publishing under it
     /// would replace an inode, with whatever it holds.

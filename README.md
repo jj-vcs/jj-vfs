@@ -187,6 +187,10 @@ Detailed architectural principles are guided by high-level goals:
 * **[Design](docs/design.md):** Target architecture, terminology, key design decisions.
 * **[Core VFS Overview](crates/core_vfs_reimpl/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
 
+The proposed jjfsd migration covers [filesystem contracts](docs/vfs-contracts.md),
+[transport and workspace integration](docs/vfs-integration.md) and
+[using the core_vfs API](docs/vfs-core-policy.md).
+
 Project and contributor guides:
 
 * **[Contributing](docs/contributing.md)**

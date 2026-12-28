@@ -28,9 +28,10 @@
 //!   [`WriteOperations::fsync`] and [`WriteOperations::fsyncdir`] have no
 //!   default: a success from here would promise what the file system never
 //!   heard of.
-//! * **An `ENOSYS` of the file system never reaches the kernel**, which would
-//!   not send that operation again. The program gets `EIO` for an `open` or a
-//!   sync, and `EOPNOTSUPP` for any other change.
+//! * **An `ENOSYS` for an `open`, a sync or a change never reaches the
+//!   kernel**, which would not send that operation again. The program gets
+//!   `EIO` for an `open` or a sync, and `EOPNOTSUPP` for a change. One for any
+//!   other request is passed on.
 //! * **A change without an answer is open.** If the connection ends first, the
 //!   program gets an error, whether the change was made or not. One that had
 //!   not started is never made.

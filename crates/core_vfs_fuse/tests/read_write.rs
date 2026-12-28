@@ -877,6 +877,8 @@ fn a_change_that_panics_fails_and_nothing_else_does() {
     });
     let path = at.path.join("f");
     let new = at.path.join("new");
+    // Asked for now, as nothing may answer later.
+    let device = fs::metadata(&at.path).unwrap().dev();
     for waits in [false, true] {
         for op in ["write", "create", "mkdir", "unlink"] {
             fs.update(|watch| watch.panics = Some((op, waits)));
@@ -896,7 +898,12 @@ fn a_change_that_panics_fails_and_nothing_else_does() {
                 let _ = answer.send(failed);
             });
             let failed = answered.recv_timeout(PATIENCE);
-            let failed = failed.unwrap_or_else(|_| panic!("no answer: {op}, waits: {waits}"));
+            let failed = failed.unwrap_or_else(|_| {
+                // Or the unmount waits for that thread, and the test never
+                // ends.
+                common::abort(device);
+                panic!("no answer: {op}, waits: {waits}")
+            });
             assert_eq!(errno(failed), libc::EIO, "{op}, waits: {waits}");
         }
     }

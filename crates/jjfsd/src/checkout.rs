@@ -98,6 +98,8 @@ use crate::backends::jj_symlink::JjSymlink;
 use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::CasClient;
 use crate::cas::FileId;
+use crate::cas::NextPage;
+use crate::cas::PageTokens;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
@@ -648,13 +650,13 @@ impl Merge<'_, '_, '_> {
             return Err(VfsError::internal("tree not read in the first pass"));
         }
         let mut entries = BTreeMap::new();
-        let mut page_token = String::new();
+        let mut tokens = PageTokens::default();
         loop {
             let page = self.context.block_on(self.cas.read_tree(
                 self.workspace,
                 path,
                 tree_id,
-                &page_token,
+                tokens.current(),
                 0,
             ))?;
             entries.extend(
@@ -662,17 +664,15 @@ impl Merge<'_, '_, '_> {
                     .into_iter()
                     .map(|entry| (entry.name, entry.kind)),
             );
-            match page.next_page_token {
-                // A server that hands back the token it was given would make
-                // this loop forever.
-                Some(token) if !token.is_empty() && token == page_token => {
+            match tokens.advance(page.next_page_token) {
+                NextPage::Read => {}
+                NextPage::End => break,
+                NextPage::Repeated(token) => {
                     return Err(VfsError::eio(format!(
                         "ReadTree of {} repeated page token {token:?}",
                         path
                     )));
                 }
-                Some(token) if !token.is_empty() => page_token = token,
-                _ => break,
             }
         }
         self.trees.insert(tree_id.clone(), entries.clone());

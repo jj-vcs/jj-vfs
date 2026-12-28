@@ -1718,3 +1718,128 @@ fn a_directory_with_only_an_unreadable_entry_goes_with_its_tree() {
     m.handler().checkout(&id, None).unwrap();
     assert_eq!(m.list(""), [".gitignore"]);
 }
+
+/// The tracked file `src/local.env`, which the rules ignore, made again in a
+/// directory made again: whether the commit tracks it is asked of its tree. A
+/// server that repeats a page token gives only a part of that tree, and the
+/// file must not pass for untracked because its name is not in that part:
+/// the snapshot would report it deleted and leave the new bytes out, and go on
+/// doing so once the server works again.
+#[test]
+fn a_cut_off_tree_listing_never_makes_a_tracked_file_untracked() {
+    let edit = |broken: bool| {
+        let (m, _, _) = mount(&[
+            (".gitignore", b"*.env\n"),
+            ("src/a", b"a"),
+            ("src/b", b"b"),
+            ("src/local.env", b"SECRET"),
+        ]);
+        // Read while the server works: only the listing is cut off.
+        assert_eq!(m.read("src/local.env"), b"SECRET");
+        if broken {
+            m.env.cas.repeat_page_token_at(Some("src"));
+        }
+        m.rename("src", "old");
+        m.mkdir("src");
+        m.write("src/local.env", b"EDITED");
+        m
+    };
+    let healthy = edit(false);
+    let expected = healthy.handler().snapshot().unwrap().entries;
+    assert!(
+        expected
+            .iter()
+            .any(|entry| entry.repo_path == "src/local.env"),
+        "{expected:?}"
+    );
+
+    let m = edit(true);
+    let during = m.handler().snapshot().unwrap().entries;
+    m.env.cas.repeat_page_token_at(None);
+    let outcome = m.handler().snapshot().unwrap();
+    assert_eq!(during, expected, "while the listing is cut off");
+    assert_eq!(outcome.entries, expected, "once it is whole again");
+    assert_eq!(m.read("src/local.env"), b"EDITED");
+}
+
+/// A listing that can't be read whole is no listing, and is not kept: the
+/// next question reads the tree again.
+#[test]
+fn a_cut_off_or_failed_tree_listing_is_not_cached() {
+    let (m, _, id) = mount(&[("a", b"a"), ("b", b"b"), ("c", b"c")]);
+    let listing = |m: &Mount| {
+        let listing = m.env.overlay.tree_listing(&m.env.context(), "", &id)?;
+        Some(listing.keys().cloned().collect::<Vec<_>>())
+    };
+    m.env.cas.repeat_page_token_at(Some(""));
+    assert_eq!(listing(&m), None, "cut off");
+    m.env.cas.repeat_page_token_at(None);
+    fail_trees(&m);
+    assert_eq!(listing(&m), None, "failed");
+    trees_are_back(&m);
+    assert_eq!(listing(&m), Some(vec!["a".into(), "b".into(), "c".into()]));
+    let reads = m.env.cas.calls().read_tree;
+    assert!(listing(&m).is_some());
+    assert_eq!(m.env.cas.calls().read_tree, reads, "a whole one is kept");
+}
+
+/// The files of the tests of a server whose page tokens go 1, 2, 1, and the
+/// pages a reader asks for: the first one, "1", and "2", which hands out "1"
+/// again. The reader then stops with an error, also where the names it had
+/// twice would not make it fail.
+const CYCLE_FILES: &[(&str, &[u8])] = &[
+    (".gitignore", b"*.lnk\n"),
+    ("src/a", b"a"),
+    ("src/b", b"b"),
+    ("src/c", b"c"),
+];
+const CYCLE_PAGES: usize = 3;
+
+#[test]
+fn page_tokens_that_go_round_fail_the_read_of_a_directory() {
+    let (m, _, _) = mount(CYCLE_FILES);
+    m.env.cas.cycle_page_tokens_at(Some("src"));
+    let error = m.try_ino("src/c").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    assert_eq!(m.env.cas.cycle_page_tokens_at(None), CYCLE_PAGES);
+}
+
+#[test]
+fn page_tokens_that_go_round_fail_a_checkout() {
+    let (m, mut next, _) = mount(CYCLE_FILES);
+    assert_eq!(m.read("src/a"), b"a");
+    next.insert("src/d".into(), b"d".to_vec());
+    let id = build(&m.env.cas, &next);
+    m.env.cas.cycle_page_tokens_at(Some("src"));
+    m.handler().checkout(&id, None).unwrap_err();
+    assert_eq!(m.env.cas.cycle_page_tokens_at(None), CYCLE_PAGES);
+    m.handler().checkout(&id, None).unwrap();
+    assert_eq!(m.read("src/d"), b"d");
+}
+
+/// The listing that says what the commit tracks.
+#[test]
+fn page_tokens_that_go_round_make_no_tree_listing() {
+    let (m, _, id) = mount(&[("a", b"a"), ("b", b"b"), ("c", b"c")]);
+    m.env.cas.cycle_page_tokens_at(Some(""));
+    let listing = m.env.overlay.tree_listing(&m.env.context(), "", &id);
+    assert!(listing.is_none(), "{listing:?}");
+    assert_eq!(m.env.cas.cycle_page_tokens_at(None), CYCLE_PAGES);
+}
+
+/// The entry of a committed file that displaced an ignored one.
+#[test]
+fn page_tokens_that_go_round_fail_the_read_of_a_displaced_entry() {
+    let (m, mut next, _) = mount(CYCLE_FILES);
+    m.symlink("src/x.lnk", "somewhere");
+    let (_after, _id, g) = snapshot_apply(&m, &next, &[]);
+    next.insert("src/x.lnk".into(), b"COMMITTED".to_vec());
+    let id = build(&m.env.cas, &next);
+    checkout(&m, &id, g);
+    m.env.cas.cycle_page_tokens_at(Some("src"));
+    let error = m.try_ino("src/x.lnk").unwrap_err();
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    // The lookup calls the directory twice, and each call tries the read.
+    assert_eq!(m.env.cas.cycle_page_tokens_at(None), 2 * CYCLE_PAGES);
+    assert_eq!(m.read("src/x.lnk"), b"COMMITTED");
+}

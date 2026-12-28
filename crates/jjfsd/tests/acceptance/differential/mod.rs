@@ -494,7 +494,13 @@ fn replay_a_trace() {
 }
 
 mod self_test {
+    use std::os::unix::ffi::OsStringExt as _;
     use std::panic::AssertUnwindSafe;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
 
     use super::side::Aspect;
     use super::*;
@@ -726,5 +732,158 @@ mod self_test {
     #[should_panic(expected = "no steps")]
     fn a_trace_without_steps_fails() {
         Trace::parse("jjfsd differential trace 1\nname x\nmode sparse\nsteps\n").unwrap();
+    }
+
+    /// Has the name of the one test that a process of [`run_alone`] runs.
+    const ALONE: &str = "JJFSD_DIFF_SELF_TEST_ALONE";
+
+    /// Runs the test `name` again in a process of its own, so that the only
+    /// jjfsd below it are its own, and fails if it does. Returns false in that
+    /// process, which has to go on with the test itself.
+    fn run_alone(name: &str) -> bool {
+        if std::env::var(ALONE).is_ok_and(|alone| alone == name) {
+            return false;
+        }
+        let output = Command::new("timeout")
+            .args(["-k", "5", "240"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(ALONE, name)
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let passed = output.status.success() && said.contains("1 passed");
+        assert!(passed, "{}: {said}", output.status);
+        true
+    }
+
+    /// The jjfsd that this process started, the oldest first, each with its
+    /// mount point.
+    fn own_jjfsd() -> Vec<(u32, PathBuf)> {
+        let me = std::process::id().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let stat = std::fs::read_to_string(entry.path().join("stat"));
+            let arguments = std::fs::read(entry.path().join("cmdline"));
+            // It may have ended meanwhile.
+            let (Ok(stat), Ok(arguments)) = (stat, arguments) else {
+                continue;
+            };
+            // After the name, which may have blanks: the state, the parent, and
+            // as the 20th the time of the start.
+            let fields: Vec<_> = match stat.rsplit_once(") ") {
+                Some((_, fields)) => fields.split(' ').collect(),
+                None => continue,
+            };
+            if fields[1] != me {
+                continue;
+            }
+            let mut arguments = arguments.split(|byte| *byte == 0);
+            if arguments.any(|argument| argument == b"--mount")
+                && let Some(mount) = arguments.next()
+            {
+                let started: u64 = fields[19].parse().unwrap();
+                let mount = std::ffi::OsString::from_vec(mount.to_vec());
+                found.push((started, pid, PathBuf::from(mount)));
+            }
+        }
+        found.sort();
+        found.into_iter().map(|(_, pid, at)| (pid, at)).collect()
+    }
+
+    /// The volume monitor of a desktop looks into a mount as soon as it is
+    /// there. The baseline is there first, so its directories get their times
+    /// while the candidate still starts, which is no difference between them.
+    #[test]
+    fn a_look_into_the_first_mount_during_the_start_is_no_difference() {
+        const NAME: &str = "differential::self_test::\
+                            a_look_into_the_first_mount_during_the_start_is_no_difference";
+        if run_alone(NAME) {
+            return;
+        }
+        let _watch = watch::for_self_test(STEP_LIMIT);
+        let Some(pair) = legacy_twice(None) else {
+            return;
+        };
+        let over = Arc::new(AtomicBool::new(false));
+        let looks = std::thread::spawn({
+            let over = Arc::clone(&over);
+            move || {
+                while !over.load(Ordering::SeqCst) {
+                    // Only the mount has a `src`, not the directory below it.
+                    if let Some((_, baseline)) = own_jjfsd().first()
+                        && std::fs::read_dir(baseline.join("src")).is_ok_and(|it| it.count() > 0)
+                    {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                false
+            }
+        });
+        let report = pair.run_steps(Mode::EveryStep, &[]);
+        over.store(true, Ordering::SeqCst);
+        assert!(looks.join().unwrap(), "nobody looked into the baseline");
+        assert!(report.mismatch.is_none(), "{}", report.mismatch.unwrap());
+    }
+
+    /// A candidate that hangs ends the run at the step where it does, and does
+    /// not hold up the tests until somebody stops them.
+    #[test]
+    fn a_frozen_candidate_ends_the_run_at_its_step() {
+        const NAME: &str = "differential::self_test::a_frozen_candidate_ends_the_run_at_its_step";
+        // The start of two mounts has to be faster.
+        const LIMIT: Duration = Duration::from_secs(20);
+        // Ends the test if nothing else does, and leaves no mount behind.
+        const SAFETY: Duration = Duration::from_secs(90);
+        if run_alone(NAME) {
+            return;
+        }
+        let Some(pair) = legacy_twice(None) else {
+            return;
+        };
+        let signal = |name: &str, process: u32| {
+            let process = process.to_string();
+            let sent = Command::new("kill").args([name, &process]).status();
+            assert!(sent.unwrap().success());
+        };
+        let (finished, is_finished) = mpsc::channel::<()>();
+        let mut steps = steps(&["stat a.txt"]).into_iter();
+        let mut is_finished = Some(is_finished);
+        let mut safety = None;
+        let (result, expired) = watch::watched(LIMIT, || {
+            pair.run(Mode::EveryStep, |_| {
+                let step = steps.next()?;
+                let [_, (candidate, _)] = own_jjfsd()[..] else {
+                    panic!("there are not two jjfsd");
+                };
+                signal("-STOP", candidate);
+                let is_finished = is_finished.take()?;
+                safety = Some(std::thread::spawn(move || {
+                    let late = is_finished.recv_timeout(SAFETY);
+                    let late = late == Err(mpsc::RecvTimeoutError::Timeout);
+                    if late {
+                        signal("-KILL", candidate);
+                    }
+                    late
+                }));
+                Some(step)
+            })
+        });
+        drop(finished);
+        let late = safety.expect("the step came").join().unwrap();
+        assert!(!late, "nothing ended the run");
+        let mismatch = result.unwrap().mismatch.expect("no mismatch");
+        assert_eq!(mismatch.step, "stat a.txt", "{mismatch}");
+        let expired = expired.expect("the watchdog did not expire");
+        // Both, once: nothing else ended the wait.
+        assert!(expired.contains("killed [2] jjfsd"), "{expired}");
     }
 }

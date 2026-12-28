@@ -191,14 +191,26 @@ fn write_fixture(root: &Path, nodes: &BTreeMap<String, Node>) {
     }
 }
 
-/// A temporary directory whose paths stay short enough for a Unix socket.
+/// A temporary directory whose paths stay short enough for a Unix socket: in
+/// `TMPDIR`, or in `/tmp` if `TMPDIR` is too long.
+///
+/// CI checks `TMPDIR` for FUSE mounts the test left behind, and would miss one
+/// in `/tmp`: with `JJ_VFS_REQUIRE_DAEMON=1`, as in CI, a `TMPDIR` that is too
+/// long fails instead.
 fn short_tempdir() -> tempfile::TempDir {
+    const MAX_BASE_LEN: usize = 40;
     let base = std::env::temp_dir();
-    if base.as_os_str().len() <= 40 {
-        tempfile::tempdir_in(base).unwrap()
-    } else {
-        tempfile::tempdir_in("/tmp").unwrap()
+    if base.as_os_str().len() <= MAX_BASE_LEN {
+        return tempfile::tempdir_in(base).unwrap();
     }
+    assert!(
+        std::env::var("JJ_VFS_REQUIRE_DAEMON").as_deref() != Ok("1"),
+        "TMPDIR {} is longer than {MAX_BASE_LEN} bytes, so the test's sockets wouldn't fit in it, \
+         and its mounts would go to /tmp, where the check for leftover mounts doesn't look: use a \
+         shorter TMPDIR",
+        base.display()
+    );
+    tempfile::tempdir_in("/tmp").unwrap()
 }
 
 /// The binaries under test.

@@ -76,9 +76,14 @@ jobs:
       - name: Install protoc and FUSE 3
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler fuse3
 
+      # The check for leftover mounts below, on a mount table of its own.
+      - name: Test the check for leftover FUSE mounts
+        run: ci/fuse-mounts-test.sh
+
       # The tests' temporary directory, where they make their mounts. Under
-      # /tmp to keep Unix socket paths short (the conformance test falls back
-      # to /tmp itself beyond 40 bytes).
+      # /tmp to keep Unix socket paths short (beyond 40 bytes, the
+      # conformance test would mount in /tmp itself, and refuses to when it
+      # requires jj-daemon, as in CI).
       - name: Make a temporary directory for the tests
         id: fuse-tmp
         run: |

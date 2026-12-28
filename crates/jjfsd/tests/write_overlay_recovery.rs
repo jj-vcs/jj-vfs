@@ -398,3 +398,50 @@ fn a_start_that_cannot_look_at_the_bytes_fails_and_keeps_the_records() {
     let m = Mount::over(m.env.cas.clone(), root, dir);
     assert_eq!(m.read("x.o"), b"bytes");
 }
+
+/// The kernel may still write to a file that it was lent. If nobody can look at
+/// it, it is not taken for one that is gone: the log says that it could not be
+/// moved, and it stays where it is.
+#[test]
+fn bytes_that_cannot_be_looked_at_are_not_set_aside_in_silence() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (m, _root) = mount("*.o\n");
+    m.write("x.o", b"bytes");
+    let data = m.env.state_dir.path().join("overlay/data");
+    let files = std::fs::read_dir(&data).unwrap();
+    let files: Vec<_> = files.map(|entry| entry.unwrap().path()).collect();
+    let [file] = &files[..] else {
+        panic!("{files:?}")
+    };
+    let set_mode = |mode| {
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let aside = m.env.overlay.lost_dir();
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt().with_writer(log.reopen().unwrap());
+    let subscriber = tracing::Dispatch::new(subscriber.finish());
+    // With only one in the process, a line that another test reaches first is
+    // off for all of them.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    set_mode(0o600);
+    tracing::dispatcher::with_default(&subscriber, || {
+        aside.set_aside_data_file(file, "the reason");
+    });
+    set_mode(0o700);
+    let logged = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logged.contains("ERROR"), "{logged:?}");
+    let failed = format!("cannot move {} aside (the reason)", file.display());
+    assert!(logged.contains(&failed), "{logged:?}");
+    assert_eq!(std::fs::read(file).unwrap(), b"bytes");
+    assert_eq!(kept(&m), Vec::<String>::new());
+
+    // It can be moved once it can be looked at.
+    aside.set_aside_data_file(file, "the reason");
+    assert!(!file.exists());
+    assert_eq!(kept(&m), ["bytes"]);
+}

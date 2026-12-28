@@ -51,7 +51,6 @@ use core_vfs_fuse::DataReply;
 use core_vfs_fuse::DirectoryReply;
 use core_vfs_fuse::EmptyReply;
 use core_vfs_fuse::EntryReply;
-use core_vfs_fuse::Granted;
 use core_vfs_fuse::Invalidator;
 use core_vfs_fuse::KernelOptions;
 use core_vfs_fuse::OpenReply;
@@ -103,7 +102,7 @@ impl Hello {
 }
 
 impl Operations for Hello {
-    fn init(&self, _granted: Granted) -> VfsResult<()> {
+    fn init(&self) -> VfsResult<()> {
         self.refuse_init
             .map_or(Ok(()), |errno| Err(VfsError::from_errno(errno)))
     }

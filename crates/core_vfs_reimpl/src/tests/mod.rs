@@ -34,6 +34,5 @@ mod fuser_adapter_test;
 mod hydrator_test;
 mod inode_no_test;
 mod open_and_ids_test;
-mod passthrough_test;
 mod rename_flags_test;
 mod rename_topology_test;

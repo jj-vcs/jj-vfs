@@ -494,7 +494,7 @@ crash. Expect a comparison with it to differ here.
 
 | Case | Evidence |
 | --- | --- |
-| Rename, exchange, create, link and unlink of ignored entries | Proven with a test-only prototype on the unchanged core and the existing index format. It fails every step, cuts the record at every byte and kills the process at every step. An exchange has no record type, so it replaces the index file. The tests follow later in this series |
+| Rename, exchange, create, link and unlink of ignored entries | Proven with a test-only prototype on the unchanged core and the existing index format. It fails every step, cuts the record at every byte and kills the process at every step. An exchange has no record type, so it replaces the index file. See the [tests](../crates/jjfsd/tests/core_namespace_contract.rs) |
 | Tracked entries | Whole in memory. Not crash-safe: no record exists, so a restart shows the old names |
 | Moves between tracked and ignored names, and tracked directories with ignored children | Not proven |
 | `mkdir`, `rmdir` and `symlink` | Not proven |

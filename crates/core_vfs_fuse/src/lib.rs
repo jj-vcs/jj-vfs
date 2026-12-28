@@ -24,6 +24,8 @@
 //! * **Reading only:** [`ReadOnly`] serves whatever implements
 //!   [`ReadOperations`], such as a `VfsCore`. An answer that has to wait takes
 //!   no worker.
+//! * **Writing, too:** [`ReadWrite`] serves [`WriteOperations`] on top of
+//!   these, and refuses each change that is not implemented.
 //! * **Replies are owned:** a worker may hand a request on and take the next.
 //! * **References:** this crate alone counts what the kernel holds. A failed or
 //!   unsent reply, and an entry that did not fit, count nothing.
@@ -67,6 +69,7 @@ mod own_mount;
 mod passthrough;
 mod pending;
 mod read_only;
+mod read_write;
 mod reply;
 mod session;
 
@@ -87,6 +90,9 @@ pub use pending::WaitLimits;
 pub use read_only::DirectoryEntry;
 pub use read_only::ReadOnly;
 pub use read_only::ReadOperations;
+pub use read_write::Created;
+pub use read_write::ReadWrite;
+pub use read_write::WriteOperations;
 pub use reply::AttrReply;
 pub use reply::CreateReply;
 pub use reply::DataReply;

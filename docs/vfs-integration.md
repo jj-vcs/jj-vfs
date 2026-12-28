@@ -460,9 +460,11 @@ Preserve the protocol.
 Collect changed parent/name pairs, inode attributes and data ranges while
 publishing. Deliver them through the change sink after unlocking and before
 acknowledging checkout. Include negative cache entries. Treat `can_cache` as
-permission. Start with zero entry and attribute lifetimes and disable data
-caching where coherence cannot be proved. Every `stat` and path lookup then
-reaches jjfsd. Measure that cost on a mount. Fail closed on a missed required
+permission. Start a mount whose tree can change with zero entry and attribute
+lifetimes, and disable data caching where coherence cannot be proved. Every
+`stat` and path lookup then reaches jjfsd. Measure that cost on a mount. The
+read-only candidate shows one tree for as long as it runs, so there the kernel
+may keep names, attributes and data. Fail closed on a missed required
 invalidation and reconcile before serving cached data again. What requests get
 until then is open.
 

@@ -20,8 +20,7 @@ These five matter most to a user:
 4. **What can't be done right fails and names the file.** The default goes on where a snapshot would
    miss a file, or where a checkout would mix old and new content. So `jj` can report an error where
    it said nothing before. See [S2](#snapshots) and [K3](#checkouts).
-5. **Two things do less.** There is no FUSE passthrough, and some exchanges of two names give
-   `EXDEV`. See [P1](#performance) and [N1](#names-and-renames).
+5. **One thing does less.** Some exchanges of two names give `EXDEV`. See [N1](#names-and-renames).
 
 ## How to read the tables
 
@@ -47,7 +46,8 @@ rows comes from its code and its own tests.
 
 Whoever adds, changes or removes a difference changes its row in the same commit, and the test with
 it. A new row gets the next free number of its group. A number is never used again, so that commit
-messages and reviews can name one.
+messages and reviews can name one. O2 and P1 are gone: they were about FUSE passthrough, which is
+[the same on both](#the-same-on-both) now.
 
 ## Restart and crash
 
@@ -145,6 +145,7 @@ is lost, with an error for the program.
 | A11 | The mode and the modification time of a new directory after a restart | Nothing to compare: it is gone, as its files are in `lost-*`. One that holds an ignored file comes back with the mode 0755 and the time at which jjfsd made it again | Those it had. If it held an empty directory, which does not come back, it shows the time of the first look. **Limit:** they are kept in `clean-times` in the state directory. If jjfsd can't write to that file, as on a full disk, it removes it and logs a warning, and after the next restart every new directory shows 0755. A unit test has checked this with `/dev/full`. A power loss can cost the last ones, which follows from the code and is not tested. The `mkdir` or `chmod` succeeds in any case, and nobody else can look into the mount, whatever the mode | Follows from C1 | `new_entries::new_directories_and_symlinks_keep_mode_and_time_over_a_restart`, `new_entries::renamed_new_directories_and_symlinks_keep_mode_and_time`, `new_entries::a_directory_that_lost_an_empty_one_with_a_restart_shows_a_later_time` |
 | A12 | The modification time of a symlink that no commit has, after a restart; also of an ignored one | The time of the first look | The one it had | **Chosen,** so that a restart alone does not make a build run again. Costs one more small write for each new symlink. The limit is that of A11: then it is the time of the first look | `new_entries::new_directories_and_symlinks_keep_mode_and_time_over_a_restart`, `new_entries::odd_names_and_long_targets_are_kept` |
 | A13 | The modification time of a directory below one that was renamed, after the next commit, if nobody has listed it since the start | The time of the commit | The one it had | **Chosen:** neither its content nor its name has changed. Listed ones keep their time on both. One less reason for a build to run again | *unit:* `checkout/tests/moved_times.rs`: `what_was_moved_shows_the_same_times_whether_the_kernel_forgot_it_or_not` |
+| A14 | The modification time of an ignored file after a program has stored something through a mapping that is older than the last close, with FUSE passthrough | The kernel can show the old one for up to an hour | The current one | **Old fault:** a build could miss the change. Costs a request for each look at a file that a program had open for reading and writing. After a restart jjfsd does not know which files those were, so it costs that for every ignored or changed file from before, if the state directory ever lent one, also with `--no-passthrough` | `lent::a_store_after_the_last_close_shows_in_the_bytes_and_in_the_time`, `lent::a_store_through_a_mapping_older_than_a_restart_shows` |
 
 ## Reads and errors
 
@@ -168,6 +169,7 @@ is lost, with an error for the program.
 | W3 | `fsync` of a file that is not ignored | Syncs the file, its folder and `origins` | Syncs the file, its folder and the overlay index | Follows from C7. The index has the records of all files, so there can be more to write. Not measured | *shared:* `write_overlay_write_ahead::fsync_of_an_ignored_file_syncs_the_overlay_data_directory_and_the_index` |
 | W4 | An ignored file is renamed to a name that is not ignored, on a full disk | Done | `ENOSPC`, and both names are as before | Follows from C7: the file needs a record at the new name | *shared:* `write_overlay_write_ahead::a_rename_of_an_ignored_file_to_a_visible_name_writes_only_a_removal_on_a_full_disk` |
 | W5 | `fsync` of a directory while the overlay index has no new line | Syncs nothing, unless `origins` has a new line, for a symlink say | Syncs `overlay/data`, the directory it is in, and the index each time | **Chosen:** the new one holds no lock while it waits for the disk, and a job syncs the index alone. So an index without a new line does not prove that the names in `overlay/data` are on the disk. Costs less than 1 ms. With a new line both sync, so a rename of an ignored file survives a power loss | *shared:* `write_overlay_write_ahead::fsyncdir_syncs_the_rename_of_an_ignored_file`. *unit:* `change/tests.rs`: `an_fsync_flushes_what_a_changed_file_needs` |
+| W6 | Another version of jj-lib in jj-daemon has made the mount read-only, and a program opens for writing an ignored file that others have open with FUSE passthrough | It opens, and the kernel makes its writes without asking | `EROFS` | **Chosen:** jjfsd could not refuse the writes. The handles and mappings from before go on, with both | `lent::a_mount_that_becomes_read_only_opens_no_lent_file_for_writing` |
 
 ## Kernel cache and memory
 
@@ -184,7 +186,6 @@ for a name that does not exist.
 | | What | Default | New | Why, and what it costs | Test |
 | --- | --- | --- | --- | --- | --- |
 | O1 | `--read-only` | Unknown option | Serves the committed tree alone. It does not start on a state directory with local changes or ignored files, and refuses a checkout to another tree | **Chosen** | `command_line::a_mount_takes_changes_unless_it_is_told_only_to_read`, `state_directory::unsaved_changes_of_a_killed_jjfsd_are_refused_and_can_still_be_saved` |
-| O2 | `--no-passthrough` and `JJFSD_PASSTHROUGH` | Turn passthrough off | Accepted, without effect | Follows from P1 | `command_line::both_binaries_take_the_same_options` |
 | O3 | The texts of `--help` | Speak of `staging` and `lost-*` | Say what happens here: the next start shows new and edited files again | Follows from C1 | `command_line::the_help_is_about_this_binary` |
 | O4 | The name in errors, the log and the mount table | `jjfsd` | `jjfsd` | No difference: the default one keeps the name although its program is `jjfsd-legacy` by now, and the new one is the `jjfsd` that users run. The two are told apart by O5 | `command_line::the_version_names_the_dispatcher` |
 | O5 | `--version` | `dispatcher: core_vfs_reimpl` | `dispatcher: core_vfs` | **Chosen:** tells which one runs | The same |
@@ -195,12 +196,6 @@ for a name that does not exist.
 | --- | --- | --- | --- | --- | --- |
 | J1 | The instance id at a start with unsaved edits | A new id. It holds no edits any more, so that is right | A new id, too, although it still holds edits. The protocol asks for the old id then | **Not built. Changes later:** the id can stay once renames and deletions of tracked files survive a crash. Before that, keeping it would claim more than is true. jj-daemon merges what it gets, and no test lost an edit | `writable::each_start_attaches_with_another_instance_id`, and the acceptance test `instance_id` |
 | J2 | Errors of snapshots and checkouts | Rare, some problems are only in the log | Also for S2, S3, K1, K2, K5 and K6 | Follows from those | As there |
-
-## Performance
-
-| | What | Default | New | Why, and what it costs | Test |
-| --- | --- | --- | --- | --- | --- |
-| P1 | FUSE passthrough: the kernel reads and writes local files, such as build output, without jjfsd | Used if jjfsd may, which takes `CAP_SYS_ADMIN` | Never | **Not built.** Large reads and writes of ignored files can be slower for those who run the default with that right. Not measured. Without the right there is no difference | None. `--help` says it |
 
 ## The same on both
 
@@ -228,6 +223,13 @@ These have been taken for differences:
   while. After a refused change, such as a hard link that is not possible, the new one shows the
   current ones at once, as it makes the kernel ask again
   (`differences::each_snapshot_moves_the_ctime_and_atime_of_a_file_that_is_no_longer_ignored`).
+  Neither time moves if the file was written with FUSE passthrough
+  (`differences::no_snapshot_moves_the_ctime_and_atime_of_such_a_file_that_was_lent`).
+* **FUSE passthrough** is on unless `--no-passthrough` or `JJFSD_PASSTHROUGH=off` turns it off: the
+  kernel reads and writes ignored files, such as build output, without jjfsd. It allows that only to
+  a jjfsd with `CAP_SYS_ADMIN`. Otherwise jjfsd serves the files, and the log says so. A file that
+  stops being ignored while a program has it open becomes a change at the last close, not before
+  (`lent::the_kernel_serves_ignored_files_unless_it_is_told_not_to`). See A14 for what differs.
 * **Extended attributes, `fallocate`, `O_TMPFILE` and reflinks** are not supported.
 * **Another version of jj-lib in jj-daemon** makes the mount refuse changes, with `EROFS`.
 * **A power loss** can cost what no `fsync` covered.

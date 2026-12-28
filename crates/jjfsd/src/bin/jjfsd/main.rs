@@ -28,6 +28,9 @@
 //!   pages, so reading again costs no request. Whatever changes something that
 //!   the kernel did not ask for says so (see [`kernel`] and [`mounted`]).
 //!   Errors are never kept.
+//! * **FUSE passthrough** unless it is turned off (see [`Args::passthrough`]):
+//!   the kernel then reads and writes ignored files without jjfsd, if jjfsd has
+//!   the right that this takes. A mount that only reads has no such files.
 //! * **The end:** a signal, an unmount from outside, an abort of the FUSE
 //!   connection, or the end of the `Control` stream. jj-daemon gets time to
 //!   take the changes, programs that still use the mount are waited for without
@@ -201,8 +204,14 @@ fn command() -> clap::Command {
         .mut_arg("no_passthrough", |arg| {
             help(
                 arg,
-                "Changes nothing: jjfsd never asks the kernel for FUSE passthrough. Taken, as \
-                 `JJFSD_PASSTHROUGH` is, so that older command lines work.",
+                "Turns FUSE passthrough off, so that jjfsd serves the reads and writes of ignored \
+                 files, such as build output, itself. Without this option it is on wherever the \
+                 kernel allows it, and the kernel then reads and writes these files without \
+                 jjfsd. The kernel wants CAP_SYS_ADMIN in the first user namespace for that, and \
+                 a --state-dir that is not on a stacked file system. The log says so if it \
+                 refuses. `JJFSD_PASSTHROUGH=off` (or `0`, `false`, `no`) does the same as this \
+                 option; `on`, `1`, `true`, `yes` or unset leave passthrough on. This option wins \
+                 over the variable.",
             )
         })
         .mut_arg("fuse_threads", |arg| {
@@ -234,6 +243,8 @@ fn command() -> clap::Command {
 #[derive(Clone, Copy)]
 struct Writable {
     reads_may_take: Duration,
+    /// Whether to ask the kernel for FUSE passthrough.
+    passthrough: bool,
 }
 
 /// The arguments, checked for what this binary cannot do, and how to serve
@@ -242,11 +253,11 @@ struct Writable {
 fn parse_args() -> Result<(Args, Option<Writable>), String> {
     let matches = command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    // Passthrough is never used, but a bad value is as wrong here as there.
-    args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
+    let passthrough = args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
     let limit = matches.get_one(READS_MAY_HOLD).copied();
     let writable = (!matches.get_flag(READ_ONLY)).then(|| Writable {
         reads_may_take: limit.map_or(READS_MAY_TAKE, Duration::from_secs),
+        passthrough,
     });
     Ok((args, writable))
 }
@@ -389,6 +400,7 @@ fn serve(
     let workers = NonZeroUsize::new(args.fuse_threads.into()).expect("clap takes 1 to 64");
     let (mounted, session_over) =
         MountedWorkspace::new(workspace.clone(), Arc::new(Kernel(invalidator.clone())));
+    let passthrough = writable.is_some_and(|writable| writable.passthrough);
     let (session, killed_programs) = match *state {
         State::ReadOnly(_) => {
             let operations = Arc::new(ReadOnly::unchanging(mounted, WAIT_LIMITS));
@@ -398,6 +410,10 @@ fn serve(
             (session, killed)
         }
         State::Writable(_) => {
+            if !passthrough {
+                tracing::info!("FUSE passthrough is off; jjfsd serves every read and write itself");
+            }
+            let mounted = mounted.lending(passthrough);
             let operations = Arc::new(ReadWrite::invalidated(mounted, WAIT_LIMITS));
             let killed = KilledPrograms::of(&operations, ReadWrite::end_waits_of_killed_programs);
             let config = SessionConfig::invalidated(NAME, workers);

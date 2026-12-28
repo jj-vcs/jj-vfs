@@ -920,14 +920,27 @@ impl Workspace {
     /// What was given before stays with the kernel, which can go on writing to
     /// it for the handles there are: only ignored files are, and no snapshot
     /// has those. A new handle joins them, if [`Self::open`] allowed it.
-    pub fn lend(&self, ino: InodeId) -> Option<File> {
+    ///
+    /// `flags` are those of the handle.
+    pub fn lend(&self, ino: InodeId, flags: OpenFlags) -> Option<File> {
+        let maps = flags.access_mode() == OpenAccessMode::ReadWrite;
         self.shared(|_core| {
             let (overlay, file) = (self.states.overlay()?, self.states.file(ino)?);
             if !file.is_lent().ok()? {
                 self.check_writable().ok()?;
             }
-            file.lend(overlay)
+            file.lend(overlay, maps)
         })
+    }
+
+    /// Whether a program may change the file `ino` without a request, and so
+    /// without anybody hearing of it, also after its last handle is released:
+    /// the file was [lent](Self::lend) to one that could map it. Takes no
+    /// guard.
+    pub fn changes_unseen(&self, ino: InodeId) -> bool {
+        self.states
+            .file(ino)
+            .is_some_and(|file| file.changes_unseen())
     }
 
     /// The kernel did not take what [`Self::lend`] gave. Takes no guard, so it
@@ -1185,9 +1198,10 @@ impl Workspace {
         self.mappable.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a program may change the file `ino` through a mapping. When the
-    /// last handle that allows it is released, the kernel has written back all
-    /// that was stored.
+    /// Whether a program may change the file `ino` through a mapping whose
+    /// pages the kernel writes back to jjfsd. When the last handle that allows
+    /// it is released, it has written back all that was stored. For a lent file
+    /// see [`Self::changes_unseen`].
     pub fn may_be_mapped(&self, ino: InodeId) -> bool {
         self.mappable().values().any(|mapped| *mapped == ino)
     }

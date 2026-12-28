@@ -46,6 +46,7 @@ mod directory_times;
 mod faults;
 mod kernel_cache;
 mod left_behind;
+mod lent;
 mod linking;
 mod mapped;
 mod naming;

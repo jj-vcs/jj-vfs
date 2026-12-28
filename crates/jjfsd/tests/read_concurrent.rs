@@ -344,9 +344,8 @@ fn an_unlocked_fetch_failure_fails_the_retry_at_once_then_asks_again() {
     assert_eq!((calls.read_file, calls.open_content), (2, 2));
 }
 
-/// The `ReadFile` made without the store lock gives the file's size too.
-/// It stands while the file is open, and for the content that it was about. A
-/// read right after the file was opened again asks jj-daemon.
+/// A failed fetch stands while the file is open, and for the content that it
+/// was about. A read right after the file was opened again asks jj-daemon.
 #[test]
 fn a_fetch_failure_does_not_outlive_the_last_handle() {
     let cas = Arc::new(FakeCas::new());
@@ -374,6 +373,7 @@ fn a_fetch_failure_does_not_outlive_the_last_handle() {
     }
 }
 
+/// The `ReadFile` made without the store lock gives the file's size too.
 #[test]
 fn an_unlocked_read_file_is_given_the_file_size() {
     let m = Mount::fixture();

@@ -76,6 +76,9 @@ shows caller identity, the clock or the operation origin crossing the boundary.
 It also leaves out concurrent fetches, namespace visibility, kernel backing
 loans and restart durability. Keep it out of the production dependency graph.
 
+macOS is not covered either. The current code was only checked with
+`cargo check` for macOS, on Linux. It was not built or run on a Mac.
+
 A test that calls the dispatcher skips the kernel, so these cases are required
 on a mount. The [read-only binary](../crates/jjfsd-core-vfs/tests/mount/main.rs)
 covers the second one, and the [tests of the transport](../crates/core_vfs_fuse/tests/read_only.rs)
@@ -100,7 +103,7 @@ performance target needs matching workloads and contention measurements.
 | Concern | Core today | Consumer approach | Evidence |
 | --- | --- | --- | --- |
 | Slow fetch | `read` holds the inode lock during the backend's read | [Fetch before dispatch](vfs-integration.md#a-stalled-object-read) | Done in the [Workspace](../crates/jjfsd/src/core_backends/workspace.rs) of jjfsd. Cancelling by checkout is open |
-| Rename | A failure half-way loses names | [One record in the first mutating callback](vfs-integration.md#failure-during-a-rename) | Proven for ignored entries in a prototype. Tracked entries are open |
+| Rename | A failure half-way loses names | [One record in the first mutating callback](vfs-integration.md#failure-during-a-rename) | Proven for ignored entries in a prototype. Crash safety of tracked entries comes [after the migration](vfs-integration.md#sync-and-durability) |
 | Create and open | Two calls, so a lookup can see the file in between | Hold exclusive workspace access over both. Undo the create if the open fails | The prototype hides the file until it is open, and undoes the create if the open fails |
 | Sync | Sends an event and flushes nothing | Flush and report the error before the reply | Proven in a [prototype](../crates/jjfsd/tests/core_file_contract.rs), without power loss |
 | Handle ownership | Finds a handle by its number, for any inode | Check the pair before dispatch, in one place for every transport | The read contract test shows the gap. The [Workspace](../crates/jjfsd/src/core_backends/workspace.rs) of jjfsd checks the pair |
@@ -124,6 +127,11 @@ general change. Last close is an example: `VfsCore::release` already updates
 so it could pass on whether this was the last handle. Until the core offers
 that, jjfsd keeps its own counter. Avoid a private core fork or dispatching
 individual requests to a second graph.
+
+The [Workspace](../crates/jjfsd/src/core_backends/workspace.rs) is the single
+entry point for every transport. It checks the handle pairs, fetches with no
+lock held and drops a result whose content was replaced meanwhile. A transport
+that calls `VfsCore` directly gets none of this.
 
 ## A case the existing API covers
 

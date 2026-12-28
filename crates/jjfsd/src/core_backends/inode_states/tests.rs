@@ -89,7 +89,7 @@ fn fixture() -> Fixture {
         ctx.extensions().clone(),
         Arc::new(FsObservers::empty()),
     );
-    let states = InodeStates::new(store.clone());
+    let states = InodeStates::new(store.clone(), None);
     Fixture {
         core,
         store,

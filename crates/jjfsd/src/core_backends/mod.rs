@@ -29,14 +29,15 @@
 //! * **Lock order:** inodes by ascending number, then the state of one node.
 //!   The store's shard locks and the lock of [`InodeStates`] are taken for one
 //!   map access each: the first may be held when the second is taken, never the
-//!   other way round. Under a node's state lock there is no I/O, no call to
-//!   jj-daemon, no other lock and no call into the core.
+//!   other way round. Under a node's state lock there is no I/O but closing a
+//!   file, no call to jj-daemon, no other lock and no call into the core.
 
 mod file;
 mod inode_states;
 mod symlink;
 #[cfg(test)]
 mod test_support;
+mod turns;
 mod workspace;
 
 use core_vfs::core_vfs::error::VfsError;
@@ -66,8 +67,8 @@ enum Missing {
     Size,
     /// The target of a symlink whose tree entry does not say it.
     Target,
-    /// Bytes of a file.
-    Content,
+    /// Bytes of a file, of a read of `len` bytes.
+    Content { offset: u64, len: usize },
 }
 
 impl NotLocal {

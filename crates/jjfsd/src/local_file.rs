@@ -1857,6 +1857,7 @@ impl LocalFile {
                 file_id: file_id.clone(),
                 origin_path: origin_path.clone(),
             },
+            JjFileState::Dirty { staging, .. } if self.lent => RuleBytes::Lent(staging.clone()),
             JjFileState::Dirty { staging, .. } => RuleBytes::Staging(staging.clone()),
         });
     }

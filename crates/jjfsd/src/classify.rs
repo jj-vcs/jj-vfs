@@ -26,6 +26,11 @@
 //! * Backends never learn their inode, so the classifier keeps a model: per
 //!   directory its parent, name and `.gitignore` inode, and per `.gitignore` a
 //!   [`RuleCell`] its node keeps current. Matchers are cached per directory.
+//! * A rule file that was lent to the kernel before it got its name can change
+//!   through a mapping, of which nobody hears ([`RuleBytes::Lent`]). So its
+//!   bytes are compared at each use of a cached matcher and before each
+//!   snapshot ([`Classifier::reclassify_pending`]). Its times would not do: a
+//!   store to a page that is dirty already changes none.
 //! * The base rules are the excludes of jj-daemon's `Settings`, under every
 //!   `.gitignore` ([`Classifier::apply_excludes`]): different bytes drop every
 //!   cached matcher and make the next snapshot re-evaluate all overlay entries
@@ -119,6 +124,9 @@ pub enum RuleBytes {
     /// Changed locally: in a staging file, which may not exist yet for a
     /// file created and not written.
     Staging(PathBuf),
+    /// The same, but a program may have it mapped from when it was lent to the
+    /// kernel, and change it without a word.
+    Lent(PathBuf),
     /// The node no longer has content (retired, discarded): unknown.
     Gone,
 }
@@ -126,8 +134,11 @@ pub enum RuleBytes {
 #[derive(Debug)]
 struct CellState {
     bytes: RuleBytes,
-    /// The bytes of a clean file, fetched by the first classification.
+    /// The bytes of a clean file, fetched by the first classification, or
+    /// those that a lent one had when it was last looked at.
     fetched: Option<Arc<Vec<u8>>>,
+    /// A lent file may have changed since a snapshot last asked.
+    changed_unseen: bool,
     /// Bumped by every change; a cached matcher is valid for one version.
     version: u64,
 }
@@ -141,6 +152,7 @@ impl RuleCell {
         Self(Mutex::new(CellState {
             bytes: RuleBytes::Gone,
             fetched: None,
+            changed_unseen: false,
             version: 1,
         }))
     }
@@ -154,6 +166,8 @@ impl RuleCell {
     /// The node moved its bytes (made dirty, retired, discarded).
     pub fn set(&self, bytes: RuleBytes) {
         let mut state = self.state();
+        // Nobody can compare what it had with what comes now.
+        state.changed_unseen |= matches!(state.bytes, RuleBytes::Lent(_));
         state.bytes = bytes;
         state.fetched = None;
         state.version += 1;
@@ -161,11 +175,51 @@ impl RuleCell {
 
     /// The node's bytes changed in place (a write).
     pub fn touch(&self) {
-        self.state().version += 1;
+        let mut state = self.state();
+        state.version += 1;
+        if matches!(state.bytes, RuleBytes::Lent(_)) {
+            state.fetched = None;
+        }
+    }
+
+    /// Reads the bytes of a lent file again, and counts it as a change if they
+    /// are others than before. Does nothing for any other file.
+    fn look(&self) {
+        let (path, version) = {
+            let state = self.state();
+            let RuleBytes::Lent(path) = &state.bytes else {
+                return;
+            };
+            (path.clone(), state.version)
+        };
+        let bytes = read_rules(&path).map(Arc::new);
+        let mut state = self.state();
+        if state.version != version || state.fetched == bytes {
+            // Changed by jjfsd meanwhile, which says so itself.
+            return;
+        }
+        state.changed_unseen |= state.fetched.is_some();
+        state.fetched = bytes;
+        state.version += 1;
+    }
+
+    /// Whether a lent file has changed since the last call.
+    fn take_changed_unseen(&self) -> bool {
+        if !self.may_change_unseen() {
+            return false;
+        }
+        self.look();
+        std::mem::take(&mut self.state().changed_unseen)
     }
 
     fn version(&self) -> u64 {
         self.state().version
+    }
+
+    /// Whether [`Self::take_changed_unseen`] can say yes.
+    fn may_change_unseen(&self) -> bool {
+        let state = self.state();
+        state.changed_unseen || matches!(state.bytes, RuleBytes::Lent(_))
     }
 
     fn is_gone(&self) -> bool {
@@ -173,6 +227,7 @@ impl RuleCell {
     }
 
     fn read(&self, reader: CleanReader<'_>) -> RuleSource {
+        self.look();
         let (bytes, version) = {
             let state = self.state();
             if let Some(fetched) = &state.fetched {
@@ -182,14 +237,11 @@ impl RuleCell {
         };
         match bytes {
             RuleBytes::Gone => RuleSource::Unknown,
-            RuleBytes::Staging(path) => match fs::read(&path) {
-                Ok(bytes) => RuleSource::Bytes(bytes),
-                // Created and never written.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    RuleSource::Bytes(Vec::new())
-                }
-                Err(_) => RuleSource::Unknown,
-            },
+            // A lent one is here only if it could not be read, or changed
+            // just now.
+            RuleBytes::Staging(path) | RuleBytes::Lent(path) => {
+                read_rules(&path).map_or(RuleSource::Unknown, RuleSource::Bytes)
+            }
             RuleBytes::Clean {
                 file_id,
                 origin_path,
@@ -204,6 +256,16 @@ impl RuleCell {
                 None => RuleSource::Unknown,
             },
         }
+    }
+}
+
+/// `None` if they cannot be read.
+fn read_rules(path: &Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        // Created and never written.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
     }
 }
 
@@ -880,9 +942,44 @@ impl Classifier {
         holds
     }
 
-    /// Whether a snapshot must re-evaluate the overlay entries first.
+    /// Whether a snapshot must re-evaluate the overlay entries first. Looks
+    /// for that whether a program has changed rules through a mapping.
     pub fn reclassify_pending(&self) -> bool {
+        let cells: Vec<_> = {
+            let state = self.state();
+            let cells = state.cells.values();
+            let unseen = cells.filter(|cell| cell.may_change_unseen());
+            unseen.cloned().collect()
+        };
+        for cell in cells {
+            if cell.take_changed_unseen() {
+                self.mark_rules_changed();
+            }
+        }
         self.state().reclassify
+    }
+
+    /// Has the matchers dropped that rest on rules which a program has changed
+    /// through a mapping, for the directory `dir`.
+    fn look_at_rules_above(&self, dir: INodeNo) {
+        let cells: Vec<_> = {
+            let state = self.state();
+            if state.ignored.contains_key(&dir) {
+                // What is in it is ignored whatever they say.
+                return;
+            }
+            let above = std::iter::successors(Some(dir), |at| {
+                let (parent, _) = state.dirs.get(at)?.link.as_ref()?;
+                (*at != INodeNo::ROOT).then_some(*parent)
+            });
+            let files = above.filter_map(|at| state.dirs.get(&at)?.gitignore.file());
+            let cells = files.filter_map(|file| state.cells.get(&file));
+            let unseen = cells.filter(|cell| cell.may_change_unseen());
+            unseen.cloned().collect()
+        };
+        for cell in cells {
+            cell.look();
+        }
     }
 
     /// Whether a change to the overlay index is not on disk yet.
@@ -3520,6 +3617,7 @@ impl Classifier {
         is_dir: bool,
         reader: CleanReader<'_>,
     ) -> Verdict {
+        self.look_at_rules_above(dir);
         let (base, base_version, known, path) = {
             let state = self.state();
             if state.ignored.contains_key(&dir) {
@@ -4000,6 +4098,44 @@ mod tests {
         classifier.set_index_path(path);
         classifier.link_dir(INodeNo::new(2), INodeNo::ROOT, "d".into());
         classifier
+    }
+
+    /// Without a change nothing may be matched again: that costs every create.
+    #[test]
+    fn a_lent_rule_file_has_a_new_version_for_each_change_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules");
+        fs::write(&path, "*.a").unwrap();
+        let cell = RuleCell::new();
+        cell.set(RuleBytes::Lent(path.clone()));
+        let read = |cell: &RuleCell| match cell.read(&|_, _| None) {
+            RuleSource::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("unknown"),
+        };
+        assert_eq!(read(&cell), "*.a");
+        assert!(!cell.take_changed_unseen(), "it was read just now");
+        let first = cell.version();
+        cell.look();
+        assert_eq!(cell.version(), first);
+        // There and back, with a use of the rules in between.
+        fs::write(&path, "*.b").unwrap();
+        assert_eq!(read(&cell), "*.b");
+        let second = cell.version();
+        assert_ne!(second, first);
+        fs::write(&path, "*.a").unwrap();
+        cell.look();
+        assert!(![first, second].contains(&cell.version()));
+        assert!(cell.take_changed_unseen());
+        assert!(!cell.take_changed_unseen());
+        // jjfsd's own write says so itself.
+        fs::write(&path, "*.c").unwrap();
+        cell.touch();
+        assert!(!cell.take_changed_unseen());
+        assert_eq!(read(&cell), "*.c");
+        // What was stored before the bytes went elsewhere is a change.
+        cell.set(RuleBytes::Gone);
+        assert!(cell.take_changed_unseen());
+        assert!(!cell.take_changed_unseen());
     }
 
     #[test]

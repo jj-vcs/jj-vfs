@@ -158,6 +158,17 @@ fn check_reserved(classifier: &Classifier, ignored: bool, to: &Before<'_>) -> Vf
     Err(errno(libc::EXDEV))
 }
 
+/// `EBUSY` if the kernel writes to `ino` itself (see [`crate::local_file`]),
+/// which is about to be a `.gitignore`: jjfsd has to see each change of one.
+/// Nor is a file lent that is one. A mapping can be left of an earlier loan;
+/// for that the classifier compares the bytes (`RuleBytes::Lent`).
+fn check_not_lent(classifier: &Classifier, ino: INodeNo) -> VfsResult<()> {
+    if classifier.is_held(ino) {
+        return Err(errno(libc::EBUSY));
+    }
+    Ok(())
+}
+
 /// The rules of the directory `dir` do not count while this is held, as its
 /// `.gitignore` is about to go. The exclusive guard hides that.
 struct WithoutRules<'a> {
@@ -262,6 +273,7 @@ impl DirectoryBinding {
         if to.1 == GITIGNORE_NAME
             && let Node::File(file) = &node
         {
+            check_not_lent(classifier, ino)?;
             file.attach_rules(classifier.cell_for(ino))?;
         }
 
@@ -402,6 +414,7 @@ impl DirectoryBinding {
             if places[there].1 == GITIGNORE_NAME
                 && let Node::File(file) = &node
             {
+                check_not_lent(classifier, entries[at].0.into())?;
                 file.attach_rules(classifier.cell_for(entries[at].0.into()))?;
             }
             nodes.push(node);

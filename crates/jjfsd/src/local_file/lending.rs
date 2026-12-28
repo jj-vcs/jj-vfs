@@ -83,6 +83,11 @@ impl LocalFile {
         Some(file)
     }
 
+    /// Between [`Self::lend`] and [`Self::end_loan`].
+    pub fn is_lent_now(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// Opens the data file and has the classifier hold the inode. `None` if
     /// that may not be, with nothing changed.
     fn begin_loan(&mut self, clock: &dyn Clock, overlay: &Overlay) -> Option<()> {

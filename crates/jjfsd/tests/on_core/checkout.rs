@@ -31,20 +31,26 @@ use crate::settings::Settings;
 use crate::settling::NextStart;
 use crate::snapshot::ChangesLeft;
 use crate::vfs_core::VfsCore;
+use crate::write_support::owner;
 
 pub struct JjControlHandler {
     fs: Arc<VfsCore>,
+    overlay: Arc<Overlay>,
     client: Arc<dyn CasClient>,
 }
 
 impl JjControlHandler {
     pub fn new(
         fs: Arc<VfsCore>,
-        _: Arc<Overlay>,
+        overlay: Arc<Overlay>,
         client: Arc<dyn CasClient>,
         _: WorkspaceRef,
     ) -> Self {
-        Self { fs, client }
+        Self {
+            fs,
+            overlay,
+            client,
+        }
     }
 
     /// One that never closes: the workspace itself refuses changes, so a
@@ -77,7 +83,9 @@ impl ControlHandler for JjControlHandler {
     }
 
     fn checkout(&self, root: &TreeId, keep_after: Option<u64>) -> Result<(), ControlFailure> {
-        self.with_client(|control| control.checkout(root, keep_after))
+        let done = self.with_client(|control| control.checkout(root, keep_after));
+        self.fs.forget_removed(owner(), self.overlay.orphans());
+        done
     }
 
     fn checkout_keeping(

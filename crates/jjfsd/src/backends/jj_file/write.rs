@@ -370,9 +370,10 @@ impl JjFile {
         tracing::error!(
             "ReadFile of {origin_path} returned {got} bytes, not the expected {expected}"
         );
-        VfsError::eio(format!(
+        VfsError::data_loss(format!(
             "jj-daemon returned {got} bytes of {origin_path}, not the expected {expected}"
         ))
+        .with_errno(libc::EIO)
     }
 
     /// Gives a pinned staging file a private copy before it changes, unless

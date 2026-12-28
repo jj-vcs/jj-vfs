@@ -153,7 +153,7 @@ Keep a platform blocked while its core dependencies cannot build.
 
 ### A listed child whose data is missing
 
-Apply the [proposed fetch policy](vfs-contracts.md#proposed-fetch-policy)
+Apply the [fetch policy](vfs-contracts.md#fetch-policy)
 before transport conversion. Test a listed file whose object disappears.
 The Linux read must fail with `EIO` and leave the name visible. An absent
 name still returns `ENOENT`. Test tree retry according to the directory

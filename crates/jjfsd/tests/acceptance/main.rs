@@ -62,6 +62,7 @@ mod scenarios {
     pub mod crash_after_write;
     pub mod deadlines;
     pub mod dirty_state;
+    pub mod fetch_errors;
     pub mod file_content;
     pub mod file_handles;
     pub mod file_modes;

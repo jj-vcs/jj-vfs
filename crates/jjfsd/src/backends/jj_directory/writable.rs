@@ -68,6 +68,11 @@
 //!   directory whose read failed like an unread one
 //!   ([`JjDirectory::read_failed`]), and `getattr` answers for it as for an
 //!   unread directory, since a stat needs no tree.
+//! * A tree entry that displaced an overlay entry at a checkout is read again
+//!   by the next call (`fill_missing`). While that read fails, the name still
+//!   exists: a call that names it, and a listing, fail with the store's error
+//!   (`EIO`), never as if it were absent. Every other name goes on working, and
+//!   each call tries the read again, whatever the error was.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -167,8 +172,11 @@ pub struct JjDirectory {
     /// Whether the overlay index's entries below this directory were added.
     restored_injected: bool,
     /// Names of tree entries that an overlay entry of another kind displaced:
-    /// the next call adds the tree's entry.
+    /// the next call adds the tree's entry. While a name is here it exists,
+    /// though the entries in memory lack it (see [`Self::unfilled`]).
     missing: BTreeSet<OsString>,
+    /// Why the last try to add the `missing` names failed.
+    missing_error: Option<VfsError>,
     /// Whether the classifier knows where this directory's `.gitignore` is.
     gitignore_synced: bool,
     /// The `.gitignore` child, taken from the hydrated entries to bind its
@@ -231,6 +239,7 @@ impl JjDirectory {
             overlay: None,
             restored_injected: false,
             missing: BTreeSet::new(),
+            missing_error: None,
             gitignore_synced: false,
             stashed: None,
             times_loaded: false,
@@ -253,6 +262,7 @@ impl JjDirectory {
             overlay: None,
             restored_injected: false,
             missing: BTreeSet::new(),
+            missing_error: None,
             gitignore_synced: false,
             stashed: None,
             times_loaded: false,
@@ -407,6 +417,10 @@ impl JjDirectory {
     ) -> Vec<(OsString, INodeNo)> {
         self.base = base;
         self.base_kinds = Some(base_kinds);
+        // The merge gave every name of the new tree its entry: a name still
+        // waiting for one of the old tree must not come back later.
+        self.missing.clear();
+        self.missing_error = None;
         // A checkout keeps an overlay entry with a generation no counter
         // value reaches, and records it here; the record must not outlive the
         // entry (it would hide a later committed file of that name), so it is
@@ -679,13 +693,14 @@ impl JjDirectory {
         ino: INodeNo,
         kind: FileType,
     ) -> VfsResult<()> {
-        let entries = self.ensure_hydrated(context)?;
-        if entries.entry(name).is_some() {
+        self.ensure_hydrated(context)?;
+        if self.is_taken(name) {
             return Err(VfsError::already_exists(format!(
                 "{} exists",
                 name.to_string_lossy()
             )));
         }
+        let entries = self.entries_mut()?;
         DirectoryBackend::add_child(entries, context, name, ino, kind)
     }
 
@@ -711,8 +726,8 @@ impl JjDirectory {
         let PersistKind::File { executable } = entry.kind else {
             return Err(VfsError::invalid_argument("not a file record"));
         };
-        let entries = self.ensure_hydrated(context)?;
-        if entries.entry(name).is_some() {
+        self.ensure_hydrated(context)?;
+        if self.is_taken(name) {
             return Err(VfsError::already_exists(format!(
                 "{} exists",
                 name.to_string_lossy()
@@ -728,6 +743,7 @@ impl JjDirectory {
             overlay.lent_before_start(),
         );
         file.own_bytes_by(overlay.classifier_handle());
+        let entries = self.entries_mut()?;
         entries.insert_new_child(
             name.to_owned(),
             ino,
@@ -783,62 +799,145 @@ impl JjDirectory {
 
     /// Adds the tree's entries that an overlay entry of another kind
     /// displaced at a checkout, now that a call has a context to read them.
+    /// If they cannot be read, they stay `missing` with the error, for the
+    /// caller to check ([`Self::unfilled`], [`Self::check_listing`]): the call
+    /// at hand may not concern them. The next call tries again.
     fn fill_missing(&mut self, context: &FsContext<'_>) {
         if self.missing.is_empty() {
             return;
         }
-        let (Some(base), Some(cas), Some(workspace), Some(allocator)) = (
-            self.base.clone(),
-            context.extensions.get::<Arc<dyn crate::cas::CasClient>>(),
-            context.extensions.get::<crate::cas::WorkspaceRef>(),
-            context
-                .extensions
-                .get::<core_vfs_reimpl::inode_store::InodeAllocator>(),
-        ) else {
-            return;
-        };
-        let mut wanted = std::mem::take(&mut self.missing);
-        let attr = self.not_hydrated_attr;
+        if let Err(error) = self.try_fill_missing(context) {
+            tracing::warn!(
+                "cannot read the tree entries {:?} after a checkout: {error}",
+                self.missing
+            );
+            self.missing_error = Some(error);
+        }
+    }
+
+    /// Reads the `missing` entries, and adds them once all were found; on an
+    /// error nothing changed.
+    fn try_fill_missing(&mut self, context: &FsContext<'_>) -> VfsResult<()> {
+        let base = self
+            .base
+            .clone()
+            .ok_or_else(|| VfsError::internal("a directory without a tree misses entries"))?;
+        let cas = context
+            .extensions
+            .require::<Arc<dyn crate::cas::CasClient>>()?;
+        let workspace = context.extensions.require::<crate::cas::WorkspaceRef>()?;
+        let allocator = context
+            .extensions
+            .require::<core_vfs_reimpl::inode_store::InodeAllocator>()?;
+        let mut found = Vec::new();
         let mut page_token = String::new();
         loop {
-            let Ok(page) = context.block_on(cas.read_tree(
+            let page = context.block_on(cas.read_tree(
                 workspace,
                 &base.origin_path,
                 &base.tree_id,
                 &page_token,
                 0,
-            )) else {
-                self.missing = wanted;
-                return;
-            };
-            for entry in page.entries {
-                let name = OsString::from(&entry.name);
-                if !wanted.remove(&name) {
-                    continue;
-                }
-                let origin = if base.origin_path.is_empty() {
-                    entry.name.clone()
-                } else {
-                    format!("{}/{}", base.origin_path, entry.name)
-                };
-                let (kind, child) = super::tree_child(entry.kind, origin, attr);
-                let Some(directory) = self.hydrated_mut() else {
-                    return;
-                };
-                if let Err(error) = directory.insert_new_child(
-                    name,
-                    allocator.next_for_workspace(None),
-                    kind,
-                    child,
-                ) {
-                    tracing::error!("cannot add a tree entry after a checkout: {error}");
-                }
-            }
+            ))?;
+            found.extend(
+                page.entries
+                    .into_iter()
+                    .filter(|entry| self.missing.contains(OsStr::new(&entry.name))),
+            );
             match page.next_page_token {
-                Some(token) if !token.is_empty() && token != page_token => page_token = token,
+                Some(token) if !token.is_empty() && token == page_token => {
+                    return Err(VfsError::eio(format!(
+                        "ReadTree of {} repeated page token {token:?}",
+                        base.origin_path
+                    )));
+                }
+                Some(token) if !token.is_empty() => page_token = token,
                 _ => break,
             }
         }
+        // The checkout saw every one of them in this very tree.
+        if let Some(name) = self
+            .missing
+            .iter()
+            .find(|name| !found.iter().any(|entry| OsStr::new(&entry.name) == *name))
+        {
+            return Err(VfsError::eio(format!(
+                "ReadTree of {} no longer lists {}",
+                base.origin_path,
+                name.to_string_lossy()
+            )));
+        }
+        let attr = self.not_hydrated_attr;
+        let directory = self
+            .hydrated_mut()
+            .ok_or_else(|| VfsError::internal("an unread directory misses entries"))?;
+        for entry in found {
+            let origin = crate::snapshot::join_path(&base.origin_path, &entry.name);
+            let (kind, child) = super::tree_child(entry.kind, origin, attr);
+            if let Err(error) = directory.insert_new_child(
+                OsString::from(entry.name),
+                allocator.next_for_workspace(None),
+                kind,
+                child,
+            ) {
+                tracing::error!("cannot add a tree entry after a checkout: {error}");
+            }
+        }
+        if self.missing.contains(OsStr::new(GITIGNORE_NAME)) {
+            // An earlier call may have taken the directory for one without
+            // rules of its own.
+            self.gitignore_synced = false;
+            if let Some(classifier) = &self.classifier {
+                classifier.mark_rules_changed();
+            }
+        }
+        self.missing.clear();
+        self.missing_error = None;
+        Ok(())
+    }
+
+    /// Whether the tree has entries here that are not in memory yet (see
+    /// `missing`).
+    pub(crate) fn misses_entries(&self) -> bool {
+        !self.missing.is_empty()
+    }
+
+    /// Why the tree entry `name`, which exists, is not in memory; `None` for
+    /// any other name. To ask after `fill_missing` ran.
+    fn unfilled(&self, name: &OsStr) -> Option<VfsError> {
+        self.missing.contains(name).then(|| self.missing_error())
+    }
+
+    /// Whether an entry has `name`: one in memory, or a tree entry that could
+    /// not be read yet.
+    fn is_taken(&self, name: &OsStr) -> bool {
+        self.missing.contains(name)
+            || self
+                .hydrated()
+                .is_some_and(|entries| entries.entry(name).is_some())
+    }
+
+    /// The entries of a directory that a call has just hydrated.
+    fn entries_mut(&mut self) -> VfsResult<&mut VirtualDirectory> {
+        self.hydrated_mut()
+            .ok_or_else(|| VfsError::internal("the directory is not hydrated"))
+    }
+
+    /// Fails while the entries in memory lack one of the tree's, for a call
+    /// that answers for all of them.
+    fn check_listing(&mut self, context: &FsContext<'_>) -> VfsResult<()> {
+        self.fill_missing(context);
+        if self.missing.is_empty() {
+            Ok(())
+        } else {
+            Err(self.missing_error())
+        }
+    }
+
+    fn missing_error(&self) -> VfsError {
+        self.missing_error
+            .clone()
+            .unwrap_or_else(|| VfsError::eio("a tree entry was not read after a checkout"))
     }
 
     /// The inode of the `.gitignore` regular file among the entries in
@@ -1602,6 +1701,11 @@ impl JjDirectory {
             self.base_kinds = Some(kinds);
         }
         self.after_call(context);
+        // Before anything changes: the tree's entry must not be replaced by a
+        // call that takes the name for a free one.
+        if let Some(error) = self.unfilled(name) {
+            return Err(error);
+        }
         let base_kind = match self.changes.get(name) {
             Some(change) => change.base_kind,
             None => self
@@ -1754,11 +1858,17 @@ fn trips(countdown: &'static std::thread::LocalKey<std::cell::Cell<i64>>) -> boo
 
 impl DirectoryBackend for JjDirectory {
     fn is_empty(&mut self, context: &FsContext<'_>) -> VfsResult<bool> {
-        self.with_backend(context, |backend| backend.is_empty(context))
+        let empty = self.with_backend(context, |backend| backend.is_empty(context))?;
+        // An entry that cannot be read is there all the same.
+        Ok(empty && self.missing.is_empty())
     }
 
     fn lookup(&mut self, context: &FsContext<'_>, name: &OsStr) -> VfsResult<LookupResult> {
-        let mut found = self.with_backend(context, |backend| backend.lookup(context, name))?;
+        let found = self.with_backend(context, |backend| backend.lookup(context, name));
+        if let Some(error) = self.unfilled(name) {
+            return Err(error);
+        }
+        let mut found = found?;
         if name == GITIGNORE_NAME {
             match (&found.new_child, self.stashed.take()) {
                 // The child this directory took out earlier to bind its rules.
@@ -1782,6 +1892,7 @@ impl DirectoryBackend for JjDirectory {
     }
 
     fn get_children_count(&mut self, context: &FsContext<'_>) -> VfsResult<u64> {
+        self.check_listing(context)?;
         self.with_backend(context, |backend| backend.get_children_count(context))
     }
 
@@ -1928,6 +2039,7 @@ impl DirectoryBackend for JjDirectory {
     }
 
     fn opendir(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> VfsResult<OpendirResult> {
+        self.check_listing(context)?;
         self.with_backend(context, |backend| backend.opendir(context, flags))
     }
 
@@ -1938,6 +2050,7 @@ impl DirectoryBackend for JjDirectory {
         offset: u64,
         callback: &mut ReaddirCallback<'_>,
     ) -> VfsResult<()> {
+        self.check_listing(context)?;
         self.with_backend(context, |backend| {
             backend.readdir(context, directory_handle, offset, callback)
         })
@@ -2172,6 +2285,7 @@ impl DirectoryBackend for JjDirectory {
     }
 
     fn get_digest(&mut self, context: &FsContext<'_>) -> VfsResult<String> {
+        self.check_listing(context)?;
         self.with_backend(context, |backend| backend.get_digest(context))
     }
 

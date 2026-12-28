@@ -142,13 +142,13 @@ async fn read_tree_errors() {
     let cas = FakeCas::new();
     let missing = TreeId::new(vec![0xff; 4]);
     let error = cas.read_tree(&ws(), "", &missing, "", 0).await.unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::NotFound);
+    assert_eq!(error.kind(), VfsErrorKind::DataLoss);
     let tree = cas.insert_tree(vec![]);
     let error = cas
         .read_tree(&ws(), "", &tree, "not-a-token", 0)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::InvalidArgument);
+    assert_eq!(error.kind(), VfsErrorKind::Internal);
 }
 
 #[tokio::test]
@@ -220,13 +220,13 @@ async fn read_file_returns_the_requested_range() {
 }
 
 #[tokio::test]
-async fn read_file_of_an_unknown_id_is_not_found() {
+async fn read_file_of_an_unknown_id_is_data_loss() {
     let cas = FakeCas::new();
     let error = cas
         .read_file(&ws(), "f", &FileId::new(vec![1, 2, 3]), 0, None)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::NotFound);
+    assert_eq!(error.kind(), VfsErrorKind::DataLoss);
 }
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn write_file_refuses_content_that_differs_from_its_length() {
             .write_file(&ws(), "a", Some(announced), &mut &b"four"[..])
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), VfsErrorKind::InvalidArgument);
+        assert_eq!(error.kind(), VfsErrorKind::Internal);
     }
 }
 
@@ -294,7 +294,7 @@ async fn stat_file_returns_the_size() {
         .stat_file(&ws(), "g", &FileId::new(vec![9]))
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::NotFound);
+    assert_eq!(error.kind(), VfsErrorKind::DataLoss);
 }
 
 #[tokio::test]
@@ -435,5 +435,5 @@ async fn injected_errors_cover_writes_and_hello() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), VfsErrorKind::NotFound);
+    assert_eq!(error.kind(), VfsErrorKind::DataLoss);
 }

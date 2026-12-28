@@ -23,22 +23,27 @@
 //! name below that directory, and the `lstat` of a symlink whose target the
 //! tree did not inline, all fail with `EIO`. A name that is really absent
 //! still fails with `ENOENT`, even while every fetch fails: jjfsd decides
-//! that from the parent's tree alone. Failed reads are no changes.
+//! that from the parent's tree alone. Once the fetches work again, what
+//! failed shows as it is. Failed reads are no changes.
 //!
 //! Each status gets its own file, directory and symlink, never read before,
 //! so no answer comes from a cache; the root is loaded first by looking up
 //! one name, without a listing, so that no symlink target is read early.
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
+use std::time::Instant;
 
 use tonic::Code;
 
 use crate::fixture::Tree;
 use crate::harness;
+use crate::harness::Implementation;
 use crate::harness::check;
 use crate::harness::check_eq;
 use crate::observe;
+use crate::observe::Node;
 use crate::subject::Subject;
 
 /// Far above jjfsd's 10 s call deadline: a call that does not end by then
@@ -62,6 +67,25 @@ fn tree() -> Tree {
             .symlink(&format!("l{index}"), &format!("f{index}"));
     }
     tree
+}
+
+/// Waits until `path` is `expected`: an implementation may hold a failure for a
+/// while.
+fn comes_back(path: &Path, expected: Node) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match observe::node(path) {
+            Ok(seen) => {
+                check_eq!(seen, expected, "{path:?} after the fault");
+                return;
+            }
+            Err(error) => check!(
+                Instant::now() < deadline,
+                "{path:?} still fails {BOUND:?} after the fault: {error}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -119,6 +143,35 @@ fn fetch_errors() {
             });
             check_eq!(lstat, Some(libc::EIO), "lstat of a symlink, {code:?}");
             *fake.read_symlink_status.lock().unwrap() = None;
+        }
+
+        // Once jj-daemon answers again, so does the mount.
+        for (index, code) in STATUSES.into_iter().enumerate() {
+            let [file, dir, link] = ["f", "d", "l"].map(|kind| format!("{kind}{index}"));
+            comes_back(
+                &subject.join(&file),
+                Node::file(0o644, format!("file {index}")),
+            );
+            comes_back(&subject.join(&link), Node::symlink(&file));
+            // Legacy characterization: it keeps the failure of a listing that
+            // is not transient (docs/vfs-contracts.md).
+            if implementation == Implementation::Legacy
+                && !matches!(code, Code::Unavailable | Code::DeadlineExceeded)
+            {
+                check_eq!(
+                    observe::errno(observe::listing(&subject.join(&dir))),
+                    Some(libc::EIO),
+                    "{dir} after the fault (legacy), {code:?}"
+                );
+                continue;
+            }
+            let below = Node::file(0o644, format!("below {index}"));
+            comes_back(&subject.join(&dir).join("x"), below);
+            check_eq!(
+                observe::listing(&subject.join(&dir)).ok(),
+                Some(vec!["x".to_owned()]),
+                "{dir} after the fault"
+            );
         }
 
         // A name that is really absent: ENOENT, even while every fetch

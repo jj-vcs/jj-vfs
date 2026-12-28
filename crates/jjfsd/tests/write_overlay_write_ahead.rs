@@ -621,9 +621,9 @@ fn exchange(m: &Mount, a: &str, b: &str) -> core_vfs_reimpl::error::VfsResult<()
 /// The records of an exchange's first move (the other entry set aside, and the
 /// entry moved to its name) are one append, so a refusal cannot leave the
 /// other entry set aside without the move that follows (a crash that cuts the
-/// append can; see `Journal::changes_ahead`). The exchange's appends: a room
-/// check for each of the two names, then one line group for each of the two
-/// moves.
+/// append can, and the next start gives it a path again; see
+/// `write_overlay_exchange_crash`). The exchange's appends: a room check for
+/// each of the two names, then one line group for each of the two moves.
 #[test]
 fn an_exchange_writes_each_set_aside_and_its_move_as_one_append() {
     let (m, _root) = mount();

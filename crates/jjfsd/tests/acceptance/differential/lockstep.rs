@@ -179,6 +179,7 @@ impl Pair<'_> {
             // edits of the candidate before they are left behind.
             let left = (step == "restart" && expected.has(Meant::EditsKept))
                 .then(|| caught(|| sides[0].edits()));
+            let committed = sides[0].committed().clone();
             let mut seen = Vec::new();
             for side in &mut sides {
                 seen.push(caught(|| side.step(&step, look, &marks)));
@@ -217,6 +218,9 @@ impl Pair<'_> {
                         baseline.insert(key, error.to_string());
                     }
                 }
+            }
+            if step.starts_with("checkout ") {
+                expected.checked_out(number, [&committed, sides[0].committed()]);
             }
             expected.after(&step, number, &mut baseline, &candidate);
             let (differences, kinds) = differences(&baseline, &candidate);

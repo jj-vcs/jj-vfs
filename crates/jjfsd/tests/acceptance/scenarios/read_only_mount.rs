@@ -40,6 +40,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
+use std::time::Instant;
 
 use rustix::fs::AtFlags;
 use rustix::fs::CWD;
@@ -178,7 +179,14 @@ fn read_only_mount() {
                 Some(kept.as_bytes().to_vec()),
                 "what jjfsd has of {path:?} after a refused write"
             );
-            let seen = fs::read(path).ok();
+            // jjfsd tells the kernel to drop the refused bytes after it has
+            // answered, so a read right after the refusal can still see them.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = fs::read(path).ok();
+            while seen.as_deref() != Some(kept.as_bytes()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                seen = fs::read(path).ok();
+            }
             if seen == Some(format!("#{}", &kept[1..]).into_bytes()) {
                 shown.push(name);
             } else {

@@ -31,6 +31,7 @@ use rustix::fs::Mode;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
+use super::Abort;
 use super::Connection;
 use super::Look;
 use super::MountId;
@@ -39,6 +40,7 @@ use super::Ran;
 use super::UNIQUE_ID;
 use super::Whereabouts;
 use super::helpers;
+use super::is_alone;
 use super::places;
 use super::run_one_helper;
 use super::start_shell;
@@ -435,4 +437,52 @@ fn a_mount_that_took_the_place_of_ours_during_the_setup_is_not_ours() {
 fn unmount(path: &Path) {
     let status = Command::new("fusermount3").arg("-uz").arg(path).status();
     assert!(status.unwrap().success());
+}
+
+/// Without the number of our connection, the one found at the path may be that
+/// of a mount which came right after ours.
+#[test]
+fn only_a_mount_that_is_alone_at_its_path_is_aborted() {
+    let ours = "42 29 0:95 / /ours rw - fuse x rw\n";
+    let theirs = "43 42 0:96 / /ours rw - fuse x rw\n";
+    let beside = "44 29 0:97 / /other rw - fuse x rw\n";
+    let bound = "45 29 0:95 / /bound rw - fuse x rw\n";
+    // The directory can be a mount point of its own, below ours.
+    let disk = "41 29 259:3 /home/x /ours rw,relatime shared:1 - ext4 /dev/x rw\n";
+    let memory = "41 29 0:50 / /ours rw - tmpfs fuse rw\n";
+    let typed = "41 29 0:94 / /ours rw - fuse.x x rw\n";
+    for (mounts, expected) in [
+        (vec![ours], true),
+        (vec![beside, ours], true),
+        (vec![ours, bound], true),
+        (vec![disk, ours], true),
+        (vec![memory, ours], true),
+        (vec![typed, ours], false),
+        (vec![disk, ours, theirs], false),
+        (vec![ours, theirs], false),
+        (vec![theirs, ours], false),
+        (vec![beside], false),
+        (vec![], false),
+    ] {
+        let mounts = mounts.concat();
+        let alone = is_alone(mounts.as_bytes(), (0, 95));
+        assert_eq!(alone, expected, "{mounts}");
+    }
+    let (_device, connection) = connection();
+    let uncertain = Abort {
+        // No connection has it.
+        number: u32::MAX,
+        is_certain: false,
+        connection,
+    };
+    assert!(uncertain.connection.is_alive());
+    let refused = uncertain.abort().unwrap_err();
+    assert!(refused.to_string().contains("several"), "{refused}");
+    assert!(
+        !uncertain
+            .path()
+            .display()
+            .to_string()
+            .contains(&u32::MAX.to_string())
+    );
 }

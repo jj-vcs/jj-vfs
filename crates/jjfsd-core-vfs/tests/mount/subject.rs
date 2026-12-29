@@ -228,6 +228,11 @@ impl Place {
         self.bare_command(Which::CoreVfs, socket, state, threads.as_deref())
     }
 
+    pub fn writable_command_with_threads(&self, server: &Server, threads: &str) -> Command {
+        let socket = &server.daemon.socket;
+        self.bare_command(Which::CoreVfs, socket, &self.state(), Some(threads))
+    }
+
     /// With this `--fuse-threads`, or without the option. The others take it
     /// from `JJFSD_MOUNT_FUSE_THREADS`, so that the tests can run with one.
     pub fn command_with_threads(

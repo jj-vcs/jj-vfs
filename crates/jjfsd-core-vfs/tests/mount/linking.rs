@@ -19,12 +19,14 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use crate::fixture::workspace_tree;
+use crate::subject::Left;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::end_default;
-use crate::subject::stop;
+use crate::subject::stop_with;
+use crate::writable::command;
 use crate::writable::shown;
 use crate::writable::start;
 
@@ -98,7 +100,12 @@ fn files_are_linked_as_with_the_default_jjfsd_and_stay_so_after_a_kill() {
         if legacy {
             end_default(jjfsd);
         } else {
-            stop(jjfsd);
+            stop_with(
+                Left::Unchecked,
+                &place,
+                &mut command(&place, &server),
+                jjfsd,
+            );
         }
         seen.push((results, now));
     }

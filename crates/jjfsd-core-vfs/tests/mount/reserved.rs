@@ -23,10 +23,12 @@ use crate::naming::kill;
 use crate::snapshots::attached;
 use crate::snapshots::reported;
 use crate::snapshots::snapshot;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::can_mount;
-use crate::subject::stop;
+use crate::subject::stop_with;
+use crate::writable::command;
 use crate::writable::start;
 
 /// `mv` gives something that jj has the name `.git`: it copies, as the rename
@@ -55,7 +57,7 @@ fn mv_makes_a_repository_of_what_jj_has() {
     kill(ours);
     let ours = start(&place, &server);
     check();
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// A program makes repositories in directories of the tree, which then move,
@@ -115,7 +117,7 @@ fn a_moved_directory_takes_its_repository_along_and_no_snapshot_has_it() {
     kill(ours);
     let ours = start(&place, &server);
     check(moved, "after a kill");
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
 /// As above for what a commit has there: jj makes none, but other tools do.
@@ -171,5 +173,5 @@ fn a_checkout_keeps_a_change_of_what_the_tree_has_at_a_reserved_name() {
     kill(ours);
     let ours = start(&place, &server);
     check("after a kill");
-    stop(ours);
+    stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }

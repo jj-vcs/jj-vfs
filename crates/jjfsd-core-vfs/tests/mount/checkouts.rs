@@ -50,13 +50,18 @@ use crate::snapshots::attached;
 use crate::snapshots::reported;
 use crate::snapshots::snapshot;
 use crate::state_directory::lost;
+use crate::state_directory::lost_bytes;
+use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::end_default;
+use crate::subject::end_with;
 use crate::subject::freeze;
 use crate::subject::stop;
+use crate::subject::stop_and_hear_of;
+use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
 use crate::writable::shown;
@@ -83,7 +88,7 @@ fn applied(server: &Server, root: &[u8]) {
     server.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = root.to_vec();
 }
 
-fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&str]) {
+pub fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&str]) {
     session.send(ControlFromDaemon {
         msg: Some(ToJjfsd::CheckoutRequest(CheckoutRequest {
             request_id: 7,
@@ -96,7 +101,7 @@ fn ask(session: &Session, root: &[u8], keep_after: Option<u64>, keep_paths: &[&s
     });
 }
 
-fn answer(server: &Server, session: &mut Session) -> Result<(), ControlError> {
+pub fn answer(server: &Server, session: &mut Session) -> Result<(), ControlError> {
     server.runtime.block_on(async {
         loop {
             match session.next_within(PATIENCE).await.msg {
@@ -134,6 +139,7 @@ pub fn start_which(which: Which, place: &Place, server: &Server) -> crate::jjfsd
     }
 }
 
+#[track_caller]
 pub fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
     match which {
         Which::Legacy => end_default(jjfsd),
@@ -469,7 +475,7 @@ fn a_jjfsd_that_is_frozen_or_killed_during_a_checkout_loses_nothing() {
         assert_eq!(files["a.txt"].0, format!("change {n}"));
         assert_eq!(files.len(), 1, "{files:?}");
     }
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// A checkout that keeps an unread file needs its content.
@@ -512,7 +518,7 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     daemon.ask();
     let after = daemon.answer();
     assert!(after.contains(r#""a.txt": ("three", false)"#), "{after}");
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command, ours);
 }
 
 /// Reads and a write of replaced files wait for a jj-daemon that sends nothing.
@@ -607,7 +613,9 @@ fn requests_that_wait_for_replaced_content_hold_a_checkout_up_only_so_long() {
     file.write_all_at(b"KEPT", 0).unwrap();
     let after = snapshot(&server, &mut session).unwrap();
     assert_eq!(reported(&server, &after)["written"].0, "KEPTtext");
-    stop(ours);
+    // The end waits for whoever has a file open.
+    drop((zz, file));
+    stop_with(Left::Changes, &place, &mut command, ours);
 }
 
 /// Runs in a mount namespace of its own, where the state directory is on a disk
@@ -761,7 +769,62 @@ fn an_open_file_shows_the_new_content_and_a_removed_one_the_old() {
         "{}",
         names(&place.mount())
     );
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+}
+
+/// jj-daemon commits something else than what the snapshot took, as after a `jj
+/// restore`. Who has the file open sees the one or the other, never a mix.
+#[test]
+fn a_changed_file_gets_other_content_while_programs_read_it() {
+    if !can_mount() {
+        return;
+    }
+    const LENGTH: usize = 100_000;
+    let base = workspace_tree().file("big", vec![b'o'; LENGTH]);
+    let mut server = Server::new(&base);
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    let path = place.mount().join("big");
+    let mut options = File::options();
+    let file = options.read(true).write(true).open(&path).unwrap();
+    let read = || -> Vec<u8> {
+        let mut bytes = vec![0; 2 * LENGTH];
+        let length = file.read_at(&mut bytes, 0).unwrap();
+        bytes.truncate(length);
+        bytes
+    };
+    for round in 0..5 {
+        let mine = vec![b'0' + round; LENGTH];
+        file.write_all_at(&mine, 0).unwrap();
+        let taken = snapshot(&server, &mut session).unwrap();
+        assert_eq!(taken.entries.len(), 1, "{taken:?}");
+        let other = vec![b'a' + round; LENGTH / 2];
+        let next = base.clone().without("big").file("big", other.clone());
+        let root = next.load(&server.daemon.fake);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let mut page = [0; 4096];
+                    file.read_exact_at(&mut page, 0).unwrap();
+                    assert!(page == mine[..4096] || page == other[..4096]);
+                }
+            });
+            let keep = Some(taken.snapshot_gen);
+            let changed = checkout(&server, &mut session, &root, keep, &[]);
+            done.store(true, Ordering::SeqCst);
+            changed.unwrap();
+            reader.join().unwrap();
+        });
+        assert!(read() == other, "round {round}");
+        assert!(fs::read(&path).unwrap() == other, "round {round}");
+        let taken = snapshot(&server, &mut session).unwrap();
+        assert!(taken.entries.is_empty(), "{taken:?}");
+        file.set_len(LENGTH as u64).unwrap();
+    }
+    drop(file);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// With a stop only what somebody still needs is set aside. These files were
@@ -840,7 +903,7 @@ fn an_append_after_a_checkout_is_read_back_where_it_is() {
     );
     assert!(fs::read(&path).unwrap() == expected);
     drop(file);
-    stop(ours);
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
 /// A read of `a.txt` that waits for jj-daemon, and a checkout that waits for
@@ -950,7 +1013,12 @@ fn a_new_stream_does_not_wait_for_a_checkout_that_is_held_up() {
         assert!(Instant::now() < deadline, "the new content does not come");
         std::thread::sleep(Duration::from_millis(100));
     }
-    stop(held.ours);
+    stop_with(
+        Left::Changes,
+        &held.place,
+        &mut command(&held.place, &held.server),
+        held.ours,
+    );
 }
 
 #[test]
@@ -960,7 +1028,7 @@ fn a_stop_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
     }
     let mut held = held_up();
     let asked = Instant::now();
-    stop(held.ours);
+    stop_and_hear_of(Left::Unfinished, &held.place, held.ours);
     eprintln!("MEASURED a stop in a checkout: {:?}", asked.elapsed());
     held.read.recv_timeout(PATIENCE).unwrap().unwrap_err();
     *held.server.daemon.fake.read_stall_after.lock().unwrap() = None;
@@ -974,7 +1042,12 @@ fn a_stop_during_a_checkout_that_is_held_up_ends_and_loses_nothing() {
     let files = reported(&held.server, &result);
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(files["b.txt"].0, "meanwhile");
-    stop(ours);
+    stop_with(
+        Left::Changes,
+        &held.place,
+        &mut command(&held.place, &held.server),
+        ours,
+    );
 }
 
 /// The snapshot reports it as deleted alone, and the checkout of that commit
@@ -1023,6 +1096,62 @@ fn a_file_renamed_to_an_ignored_name_leaves_the_commit_and_stays_on_both() {
         kill(jjfsd);
         let jjfsd = start_which(which, &place, &server);
         all_there("after a kill");
-        end_which(which, jjfsd);
+        end_with(Left::Unchecked, which, &place, &server, jjfsd);
+    }
+}
+
+/// Empty directories and ignored files do not hide a file of the commit. If
+/// they did, the next snapshot would delete it.
+#[test]
+fn a_committed_file_takes_the_place_of_a_directory_with_nothing_new_in_it() {
+    if !can_mount() {
+        return;
+    }
+    type Case = (&'static str, fn(&Path));
+    let cases: [Case; 3] = [
+        ("an empty directory", |new| {
+            fs::create_dir_all(new.join("sub")).unwrap();
+        }),
+        ("a committed file and an empty directory", |new| {
+            fs::create_dir_all(new.join("sub")).unwrap();
+            fs::write(new.join("f"), "in a commit").unwrap();
+        }),
+        ("a committed file and an ignored one", |new| {
+            fs::create_dir(new).unwrap();
+            fs::write(new.join("f"), "in a commit").unwrap();
+            fs::write(new.join("x.o"), "ignored").unwrap();
+        }),
+    ];
+    for which in [Which::Legacy, Which::CoreVfs] {
+        for (what, fill) in cases {
+            let base = Tree::new().file(".gitignore", "*.o\n");
+            let mut server = Server::new(&base);
+            let place = Place::new();
+            let jjfsd = start_which(which, &place, &server);
+            let mut session = attached(&mut server);
+            let new = place.mount().join("new");
+            fill(&new);
+            let taken = snapshot(&server, &mut session).unwrap();
+            // The kernel knows the name as a directory.
+            assert!(new.is_dir());
+
+            let root = base.file("new", "committed").load(&server.daemon.fake);
+            checkout(&server, &mut session, &root, Some(taken.snapshot_gen), &[]).unwrap();
+            assert_eq!(
+                fs::read_to_string(&new).map_err(|error| error.kind()),
+                Ok("committed".to_owned()),
+                "{which:?}, {what}"
+            );
+            let next = snapshot(&server, &mut session).unwrap();
+            assert_eq!(next.entries, [], "{which:?}, {what}");
+            let set_aside = lost_bytes(&place.state());
+            let set_aside = (set_aside.iter()).any(|path| fs::read(path).unwrap() == b"ignored");
+            assert_eq!(
+                set_aside,
+                what.ends_with("an ignored one"),
+                "{which:?}, {what}"
+            );
+            end_which(which, jjfsd);
+        }
     }
 }

@@ -60,7 +60,7 @@ mod retire;
 mod snapshot;
 mod symlink;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod turns;
 mod workspace;
 

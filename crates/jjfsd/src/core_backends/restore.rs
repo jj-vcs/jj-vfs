@@ -203,6 +203,7 @@ impl Place<'_> {
             ..*self
         };
         below.restore(&mut entries)?;
+        self.states.bind_rules(below.ino, None, &mut entries)?;
         let node = Node::Directory(Arc::new(DirectoryState::local(entries, mode)));
         let ino = self.states.publish_local(self.ino, registration, node)?;
         children.add(name, ino, FileType::Directory);

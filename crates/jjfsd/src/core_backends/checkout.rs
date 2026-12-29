@@ -433,6 +433,7 @@ impl Workspace {
             drop(merge);
             if let Err(error) = prepared
                 && nodes.lacks.is_empty()
+                && !nodes.missed()
             {
                 return Err(internal(nodes.blame(error)));
             }

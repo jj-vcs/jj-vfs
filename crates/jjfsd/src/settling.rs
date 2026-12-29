@@ -448,6 +448,23 @@ pub async fn stop_before_the_mount(
         || say_what_is_left(handler, overlay, state_dir, NOT_MOUNTED).await
 }
 
+/// Runs `refuse`, which has the mount refuse changes once those that have begun
+/// are done. They need nothing but the disk. Returns whether that was soon
+/// enough: if not, the disk stands still, and a write that it lets go later is
+/// answered, but nobody counts it.
+pub async fn refuse_changes(refuse: impl FnOnce() + Send + 'static) -> bool {
+    const LIMIT: Duration = Duration::from_secs(1);
+    let refused = tokio::time::timeout(LIMIT, tokio::task::spawn_blocking(refuse)).await;
+    if matches!(refused, Ok(Ok(()))) {
+        return true;
+    }
+    tracing::error!(
+        "cannot make the mount refuse changes before the last look, so one that is not done yet \
+         may be left behind"
+    );
+    false
+}
+
 /// The last look, after the unmount: nothing waits for jj-daemon from here on,
 /// so a checkout that retired entries now would delete their staging files
 /// while its answer, and so the operation that records them, is dropped with
@@ -893,6 +910,20 @@ mod tests {
         assert!(!shown.contains(&staging), "{shown}");
         let moved = what_stays(NextStart::MovesThem, dir.path());
         assert!(moved.contains(&staging), "{moved}");
+    }
+
+    /// A change that the disk holds up can still be answered after the last
+    /// look, so the stop does not say that nothing is left.
+    #[test]
+    fn a_change_that_does_not_end_keeps_the_stop_from_being_clean() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert!(runtime.block_on(refuse_changes(|| {})));
+        let (done, held) = std::sync::mpsc::channel::<()>();
+        let refused = runtime.block_on(refuse_changes(move || {
+            let _ = held.recv();
+        }));
+        drop(done);
+        assert!(!refused);
     }
 
     /// Status 3 tells the user that there are changes to put back: an unmount

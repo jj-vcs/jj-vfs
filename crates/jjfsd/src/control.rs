@@ -107,6 +107,7 @@ use crate::cas::WorkspaceRef;
 use crate::settings::JJ_LIB_VERSION;
 use crate::settings::Settings;
 use crate::settings::SettingsHandle;
+use crate::settling::NextStart;
 use crate::telemetry;
 
 /// What changed at one path, as reported by a snapshot (proto
@@ -234,6 +235,11 @@ pub trait ControlHandler: Send + Sync + 'static {
     /// that starts later is acknowledged. Blocking, like every method here. A
     /// handler with no mount to switch does nothing.
     fn set_read_only(&self, _read_only: bool) {}
+
+    /// What becomes of unsaved changes if jjfsd stops, for messages.
+    fn at_the_next_start(&self) -> NextStart {
+        NextStart::MovesThem
+    }
 
     /// Applies the `Settings` of an attach, or ones jj-daemon sent again.
     /// Called on a blocking thread, in order with the requests: one that
@@ -607,6 +613,13 @@ pub async fn run_control_with(
                     Some(count) => format!("its {count} unsaved changes are"),
                     None => "its unsaved changes are".to_owned(),
                 };
+                let after_a_stop = match handler.at_the_next_start() {
+                    NextStart::MovesThem => "moves the unsaved changes to lost-*",
+                    NextStart::ShowsThem => {
+                        "leaves them behind: the next start shows new and edited files again, but \
+                         renames and deletions of files that jj has may be undone"
+                    }
+                };
                 tracing::error!(
                     %workspace,
                     %error,
@@ -618,8 +631,7 @@ pub async fn run_control_with(
                      this jjfsd (same jj-lib version) and let it take the snapshot, which \
                      lifts the read-only state; jjfsd asks jj-daemon again every 30 s. Only \
                      then stop jjfsd and then jj-daemon, upgrade both, and restart them \
-                     together. Stopping jjfsd before that snapshot moves the unsaved changes \
-                     to lost-*. With no unsaved changes, it is simpler: Upgrade jj-daemon and jjfsd \
+                     together. Stopping jjfsd before that snapshot {after_a_stop}. With no unsaved changes, it is simpler: Upgrade jj-daemon and jjfsd \
                      together and restart them together."
                 );
                 tokio::time::sleep(options.error_backoff_max).await;

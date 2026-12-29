@@ -96,6 +96,8 @@ use crate::backends::jj_file::JjFile;
 use crate::backends::jj_file::JjFileState;
 use crate::backends::jj_symlink::JjSymlink;
 use crate::backends::jj_symlink::JjSymlinkState;
+use crate::backends::locked::jj_directory;
+use crate::backends::locked::register_child;
 use crate::cas::CasClient;
 use crate::cas::FileId;
 use crate::cas::PageTokens;
@@ -114,9 +116,7 @@ use crate::read_only::WriteGate;
 use crate::snapshot::ChangesLeft;
 use crate::snapshot::count_and_record_changes;
 use crate::snapshot::has_changes;
-use crate::snapshot::jj_directory;
 use crate::snapshot::join_path;
-use crate::snapshot::register_child;
 
 /// jjfsd's [`ControlHandler`]: snapshots and checkouts of one mount.
 pub struct JjControlHandler {

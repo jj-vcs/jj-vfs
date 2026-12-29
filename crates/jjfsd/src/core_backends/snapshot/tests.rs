@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -38,6 +39,7 @@ use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::control::ChangedEntryKind;
+use crate::control::DirtyReceiver;
 use crate::control::DirtySignal;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
@@ -52,6 +54,7 @@ mod renamed;
 pub(in super::super) struct Files {
     pub f: Fixture,
     pub overlay: Arc<Overlay>,
+    announced: Mutex<DirtyReceiver>,
 }
 
 pub(in super::super) fn file(cas: &FakeCas, name: &str, content: &[u8]) -> TreeEntry {
@@ -72,7 +75,7 @@ impl Files {
 
     /// With `more` in the root directory.
     pub fn start_with(state_dir: &Path, more: impl FnOnce(&FakeCas) -> Vec<TreeEntry>) -> Self {
-        let signal = DirtySignal::new().0;
+        let (signal, announced) = DirtySignal::new();
         let overlay = Overlay::new(state_dir, TreeId::new(vec![1]), signal).unwrap();
         let overlay = Arc::new(overlay);
         let marker = MarkerConfig {
@@ -96,7 +99,17 @@ impl Files {
             panic!("it was read already");
         };
         overlay.set_root_tree_id(tree.tree_id);
-        Self { f, overlay }
+        Self {
+            f,
+            overlay,
+            announced: announced.into(),
+        }
+    }
+
+    /// How often it was announced that something changed, since the last call.
+    pub fn announced(&self) -> usize {
+        let mut announced = self.announced.lock().unwrap();
+        std::iter::from_fn(|| announced.try_recv()).count()
     }
 
     pub fn find(&self, path: &str) -> InodeId {

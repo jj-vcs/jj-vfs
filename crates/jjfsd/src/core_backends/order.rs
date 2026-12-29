@@ -49,6 +49,9 @@ mod tests;
 pub(super) enum Rank {
     /// See [`super::guard`].
     Workspace,
+    /// The turn of one file, held across a call of the core and so over the
+    /// lock of its inode (see [`super::file::FileState::hand_mode`]).
+    Turn,
     /// The state of one node.
     Node,
 }

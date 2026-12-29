@@ -29,15 +29,18 @@
 //!   again.
 //! * **Changes made here** are in an [`crate::overlay::Overlay`], in the format
 //!   that the default jjfsd has, so each can go on after the other. [`restore`]
-//!   brings back what is there. Nothing here makes a change yet.
-//! * **Lock order:** the workspace's guard (see [`guard`]), inodes by ascending
-//!   number, then the state of one node (see [`order`], which checks it). The
-//!   store's shard locks and the lock of [`InodeStates`] are taken for one map
-//!   access each: the first may be held when the second is taken, never the
-//!   other way round. Under a node's state lock there is no I/O but on the
-//!   node's own file in the state directory and closing a file, no call to
-//!   jj-daemon, no other lock and no call into the core.
+//!   brings back what is there. Files can change (see [`file`]), names can't
+//!   yet.
+//! * **Lock order:** the workspace's guard (see [`guard`]), the turn of one
+//!   file, inodes by ascending number, the state of one node, then the locks of
+//!   the overlay (see [`order`], which checks it). The store's shard locks and
+//!   the lock of [`InodeStates`] are taken for one map access each: the first
+//!   may be held when the second is taken, never the other way round. Under a
+//!   node's state lock there is no I/O but on the node's own file in the state
+//!   directory, its record in the index, and closing a file. There is no call
+//!   to jj-daemon and none into the core.
 
+mod change;
 mod committed_tree;
 mod directory;
 mod file;
@@ -64,6 +67,7 @@ pub use inode_states::InodeStates;
 pub use inode_states::StagedNode;
 pub use symlink::SymlinkState;
 pub use symlink::TreeSymlink;
+pub use workspace::AttrChanges;
 pub use workspace::DirectoryEntry;
 pub use workspace::ObjectSource;
 pub use workspace::Pending;
@@ -88,6 +92,9 @@ enum Missing {
     Listing,
     /// Bytes of a file, of a read of `len` bytes.
     Content { offset: u64, len: usize },
+    /// What the first change of a file keeps of its content: at most the first
+    /// `keep` bytes, all for `None`.
+    Kept { keep: Option<u64> },
 }
 
 impl NotLocal {

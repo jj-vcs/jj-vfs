@@ -137,7 +137,7 @@ jobs:
           JJFSD_MOUNT_FUSE_THREADS: "1"
         run: >-
           cargo test --workspace --all-features --test mount --
-          stuck_readers:: faults:: same_as_jjfsd::
+          stuck_readers:: faults:: same_as_jjfsd:: writable:: writing::
 
       # The first run tests the default jjfsd. These are the same scenarios
       # against the binary on core_vfs, each up to its first change. A scenario

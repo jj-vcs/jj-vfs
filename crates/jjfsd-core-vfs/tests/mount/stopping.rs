@@ -484,6 +484,114 @@ fn no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short() {
     eprintln!("MEASURED of 20 late writes, {answered} were answered and {refused} refused");
 }
 
+/// The kernel lets a killed program go only with the answer that it waits for,
+/// and the session waits for the program. The bytes here take more than a
+/// minute, the directory comes when the call is given up after ten seconds.
+#[test]
+fn a_program_killed_while_it_waits_for_jj_daemon_does_not_hold_up_the_stop() {
+    if !can_mount() {
+        return;
+    }
+    let tree = Tree::new()
+        .file("slow", vec![7; 8 << 20])
+        .file("dir/file", "text");
+    let server = Server::new(&tree);
+    let fake = &server.daemon.fake;
+    *fake.read_chunk.lock().unwrap() = Some(64 << 10);
+    *fake.read_delay.lock().unwrap() = Duration::from_millis(500);
+    for writable in [false, true] {
+        for reads in [true, false] {
+            let case = format!("writable: {writable}, reads: {reads}");
+            let place = Place::new();
+            let mut command = if writable {
+                command(&place, &server)
+            } else {
+                place.command(Which::CoreVfs, &server)
+            };
+            command.args(["--shutdown-wait", "3600"]);
+            let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
+            // The root is here, so that the next tree is the one of `dir`.
+            assert_eq!(fs::read_dir(place.mount()).unwrap().count(), 3);
+            let held = (!reads).then(|| fake.tree_reply.arm());
+            let asked = fake.seen().len();
+            let mut program = if reads {
+                // Direct, so that the program itself waits, and not only for
+                // what the kernel reads ahead.
+                let mut dd = Command::new("dd");
+                dd.arg(format!("if={}", place.mount().join("slow").display()));
+                dd.args(["of=/dev/null", "bs=4096", "count=1", "iflag=direct"]);
+                dd
+            } else {
+                let mut stat = Command::new("stat");
+                stat.arg(place.mount().join("dir/file"));
+                stat
+            };
+            let mut program = program.stdout(Stdio::null()).spawn().unwrap();
+            let release = held.map(|held| held.recv_timeout(SOON).unwrap());
+            until("jj-daemon is not asked", || {
+                let read = |call: &String| call.starts_with("read_file");
+                release.is_some() || fake.seen()[asked..].iter().any(read)
+            });
+            jjfsd.sigterm();
+            until_detached(&place);
+            program.kill().unwrap();
+            let killed = Instant::now();
+            let status = exit_within(&mut jjfsd, Duration::from_secs(6));
+            eprintln!("MEASURED {case}: the stop took {:?}", killed.elapsed());
+            assert_eq!(status.code(), Some(0), "{case}: {}", place.log());
+            assert!(!program.wait().unwrap().success(), "{case}");
+        }
+    }
+}
+
+/// Of two programs that wait when the stop begins, only the one that is killed
+/// after that loses its answer.
+#[test]
+fn the_stop_gives_up_only_the_wait_of_the_program_that_was_killed() {
+    if !can_mount() {
+        return;
+    }
+    let text = vec![7; 512 << 10];
+    // Of one size, so both are in one queue.
+    let tree = Tree::new()
+        .file("killed", vec![8; text.len()])
+        .file("patient", text.clone());
+    let server = Server::new(&tree);
+    let fake = &server.daemon.fake;
+    // So each waits for four seconds. The one that is killed can't end before
+    // that: nobody reads from its pipe.
+    *fake.read_chunk.lock().unwrap() = Some(64 << 10);
+    *fake.read_delay.lock().unwrap() = Duration::from_millis(500);
+    let place = Place::new();
+    let mut command = command(&place, &server);
+    command.args(["--shutdown-wait", "3600"]);
+    let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    let read = |name: &str| {
+        let mut dd = Command::new("dd");
+        dd.arg(format!("if={}", place.mount().join(name).display()));
+        dd.args(["bs=512K", "count=1", "iflag=direct,fullblock"]);
+        dd.stdout(Stdio::piped()).stderr(Stdio::null());
+        dd.spawn().unwrap()
+    };
+    let (mut killed, patient) = (read("killed"), read("patient"));
+    until("jj-daemon is not asked for both", || {
+        let seen = fake.seen();
+        seen.iter()
+            .filter(|call| call.starts_with("read_file"))
+            .count()
+            >= 2
+    });
+    jjfsd.sigterm();
+    until_detached(&place);
+    killed.kill().unwrap();
+    let output = patient.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout == text, "other bytes");
+    assert!(!killed.wait().unwrap().success());
+    let status = exit_within(&mut jjfsd, SOON);
+    assert_eq!(status.code(), Some(0), "{}", place.log());
+}
+
 /// The kernel took the bytes and asks later: only a sync tells the program.
 #[test]
 fn what_is_stored_through_a_mapping_of_a_read_only_mount_fails_at_the_sync() {

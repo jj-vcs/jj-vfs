@@ -45,6 +45,7 @@ mod by_hand;
 mod checkout;
 mod client;
 mod expected;
+mod ignored;
 mod kept_times;
 mod locking;
 mod records;

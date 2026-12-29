@@ -393,7 +393,7 @@ fn a_failed_fetch_fails_no_read_whose_bytes_are_here() {
         executable: true,
         ..tree
     };
-    file.state().retire(executable).unwrap();
+    file.state().retire(executable, None).unwrap();
     let here = || ready(file.start(0, 10)).unwrap();
     assert_eq!(here(), content[..10], "during the fetch");
     let second = read(far + 100);
@@ -511,7 +511,7 @@ fn a_file_that_moves_during_the_fetch_is_read_once_or_asked_for_at_the_new_path(
             }
             let (state, tree) = (file.state(), f.tree_file("new", &content, is_sized));
             file.once_meanwhile(move || {
-                state.retire(tree.clone()).unwrap();
+                state.retire(tree.clone(), None).unwrap();
             });
             let read = pending(file.start(0, len)).run();
             assert!(read.unwrap() == content, "{rpc:?}, {fails}");
@@ -538,7 +538,7 @@ fn a_file_that_moves_during_the_fetch_and_fails_at_both_paths_fails_once() {
         .inject_error(Rpc::ReadFile, VfsError::permission_denied("no access"));
     let (state, tree) = (file.state(), f.tree_file("new", b"alpha", true));
     file.once_meanwhile(move || {
-        state.retire(tree.clone()).unwrap();
+        state.retire(tree.clone(), None).unwrap();
     });
     let error = pending(file.start(0, 5)).run().unwrap_err();
     assert_eq!(error.kind(), VfsErrorKind::PermissionDenied);
@@ -554,7 +554,7 @@ fn a_failure_at_the_old_path_does_not_stand_at_the_new_one() {
     f.daemon.fake.inject_error_at(Rpc::ReadFile, "f", error);
     file.read(0, 5).unwrap_err();
     let tree = f.tree_file("new", b"alpha", true);
-    file.state().retire(tree).unwrap();
+    file.state().retire(tree, None).unwrap();
     assert_eq!(file.read(0, 5).unwrap(), b"alpha");
 }
 

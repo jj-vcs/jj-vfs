@@ -1380,6 +1380,14 @@ impl Classifier {
         }
     }
 
+    /// See `Journal::set_no_room_aside`.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_no_index_room_aside(&self) {
+        if let Some(journal) = &mut self.state().journal {
+            journal.set_no_room_aside();
+        }
+    }
+
     /// See `Journal::after_appends`.
     #[cfg(feature = "test-hooks")]
     pub fn after_index_appends(&self, count: usize, then: Box<dyn FnOnce() + Send>) {
@@ -2691,6 +2699,24 @@ impl Classifier {
         journal.check_room()?;
         state.index_lines += 1;
         Ok(())
+    }
+
+    /// Makes room on the disk for the records of changes to the files at
+    /// `paths`, two for each. Fails if there is none. Who else writes to the
+    /// index uses it up, too.
+    pub fn reserve_index_room<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        let mut state = self.state();
+        let Some(journal) = &mut state.journal else {
+            return Ok(());
+        };
+        // An escaped byte takes two, and the rest of a line far less than this.
+        let bytes = paths
+            .into_iter()
+            .map(|path| 2 * (2 * path.len() as u64 + 256));
+        journal.reserve(bytes.sum())
     }
 
     /// Whether `ino` is an overlay directory with overlay entries below it:

@@ -1,0 +1,20 @@
+# The ignored file `a.env`. Copied while it ran.
+# Made by tests/core_state_directory/left.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a740000000000000002\tf\t1700000000\t0
+|\t747265653a740000000000000002\tf\t1700000001\t0
+|a.env\t-\t/
+f 644 1 - lock
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 - overlay/data/1700000000000000001-1
++edited
+f 644 1 - overlay/index
+|set\ta.env\tf\t1700000000000000001-1\t644
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+== set aside

@@ -119,6 +119,19 @@ fn ls(dir: &Path) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// What the default jjfsd says. Never without room, or a program that looks
+/// first would not write.
+const ROOM: [(&str, u64); 8] = [
+    ("blocks", 1_073_741_824),
+    ("free blocks", 1_073_741_824),
+    ("available blocks", 1_073_741_824),
+    ("files", 4_294_967_296),
+    ("free files", 4_294_967_296),
+    ("block size", 4_096),
+    ("fragment size", 4_096),
+    ("name length", 255),
+];
+
 /// The room on the file system of `path`, as `df` and programs that look before
 /// they write see it.
 fn room(path: &Path) -> [(&'static str, u64); 8] {
@@ -148,7 +161,7 @@ fn both_have_the_same_room() {
     for path in ["", "dir", "dir/a.txt"] {
         let [expected, read_only, writable] =
             [0, 1, 2].map(|n| room(&places[n].mount().join(path)));
-        assert_ne!(expected[2].1, 0, "{path}");
+        assert_eq!(expected, ROOM, "{path}");
         assert_eq!(read_only, expected, "read-only: {path}");
         assert_eq!(writable, expected, "writable: {path}");
     }

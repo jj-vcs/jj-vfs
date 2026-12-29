@@ -17,6 +17,8 @@
 
 #[path = "core_state_directory/exchange.rs"]
 mod exchange;
+#[path = "core_state_directory/left.rs"]
+mod left;
 #[path = "core_state_directory/lent.rs"]
 mod lent;
 #[path = "core_state_directory/link.rs"]
@@ -308,10 +310,11 @@ type Left = (Arc<FakeCas>, TreeId, TempDir);
 type Leave = fn() -> Left;
 
 /// What a jjfsd leaves that made ignored files of every kind, with the tree
-/// that it showed: first the default one, then ours.
+/// that it showed: first the default one, now and in a recording, then ours.
 fn left() -> impl Iterator<Item = Left> {
-    let by: [(&str, Leave); 2] = [
+    let by: [(&str, Leave); 3] = [
         ("the default jjfsd", left_by_legacy),
+        ("the default jjfsd, recorded", left::as_recorded),
         ("ours", left_by_ours),
     ];
     by.into_iter().map(|(who, leave)| {
@@ -518,16 +521,15 @@ fn a_cut_index_shows_the_same_in_both() {
 /// the bytes are.
 #[test]
 fn an_edit_that_was_left_stays_in_the_index() {
-    let (cas, root) = fixture_with_rules("*.env\n");
-    let m = Mount::new(cas.clone(), root);
-    m.write("a.env", b"edited");
-    let state = copy(m.env.state_dir.path());
-    let root = cas.insert_tree(vec![file("a.env", cas.insert_file(b"committed"))]);
-    for _ in 0..2 {
-        let target = Target::start(&cas, &root, state.path());
-        assert_eq!(target.read("a.env").unwrap(), b"edited");
-        target.overlay.set_compaction_slack(0);
-        target.overlay.compact_index();
+    for leave in [left::edited_by_legacy, left::edited_as_recorded] {
+        let (cas, _, state) = leave();
+        let root = cas.insert_tree(vec![file("a.env", cas.insert_file(b"committed"))]);
+        for _ in 0..2 {
+            let target = Target::start(&cas, &root, state.path());
+            assert_eq!(target.read("a.env").unwrap(), b"edited");
+            target.overlay.set_compaction_slack(0);
+            target.overlay.compact_index();
+        }
     }
 }
 
@@ -542,32 +544,34 @@ const NAMES: [&str; 3] = [
 /// mode. The bytes are the only ones there are, so they must not go first.
 #[test]
 fn a_cut_whose_mode_cannot_be_recorded_changes_no_name_of_the_file() {
-    for size in [0, 2, 20] {
-        // Which of the lines, one for each name, has no room.
-        for room in 0..NAMES.len() {
-            let (cas, root, state) = left_by_legacy();
-            let target = Target::start(&cas, &root, state.path());
-            let before = target.show();
-            let changes = AttrChanges {
-                size: Some(size),
-                perm: Some(0o600),
-                ..Default::default()
-            };
-            let ino = target.ino(NAMES[1]);
-            let set = || wait(target.workspace.setattr(&target.op, ino, None, changes));
-            target.overlay.fail_index_appends_after(room, 1);
-            let refused = set().map(drop).unwrap_err();
-            assert_eq!(refused.errno(), libc::ENOSPC, "{size} {room}");
-            assert_eq!(target.show(), before, "{size} {room}");
-            assert_eq!(same_in_both(&cas, &root, state.path()), before);
+    for leave in [left_by_legacy, left::as_recorded] {
+        for size in [0, 2, 20] {
+            // Which of the lines, one for each name, has no room.
+            for room in 0..NAMES.len() {
+                let (cas, root, state) = leave();
+                let target = Target::start(&cas, &root, state.path());
+                let before = target.show();
+                let changes = AttrChanges {
+                    size: Some(size),
+                    perm: Some(0o600),
+                    ..Default::default()
+                };
+                let ino = target.ino(NAMES[1]);
+                let set = || wait(target.workspace.setattr(&target.op, ino, None, changes));
+                target.overlay.fail_index_appends_after(room, 1);
+                let refused = set().map(drop).unwrap_err();
+                assert_eq!(refused.errno(), libc::ENOSPC, "{size} {room}");
+                assert_eq!(target.show(), before, "{size} {room}");
+                assert_eq!(same_in_both(&cas, &root, state.path()), before);
 
-            set().unwrap();
-            let after = target.show();
-            for name in NAMES {
-                let shown = &after[name];
-                assert_eq!((shown.3.len() as u64, shown.1), (size, 0o600), "{name}");
+                set().unwrap();
+                let after = target.show();
+                for name in NAMES {
+                    let shown = &after[name];
+                    assert_eq!((shown.3.len() as u64, shown.1), (size, 0o600), "{name}");
+                }
+                assert_eq!(same_in_both(&cas, &root, state.path()), after);
             }
-            assert_eq!(same_in_both(&cas, &root, state.path()), after);
         }
     }
 }
@@ -576,19 +580,21 @@ fn a_cut_whose_mode_cannot_be_recorded_changes_no_name_of_the_file() {
 /// file.
 #[test]
 fn a_mode_whose_size_is_refused_changes_no_name_of_the_file() {
-    let (cas, root, state) = left_by_legacy();
-    let target = Target::start(&cas, &root, state.path());
-    let before = target.show();
-    let changes = AttrChanges {
-        size: Some(u64::MAX),
-        perm: Some(0o700),
-        ..Default::default()
-    };
-    let ino = target.ino(NAMES[0]);
-    let set = target.workspace.setattr(&target.op, ino, None, changes);
-    wait(set).map(drop).unwrap_err();
-    assert_eq!(target.show(), before);
-    assert_eq!(same_in_both(&cas, &root, state.path()), before);
+    for leave in [left_by_legacy, left::as_recorded] {
+        let (cas, root, state) = leave();
+        let target = Target::start(&cas, &root, state.path());
+        let before = target.show();
+        let changes = AttrChanges {
+            size: Some(u64::MAX),
+            perm: Some(0o700),
+            ..Default::default()
+        };
+        let ino = target.ino(NAMES[0]);
+        let set = target.workspace.setattr(&target.op, ino, None, changes);
+        wait(set).map(drop).unwrap_err();
+        assert_eq!(target.show(), before);
+        assert_eq!(same_in_both(&cas, &root, state.path()), before);
+    }
 }
 
 /// Each start is cut off somewhere, by a kill or by an error.

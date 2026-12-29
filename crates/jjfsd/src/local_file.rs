@@ -1246,6 +1246,7 @@ impl LocalFile {
             // changed since an earlier pin takes a new generation first, so
             // one generation never stands for two contents.
             self.heal_unseen_writes_with(overlay, false);
+            overlay.test_point("pin:looked");
             let staging = self.staging_path()?.to_owned();
             if let Err(error) = fs::copy(&staging, &pin) {
                 // A copy that failed half way (a full disk) leaves a partial
@@ -1257,7 +1258,14 @@ impl LocalFile {
             // cannot be read back fails the snapshot (visibly) rather than
             // leave no digest, which the next pin would take for a first look.
             match fs::File::open(&pin).and_then(|file| digest_of(&file)) {
-                Ok(digest) => self.digest = Some(digest),
+                Ok(digest) => {
+                    // A store that landed since the look above is in the copy,
+                    // and no earlier snapshot has it.
+                    if self.digest.is_some_and(|seen| seen != digest) {
+                        self.changed_unseen(overlay);
+                    }
+                    self.digest = Some(digest);
+                }
                 Err(error) => {
                     remove_if_present(&pin);
                     return Err(self.staging_error(error));
@@ -1815,11 +1823,16 @@ impl LocalFile {
         }
         // A data file that cannot be read now (`now` is `None`) counts as
         // changed too: nothing vouches that the snapshot saw its bytes.
+        self.changed_unseen(overlay);
+        self.digest = now;
+    }
+
+    /// Counts a change that the kernel made behind jjfsd's back.
+    fn changed_unseen(&mut self, overlay: &Overlay) {
         if let JjFileState::Dirty { generation, .. } = &mut self.state {
             *generation = overlay.record_mutation();
         }
         self.local.uploaded = None;
-        self.digest = now;
     }
 
     /// Makes this file the source of a `.gitignore`'s rules: `cell` always

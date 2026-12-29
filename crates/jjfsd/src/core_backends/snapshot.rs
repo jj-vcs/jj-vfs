@@ -55,6 +55,7 @@ use tokio_util::sync::CancellationToken;
 use super::answers::Answers;
 use super::answers::Missed;
 use super::change::Prepared;
+use super::inode_states::Node;
 use super::locked::LockedNodes;
 use super::workspace::RequestSource;
 use super::workspace::Workspace;
@@ -149,7 +150,23 @@ impl Workspace {
         source: &RequestSource<'_>,
     ) -> VfsResult<Vec<Arc<Prepared>>> {
         let files = std::mem::take(&mut missed.contents);
+        let links = std::mem::take(&mut missed.targets);
         answers.fetch_missed(missed, overlay, source)?;
+        for ino in links {
+            if answers.has_no_answer() {
+                let error = VfsError::unavailable("jj-daemon does not answer");
+                answers.note_no_target(ino, error);
+                continue;
+            }
+            let Some(Node::Symlink(symlink)) = self.states.node(ino) else {
+                continue;
+            };
+            match symlink.fetch_target(source) {
+                Ok(()) => {}
+                Err(error) if error.kind() == VfsErrorKind::Cancelled => return Err(error),
+                Err(error) => answers.note_no_target(ino, error),
+            }
+        }
         let mut contents = Vec::new();
         for ino in files {
             if answers.has_no_answer() {

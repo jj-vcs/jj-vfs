@@ -188,14 +188,15 @@ fn every_error_kind_reaches_the_kernel_with_its_errno() {
 
 /// The kernel refuses an answer with another number, and the program would wait
 /// for one until the mount is gone. A network file system can return such a
-/// number to a backend: 524 is `ENOTSUPP`.
+/// number to a backend: 524 is `ENOTSUPP`. With 0 the kernel would take a
+/// failure for a success.
 #[test]
 fn an_errno_that_the_kernel_does_not_take_is_eio() {
     let errno_of = |raw| {
         let error = VfsError::internal("test").with_errno(raw);
         errno("test", &error).code()
     };
-    for raw in [512, 524, i32::MAX] {
+    for raw in [512, 524, i32::MAX, 0, -1] {
         assert_eq!(errno_of(raw), libc::EIO, "{raw}");
     }
     for raw in [libc::EPERM, libc::ESTALE, 511] {

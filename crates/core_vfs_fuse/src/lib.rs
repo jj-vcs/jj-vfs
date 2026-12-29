@@ -62,6 +62,7 @@ mod dispatch;
 mod error;
 mod handles;
 mod invalidate;
+mod killed;
 mod lookups;
 mod operations;
 #[cfg_attr(not(target_os = "linux"), path = "own_mount_off_linux.rs")]

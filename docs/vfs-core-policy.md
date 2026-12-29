@@ -81,9 +81,8 @@ macOS is not covered either. The current code was only checked with
 
 A test that calls the dispatcher skips the kernel, so these cases are required
 on a mount. The [read-only binary](../crates/jjfsd-core-vfs/tests/mount/main.rs)
-covers the second one, and the [tests of the transport](../crates/core_vfs_fuse/tests/read_only.rs)
-the last one for a mount that caches nothing. The others need tests before
-rollout.
+covers the second one, and its [tests with the kernel caches](../crates/jjfsd-core-vfs/tests/mount/writable_caches.rs)
+the last two. The first one needs tests before rollout.
 
 | Kernel behavior | Required result |
 | --- | --- |

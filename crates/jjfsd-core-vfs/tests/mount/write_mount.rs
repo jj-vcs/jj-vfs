@@ -364,3 +364,43 @@ fn an_ignored_file_has_what_was_written_and_is_in_no_snapshot() {
         assert_eq!(size(), 15);
     });
 }
+
+/// How often jj-daemon was asked for the content of a file.
+fn fetches(it: &Mounted) -> usize {
+    let seen = it.server.daemon.fake.seen();
+    let fetches = seen.iter().filter(|call| call.starts_with("read_file "));
+    fetches.count()
+}
+
+/// jj records only whether a file is executable, so the rest of the mode stays
+/// as it was set. And its content is the same, so nobody fetches it.
+#[test]
+fn a_file_that_is_committed_as_it_is_keeps_its_mode_and_content() {
+    with_both(&workspace_tree(), |it, which| {
+        fs::write(it.at("a.txt"), "written").unwrap();
+        fs::set_permissions(it.at("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        let mode = |it: &Mounted| fs::metadata(it.at("a.txt")).unwrap().mode() & 0o777;
+        assert_eq!((it.text("a.txt"), mode(it)), ("written".into(), 0o600));
+        let (_, generation, commit) = it.snapshot();
+        it.check_out(&commit, Some(generation));
+        assert_eq!(mode(it), 0o600, "{which:?}");
+        let before = fetches(it);
+        assert_eq!(it.text("a.txt"), "written", "{which:?}");
+        assert_eq!(fetches(it), before, "{which:?}");
+    });
+}
+
+/// Nothing looks at the file between the write and the snapshot. The kernel
+/// keeps only the pages that a write has filled.
+#[test]
+fn the_first_read_after_a_commit_fetches_nothing() {
+    with_both(&workspace_tree(), |it, which| {
+        let content = "w".repeat(16 * 4096);
+        fs::write(it.at("a.txt"), &content).unwrap();
+        let (_, generation, commit) = it.snapshot();
+        it.check_out(&commit, Some(generation));
+        let before = fetches(it);
+        assert!(it.text("a.txt") == content, "{which:?}");
+        assert_eq!(fetches(it), before, "{which:?}");
+    });
+}

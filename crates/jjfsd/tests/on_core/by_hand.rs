@@ -417,7 +417,7 @@ fn a_lent_file_does_not_become_a_rule_file_by_an_exchange() {
     m.write("sub/a", b"b\n");
     m.write("sub/.gitignore", b"# nothing\n");
     let exchange = || {
-        let (dir, flags) = (m.ino("sub"), RenameFlags::new(libc::RENAME_EXCHANGE));
+        let (dir, flags) = (m.ino("sub"), RenameFlags::EXCHANGE);
         let names = ["a".as_ref(), ".gitignore".as_ref()];
         m.fs.rename(owner(), dir, names[0], dir, names[1], flags)
     };
@@ -439,7 +439,7 @@ fn rules_that_an_exchange_brought_and_a_mapping_changes_count_at_once() {
     m.write("sub/.gitignore", b"# nothing\n");
     let (ino, fh, mapping) = lend(&m, "sub/rules.tmp");
     m.fs.release(owner(), ino, fh).unwrap();
-    let (dir, flags) = (m.ino("sub"), RenameFlags::new(libc::RENAME_EXCHANGE));
+    let (dir, flags) = (m.ino("sub"), RenameFlags::EXCHANGE);
     let names = ["rules.tmp".as_ref(), ".gitignore".as_ref()];
     let exchanged = m.fs.rename(owner(), dir, names[0], dir, names[1], flags);
     exchanged.unwrap();

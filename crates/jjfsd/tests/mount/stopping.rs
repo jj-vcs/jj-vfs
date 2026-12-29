@@ -650,7 +650,9 @@ fn a_stop_that_is_cut_short_ends_while_the_kernel_waits_to_forget() {
         let command = || {
             let threads = threads.to_string();
             let mut command = place.writable_command_with_threads(&server, &threads);
-            command.args(["--shutdown-wait", "1"]);
+            // With passthrough, the kernel is offered the pipe for a file,
+            // refuses it, and no read waits.
+            command.args(["--shutdown-wait", "1", "--no-passthrough"]);
             command
         };
         let commands = [command(), command(), command()];

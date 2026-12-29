@@ -1964,10 +1964,12 @@ fn a_claimed_name_keeps_the_bytes_that_a_checkout_takes_from_another_name() {
 fn bytes_of_a_waiting_name_that_cannot_be_looked_at_keep_their_path() {
     use std::os::unix::fs::PermissionsExt as _;
 
+    let (m, _root) = restart_with_a_waiting_name();
+    // Root reads through the mode. After the start, so that `on_core`, which
+    // fails at it, fails for root too.
     if rustix::process::geteuid().is_root() {
         return;
     }
-    let (m, _root) = restart_with_a_waiting_name();
     m.unlink("target/a.o");
     let tree = tree_with_src_x(&m);
     let generation = m.env.overlay.current_generation();

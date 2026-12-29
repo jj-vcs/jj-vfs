@@ -573,10 +573,10 @@ fn with_mapped_rules(becomes: Becomes) -> Option<(Mount, File)> {
     let mapping = held.file.try_clone().unwrap();
     held.release(&m);
     let flags = match becomes {
-        Becomes::Exchanged => libc::RENAME_EXCHANGE,
-        Becomes::Renamed => 0,
+        Becomes::Exchanged => RenameFlags::EXCHANGE,
+        Becomes::Renamed => RenameFlags::new(0),
     };
-    let (root, flags) = (INodeNo::ROOT, RenameFlags::new(flags));
+    let root = INodeNo::ROOT;
     let (from, to) = ("rules.tmp".as_ref(), ".gitignore".as_ref());
     match m.fs.rename(owner(), root, from, root, to, flags) {
         Err(error) if error.errno() == libc::EXDEV => return None,

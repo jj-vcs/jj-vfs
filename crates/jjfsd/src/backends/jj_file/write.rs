@@ -235,6 +235,11 @@ impl JjFile {
         ))
     }
 
+    /// See [`LocalFile::may_be_mapped`].
+    pub fn may_be_mapped(&mut self, aside: crate::overlay::LostDir, lent: bool) {
+        self.file.may_be_mapped(aside, lent);
+    }
+
     /// See [`LocalFile::overlay_entry`].
     pub fn overlay_entry(&self, target: &Path) -> Persist {
         self.file.overlay_entry(target)

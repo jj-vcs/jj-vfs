@@ -17,6 +17,8 @@
 
 #[path = "core_state_directory/exchange.rs"]
 mod exchange;
+#[path = "core_state_directory/lent.rs"]
+mod lent;
 #[path = "core_state_directory/link.rs"]
 mod link;
 #[path = "core_state_directory/owner.rs"]

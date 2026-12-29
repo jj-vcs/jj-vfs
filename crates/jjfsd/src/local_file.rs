@@ -1406,12 +1406,18 @@ impl LocalFile {
         let mut file = Self::new_empty(path, OVERLAY_GENERATION, mode);
         file.overlay_ino = Some(ino);
         file.local.perm = perm;
-        // A session before the restart may have lent it to the kernel, and a
-        // mapping made then outlives jjfsd: assume it did, but only if that
-        // state directory ever lent anything.
-        file.lent = lent;
-        file.aside = Some(Box::new(aside));
+        file.may_be_mapped(aside, lent);
         file
+    }
+
+    /// For a file that an earlier run left: it may have lent the bytes file to
+    /// the kernel, and a mapping made then outlives jjfsd. Assume it did, but
+    /// only if that state directory ever lent anything (`lent`, see
+    /// `Overlay::lent_before_start`). `aside` is where the bytes file goes
+    /// instead of being deleted.
+    pub fn may_be_mapped(&mut self, aside: crate::overlay::LostDir, lent: bool) {
+        self.lent = lent;
+        self.aside = Some(Box::new(aside));
     }
 
     /// Shows the times of the bytes file, which an earlier jjfsd has written.

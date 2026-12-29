@@ -32,6 +32,7 @@ use crate::control::ControlHandler as _;
 use crate::fake_cas::FakeCas;
 use crate::fake_cas::Rpc;
 
+mod attach;
 mod join;
 mod limit;
 mod links;

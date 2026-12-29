@@ -100,6 +100,15 @@ pub fn marker_tree(config: &MarkerConfig) -> Vec<(String, MarkerNode)> {
 mod tests {
     use super::*;
 
+    /// They would end the string, or change what follows them.
+    #[test]
+    fn quotes_and_backslashes_are_escaped() {
+        assert_eq!(
+            workspace_toml(&WorkspaceRef::new(r#"a"b\c"#, r"\n")),
+            "repository_id = \"a\\\"b\\\\c\"\nworkspace_name = \"\\\\n\"\n"
+        );
+    }
+
     /// A raw one would end the string or the line, and jj could not read
     /// `.jj/working_copy/workspace`.
     #[test]

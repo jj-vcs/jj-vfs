@@ -147,6 +147,28 @@ fn a_read_that_crosses_windows_is_never_short() {
     assert!(file.read(0, content.len() + 5).unwrap() == content);
 }
 
+/// The bytes of the first window are here, but fewer than were asked for look
+/// like the end of the file.
+#[test]
+fn a_read_whose_second_window_fails_fails_whole_and_keeps_the_first() {
+    let content = pattern(2 * WINDOW);
+    let file = Open::new(&content);
+    assert_eq!(file.read(0, 10).unwrap(), content[..10]);
+    let before = file.calls();
+    let fake = &file.f.daemon.fake;
+    fake.inject_error(Rpc::ReadFile, VfsError::eio("jj-server sent nothing"));
+    let across = file.read(WINDOW - 100, 300);
+    assert_eq!(across.unwrap_err().errno(), libc::EIO);
+    assert_eq!(file.calls(), (before.0, before.1 + 1));
+    let first = ready(file.start(WINDOW - 100, 100)).unwrap();
+    assert!(first == content[WINDOW - 100..WINDOW]);
+
+    fake.clear_error(Rpc::ReadFile);
+    std::thread::sleep(PAST_FAILURE_HOLD);
+    let across = file.read(WINDOW - 100, 300).unwrap();
+    assert!(across == content[WINDOW - 100..WINDOW + 200]);
+}
+
 #[test]
 fn a_window_serves_the_next_reads_at_once() {
     let content = pattern(1000);

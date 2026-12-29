@@ -828,6 +828,10 @@ impl Journal {
 
     /// Records `changes` as one line group that is queued when the disk has
     /// no room (like [`Self::mv`]): for a rollback, which is never refused.
+    /// Later changes write what is queued first, once there is room, and a stop
+    /// tries once more. If the rollback is still queued when the process ends,
+    /// because the disk is still full or it is killed, the next start shows the
+    /// refused operation as done. No bytes are lost.
     pub fn changes_queued(&mut self, changes: &[Change]) -> io::Result<()> {
         let line = self.lines_of(changes);
         if self.ensure_version_for(&line).is_err() {

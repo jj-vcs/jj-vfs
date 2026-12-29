@@ -42,7 +42,7 @@
 //! * **Reads** go through the page cache, so a fault in what jjfsd stored can
 //!   show only after a restart.
 //! * **A fault that both sides have** is no difference. Each side alone is
-//!   checked by the scenarios.
+//!   checked by the scenarios that it runs.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

@@ -60,6 +60,8 @@ mod retire;
 mod snapshot;
 mod start;
 mod symlink;
+#[cfg(feature = "test-hooks")]
+mod test_access;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod turns;

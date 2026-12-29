@@ -917,6 +917,14 @@ impl Journal {
         self.append(&format!("mv\t{}\t{}\n", escape(old), escape(new)))
     }
 
+    /// The records that [`Self::del`] would remove.
+    pub fn records_below(&self, path: &str) -> Vec<(String, Persist)> {
+        std::iter::once(path.to_owned())
+            .chain(below(&self.entries, path))
+            .filter_map(|path| self.entries.get(&path).cloned().map(|entry| (path, entry)))
+            .collect()
+    }
+
     /// Removes the path alone, not what is below it.
     pub fn rm(&mut self, path: &str) -> io::Result<()> {
         let removed = apply_rm(&mut self.entries, path);
@@ -953,7 +961,9 @@ struct Aside<'a> {
 /// with `\0`, which no name has, around them, so that a start can put the entry
 /// back even after a rewrite dropped the lines that led here. `partner` is
 /// `None` unless the entry is known to be ignored there, as a start may put it
-/// there. To an older jjfsd it is a set-aside path like any other.
+/// there. To an older jjfsd it is a set-aside path like any other. An entry
+/// that has given `from` away for good has it as its `partner`, too, and no
+/// start gives it a path.
 pub fn aside_path(inode: u64, from: &str, partner: Option<&str>) -> String {
     // A partner that is set aside itself (a rename's rollback) stands for the
     // place its own partner left.
@@ -1047,9 +1057,10 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
     };
     for top in &tops {
         let aside = split_aside(top);
+        let gave_way = aside.from == aside.partner;
         let known = [aside.from, aside.partner]
             .into_iter()
-            .find(|path| !path.is_empty() && is_free(entries, path));
+            .find(|path| !gave_way && !path.is_empty() && is_free(entries, path));
         if let Some(target) = known {
             tracing::warn!(
                 "an unfinished rename left an ignored entry without a path: it is at {target}"

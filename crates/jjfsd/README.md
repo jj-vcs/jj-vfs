@@ -85,6 +85,12 @@ walk syncs both, and an `fsync` of a changed file syncs `origins`, so they
 survive a crash of the machine as of then; lines added to `origins` since
 survive only a crash of jjfsd.
 
+An ignored file loses its place if the tree has something else there after a
+restart or a checkout: a directory with its name, or a file with the name of its
+directory. Its bytes go to `lost-*/overlay/`, a symlink's target too, and
+`origins` in that `lost-*` directory names the path of each. The log has an
+error with both.
+
 jj-daemon's settings (the global and repository excludes files, and the jj-lib
 version it is built with) arrive as the first message of every `Control` stream,
 the reply to the attach. jjfsd mounts nothing until the first ones have arrived,

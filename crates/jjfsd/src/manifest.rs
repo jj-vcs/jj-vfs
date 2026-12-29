@@ -55,6 +55,13 @@
 //!   same rule (a rename whose line cannot be written is refused); one a rule
 //!   change stops ignoring keeps its index record until a checkout retires it,
 //!   so a restart finds it.
+//! * In `lost-*`, `origins` also names the path of each overlay data file that
+//!   jjfsd moved there because the tree has something else in its place:
+//!   `overlay/<file>`, then `at <path>`, once for each name that the file had.
+//!   A symlink that was set aside gets the same line as a new one, and a file
+//!   with its target in `overlay/`. The lines are written before anything is
+//!   moved. So after a kill one can name a file that is still in the overlay:
+//!   the next start moves it to a `lost-*` of its own, with a line there.
 //! * Both describe the staging directory's content, so a checkout or a walk
 //!   after which nothing is dirty deletes them (`Overlay::forget_paths`), and
 //!   the next start moves them to `lost-*` with the staging files.
@@ -179,6 +186,12 @@ pub fn origin_line(staging: &Path, origin: Origin<'_>) -> String {
         staging.file_name().unwrap_or_default().to_string_lossy(),
         escape(path)
     )
+}
+
+/// The `origins` line, in a `lost-` directory, for the overlay data file `data`
+/// that was moved there from `path`.
+pub fn aside_line(data: &str, path: &str) -> String {
+    format!("overlay/{data}\tat\t{}\n", escape(path))
 }
 
 /// The `origins` line for a symlink made at `path` (its name, if `path_known`

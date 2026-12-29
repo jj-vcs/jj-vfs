@@ -127,6 +127,26 @@ fn a_tree_that_is_lost_for_a_moment_is_asked_for_again() {
     assert_eq!(files.reported(&taken), map([("dir/b", "NEW b")]));
 }
 
+/// The one before was of another commit, and says nothing about this one.
+#[test]
+fn a_tree_of_the_next_commit_that_is_lost_for_a_moment_is_asked_for_again() {
+    let state = tempfile::tempdir().unwrap();
+    let edit = |files: &Files| files.write("dir/b", 0, b"NEW");
+    let files = after(state.path(), edit, lost());
+    assert_eq!(files.reported(&files.snapshot().unwrap()), map([]));
+    // Its `dir` cannot be read either.
+    let next = files.tree(ROOT, &[("b", "old b"), ("c", "c")]);
+    files.checkout(&next, Some(0)).unwrap();
+    let taken = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            files.cas().clear_error(Rpc::ReadTree);
+        });
+        files.snapshot().unwrap()
+    });
+    assert_eq!(files.reported(&taken), map([("dir/b", "NEW b")]));
+}
+
 /// Only the first snapshot pays for the second look.
 #[test]
 fn each_snapshot_says_what_it_leaves_out_and_only_one_waits() {
@@ -213,4 +233,35 @@ fn a_tree_that_cannot_be_read_now_fails_the_snapshot_and_the_checkout() {
     let root = files.tree(ROOT, &[]);
     files.checkout(&root, None).unwrap_err();
     assert_eq!(files.content("a"), "old a");
+}
+
+/// A symlink has no bytes file, so its record is all there is of it until its
+/// target is written to a file.
+#[test]
+fn an_ignored_symlink_that_cannot_be_set_aside_is_not_dropped() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping: root writes to a directory without write permission");
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let ignored = |files: &Files| {
+        let (ws, op) = (&files.f.workspace, &files.f.op);
+        let (name, target) = (OsStr::new("l.o"), OsStr::new("TARGET-TEXT"));
+        let made = ws.symlink(op, files.find("dir"), name, target);
+        made.wait().unwrap();
+    };
+    let files = after(state.path(), ignored, lost());
+    let root = files.tree(&[ROOT, &[("dir", "a file")]].concat(), &[]);
+    files.snapshot().unwrap();
+    let data = state.path().join("overlay/data");
+    let writable = std::fs::metadata(&data).unwrap().permissions();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let checked_out = files.checkout(&root, None);
+    std::fs::set_permissions(&data, writable).unwrap();
+    checked_out.unwrap();
+    drop(files);
+    // The next start finds it: here in a tree that has the directory.
+    let files = Files::start_with_rules(state.path(), "*.o\n");
+    assert_eq!(files.link_target("dir/l.o"), "TARGET-TEXT");
 }

@@ -261,6 +261,7 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_links::a_claimed_name_keeps_the_bytes_that_another_name_leaves", NO_WAITING),
     ("write_overlay_links::a_claimed_name_keeps_the_bytes_that_a_checkout_takes_from_another_name", NO_WAITING),
     ("write_overlay_links::a_claimed_name_keeps_the_bytes_that_another_claimed_name_leaves", NO_WAITING),
+    ("write_overlay_links::bytes_of_a_waiting_name_that_cannot_be_looked_at_keep_their_path", NO_WAITING),
     ("write_overlay_links::a_name_that_is_claimed_during_a_checkout_does_not_lose_the_bytes", NO_WAITING),
     ("write_overlay_links::a_waiting_name_whose_place_was_taken_does_not_come_back_at_a_start", NO_WAITING),
     ("write_overlay_links::a_waiting_name_comes_back_after_a_failure_on_a_full_disk", NO_WAITING),

@@ -1641,7 +1641,7 @@ impl Overlay {
             // The claims first: one that ends in between has given its record
             // back, and then this one is not the last.
             let (_, claims) = self.classifier.users_of_bytes_file(&entry.data);
-            if self.classifier.is_last_record(path, entry) && file.exists() {
+            if self.classifier.is_last_record(path, entry) && may_be_there(&file) {
                 if claims > own_claims {
                     let recorded = self.classifier.set_record_aside(path, entry);
                     return recorded.map(GaveUp::Recorded);
@@ -1893,7 +1893,7 @@ impl Overlay {
         }
         for data in &kept {
             let file = self.data_dir.join(data);
-            if file.exists() {
+            if may_be_there(&file) {
                 // Its node may still be cleaned up later: the bytes must stay
                 // where they are, not be deleted with it.
                 self.classifier.keep_bytes(file);

@@ -306,10 +306,8 @@ fn serve(
         ReadOnlyState::open(&state_dir).map(State::ReadOnly)
     };
     let state = state.map_err(|error| {
-        VfsError::failed_precondition(format!(
-            "cannot use --state-dir {}: {error}",
-            state_dir.display()
-        ))
+        VfsError::failed_precondition(format!("cannot use --state-dir {}", state_dir.display()))
+            .with_source(error)
     })?;
     // Never dropped: the lock goes with the process. A stop that is cut short
     // returns from here while the session still answers and notes file times,

@@ -564,9 +564,10 @@ impl InodeStates {
     }
 
     /// Stores the time that `ino` shows, if it is a new one, so that it shows
-    /// the same after a restart. When this returns, it is stored, whoever did
-    /// it: two requests may both store it. Appends to a file, so call it with
-    /// no lock held. A time that is lost costs a rebuild, never a write.
+    /// the same after a restart. When this returns, it or a newer one is
+    /// stored, whoever did it: requests for the same node take turns. Appends
+    /// to a file, so call it with no lock held. A time that is lost costs a
+    /// rebuild, never a write.
     ///
     /// What was renamed has no path to store it for. Its time is kept in memory
     /// until a checkout, or, if that can't be, the inode is
@@ -577,12 +578,15 @@ impl InodeStates {
         };
         match self.node(ino) {
             Some(Node::File(state)) => {
+                // Most looks have nothing to store, and wait for nobody.
+                if state.time_to_record()?.is_none() {
+                    return Ok(());
+                }
+                let _turn = state.turn_to_store();
                 if let Some((file, time)) = state.time_to_record()?
                     && times.takes(&file.origin_path)
                 {
-                    if let Some(overlay) = self.overlay() {
-                        overlay.test_point("time:shown");
-                    }
+                    self.test_point("time:shown");
                     times.put(&file.origin_path, &file.file_id, file.executable, time);
                     if !state.time_recorded(&file, time)? {
                         // A change came first and has forgotten it: the same
@@ -593,10 +597,16 @@ impl InodeStates {
             }
             Some(Node::Symlink(state)) => {
                 if state.new_to_record()?.is_some() {
-                    self.kept().symlink(ino, &state)?;
-                } else if let Some((symlink, time)) = state.time_to_record()?
+                    return self.kept().symlink(ino, &state);
+                }
+                if state.time_to_record()?.is_none() {
+                    return Ok(());
+                }
+                let _turn = state.turn_to_store();
+                if let Some((symlink, time)) = state.time_to_record()?
                     && times.takes(&symlink.origin_path)
                 {
+                    self.test_point("time:symlink");
                     times.put_symlink(&symlink.origin_path, &symlink.symlink_id, time);
                     if !state.time_recorded(time)? {
                         times.forget(&symlink.origin_path);
@@ -610,9 +620,16 @@ impl InodeStates {
                     if self.path_of_new(ino).is_some() {
                         self.kept().directory(ino, &state)?;
                     }
-                } else if let Some((tree, time)) = state.time_to_record()?
+                    return Ok(());
+                }
+                if state.time_to_record()?.is_none() {
+                    return Ok(());
+                }
+                let _turn = state.turn_to_store();
+                if let Some((tree, time)) = state.time_to_record()?
                     && times.takes(&tree.origin_path)
                 {
+                    self.test_point("time:directory");
                     times.put_directory(&tree.origin_path, &tree.tree_id, time);
                     if !state.time_recorded(&tree, time)? {
                         times.forget(&tree.origin_path);
@@ -623,6 +640,13 @@ impl InodeStates {
             None => {}
         }
         Ok(())
+    }
+
+    /// See [`Overlay::test_point`].
+    fn test_point(&self, point: &str) {
+        if let Some(overlay) = self.overlay() {
+            overlay.test_point(point);
+        }
     }
 
     fn path_of(&self, (dir, name): &(InodeId, String)) -> Option<String> {
@@ -770,6 +794,7 @@ impl Kept<'_> {
             // Not ignored, so it has only the one.
             paths.extend(self.states.path_of(&place));
         }
+        self.states.test_point("time:new-symlink");
         for path in &paths {
             times.put_new_symlink(path, &target, time);
         }

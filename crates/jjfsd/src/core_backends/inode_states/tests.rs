@@ -33,6 +33,8 @@ use core_vfs::core_vfs::vfs_core::VfsCore;
 use super::*;
 use crate::cas::FileId;
 
+mod stored_times;
+
 /// Hands out what a test sets next, then counts up. With `states` set, it
 /// fails if the core is called under the table's lock.
 struct Numbers {

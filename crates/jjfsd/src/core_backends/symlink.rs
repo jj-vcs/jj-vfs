@@ -22,6 +22,7 @@
 use std::ffi::OsString;
 use std::ops::DerefMut;
 use std::sync::Arc;
+use std::sync::MutexGuard;
 use std::time::SystemTime;
 
 use core_vfs::core_vfs::backends::SymlinkBackend;
@@ -197,16 +198,24 @@ impl SymlinkState {
             .part(|inner| &inner.symlink, |inner| &mut inner.symlink))
     }
 
-    /// The time that is not stored yet, if any, and the entry it is for. Call
-    /// [`Self::time_recorded`] once it is.
+    /// See [`NodeState::turn_to_store`].
+    pub(super) fn turn_to_store(&self) -> MutexGuard<'_, ()> {
+        self.inner.turn_to_store()
+    }
+
+    /// The time that is not stored yet, if any, and the entry it is for; as for
+    /// a file. Call [`Self::time_recorded`] once it is.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeSymlink, SystemTime)>> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let time = inner.times.map(|times| times.mtime);
         let Some(time) = time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
         let tree = inner.tree();
         let tree = tree.filter(|_| !inner.unlinked && inner.place.is_none());
+        if tree.is_some() {
+            inner.recorded = None;
+        }
         Ok(tree.map(|tree| (tree, time)))
     }
 
@@ -230,10 +239,14 @@ impl SymlinkState {
     /// As [`Self::time_to_record`], for one that no tree has, with its place
     /// and its target.
     pub(super) fn new_to_record(&self) -> VfsResult<Option<(Place, String, SystemTime)>> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let new = inner.new_shown();
         let new = new.filter(|(.., time)| inner.recorded != Some(*time));
-        Ok(new.map(|(place, target, time)| (place.clone(), target.to_owned(), time)))
+        let new = new.map(|(place, target, time)| (place.clone(), target.to_owned(), time));
+        if new.is_some() {
+            inner.recorded = None;
+        }
+        Ok(new)
     }
 
     /// The target and the time that it shows, whether that is stored or not,

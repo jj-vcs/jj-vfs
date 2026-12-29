@@ -312,6 +312,8 @@ requests a shared guard. Require an exclusive guard for multi-step namespace
 edits, settings changes, snapshot capture and checkout publication. Start
 a request that might mutate the namespace in exclusive mode. Never upgrade
 a shared guard from a callback. Queue new readers behind a pending writer.
+Let the readers that were passed over go before the next writer, so that a
+stream of namespace edits cannot starve a lookup.
 
 Hydrate a cold directory in stages. Fetch its tree with no guard and no inode
 lock. Then take both, check that the directory still has the same base, and
@@ -326,10 +328,14 @@ and gate access, drains in-flight changes and refuses new ones. Resolve
 outstanding writable loans before claiming that a switch stopped writes.
 
 The lock order is: workspace guard, `WriteGate` permit, inodes by ascending
-ID, the state of one node, then overlay, classifier, overlay index. The code that
-both binaries share nests them in that order: the classifier writes the index
-under its own lock, so that both say the same. Never take one against it.
-Never reenter the core from an
+ID, the state of one node, then overlay, classifier, overlay index, and last
+the rule cell of a `.gitignore`. The code that both binaries share nests the
+last four in that order: the classifier writes the index under its own lock, so
+that both say the same. Never take one against it. The
+[guard](../crates/jjfsd/src/core_backends/guard.rs) and the locks of node states
+exist today. Debug builds [check their
+order](../crates/jjfsd/src/core_backends/order.rs), and that no request holds
+one while it waits for jj-daemon. Never reenter the core from an
 observer or under a state lock. Drop all guards before waiting on
 kernel notifications. Check cancellation in the adapter before publication.
 Once publication starts, complete it even if the caller disconnects.

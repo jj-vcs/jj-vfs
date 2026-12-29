@@ -123,6 +123,7 @@ const MEANT_IN_WORKFLOWS: &[Meant] = &[
     Meant::EditsKept,
     Meant::AccessTimes,
     Meant::IgnoredDirectories,
+    Meant::TimeOfRoot,
 ];
 
 const BASELINE_BIN: &str = "JJFSD_DIFF_BASELINE_BIN";

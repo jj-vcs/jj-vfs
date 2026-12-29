@@ -215,6 +215,26 @@ impl DirectoryState {
             .unwrap_or_else(|| Err(before.lacks_answers(&new)))
     }
 
+    /// A change of the name in `before` begins, and has written nothing yet.
+    /// The stored time of the directory goes first, so that no kill leaves the
+    /// change with a time from before it. The next look stores one again, so
+    /// that of many changes only the first after a look writes here.
+    pub(super) fn begin_change(&self, states: &InodeStates, before: &Before<'_>) -> VfsResult<()> {
+        let is_stored = {
+            let mut inner = self.lock()?;
+            inner.changing = true;
+            inner.recorded.take().is_some()
+        };
+        // Or by a look that has not noted it here yet.
+        let has_time = |path: &str| states.times().is_some_and(|times| times.has(path));
+        if let Some(path) = &before.base_path
+            && (is_stored || has_time(path))
+        {
+            states.forget_time(path);
+        }
+        Ok(())
+    }
+
     /// Lists `ino`, which the store has, under the free name `name`.
     pub(super) fn list(
         &self,
@@ -300,6 +320,7 @@ impl DirectoryBinding {
             perm: Some(perm),
         };
         overlay.test_point("create:kept");
+        self.state().begin_change(&new.states, &new.before)?;
         let recorded = if new.ignored {
             classifier.record_new(self.ino().into(), &name.to_owned(), &entry)
         } else {
@@ -336,6 +357,7 @@ impl DirectoryBinding {
             .to_str()
             .ok_or_else(|| VfsError::invalid_argument("not UTF-8"))?;
         let new = self.new_entry(name, false)?;
+        self.state().begin_change(&new.states, &new.before)?;
         let classifier = new.overlay.classifier();
         let entry = Persist {
             kind: PersistKind::Symlink,
@@ -360,6 +382,7 @@ impl DirectoryBinding {
     /// this jjfsd, as with the default one. What is made in it brings it back.
     pub(super) fn make_directory(&self, name: &OsStr, perm: u16) -> VfsResult<InodeId> {
         let new = self.new_entry(name, true)?;
+        self.state().begin_change(&new.states, &new.before)?;
         let classifier = new.overlay.classifier();
         let entry = Persist {
             kind: PersistKind::Dir,
@@ -406,6 +429,7 @@ impl DirectoryBinding {
 
         let (classifier, owned) = (overlay.classifier(), name.to_owned());
         overlay.test_point("link:begin");
+        self.state().begin_change(&states, &before)?;
         let recorded = classifier.record_link(ino, dir, &owned);
         recorded.map_err(|error| index_error(&error))?;
         overlay.test_point("link:recorded");
@@ -473,6 +497,7 @@ impl DirectoryBinding {
             return Ok(None);
         };
         overlay.test_point("remove:begin");
+        self.state().begin_change(&states, &before)?;
         let classifier = overlay.classifier();
         let (dir, ino) = (INodeNo::from(self.ino()), INodeNo::from(child));
         self.state().unlist(self.ino(), before.text)?;
@@ -525,24 +550,17 @@ impl DirectoryState {
         before: &Before<'_>,
         (generation, now): (Option<u64>, Option<FileType>),
     ) -> VfsResult<()> {
-        let mut own_time = false;
         if let Some(generation) = generation {
             let mut inner = self.lock()?;
             let change = EntryChange {
                 generation,
                 base_kind: before.base_kind,
             };
-            inner.table.record(before.name.to_owned(), change);
-            // The listing is no longer the tree's, which is what a restart
-            // brings back.
-            own_time = inner.recorded.take().is_some();
+            inner.record(before.name.to_owned(), change);
         }
         // No older time may come back.
         if let Some(path) = before.tree_path() {
             states.forget_times_below(&path);
-        }
-        if let (true, Some(path)) = (own_time, &before.base_path) {
-            states.forget_time(path);
         }
         if before.name == GITIGNORE_NAME {
             let classifier = overlay.classifier();

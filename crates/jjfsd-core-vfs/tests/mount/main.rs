@@ -60,5 +60,6 @@ mod stopping;
 mod stuck_readers;
 mod subject;
 mod writable;
+mod writable_caches;
 mod write_mount;
 mod writing;

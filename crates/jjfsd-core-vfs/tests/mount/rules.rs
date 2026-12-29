@@ -48,7 +48,7 @@ use crate::writing::kill;
 
 type Steps = Vec<(&'static str, String)>;
 
-fn send_excludes(session: &Session, rules: &str) {
+pub fn send_excludes(session: &Session, rules: &str) {
     let SettingsReply::Settings(settings) = excluding(rules) else {
         panic!("no settings");
     };

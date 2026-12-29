@@ -96,7 +96,9 @@ fn can_mount() -> bool {
 
 /// Whether `path` is a mount point, according to `/proc/self/mountinfo`.
 fn is_mounted(path: &Path) -> bool {
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // Any mount of the machine may have a path that is not UTF-8.
+    let mountinfo = fs::read("/proc/self/mountinfo").unwrap();
+    let mountinfo = String::from_utf8_lossy(&mountinfo);
     let path = path.to_str().unwrap();
     mountinfo
         .lines()

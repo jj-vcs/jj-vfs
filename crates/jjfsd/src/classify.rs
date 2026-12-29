@@ -865,6 +865,18 @@ impl Classifier {
         Ok(())
     }
 
+    /// The same for a symlink at `path` that is no overlay entry: `entry` has
+    /// its target. The record goes as that of a promoted one does (see
+    /// `retained_links`).
+    pub fn record_changed_link(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
+        let mut state = self.state();
+        Self::journal_change(&mut state, path, entry)?;
+        let kept = (entry.clone(), None, ino);
+        state.retained_links.insert(path.to_owned(), kept);
+        Self::settle_discards(&mut state);
+        Ok(())
+    }
+
     /// Writes `perm` into the record of the changed tracked file whose bytes
     /// are in the file `data`, before the mode changes. On an error the record
     /// is as before.

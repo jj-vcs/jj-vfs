@@ -15,21 +15,25 @@
 //! Names that come and go with `--writable`, next to the default jjfsd.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
+use crate::state_directory::lost;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
@@ -73,6 +77,7 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
         Ok(())
     };
     let chmod = |name: &str, mode| fs::set_permissions(at(name), fs::Permissions::from_mode(mode));
+    let odd = OsStr::from_bytes(b"caf\xe9");
     let private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
     let fifo = Command::new("mkfifo").arg(at("fifo")).output().unwrap();
     assert!(!fifo.status.success());
@@ -108,6 +113,27 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
             "an ignored file without a name",
             nameless("target/nameless"),
         ),
+        ("symlink", symlink("a.txt", at("soft"))),
+        ("symlink to nothing", symlink("no/such", at("src/dangling"))),
+        ("an ignored symlink", symlink("../a.txt", at("target/soft"))),
+        ("symlink over a file", symlink("x", at("a.txt"))),
+        ("symlink over a symlink", symlink("x", at("soft"))),
+        ("symlink to no text", symlink(odd, at("odd"))),
+        ("symlink .jj", symlink("x", at(".jj"))),
+        ("symlink in .jj", symlink("x", at(".jj/new"))),
+        ("symlink, longer name", symlink("x", at(&"s".repeat(256)))),
+        (
+            "symlink, long target",
+            symlink("t".repeat(4095), at("long")),
+        ),
+        (
+            "symlink, longer target",
+            symlink("t".repeat(4096), at("longer")),
+        ),
+        ("a new file through it", fs::write(at("src/dangling"), "x")),
+        ("times of a symlink", old_times(&at("soft"))),
+        ("chmod through a symlink", chmod("soft", 0o600)),
+        ("cp -a", copy_all(&at("src"), &at("copy"))),
         ("mkdir", fs::create_dir(at("dir"))),
         ("mkdir below", fs::create_dir(at("dir/below"))),
         ("a file in it", fs::write(at("dir/below/x"), "x")),
@@ -144,6 +170,29 @@ fn change_names(mount: &Path) -> Vec<(&'static str, i32)> {
     let errno = |result: io::Result<()>| result.err().map_or(0, |it| it.raw_os_error().unwrap());
     let results = results.map(|(what, result)| (what, errno(result)));
     results.to_vec()
+}
+
+fn old_times(path: &Path) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    use rustix::fs::Timespec;
+    use rustix::fs::Timestamps;
+    let old = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let times = Timestamps {
+        last_access: old,
+        last_modification: old,
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)?;
+    assert_eq!(fs::symlink_metadata(path)?.mtime(), 1);
+    Ok(())
+}
+
+fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
+    let copied = Command::new("cp").arg("-a").args([from, to]).output()?;
+    assert!(copied.status.success(), "{copied:?}");
+    Ok(())
 }
 
 /// `fs::remove_file` looks at the kind first on some systems.
@@ -199,6 +248,12 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
         "src/a.tmp",
         "dir/below",
         "dir/below/x",
+        "soft",
+        "src/dangling",
+        "target/soft",
+        "long",
+        "copy/run",
+        "copy/dangling",
         "target/private",
         "src/deep/x",
     ] {
@@ -207,6 +262,43 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
     }
     assert_eq!(of("a.txt").unwrap().3, b"another");
     assert!(of("target/out").is_none());
+}
+
+/// A difference on purpose, which `docs/vfs-integration.md` lists.
+#[test]
+fn what_no_snapshot_has_taken_is_served_again_after_a_kill() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let at = |name: &str| place.mount().join(name);
+    let change = || {
+        symlink("a.txt", at("soft")).unwrap();
+        fs::write(at("new.txt"), "new").unwrap();
+        fs::write(at("a.txt"), "edited").unwrap();
+    };
+
+    let legacy = place.start(Which::Legacy, &server);
+    change();
+    kill(legacy);
+    let legacy = place.start(Which::Legacy, &server);
+    assert!(fs::symlink_metadata(at("soft")).is_err());
+    assert!(!at("new.txt").exists());
+    assert_eq!(fs::read(at("a.txt")).unwrap(), b"alpha");
+    kill(legacy);
+    let set_aside = lost(&place.state());
+    assert!(!set_aside.is_empty());
+
+    let ours = start(&place, &server);
+    change();
+    kill(ours);
+    let ours = start(&place, &server);
+    assert_eq!(fs::read_link(at("soft")).unwrap(), Path::new("a.txt"));
+    assert_eq!(fs::read(at("new.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(at("a.txt")).unwrap(), b"edited");
+    assert_eq!(lost(&place.state()), set_aside);
+    stop(ours);
 }
 
 /// `rm -r` and a listing while others make files, with several request threads.

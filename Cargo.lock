@@ -2330,6 +2330,7 @@ dependencies = [
  "clap",
  "core_vfs",
  "core_vfs_fuse",
+ "core_vfs_reimpl",
  "futures",
  "hyper-util",
  "jjfsd",

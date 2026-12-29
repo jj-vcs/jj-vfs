@@ -129,6 +129,12 @@ impl Files {
         }
     }
 
+    fn open_truncated(&self, ino: InodeId) -> VfsResult<()> {
+        let flags = OpenFlags::new(libc::O_WRONLY | libc::O_TRUNC);
+        let opened = self.f.workspace.open(&self.f.op, ino, flags);
+        opened.map(drop)
+    }
+
     /// How many bytes files there are.
     fn bytes_files(&self) -> usize {
         let data = std::fs::read_dir(self.state.path().join("overlay/data"));
@@ -1156,4 +1162,43 @@ fn an_fsync_that_fails_says_so() {
     cancel();
     assert_cancelled(sync.run());
     assert_eq!(flushes(&files), (1, 1));
+}
+
+/// Calls `call`, which must panic. The next time the hook runs, it lets go.
+fn panics_at<T>(files: &Files, step: &'static str, call: impl FnOnce() -> T) {
+    let armed = AtomicBool::new(true);
+    files.overlay.set_test_hook(Some(Arc::new(move |point| {
+        if point == step && armed.swap(false, Ordering::SeqCst) {
+            panic!("on purpose, at {step}");
+        }
+    })));
+    let call = std::panic::AssertUnwindSafe(call);
+    assert!(std::panic::catch_unwind(call).is_err(), "{step}");
+    files.overlay.set_test_hook(None);
+}
+
+/// Everything but changes goes on, and what was answered before stays.
+#[test]
+fn after_a_panic_in_a_change_every_further_one_is_refused() {
+    for step in ["change:kept", "change:recorded"] {
+        let files = Files::new();
+        let (changed, file, broken) = (files.open(RUN), files.open(UNTOLD), files.open(TOLD));
+        changed.write(0, b"before").unwrap();
+        panics_at(&files, step, || broken.write(0, b"X"));
+        for open in [&changed, &file] {
+            let errors = [
+                open.write(0, b"x").unwrap_err(),
+                open.append(b"x").unwrap_err(),
+                open.truncate(0).unwrap_err(),
+                open.chmod(0o700).unwrap_err(),
+                files.open_truncated(open.ino).unwrap_err(),
+            ];
+            assert_eq!(errors.map(|error| error.errno()), [libc::EROFS; 5]);
+        }
+        assert_eq!(changed.read(), b"before6789");
+        assert_eq!(file.read(), b"0123456789");
+        // Another one can still be opened, looked at and flushed.
+        assert_eq!(files.open(UNTOLD).attr().size, 10);
+        changed.sync().unwrap();
+    }
 }

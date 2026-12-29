@@ -80,6 +80,7 @@ use crate::clean_times::CleanTimes;
 use crate::clean_times::NewDirectory;
 use crate::clean_times::NewEntries;
 use crate::marker_tree::MarkerConfig;
+use crate::mode_store::ModeStore;
 use crate::overlay::Overlay;
 use crate::snapshot::join_path;
 
@@ -232,9 +233,9 @@ impl Node {
     /// What the node can be made from again, as it is now. `None` if anything
     /// would be lost: the node must stay in memory then. The parent has to say
     /// that it has the same (see [`DirectoryState::makes`]).
-    pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeNode>> {
+    pub(super) fn made_again_from(&self, modes: Option<&ModeStore>) -> VfsResult<Option<TreeNode>> {
         Ok(match self {
-            Self::File(state) => state.made_again_from()?.map(TreeNode::File),
+            Self::File(state) => state.made_again_from(modes)?.map(TreeNode::File),
             Self::Symlink(state) => state.made_again_from()?.map(TreeNode::Symlink),
             Self::Directory(state) => state.made_again_from()?.map(TreeNode::Directory),
         })
@@ -484,7 +485,8 @@ impl InodeStates {
             TreeNode::File(file) => {
                 let time =
                     times.and_then(|t| t.get(&file.origin_path, &file.file_id, file.executable));
-                Node::File(Arc::new(FileState::new(file, time, parent)))
+                let modes = self.overlay().map(|overlay| overlay.modes());
+                Node::File(Arc::new(FileState::new(file, time, modes, parent)))
             }
             TreeNode::Symlink(symlink) => {
                 let time =

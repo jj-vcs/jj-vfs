@@ -517,8 +517,9 @@ impl Workspace {
             self.retire_rules(ino, seen, gone)?;
             *seen += state.listed()?;
         }
+        let modes = self.states.overlay().map(|overlay| overlay.modes());
         let (Some(tree), Some(Node::Directory(above))) =
-            (node.made_again_from()?, self.states.node(parent))
+            (node.made_again_from(modes)?, self.states.node(parent))
         else {
             return Ok(());
         };

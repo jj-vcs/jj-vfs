@@ -141,6 +141,13 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
         ORIGINS,
     ),
     (
+        "write_modes::modes_reach_a_snapshots_tree_with_its_checkout",
+        Documented(
+            "a new or edited file that a crash leaves before the checkout of its snapshot is \
+             served again as a change, with its mode (C1)",
+        ),
+    ),
+    (
         "write_overlay_recovery::a_reported_file_s_path_is_no_partner_path",
         SERVED_AGAIN,
     ),

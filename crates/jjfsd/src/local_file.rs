@@ -414,7 +414,9 @@ impl LocalFile {
     /// Whether a file made from the same tree entry, with the stored time,
     /// would be the same as this one. A new field has to be named: what would
     /// be lost with it, a change above all, must answer `false`.
-    pub(crate) fn is_as_from_tree(&self) -> bool {
+    /// `on_record` is the mode on record for it in the mode store, which a
+    /// file made again takes.
+    pub(crate) fn is_as_from_tree(&self, on_record: Option<u16>) -> bool {
         let Self {
             state,
             executable,
@@ -465,8 +467,8 @@ impl LocalFile {
             && floor.is_none()
             // The default mode, which a checkout keeps for a file it moves
             // (`kept_perm`), is what a new node shows: no record for it is
-            // left in the mode store.
-            && perm.is_none_or(|perm| perm == default_mode(*executable))
+            // left in the mode store. So is the mode on record.
+            && perm.is_none_or(|perm| perm == default_mode(*executable) || Some(perm) == on_record)
             && uploaded.is_none()
             && [atime, mtime, ctime].into_iter().all(Option::is_none)
     }
@@ -981,7 +983,9 @@ impl LocalFile {
             (Some(perm), Some(overlay)) => self.record_overlay_perm(overlay, perm)?,
             _ => false,
         };
-        let result = self.setattr_recorded(clock, overlay, changes, fetch);
+        // The default dispatcher can't tell whether the file still has a name,
+        // so it records the mode for the path the file had.
+        let result = self.setattr_recorded(clock, overlay, changes, fetch, true);
         if let Some(overlay) = overlay.filter(|_| recorded && result.is_err()) {
             self.unrecord_overlay_perm(overlay);
         }
@@ -1009,13 +1013,17 @@ impl LocalFile {
     }
 
     /// [`Self::setattr`], once a new mode of an overlay file is in the index
-    /// (see [`Self::record_overlay_perm`]).
+    /// (see [`Self::record_overlay_perm`]). `has_name` says whether the file
+    /// is still at its path: the new mode of a clean file that has none (the
+    /// user unlinked it, or renamed another file over it) changes this file
+    /// only, not the record of the file now at that path.
     pub(crate) fn setattr_recorded(
         &mut self,
         clock: &dyn Clock,
         overlay: Option<&Overlay>,
         changes: LocalChanges,
         fetch: Fetch<'_>,
+        has_name: bool,
     ) -> VfsResult<Option<BackendAttr>> {
         let perm = changes.perm;
         let shown = self.local.perm;
@@ -1025,7 +1033,7 @@ impl LocalFile {
                 // A file still clean (a plain chmod, or one with a truncate to
                 // its size) has its mode stored before the chmod answers; one
                 // that cannot be stored is refused.
-                if let (Some(perm), Some(overlay)) = (perm, overlay) {
+                if let (Some(perm), Some(overlay), true) = (perm, overlay, has_name) {
                     self.store_clean_mode(overlay, perm & 0o7777)?;
                 }
                 Ok(attr)
@@ -2115,7 +2123,7 @@ mod tests {
             let mut file = LocalFile::clean(id, "a".to_owned(), false, Some(1));
             file.remember_time(now);
             change(&mut file);
-            file.is_as_from_tree()
+            file.is_as_from_tree(None)
         };
         assert!(as_from_tree(&|_| {}));
         assert!(as_from_tree(&|file| file.size = None));

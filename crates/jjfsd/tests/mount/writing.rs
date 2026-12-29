@@ -142,17 +142,13 @@ fn files_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
     let expected = shown(&place);
     both_as_recorded("files-that-change", &default, &lines(&server, &place));
     kill(ours);
-    // The chmod of a file that has not changed is stored in `modes`, but only
-    // jjfsd-legacy's nodes take it after a restart.
-    let kept = expected.clone();
-    let mut expected = expected;
-    let rules = expected.iter_mut().find(|(name, ..)| name == ".gitignore");
-    rules.unwrap().1 = libc::S_IFREG | 0o644;
+    // The chmod of a file that has not changed is stored in `modes`, and both
+    // take it after a restart.
     let ours = start(&place, &server);
     assert_eq!(shown(&place), expected);
     kill(ours);
     let legacy = place.start(Which::Legacy, &server);
-    assert_eq!(shown(&place), kept);
+    assert_eq!(shown(&place), expected);
     end_default(legacy);
     assert!(lost(&place.state()).is_empty());
 }

@@ -36,6 +36,7 @@ use crate::overlay::CheckoutPhase;
 mod attach;
 mod forgetting;
 mod join;
+mod kept_modes;
 mod limit;
 mod links;
 mod lost;

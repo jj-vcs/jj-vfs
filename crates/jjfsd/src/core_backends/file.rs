@@ -109,6 +109,7 @@ use crate::content::usable;
 use crate::local_file::JjFileState;
 use crate::local_file::LocalChanges;
 use crate::local_file::LocalFile;
+use crate::mode_store::ModeStore;
 use crate::overlay::Overlay;
 use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;
@@ -544,8 +545,14 @@ impl ContentFetch {
 }
 
 impl FileState {
-    /// `time` is the one that the file showed before a restart, if any.
-    pub(super) fn new(tree: TreeFile, time: Option<SystemTime>, dir: InodeId) -> Self {
+    /// `time` is the one that the file showed before a restart, if any. It
+    /// shows the mode on record in `modes` for its path and content, if any.
+    pub(super) fn new(
+        tree: TreeFile,
+        time: Option<SystemTime>,
+        modes: Option<&ModeStore>,
+        dir: InodeId,
+    ) -> Self {
         let name = tree
             .origin_path
             .rsplit_once('/')
@@ -554,6 +561,9 @@ impl FileState {
         let mut file = clean(tree);
         if let Some(time) = time {
             file.remember_time(time);
+        }
+        if let Some(modes) = modes {
+            file.adopt_mode(modes);
         }
         Self::local(file, place.0, &place.1)
     }
@@ -951,7 +961,8 @@ impl FileState {
     /// The entry that the file can be made from again, with all it shows, or
     /// `None` if something is only here. A new field has to be named: what may
     /// be lost with it, a change above all, must answer `None`.
-    pub(super) fn made_again_from(&self) -> VfsResult<Option<TreeFile>> {
+    /// `modes` has the mode a node made again would take (see [`Self::new`]).
+    pub(super) fn made_again_from(&self, modes: Option<&ModeStore>) -> VfsResult<Option<TreeFile>> {
         let inner = self.lock()?;
         let Inner {
             file,
@@ -978,7 +989,17 @@ impl FileState {
             prepared: _,
             asked_mode: _,
         } = &*inner;
-        let same = *opens == 0 && !unlinked && file.is_as_from_tree();
+        let on_record = match (file.state(), modes) {
+            (
+                JjFileState::Clean {
+                    file_id,
+                    origin_path,
+                },
+                Some(modes),
+            ) => modes.get(origin_path, file_id, file.executable()),
+            _ => None,
+        };
+        let same = *opens == 0 && !unlinked && file.is_as_from_tree(on_record);
         Ok(inner.tree().filter(|_| same))
     }
 
@@ -1254,6 +1275,7 @@ impl FileBackend for FileBinding {
         }
         // The size first: the mode is in the index already, so only that can
         // fail, and then nothing else may change.
+        let has_name = !inner.unlinked;
         let sized = match changes.size.take() {
             Some(_) => {
                 let changes = LocalChanges {
@@ -1263,7 +1285,7 @@ impl FileBackend for FileBinding {
                 let fetch = &mut nothing_to_fetch;
                 inner
                     .file
-                    .setattr_recorded(clock, Some(&overlay), changes, fetch)
+                    .setattr_recorded(clock, Some(&overlay), changes, fetch, has_name)
             }
             None => Ok(None),
         };
@@ -1271,7 +1293,7 @@ impl FileBackend for FileBinding {
             let fetch = &mut nothing_to_fetch;
             inner
                 .file
-                .setattr_recorded(clock, Some(&overlay), changes, fetch)
+                .setattr_recorded(clock, Some(&overlay), changes, fetch, has_name)
         });
         if changed.is_err() && is_ignored {
             inner.file.unrecord_overlay_perm(&overlay);

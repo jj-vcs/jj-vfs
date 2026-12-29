@@ -1896,16 +1896,10 @@ fn jjfsd_mount_keeps_an_untracked_ignored_file_on_disk() {
     assert!(!tracked());
 }
 
-/// Whether the binary under test shows the modes of tracked files again after
-/// a restart: `jjfsd-legacy` (this file run by its crate) does; `jjfsd`, on
-/// core_vfs, does not yet.
-const KEEPS_TRACKED_MODES: bool = option_env!("CARGO_BIN_EXE_jjfsd").is_none();
-
 /// Modes that jj does not record (it keeps only the executable bit) survive a
 /// restart of jjfsd: a key made 600 after it was written, a file created 640,
 /// an ignored 600 file that the rules stop ignoring, and a committed file
-/// made 600 later. The workspace stays clean. With `jjfsd`, on core_vfs, they
-/// come back 644: it records them, but its nodes do not take the records yet.
+/// made 600 later. The workspace stays clean.
 #[test]
 fn jjfsd_mount_keeps_file_modes_across_a_restart() {
     let Some((daemon, mut jjfsd)) = mounted("jjfsd_mount_keeps_file_modes_across_a_restart") else {
@@ -1956,12 +1950,7 @@ fn jjfsd_mount_keeps_file_modes_across_a_restart() {
         .iter()
         .map(|name| mode(name))
         .collect();
-    let expected = if KEEPS_TRACKED_MODES {
-        before
-    } else {
-        vec![0o644; 4]
-    };
-    assert_eq!(after, expected, "after the restart");
+    assert_eq!(after, before, "after the restart");
     let status = daemon.jj_ok(&["status"]);
     assert!(
         status.contains("The working copy has no changes"),

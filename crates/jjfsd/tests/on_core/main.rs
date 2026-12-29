@@ -72,6 +72,7 @@ use real_jjfsd::core_backends;
 use real_jjfsd::fake_cas;
 use real_jjfsd::manifest;
 use real_jjfsd::marker;
+use real_jjfsd::mode_store;
 use real_jjfsd::overlay;
 use real_jjfsd::overlay_index;
 use real_jjfsd::read_only;
@@ -151,6 +152,8 @@ mod write_clean_times;
 mod write_excludes;
 #[path = "shared/write_model.rs"]
 mod write_model;
+#[path = "shared/write_modes.rs"]
+mod write_modes;
 #[path = "shared/write_overlay_kinds.rs"]
 mod write_overlay_kinds;
 #[path = "shared/write_overlay_links.rs"]

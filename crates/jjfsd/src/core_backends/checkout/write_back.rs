@@ -237,7 +237,7 @@ impl<'a> WriteBack<'a> {
 
 /// All of the content of `tree`, which no file has yet.
 fn fetch(tree: &TreeFile, overlay: &Overlay, source: &RequestSource<'_>) -> VfsResult<NewContent> {
-    let state = FileState::new(tree.clone(), None, InodeId::ROOT);
+    let state = FileState::new(tree.clone(), None, None, InodeId::ROOT);
     let all = state.fetch_all(source, overlay)?;
     // Nobody else has this state, so nothing replaces its content.
     let all = all.ok_or_else(|| VfsError::internal("the content was replaced"))?;

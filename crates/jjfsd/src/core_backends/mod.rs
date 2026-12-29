@@ -35,7 +35,8 @@
 //!   file, inodes by ascending number, the state of one node, then the locks of
 //!   the overlay (see [`order`], which checks it). The store's shard locks and
 //!   the lock of [`InodeStates`] are taken for one map access each: the first
-//!   may be held when the second is taken, never the other way round. Under a
+//!   may be held when the second is taken, never the other way round. The table
+//!   of [`retire`] is like them, and no other lock is taken under it. Under a
 //!   node's state lock there is no I/O but on the node's own file in the state
 //!   directory, its record in the index, and closing a file. There is no call
 //!   to jj-daemon and none into the core.
@@ -51,6 +52,7 @@ mod marker;
 mod names;
 mod order;
 mod restore;
+mod retire;
 mod symlink;
 #[cfg(test)]
 mod test_support;

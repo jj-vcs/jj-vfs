@@ -50,6 +50,7 @@
 //!
 //! [`InodeStates::file`]: super::InodeStates::file
 
+use std::cell::Cell;
 use std::ops::DerefMut;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
@@ -117,6 +118,26 @@ mod tests;
 /// can nothing move the end between the look at it and the write. No file is
 /// that long.
 pub(super) const AT_THE_END: u64 = i64::MAX as u64;
+
+thread_local! {
+    /// Where the last write of this thread ended, or began if it was refused.
+    /// The core calls the file on the thread of the request, and its answer has
+    /// no room for this. In the file, another write could take its place before
+    /// anybody has looked.
+    static WRITTEN_TO: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// See [`WRITTEN_TO`]. `None` if no write of this thread has got that far since
+/// the last call.
+pub(super) fn take_written_to() -> Option<u64> {
+    WRITTEN_TO.take()
+}
+
+/// As a write leaves it that panics before anybody has looked.
+#[cfg(test)]
+pub(super) fn leave_written_to(place: u64) {
+    WRITTEN_TO.set(Some(place));
+}
 
 /// A file as its tree entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -911,6 +932,7 @@ impl FileState {
             read_end: _,
             // The kernel has none once it has forgotten the inode.
             has_pages: _,
+            // For the answer to that write.
             // The next read finds out.
             failed: _,
             fetches: _,
@@ -1126,9 +1148,13 @@ impl FileBackend for FileBinding {
             offset
         };
         let fetch = &mut nothing_to_fetch;
-        inner
-            .file
-            .write_and_keep_time(context.clock, &overlay, offset, data, fetch)
+        WRITTEN_TO.set(Some(offset));
+        let written =
+            inner
+                .file
+                .write_and_keep_time(context.clock, &overlay, offset, data, fetch)?;
+        WRITTEN_TO.set(Some(offset + u64::from(written)));
+        Ok(written)
     }
 
     fn getattr(&mut self, context: &FsContext<'_>) -> VfsResult<BackendAttr> {

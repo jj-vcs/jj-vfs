@@ -116,6 +116,7 @@ use super::file::ContentFetch;
 use super::file::FileState;
 use super::file::Piece;
 use super::file::ReadPlan;
+use super::file::take_written_to;
 use super::guard::Guard;
 use super::guard::WorkspaceGuard;
 use super::inode_states::InodeStates;
@@ -357,6 +358,21 @@ pub struct AttrChanges {
     pub atime: Option<TimeOrNow>,
     pub mtime: Option<TimeOrNow>,
     pub ctime: Option<SystemTime>,
+}
+
+/// Where in the file one write ended, or began if it was refused; `None` if it
+/// was refused before that. An append may be elsewhere than the kernel thinks.
+#[derive(Clone, Default)]
+pub struct WrittenTo(Arc<Mutex<Option<u64>>>);
+
+impl WrittenTo {
+    pub fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, place: Option<u64>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = place;
+    }
 }
 
 /// A workspace that is served through one core.
@@ -725,17 +741,35 @@ impl Workspace {
         data: &[u8],
         flags: OpenFlags,
     ) -> Reply<u32> {
+        let file = (ino, fh);
+        self.write_and_note(op, file, offset, data, flags, &WrittenTo::default())
+    }
+
+    /// The same, and `place` says then where in the file it was.
+    pub fn write_and_note(
+        self: &Arc<Self>,
+        op: &OpContext,
+        (ino, fh): (InodeId, FileHandle),
+        offset: u64,
+        data: &[u8],
+        flags: OpenFlags,
+        place: &WrittenTo,
+    ) -> Reply<u32> {
         let offset = match offset {
             _ if flags.contains(libc::O_APPEND) => AT_THE_END,
             AT_THE_END.. => return Reply::Ready(Err(VfsError::from_errno(libc::EFBIG))),
             offset => offset,
         };
-        let op = *op;
+        let (op, place) = (*op, place.clone());
         let write = move |workspace: &Self, data: &[u8]| {
-            workspace.change(|core| {
+            // What a write that panicked has left.
+            take_written_to();
+            let written = workspace.change(|core| {
                 workspace.check_open(ino, fh)?;
                 core.write(&op, ino, fh, offset, data)
-            })
+            });
+            place.set(take_written_to());
+            written
         };
         // Copies the data only if it has to wait.
         let mut came = None;
@@ -761,6 +795,15 @@ impl Workspace {
                 Reply::Pending(pending)
             }
         }
+    }
+
+    /// The inode of `name` in `parent`, if that is here.
+    pub fn inode_of(&self, parent: InodeId, name: &OsStr) -> Option<InodeId> {
+        let Some(Node::Directory(state)) = self.states.node(parent) else {
+            return None;
+        };
+        let found = state.find(parent, name).ok()??;
+        Some(found.0)
     }
 
     /// Makes all changes or none, and answers with what the file shows then.
@@ -1086,6 +1129,13 @@ impl Workspace {
     /// See [`Self::handles`].
     pub(super) fn mappable(&self) -> MutexGuard<'_, HashMap<FileHandle, InodeId>> {
         self.mappable.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a program may change the file `ino` through a mapping. When the
+    /// last handle that allows it is released, the kernel has written back all
+    /// that was stored.
+    pub fn may_be_mapped(&self, ino: InodeId) -> bool {
+        self.mappable().values().any(|mapped| *mapped == ino)
     }
 
     /// Before the answer, so that who waits for the kernel to write back finds

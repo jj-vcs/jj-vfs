@@ -45,6 +45,7 @@ use crate::invalidate::Invalidator;
 use crate::invalidate::Serving;
 use crate::operations::AttrChanges;
 use crate::operations::Operations;
+use crate::operations::Writer;
 use crate::passthrough::BackedOpen;
 use crate::passthrough::BackedOpens;
 use crate::reply::AttrReply;
@@ -457,11 +458,16 @@ impl fuser::Filesystem for Dispatch {
         fh: fuser::FileHandle,
         offset: u64,
         data: &[u8],
-        _write_flags: WriteFlags,
+        write_flags: WriteFlags,
         flags: fuser::OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: fuser::ReplyWrite,
     ) {
+        let writer = if write_flags.contains(WriteFlags::FUSE_WRITE_CACHE) {
+            Writer::Kernel
+        } else {
+            Writer::Program(OpenFlags::new(flags.0))
+        };
         serve("write", || {
             self.operations.write(
                 &self.caller(req),
@@ -469,7 +475,7 @@ impl fuser::Filesystem for Dispatch {
                 handle(fh),
                 offset,
                 data,
-                OpenFlags::new(flags.0),
+                writer,
                 WriteReply::new(reply, self.request("write")),
             );
         });

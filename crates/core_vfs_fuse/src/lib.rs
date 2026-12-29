@@ -83,6 +83,7 @@ pub use invalidate::Invalidator;
 pub use invalidate::KernelCache;
 pub use operations::AttrChanges;
 pub use operations::Operations;
+pub use operations::Writer;
 pub use passthrough::BackingFiles;
 pub use pending::Answer;
 pub use pending::Pending;

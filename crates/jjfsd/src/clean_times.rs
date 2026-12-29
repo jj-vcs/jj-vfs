@@ -51,6 +51,13 @@
 //!   moved forward may show the older time it had before, as no line is
 //!   synced). The store holds no user data: a lost or corrupt line costs a
 //!   rebuild, never a write.
+//! * New directories and symlinks, which no tree has, are kept here too, for
+//!   jjfsd-core-vfs, whose restart brings them back. Their paths are those in
+//!   the mount. The id says what they are: `new-directory:<mode in octal>`,
+//!   followed by `:<number of entries>` if the time counts, or
+//!   `new-symlink:<target>`. An id that a jjfsd does not know matches nothing,
+//!   so one that has no use for these lines reads past them. If the file is
+//!   lost, such a directory shows 0755 after a restart.
 //! * Only the mtime is kept. After a restart the atime and the ctime show the
 //!   stored mtime too.
 //! * Bounded: at load the file is rewritten (temporary file and rename) when it
@@ -67,6 +74,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::io::Write as _;
+use std::ops::Bound;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -112,6 +120,74 @@ fn tree_key(tree_id: &TreeId) -> Vec<u8> {
     let mut key = b"tree:".to_vec();
     key.extend_from_slice(tree_id.as_bytes());
     key
+}
+
+const NEW_DIRECTORY: &str = "new-directory:";
+const NEW_SYMLINK: &str = "new-symlink:";
+
+/// The mode of a new directory that needs no record.
+pub const DEFAULT_MODE: u16 = 0o755;
+
+/// What is kept of a directory that no tree has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewDirectory {
+    pub mode: u16,
+    /// Its time, and how many entries it had. With another number after a
+    /// restart (an empty directory in it does not come back) the time is an
+    /// old one.
+    pub time: Option<(usize, SystemTime)>,
+}
+
+impl NewDirectory {
+    fn record(self) -> Record {
+        let mode = format!("{NEW_DIRECTORY}{:o}", self.mode);
+        let (id, time) = match self.time {
+            Some((entries, time)) => (format!("{mode}:{entries}"), time),
+            None => (mode, SystemTime::UNIX_EPOCH),
+        };
+        Record {
+            id: id.into_bytes(),
+            executable: false,
+            time,
+        }
+    }
+
+    fn of(record: &Record) -> Option<Self> {
+        let id = std::str::from_utf8(&record.id).ok()?;
+        let rest = id.strip_prefix(NEW_DIRECTORY)?;
+        let (mode, entries) = match rest.split_once(':') {
+            Some((mode, entries)) => (mode, Some(entries.parse().ok()?)),
+            None => (rest, None),
+        };
+        let mode = u16::from_str_radix(mode, 8).ok()?;
+        (mode <= 0o7777).then_some(Self {
+            mode,
+            time: entries.map(|entries| (entries, record.time)),
+        })
+    }
+}
+
+fn new_symlink_key(target: &str) -> Vec<u8> {
+    format!("{NEW_SYMLINK}{target}").into_bytes()
+}
+
+impl Record {
+    /// Whether it is of an entry that no tree has.
+    fn is_of_new(&self) -> bool {
+        let tags = [NEW_DIRECTORY, NEW_SYMLINK];
+        tags.iter().any(|tag| self.id.starts_with(tag.as_bytes()))
+    }
+
+    /// Without the record of a new directory its mode is lost, not only a time.
+    fn may_go(&self) -> bool {
+        !self.id.starts_with(NEW_DIRECTORY.as_bytes())
+    }
+}
+
+/// The records of new entries at a path and below it, to be put at another.
+pub struct NewEntries {
+    /// With what follows the path in theirs.
+    below: Vec<(String, Record)>,
 }
 
 /// Tombstones that removed a held record are fsynced in batches of this many.
@@ -166,8 +242,13 @@ struct Inner {
     /// Open for append; `None` when it could not be opened (times then stay
     /// in memory only).
     file: Option<fs::File>,
+    /// The file can have a record that `records` lacks: one that was dropped
+    /// from memory alone, or one that could not be read.
+    file_has_more: bool,
     /// See [`CleanTimes::is_new`].
     is_new: bool,
+    /// It was logged that modes cannot be kept.
+    warned_of_modes: bool,
     /// Nothing is ever written, not even by a compaction.
     read_only: bool,
 }
@@ -240,6 +321,7 @@ impl Inner {
                 self.rewrite_owed = false;
                 // The rewrite holds every record, buffered ones included.
                 self.buffer.clear();
+                self.file_has_more = false;
                 self.lines = self.records.len();
                 self.unsynced = 0;
                 self.file = reopen(&self.path);
@@ -278,13 +360,14 @@ impl Inner {
 }
 
 /// Back down to 7/8 of the cap, oldest times first (their files show a later
-/// time next, the safe direction). Runs once per cap/8 inserts.
+/// time next, the safe direction). Runs once per cap/8 inserts, or with each
+/// one if most records are of new directories, which stay.
 fn evict_oldest(records: &mut BTreeMap<String, Record>) {
     let keep = MAX_RECORDS - MAX_RECORDS / 8;
     let mut times: Vec<SystemTime> = records.values().map(|record| record.time).collect();
     let (_, cut, _) = times.select_nth_unstable(records.len() - keep);
     let cut = *cut;
-    records.retain(|_, record| record.time >= cut);
+    records.retain(|_, record| record.time >= cut || !record.may_go());
 }
 
 /// The persisted times of clean files. See the module documentation.
@@ -427,6 +510,14 @@ fn tree_of(records: &BTreeMap<String, Record>, path: &str) -> Vec<(String, Recor
         .collect()
 }
 
+/// Whether there is a record of `path` or of something below it.
+fn has_tree(records: &BTreeMap<String, Record>, path: &str) -> bool {
+    let below = format!("{path}/");
+    let from = (Bound::Included(below.as_str()), Bound::Unbounded);
+    let next = records.range::<str, _>(from).next();
+    next.is_some_and(|(name, _)| name.starts_with(&below)) || records.contains_key(path)
+}
+
 /// Removes `path` and everything below it; how many records went.
 fn remove_tree(records: &mut BTreeMap<String, Record>, path: &str) -> usize {
     // Keys below `path` are those in `path/` .. `path0` ('0' follows '/').
@@ -442,10 +533,11 @@ fn remove_tree(records: &mut BTreeMap<String, Record>, path: &str) -> usize {
 }
 
 /// Replays `path`; returns the live records, the number of lines read, and
-/// whether the file ends in a torn line.
-fn load(path: &Path) -> (BTreeMap<String, Record>, usize, bool) {
-    let Ok(bytes) = fs::read(path) else {
-        return (BTreeMap::new(), 0, false);
+/// whether the file ends in a torn line. No file is an empty one.
+fn load(path: &Path) -> io::Result<(BTreeMap<String, Record>, usize, bool)> {
+    let bytes = match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+        read => read?,
     };
     let torn = bytes.last().is_some_and(|last| *last != b'\n');
     let text = String::from_utf8_lossy(&bytes);
@@ -468,7 +560,7 @@ fn load(path: &Path) -> (BTreeMap<String, Record>, usize, bool) {
             None => {}
         }
     }
-    (records, lines, torn)
+    Ok((records, lines, torn))
 }
 
 /// Removes the store's file, for a store that can no longer be kept up to
@@ -572,26 +664,32 @@ impl CleanTimes {
     pub fn open(state_dir: &Path) -> Self {
         let path = state_dir.join(FILE_NAME);
         let is_new = matches!(path.try_exists(), Ok(false));
-        let (mut records, mut lines, torn) = load(&path);
+        let loaded = load(&path);
+        let mut file_has_more = loaded.is_err();
+        let (mut records, mut lines, torn) = loaded.unwrap_or_default();
         // A torn last line would swallow the next record appended to it.
         let mut compact = torn || lines > records.len() * SLACK_FACTOR + SLACK_FLOOR;
         if records.len() > MAX_RECORDS {
             let mut times: Vec<SystemTime> = records.values().map(|record| record.time).collect();
             times.sort_unstable();
             let cut = times[records.len() - MAX_RECORDS];
-            records.retain(|_, record| record.time >= cut);
+            records.retain(|_, record| record.time >= cut || !record.may_go());
             compact = true;
         }
         let mut dir_unsynced = false;
         if compact {
             match rewrite(&path, &records) {
-                Ok(dir_synced) => dir_unsynced = !dir_synced,
+                Ok(dir_synced) => {
+                    dir_unsynced = !dir_synced;
+                    file_has_more = false;
+                }
                 Err(error) => {
                     tracing::warn!("cannot compact {}: {error}", path.display());
                     // The file may still end in a torn line, which would
                     // swallow the next record appended to it, or hold records
                     // the cap dropped.
                     discard_file(&path);
+                    file_has_more = true;
                     records.clear();
                     compact = false;
                     lines = 0;
@@ -624,7 +722,9 @@ impl CleanTimes {
                 batching: false,
                 buffer: String::new(),
                 file,
+                file_has_more,
                 is_new,
+                warned_of_modes: false,
                 read_only: false,
             }),
         }
@@ -640,7 +740,7 @@ impl CleanTimes {
     pub fn open_read_only(state_dir: &Path) -> Self {
         let path = state_dir.join(FILE_NAME);
         let is_new = matches!(path.try_exists(), Ok(false));
-        let (records, lines, _) = load(&path);
+        let (records, lines, _) = load(&path).unwrap_or_default();
         Self {
             inner: Mutex::new(Inner {
                 records,
@@ -656,7 +756,9 @@ impl CleanTimes {
                 kept_moved: BTreeSet::new(),
                 moved: BTreeMap::new(),
                 file: None,
+                file_has_more: false,
                 is_new,
+                warned_of_modes: false,
                 read_only: true,
             }),
         }
@@ -735,11 +837,16 @@ impl CleanTimes {
             }
             return;
         }
+        Self::insert_locked(inner, path, record);
+    }
+
+    fn insert_locked(mut inner: MutexGuard<'_, Inner>, path: &str, record: Record) {
         // Inserted first: an append that compacts rewrites from the map.
         inner.records.insert(path.to_owned(), record.clone());
         inner.append(&line(path, &record));
         if inner.records.len() > MAX_RECORDS + MAX_RECORDS / 8 {
             evict_oldest(&mut inner.records);
+            inner.file_has_more = true;
         }
     }
 
@@ -825,6 +932,93 @@ impl CleanTimes {
         self.sync_waiting(inner, false);
     }
 
+    /// What is kept of the new directory `path`.
+    pub fn new_directory(&self, path: &str) -> Option<NewDirectory> {
+        self.inner().records.get(path).and_then(NewDirectory::of)
+    }
+
+    /// Keeps `kept` of the new directory `path`, its path in the mount.
+    pub fn put_new_directory(&self, path: &str, kept: NewDirectory) {
+        if kept.time.is_none() && kept.mode == DEFAULT_MODE {
+            return self.forget_new(path);
+        }
+        self.put_new(path, kept.record());
+        let mut inner = self.inner();
+        if inner.file.is_none()
+            && !inner.read_only
+            && kept.mode != DEFAULT_MODE
+            && !std::mem::replace(&mut inner.warned_of_modes, true)
+        {
+            tracing::warn!(
+                "the modes of new directories cannot be stored; after a restart they show 0755"
+            );
+        }
+    }
+
+    /// The time of the new symlink `path` to `target`.
+    pub fn new_symlink(&self, path: &str, target: &str) -> Option<SystemTime> {
+        let inner = self.inner();
+        let record = inner.records.get(path)?;
+        (record.id == new_symlink_key(target)).then_some(record.time)
+    }
+
+    pub fn put_new_symlink(&self, path: &str, target: &str, time: SystemTime) {
+        let record = Record {
+            id: new_symlink_key(target),
+            executable: false,
+            time,
+        };
+        self.put_new(path, record);
+    }
+
+    /// Nothing at `path` was moved away from there, whatever was before: these
+    /// paths are those in the mount.
+    fn put_new(&self, path: &str, record: Record) {
+        let inner = self.inner();
+        if inner.records.get(path) != Some(&record) {
+            Self::insert_locked(inner, path, record);
+        }
+    }
+
+    /// Forgets the record at `path` if it is of a new entry.
+    pub fn forget_new(&self, path: &str) {
+        let inner = self.inner();
+        if inner.records.get(path).is_some_and(Record::is_of_new) {
+            self.forget_locked(inner, path);
+        }
+    }
+
+    /// What is kept of the new entries at `path` and below it.
+    pub fn new_entries_at(&self, path: &str) -> NewEntries {
+        let inner = self.inner();
+        let below = inner.records.range(format!("{path}/")..format!("{path}0"));
+        let own = inner.records.get_key_value(path);
+        let new = own.into_iter().chain(below);
+        let new = new.filter(|(_, record)| record.is_of_new());
+        let of_path = |name: &String| name[path.len()..].to_owned();
+        NewEntries {
+            below: new
+                .map(|(name, record)| (of_path(name), record.clone()))
+                .collect(),
+        }
+    }
+
+    /// Keeps `entries`, which a rename has moved to `path`.
+    pub fn put_new_entries(&self, path: &str, entries: &NewEntries) {
+        for (below, record) in &entries.below {
+            self.put_new(&format!("{path}{below}"), record.clone());
+        }
+    }
+
+    /// Forgets all at `path` and below it if a new entry is among it.
+    pub fn forget_new_tree(&self, path: &str) {
+        // Most names are free of records, and so is the whole tree then.
+        let has_any = has_tree(&self.inner().records, path);
+        if has_any && !self.new_entries_at(path).below.is_empty() {
+            self.forget_tree(path);
+        }
+    }
+
     /// [`Self::forget`] for a file that ended, unless the record is seen to
     /// be of another file that took `path` meanwhile: it has another content,
     /// executable bit or time than `recorded`, the time this file recorded
@@ -852,7 +1046,20 @@ impl CleanTimes {
     /// that was renamed or removed. What [`Self::keep_moved_tree`] keeps for
     /// something that stands elsewhere now stays.
     pub fn forget_tree(&self, path: &str) {
-        let mut inner = self.inner();
+        self.forget_tree_locked(self.inner(), path);
+    }
+
+    /// [`Self::forget_tree`] for a name that most often has no record, such as
+    /// a new one. Then the file gets no line, unless it may have a record that
+    /// memory lacks.
+    pub fn forget_tree_if_any(&self, path: &str) {
+        let inner = self.inner();
+        if inner.file_has_more || has_tree(&inner.records, path) {
+            self.forget_tree_locked(inner, path);
+        }
+    }
+
+    fn forget_tree_locked(&self, mut inner: MutexGuard<'_, Inner>, path: &str) {
         let removed = remove_tree(&mut inner.records, path);
         inner.append(&format!("{}\t-\t/\n", escape(path)));
         if removed > 0 {
@@ -884,7 +1091,8 @@ impl CleanTimes {
         }
         inner.moved_away.insert(path.to_owned());
         for (path, record) in tree_of(&inner.records, path) {
-            if inner.keeps_moved(&path) {
+            // New entries have the paths of the mount.
+            if !record.is_of_new() && inner.keeps_moved(&path) {
                 inner.moved.insert(path, record);
             }
         }
@@ -962,6 +1170,52 @@ impl CleanTimes {
     /// older listing may come back if they return. Records of the names that
     /// are in `names` stay, changed below or not.
     pub fn retain_children(&self, dir: &str, names: &BTreeSet<String>) {
+        self.retain(dir, names, false);
+    }
+
+    /// The same, but what is kept of new entries stays: `names` are those of
+    /// the tree, which does not have them.
+    pub fn retain_children_and_new(&self, dir: &str, names: &BTreeSet<String>) {
+        self.retain(dir, names, true);
+    }
+
+    /// Forgets what is kept of new entries in `dir`, its path in the mount,
+    /// whose name `has` does not know, with all below them. For a listing that
+    /// has brought back what an earlier jjfsd left: they did not come back.
+    pub fn retain_new(&self, dir: &str, has: impl Fn(&str) -> bool) {
+        let prefix = match dir {
+            "" => String::new(),
+            dir => format!("{dir}/"),
+        };
+        let mut gone = BTreeSet::new();
+        {
+            let inner = self.inner();
+            let mut from = Bound::Included(prefix.clone());
+            // From name to name, not through what is below them.
+            while let Some((key, _)) = inner.records.range((from, Bound::Unbounded)).next() {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    break;
+                };
+                let name = rest.split('/').next().unwrap_or_default();
+                let path = format!("{prefix}{name}");
+                // The root's own record has no name.
+                let next = if name.is_empty() || key.len() == path.len() {
+                    Bound::Excluded(key.clone())
+                } else {
+                    Bound::Included(format!("{path}0"))
+                };
+                if !name.is_empty() && !has(name) {
+                    gone.insert(path);
+                }
+                from = next;
+            }
+        }
+        for path in gone {
+            self.forget_new_tree(&path);
+        }
+    }
+
+    fn retain(&self, dir: &str, names: &BTreeSet<String>, with_new: bool) {
         let mut inner = self.inner();
         let prefix = if dir.is_empty() {
             String::new()
@@ -970,7 +1224,8 @@ impl CleanTimes {
         };
         let end = format!("{dir}0");
         let mut stale = BTreeSet::new();
-        for key in inner.records.range(prefix.clone()..).map(|(key, _)| key) {
+        let mut new = Vec::new();
+        for (key, record) in inner.records.range(prefix.clone()..) {
             if !dir.is_empty() && *key >= end {
                 break;
             }
@@ -979,7 +1234,12 @@ impl CleanTimes {
                 continue;
             }
             let child = key[prefix.len()..].split('/').next().unwrap_or_default();
-            if !names.contains(child) {
+            if names.contains(child) {
+                continue;
+            }
+            if with_new && record.is_of_new() {
+                new.push((key.clone(), record.clone()));
+            } else {
                 stale.insert(format!("{prefix}{child}"));
             }
         }
@@ -988,7 +1248,16 @@ impl CleanTimes {
         }
         for path in &stale {
             remove_tree(&mut inner.records, path);
-            inner.append(&format!("{}\t-\t/\n", escape(path)));
+            // In one write, so that a kill does not lose the new ones.
+            let mut lines = format!("{}\t-\t/\n", escape(path));
+            for (name, record) in &new {
+                let rest = name.strip_prefix(path.as_str());
+                if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+                    inner.records.insert(name.clone(), record.clone());
+                    lines += &line(name, record);
+                }
+            }
+            inner.append(&lines);
             inner.unsynced += 1;
         }
         self.sync_waiting(inner, false);
@@ -1360,6 +1629,60 @@ mod tests {
         assert_eq!(store.get("p", &id(1), false), None);
     }
 
+    /// Each new name forgets what was there, and most names are new.
+    #[test]
+    fn a_tree_without_a_record_is_forgotten_without_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let length = || fs::metadata(dir.path().join(FILE_NAME)).unwrap().len();
+        for _ in 0..2 {
+            let store = CleanTimes::open(dir.path());
+            store.put("d/p", &id(1), false, at(5));
+            let before = length();
+            for free in ["d/new", "d/p/new", "d/", "d0", "c"] {
+                store.forget_tree_if_any(free);
+            }
+            assert_eq!(length(), before);
+        }
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("d/p", &id(1), false), Some(at(5)));
+        store.forget_tree_if_any("d");
+        drop(store);
+        assert!(CleanTimes::open(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_evicted_tree_does_not_come_back_after_its_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CleanTimes::open(dir.path());
+        // Old enough to be dropped here, and not by the next start.
+        store.put("d/p", &id(1), false, at(200_000));
+        for n in 1..=MAX_RECORDS + MAX_RECORDS / 8 {
+            store.put(&format!("f{n}"), &id(1), false, at(n as u64));
+        }
+        assert_eq!(store.get("d/p", &id(1), false), None, "evicted");
+        store.forget_tree_if_any("d");
+        drop(store);
+        let store = CleanTimes::open(dir.path());
+        assert_eq!(store.get("d/p", &id(1), false), None);
+    }
+
+    /// It can be written still, and a later start may be able to read it.
+    #[test]
+    fn a_file_that_could_not_be_read_forgets_a_tree() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        CleanTimes::open(dir.path()).put("d/p", &id(1), false, at(5));
+        let path = dir.path().join(FILE_NAME);
+        let set_mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+        set_mode(0o200).unwrap();
+        let store = CleanTimes::open(dir.path());
+        assert!(store.is_empty());
+        store.forget_tree_if_any("d");
+        drop(store);
+        set_mode(0o600).unwrap();
+        assert!(CleanTimes::open(dir.path()).is_empty());
+    }
+
     #[test]
     fn a_failed_rewrite_of_a_torn_file_removes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1634,5 +1957,149 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         store.sync();
         assert_eq!(store.inner().rewrites, 1, "once is enough");
+    }
+
+    /// What a jjfsd that has no use for the lines of new entries does to them.
+    #[test]
+    fn what_is_kept_of_new_entries_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = "a\tb\nc\\d\r";
+        let target = "t\n\t".repeat(1300);
+        let private = NewDirectory {
+            mode: 0o1700,
+            time: Some((3, at(7))),
+        };
+        let unknown = NewDirectory {
+            mode: 0o700,
+            time: None,
+        };
+        {
+            let times = CleanTimes::open(dir.path());
+            times.put_new_directory(odd, private);
+            times.put_new_directory("unknown", unknown);
+            times.put_new_symlink("link", &target, at(9));
+        }
+        for _ in 0..2 {
+            let times = CleanTimes::open(dir.path());
+            assert_eq!(times.new_directory(odd), Some(private));
+            assert_eq!(times.new_directory("unknown"), Some(unknown));
+            assert_eq!(times.new_symlink("link", &target), Some(at(9)));
+            // Of another entry with the name.
+            assert_eq!(times.new_symlink("link", "other"), None);
+            assert_eq!(times.new_directory("link"), None);
+            assert_eq!(times.get_directory("unknown", &TreeId::new(vec![1])), None);
+            // The next one reads a file that was written anew.
+            times.inner().compact();
+        }
+        // A mode that is shown anyway needs no line.
+        let times = CleanTimes::open(dir.path());
+        let usual = NewDirectory {
+            mode: DEFAULT_MODE,
+            time: None,
+        };
+        times.put_new_directory("unknown", usual);
+        assert_eq!(times.new_directory("unknown"), None);
+        assert!(!times.has("unknown"));
+    }
+
+    /// A tree does not have them, so a listing of it says nothing about them.
+    #[test]
+    fn a_listing_of_the_tree_keeps_what_is_kept_of_new_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |mode| NewDirectory { mode, time: None };
+        let names = BTreeSet::from(["there".to_owned()]);
+        let fill = |times: &CleanTimes| {
+            times.put("gone/clean", &id(1), false, at(1));
+            times.put_new_directory("gone", mode(0o700));
+            times.put_new_directory("gone/new", mode(0o701));
+            times.put_new_directory("there/new", mode(0o702));
+            times.put_new_symlink("link", "target", at(2));
+        };
+        let times = CleanTimes::open(dir.path());
+        fill(&times);
+        times.retain_children_and_new("", &names);
+        for times in [times, CleanTimes::open(dir.path())] {
+            assert_eq!(times.get("gone/clean", &id(1), false), None);
+            assert_eq!(times.new_directory("gone"), Some(mode(0o700)));
+            assert_eq!(times.new_directory("gone/new"), Some(mode(0o701)));
+            assert_eq!(times.new_directory("there/new"), Some(mode(0o702)));
+            assert_eq!(times.new_symlink("link", "target"), Some(at(2)));
+        }
+        // The default jjfsd drops them, as it puts the new files aside.
+        let times = CleanTimes::open(dir.path());
+        times.retain_children("", &names);
+        assert_eq!(times.new_directory("gone/new"), None);
+        assert_eq!(times.new_directory("there/new"), Some(mode(0o702)));
+    }
+
+    #[test]
+    fn a_rename_takes_what_is_kept_of_new_entries_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |mode| NewDirectory { mode, time: None };
+        let times = CleanTimes::open(dir.path());
+        times.put_new_directory("one", mode(0o700));
+        times.put_new_directory("one/deep", mode(0o701));
+        times.put_new_directory("one-more", mode(0o702));
+        times.put("one/clean", &id(1), false, at(1));
+        let kept = times.new_entries_at("one");
+        times.forget_new_tree("one");
+        times.put_new_entries("two/one", &kept);
+        for times in [times, CleanTimes::open(dir.path())] {
+            assert_eq!(times.new_directory("one"), None);
+            assert_eq!(times.new_directory("one/deep"), None);
+            assert_eq!(times.new_directory("one-more"), Some(mode(0o702)));
+            assert_eq!(times.new_directory("two/one"), Some(mode(0o700)));
+            assert_eq!(times.new_directory("two/one/deep"), Some(mode(0o701)));
+            assert!(!times.has("two/one/clean"));
+        }
+    }
+
+    /// A time that goes costs a build. A mode that goes changes who may look.
+    #[test]
+    fn neither_an_eviction_nor_a_start_drops_the_mode_of_a_new_directory() {
+        let old = NewDirectory {
+            mode: 0o700,
+            time: Some((1, at(0))),
+        };
+        let clean = |n: u64| Record {
+            id: id(1).as_bytes().to_vec(),
+            executable: false,
+            time: at(n),
+        };
+        let full = MAX_RECORDS as u64 + MAX_RECORDS as u64 / 8;
+        let mut records: BTreeMap<_, _> = (1..=full).map(|n| (format!("f{n}"), clean(n))).collect();
+        records.insert("dir".to_owned(), old.record());
+
+        let dir = tempfile::tempdir().unwrap();
+        write_and_rename(
+            &dir.path().join("tmp"),
+            &dir.path().join(FILE_NAME),
+            &records,
+        )
+        .unwrap();
+        let times = CleanTimes::open(dir.path());
+        assert!(!times.has("f1"), "nothing had to go");
+        assert_eq!(times.new_directory("dir"), Some(old));
+
+        evict_oldest(&mut records);
+        assert!(!records.contains_key("f1"), "nothing had to go");
+        assert_eq!(NewDirectory::of(&records["dir"]), Some(old));
+    }
+
+    /// On a full disk the file goes, and the next start shows 0755.
+    #[test]
+    fn without_a_file_nothing_is_kept_and_nothing_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = NewDirectory {
+            mode: 0o700,
+            time: None,
+        };
+        let times = CleanTimes::open(dir.path());
+        times.inner().file = Some(fs::File::options().write(true).open("/dev/full").unwrap());
+        times.put_new_directory("one", mode);
+        times.put_new_directory("two", mode);
+        assert!(times.inner().warned_of_modes);
+        assert_eq!(times.new_directory("two"), Some(mode));
+        assert_eq!(CleanTimes::open(dir.path()).new_directory("one"), None);
     }
 }

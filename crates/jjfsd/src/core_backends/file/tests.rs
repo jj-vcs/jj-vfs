@@ -1139,3 +1139,12 @@ fn a_changed_file_that_a_checkout_takes_back_leaves_the_index() {
     let data = std::fs::read_dir(state.path().join("overlay/data"));
     assert_eq!(data.unwrap().count(), 0);
 }
+
+/// There is one for each file that a program has ever looked at, and hardly
+/// any has had a failed fetch, or bytes that were lent to the kernel. With
+/// room for both in each file, this is 640.
+#[test]
+fn a_file_has_no_room_for_what_hardly_any_has() {
+    let size = size_of::<FileState>();
+    assert!(size <= 560, "{size} bytes for each file");
+}

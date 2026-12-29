@@ -49,6 +49,7 @@ mod left_behind;
 mod linking;
 mod mapped;
 mod naming;
+mod new_entries;
 mod read_mount;
 mod reconnecting;
 mod remote;

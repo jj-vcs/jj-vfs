@@ -193,8 +193,8 @@ struct Inner {
     content: Arc<Content>,
     /// Where the last read ended: one that goes on there gets a whole window.
     read_end: u64,
-    /// The last fetch failed.
-    failed: Option<Failure>,
+    /// The last fetch failed. In a box, as hardly any file has one.
+    failed: Option<Box<Failure>>,
     /// How many fetches have begun, so the number of the last one.
     fetches: u64,
     /// Held by the one read that fetches bytes of this version.
@@ -344,11 +344,11 @@ impl Inner {
     }
 
     fn fail_waits(&mut self, fetch: u64, error: VfsError) {
-        self.failed = Some(Failure {
+        self.failed = Some(Box::new(Failure {
             error,
             until: Instant::now() + FAILURE_HOLD,
             fetch,
-        });
+        }));
     }
 
     /// Whether a checkout has moved the file since `tree`. If a fetch for the

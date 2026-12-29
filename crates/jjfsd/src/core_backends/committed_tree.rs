@@ -26,7 +26,6 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::extensions::Extensions;
 use core_vfs::core_vfs::fs_observer::FsObservers;
@@ -45,6 +44,7 @@ use crate::cas::CasClient;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::clean_times::CleanTimes;
+use crate::coarse_clock::CoarseClock;
 use crate::content::HoldSlots;
 use crate::marker_tree::MarkerConfig;
 use crate::overlay::Overlay;
@@ -96,7 +96,7 @@ impl CommittedTree {
     ) -> VfsResult<Arc<Workspace>> {
         let core = VfsCore::new(
             runtime.clone(),
-            Arc::new(RealClock),
+            Arc::new(CoarseClock),
             store,
             Arc::new(Extensions::empty()),
             Arc::new(FsObservers::empty()),

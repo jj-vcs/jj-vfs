@@ -101,6 +101,8 @@ pub(crate) struct LocalAttrs {
     pub(crate) ctime: Option<SystemTime>,
     /// The bytes file has the `mtime` too, see [`LocalFile::shown_attr`].
     kept: bool,
+    /// The `mtime` is of a write, and not one that a program has set.
+    of_write: bool,
     /// The last `ctime` that somebody saw. A program can set the `mtime` to an
     /// older one, so that says nothing about when it was seen.
     seen: Option<SystemTime>,
@@ -411,8 +413,9 @@ impl LocalFile {
             uploaded,
             unwritten,
             fsynced,
-            // Both say something of a changed file only.
+            // These say something of a changed file only.
             kept: _,
+            of_write: _,
             seen: _,
         } = local;
         matches!(state, JjFileState::Clean { .. })
@@ -683,6 +686,7 @@ impl LocalFile {
         self.local.ctime = Some(now);
         if content_changed {
             self.local.mtime = Some(now);
+            self.local.of_write = true;
         }
     }
 
@@ -871,6 +875,12 @@ impl LocalFile {
         if self.local.kept || !self.is_dirty() || self.overlay_ino.is_some() {
             return None;
         }
+        if self.held.is_none()
+            && let Some(metadata) = self.staging_path().ok().and_then(|it| it.metadata().ok())
+            && self.is_kept_by(clock, &metadata)
+        {
+            return Some(metadata);
+        }
         match self.open_staging_for_write() {
             Ok(bytes) => self.keep_time_in(clock, &bytes),
             Err(error) => {
@@ -881,12 +891,43 @@ impl LocalFile {
         }
     }
 
+    /// Whether a bytes file with `metadata` has the times that the file is to
+    /// show, so that none has to be set. The kernel can have moved on by a tick
+    /// between the time that a write was given here and the write itself. Then
+    /// the file takes the later one, which nobody has seen another of.
+    fn is_kept_by(&mut self, clock: &dyn Clock, metadata: &fs::Metadata) -> bool {
+        let time = &mut self.time;
+        let shown = self.local.mtime;
+        let shown = shown.unwrap_or_else(|| *time.get_or_insert_with(|| clock.now()));
+        let Ok(kept) = metadata.modified() else {
+            return false;
+        };
+        let is_later = |late: Duration| self.local.of_write && late < COARSE_CLOCK;
+        let changed = ctime_of(metadata);
+        let first = self.local.ctime.max(self.local.seen);
+        if first.is_some_and(|first| changed < first)
+            || (kept != shown && !kept.duration_since(shown).is_ok_and(is_later))
+        {
+            return false;
+        }
+        self.local.mtime = Some(kept);
+        self.local.ctime = Some(changed);
+        self.local.kept = true;
+        self.local.seen = None;
+        true
+    }
+
     /// Sets the time that the file shows on `bytes`, its bytes file. The one
     /// that the kernel gives it there is of a coarser clock, so some ms older.
     /// An ignored file shows that one, so it needs nothing.
     fn keep_time_in(&mut self, clock: &dyn Clock, bytes: &fs::File) -> Option<fs::Metadata> {
         if self.overlay_ino.is_some() {
             return None;
+        }
+        if let Ok(metadata) = bytes.metadata()
+            && self.is_kept_by(clock, &metadata)
+        {
+            return Some(metadata);
         }
         // Once for each change, even if it fails.
         self.local.kept = true;
@@ -1021,6 +1062,7 @@ impl LocalFile {
         }
         if let Some(mtime) = mtime {
             self.local.mtime = Some(mtime);
+            self.local.of_write = false;
         }
         if let Some(ctime) = ctime {
             self.local.ctime = Some(ctime);

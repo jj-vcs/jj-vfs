@@ -58,7 +58,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use core_vfs::core_vfs::clock::Clock as _;
-use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
@@ -97,6 +96,7 @@ use crate::checkout::TreeEntries;
 use crate::checkout::TreeSource;
 use crate::checkout::Unfinished;
 use crate::checkout::paths_to_keep;
+use crate::coarse_clock::CoarseClock;
 use crate::control::ControlFailure;
 use crate::local_file::LocalFile;
 use crate::name_rules::EntryChange;
@@ -736,7 +736,7 @@ impl LockedNodes<'_> {
 
 impl MergeNodes for LockedNodes<'_> {
     fn reset_to_tree(&mut self, ino: INodeNo, path: &str, tree_id: &TreeId) -> VfsResult<()> {
-        let now = RealClock.now();
+        let now = CoarseClock.now();
         let tree = TreeDirectory {
             tree_id: tree_id.clone(),
             origin_path: path.to_owned(),
@@ -811,7 +811,7 @@ impl MergeNodes for LockedNodes<'_> {
                 }
             }
         }
-        let time = directory.settle_times(RealClock.now(), listing_changed, kept_ignored)?;
+        let time = directory.settle_times(CoarseClock.now(), listing_changed, kept_ignored)?;
         let times = self.overlay.clean_times();
         match (new_tree, time) {
             (Some(tree_id), Some(time)) => times.put_directory(path, tree_id, time),
@@ -860,7 +860,7 @@ impl MergeNodes for LockedNodes<'_> {
 
     fn become_overlay(&mut self, ino: INodeNo, data: PathBuf) -> VfsResult<u16> {
         let file = self.file_state(ino)?;
-        file.become_overlay(&RealClock, self.overlay, data, ino)
+        file.become_overlay(&CoarseClock, self.overlay, data, ino)
     }
 
     fn retire(

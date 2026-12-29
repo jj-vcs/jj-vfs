@@ -41,6 +41,7 @@ use super::super::order::Held as HeldLock;
 use super::super::test_support::*;
 use super::*;
 use crate::cas::TreeId;
+use crate::coarse_clock::CoarseClock;
 use crate::content::WINDOW_BYTES;
 use crate::control::DirtyReceiver;
 use crate::control::DirtySignal;
@@ -1015,6 +1016,34 @@ fn an_older_time_that_a_program_sets_takes_no_status_change_back() {
     let (seen, set, now, kept) = (0..100).find_map(|_| tried()).unwrap();
     assert!(set >= seen && now >= set, "{set:?}, {now:?} after {seen:?}");
     assert!(kept >= now, "{kept:?} kept after {now:?}");
+}
+
+/// The kernel can stamp a write a tick later than jjfsd did, and then the file
+/// shows that. But never instead of a time that a program has set.
+#[test]
+fn a_time_that_a_program_sets_is_not_taken_for_one_of_the_kernel() {
+    let files = Files::by(Arc::new(CoarseClock));
+    let file = files.open(TOLD);
+    file.write(0, b"x").unwrap();
+    let written = file.attr().mtime;
+    let data = files.state.path().join("overlay/data");
+    let bytes = std::fs::read_dir(data).unwrap().next().unwrap().unwrap();
+    assert_eq!(bytes.metadata().unwrap().modified().unwrap(), written);
+    for earlier in [1, 5, 15] {
+        let set = written - Duration::from_millis(earlier);
+        let changes = AttrChanges {
+            mtime: Some(TimeOrNow::SpecificTime(set)),
+            ..Default::default()
+        };
+        assert_eq!(file.set(changes).unwrap().mtime, set);
+        assert_eq!(file.attr().mtime, set);
+        assert_eq!(bytes.metadata().unwrap().modified().unwrap(), set);
+        // As the kernel would have it with a later write, which nobody saw.
+        let handle = File::options().write(true).open(bytes.path()).unwrap();
+        handle.set_modified(written).unwrap();
+        assert_eq!(file.chmod(0o600).unwrap().mtime, set);
+        assert_eq!(bytes.metadata().unwrap().modified().unwrap(), set);
+    }
 }
 
 /// Which side failed decides what the application hears: a full disk is one,

@@ -848,6 +848,52 @@ fn after_a_failed_index_sync_the_next_one_writes_the_index_anew() {
     assert_eq!(index_inode(&m), anew, "once is enough");
 }
 
+/// The index that is written anew takes the place of the old one by a rename,
+/// which is on the disk only once the directory is. An fsync that says less
+/// than that would lose what it promised with the power.
+#[test]
+fn an_fsync_succeeds_only_if_the_new_index_has_its_name_on_the_disk() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let error = || std::io::Error::from_raw_os_error(libc::EIO);
+    // Which syncs of the directory fail, in the order in which they come, and
+    // whether a file is synced or its directory.
+    let fails = [[false, true], [true, false], [true, true]];
+    for (fails, file) in fails.into_iter().flat_map(|it| [(it, true), (it, false)]) {
+        let (m, _root) = mount();
+        let (ino, fh) = m.open_write("x.o");
+        m.fs.write(owner(), ino, fh, 0, b"bytes").unwrap();
+        let classifier = m.env.overlay.classifier();
+        classifier.before_index_sync(Box::new(move || Err(error())));
+        let fsync = || match file {
+            true => m.fs.fsync(owner(), ino, fh, false),
+            false => fsyncdir(&m),
+        };
+        assert_eq!(fsync().unwrap_err().errno(), libc::EIO);
+
+        // Which index each of them has found, and if it succeeded.
+        let syncs = Rc::new(RefCell::new(Vec::new()));
+        let index = index_path(&m);
+        let log = syncs.clone();
+        jjfsd::overlay_index::at_directory_sync(Some(Box::new(move || {
+            use std::os::unix::fs::MetadataExt as _;
+            let mut log = log.borrow_mut();
+            let fails = fails.get(log.len()).copied().unwrap_or(false);
+            log.push((std::fs::metadata(&index).unwrap().ino(), !fails));
+            if fails { Err(error()) } else { Ok(()) }
+        })));
+        let is_durable = || syncs.borrow().last() == Some(&(index_inode(&m), true));
+        let first = fsync();
+        assert!(syncs.borrow().len() >= 2, "{fails:?} {file}: {syncs:?}");
+        assert_eq!(first.is_ok(), is_durable(), "{fails:?} {file}: {syncs:?}");
+        fsync().unwrap();
+        assert!(is_durable(), "{fails:?} {file}: {syncs:?}");
+        jjfsd::overlay_index::at_directory_sync(None);
+        m.fs.release(owner(), ino, fh).unwrap();
+    }
+}
+
 /// Every change of a name needs the index, so none may wait for the `fsync` of
 /// somebody else.
 #[test]

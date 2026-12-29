@@ -2907,8 +2907,7 @@ impl Overlay {
     /// by the `fsync` of an ignored file, whose bytes are in `overlay/data`
     /// and whose record is in the index, not in `staging/`.
     pub fn sync_overlay_files(&self) -> io::Result<()> {
-        self.sync_overlay_dirs()?;
-        self.classifier.sync_index_apart()
+        self.classifier.sync_index_with(|| self.sync_overlay_dirs())
     }
 
     /// The same for the `fsync` of a directory, which has no bytes of its own:
@@ -2924,7 +2923,7 @@ impl Overlay {
         self.data_dir_syncs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(overlay_dir) = self.data_dir.parent() {
-            sync_dir(overlay_dir)?;
+            overlay_index::sync_directory(overlay_dir)?;
         }
         Ok(())
     }

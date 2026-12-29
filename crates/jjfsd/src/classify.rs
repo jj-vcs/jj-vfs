@@ -1476,15 +1476,22 @@ impl Classifier {
     /// Writes the queued lines of the index and syncs it. Nobody else waits for
     /// the disk meanwhile.
     pub fn sync_index_apart(&self) -> io::Result<()> {
-        let unsynced = match &mut self.state().journal {
-            Some(journal) => journal.sync_later()?,
-            None => return Ok(()),
-        };
-        self.wait_for_index(unsynced)
+        self.sync_index_with(|| Ok(()))
     }
 
-    /// The same, but does nothing if no line is new. `names` runs before the
-    /// wait: it syncs what the new lines name.
+    /// The same. `names` runs before the wait: it syncs the directories of the
+    /// index and of what its lines name. Not earlier: after a failed sync the
+    /// index is replaced first, and then it needs its directory once more.
+    pub fn sync_index_with(&self, names: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let unsynced = match &mut self.state().journal {
+            Some(journal) => Some(journal.sync_later()?),
+            None => None,
+        };
+        names()?;
+        unsynced.map_or(Ok(()), |unsynced| self.wait_for_index(unsynced))
+    }
+
+    /// [`Self::sync_index_with`], but does nothing if no line is new.
     pub fn sync_new_index_lines(&self, names: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let unsynced = match &mut self.state().journal {
             Some(journal) if journal.has_unsynced() => journal.sync_later()?,

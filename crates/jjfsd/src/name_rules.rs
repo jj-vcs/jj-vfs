@@ -84,6 +84,15 @@ pub struct EntryChange {
     pub base_kind: Option<FileType>,
 }
 
+impl EntryChange {
+    /// Whether somebody changed the name. A checkout also records why it kept
+    /// an entry: 0 for a directory with something in it, and
+    /// [`OVERLAY_GENERATION`] for an ignored entry.
+    pub fn is_made(&self) -> bool {
+        self.generation != 0 && self.generation != OVERLAY_GENERATION
+    }
+}
+
 /// The changed names of a directory, and the kinds of its base entries.
 #[derive(Default)]
 pub struct ChangeTable {

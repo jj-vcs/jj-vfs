@@ -659,6 +659,89 @@ fn a_committed_file_wins_over_an_overlay_directory_of_the_same_name() {
     assert!(lost_bytes(&m).contains(&b"obj".to_vec()));
 }
 
+/// Snapshots, and checks out a tree with a file `new`. It must be there then,
+/// and nothing left to report: a snapshot that said `new` is deleted would
+/// remove a file nobody touched.
+#[track_caller]
+fn check_a_committed_file_takes_the_name_new(m: &Mount) {
+    let (_, generation) = snap(m);
+    let committed = committed_root(m, "*.o\n", &[("new", b"committed")]);
+    m.handler().checkout(&committed, Some(generation)).unwrap();
+    assert_eq!(m.read("new"), b"committed");
+    assert!(m.list("").contains(&"new".to_owned()), "{:?}", m.list(""));
+    let (entries, _) = snap(m);
+    assert_eq!(entries, []);
+}
+
+#[test]
+fn a_committed_file_wins_over_a_directory_with_empty_directories() {
+    let m = mount_with_rules("*.o\n");
+    m.mkdir("new");
+    m.mkdir("new/sub");
+    m.mkdir("new/sub/sub");
+    check_a_committed_file_takes_the_name_new(&m);
+}
+
+#[test]
+fn a_committed_file_wins_over_a_directory_with_committed_files_and_an_empty_one() {
+    let m = mount_with_rules("*.o\n");
+    m.mkdir("new");
+    m.mkdir("new/sub");
+    m.write("new/f", b"in a commit");
+    check_a_committed_file_takes_the_name_new(&m);
+}
+
+#[test]
+fn a_committed_file_wins_over_a_directory_with_ignored_files_which_are_set_aside() {
+    let m = mount_with_rules("*.o\n");
+    m.mkdir("new");
+    m.mkdir("new/sub");
+    m.write("new/f", b"in a commit");
+    m.write("new/x.o", b"object");
+    m.write("new/sub/y.o", b"object below");
+    check_a_committed_file_takes_the_name_new(&m);
+    let lost = lost_bytes(&m);
+    for bytes in [&b"object"[..], b"object below"] {
+        assert!(lost.contains(&bytes.to_vec()), "{bytes:?}: {lost:?}");
+    }
+}
+
+/// What nobody has committed yet keeps its place, and what is ignored next to
+/// it stays too.
+#[test]
+fn a_directory_with_a_change_newer_than_the_snapshot_stays_over_a_committed_file() {
+    let m = mount_with_rules("*.o\n");
+    m.mkdir("new");
+    m.mkdir("new/sub");
+    m.write("new/f", b"in a commit");
+    m.write("new/x.o", b"object");
+    let (_, generation) = snap(&m);
+    m.write("new/sub/late", b"late");
+    let committed = committed_root(&m, "*.o\n", &[("new", b"committed")]);
+    m.handler().checkout(&committed, Some(generation)).unwrap();
+    assert_eq!(m.read("new/sub/late"), b"late");
+    assert_eq!(m.read("new/x.o"), b"object");
+    assert_eq!(m.list("new"), ["sub", "x.o"]);
+    let paths = snapshot_paths(&m);
+    assert!(paths.contains(&"new/sub/late".to_owned()), "{paths:?}");
+}
+
+/// Only a directory of that name is ignored, so the snapshot has the file.
+#[test]
+fn a_file_deleted_after_the_snapshot_stays_so_under_an_ignored_directory() {
+    let m = mount_with_rules("new/\n");
+    m.write("new", b"in a commit");
+    let (_, generation) = snap(&m);
+    m.unlink("new");
+    m.mkdir("new");
+    m.write("new/x", b"ignored");
+    let committed = committed_root(&m, "new/\n", &[("new", b"in a commit")]);
+    m.handler().checkout(&committed, Some(generation)).unwrap();
+    assert_eq!(m.read("new/x"), b"ignored");
+    let (entries, _) = snap(&m);
+    assert_eq!(entries, [entry::deleted("new")]);
+}
+
 #[test]
 fn a_nested_gitignore_edit_reaches_creates_after_the_matcher_was_cached() {
     let m = mount_with_rules("# nothing\n");

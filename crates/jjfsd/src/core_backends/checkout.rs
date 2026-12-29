@@ -401,6 +401,7 @@ impl Workspace {
         kernel: &dyn KernelCaches,
     ) -> Result<Round, ControlFailure> {
         let _alone = self.guard.exclusive();
+        let _held = overlay.hold_store_for_checkout();
         write_back.check()?;
         all_is_listed(overlay, asked.lost).map_err(internal)?;
         write_back.look_who_maps();

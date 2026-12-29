@@ -186,7 +186,7 @@ pub async fn settle_before_unmount(settle: Settle<'_>) -> bool {
         overlay.reannounce();
         eprintln!(
             "jjfsd: waiting up to {}s for jj-daemon to check whether ignored files are still \
-             ignored; signal again to unmount at once",
+             ignored; signal again to unmount without waiting for jj-daemon",
             wait.as_secs_f64(),
         );
     } else if known.is_some_and(|left| left.count == 0) {
@@ -194,7 +194,7 @@ pub async fn settle_before_unmount(settle: Settle<'_>) -> bool {
         // it, or its checkout's answer has not left.
         eprintln!(
             "jjfsd: waiting up to {}s for jj-daemon to finish recording the last snapshot; signal \
-             again to unmount at once",
+             again to unmount without waiting for jj-daemon",
             wait.as_secs_f64(),
         );
     } else {
@@ -204,7 +204,7 @@ pub async fn settle_before_unmount(settle: Settle<'_>) -> bool {
         overlay.reannounce();
         eprintln!(
             "jjfsd: waiting up to {}s for jj-daemon to snapshot and check out {}; signal again to \
-             unmount at once",
+             unmount without waiting for jj-daemon",
             wait.as_secs_f64(),
             changes(known.map(|left| left.count)),
         );
@@ -296,19 +296,68 @@ async fn give_up(
     say_what_is_left(handler, overlay, state_dir, reason).await
 }
 
-/// Counts what is left, for at most [`FINAL_COUNT_WAIT`], and says so.
-/// Returns whether nothing is.
+/// Counts what is left and says so. Returns whether nothing is. See
+/// [`count_within`] for how long the count may take.
 async fn say_what_is_left(
     handler: &Arc<dyn CountsChanges>,
     overlay: &Overlay,
     state_dir: &Path,
     reason: &str,
 ) -> bool {
-    let left = tokio::select! {
-        counted = count_changes(handler) => counted,
-        () = tokio::time::sleep(FINAL_COUNT_WAIT) => None,
-    };
+    let left = count_within(handler, overlay, tokio::time::Instant::now()).await;
     report_left(handler, overlay, state_dir, left, reason)
+}
+
+/// The count of a report that `started`, or `None` ("an unknown number") if it
+/// is not done in time. Both deadlines count from `started`, once:
+/// * At [`FINAL_COUNT_WAIT`] the report gives up if a checkout has the store
+///   lock ([`Overlay::checkout_has_store`]): the legacy one reads trees from
+///   jj-daemon under it.
+/// * Otherwise the count may go on until [`DISK_COUNT_WAIT`] later. Then a
+///   count has the lock (this one or an earlier one, in its walk or marking the
+///   overlay clean), which asks nobody and waits only for the disk, or nobody
+///   has it, and the count takes it next. A checkout that reads trees outside
+///   the lock (`core_vfs`, between its rounds) does not end the wait either. A
+///   snapshot whose reads the stop has not closed yet could also hold the lock;
+///   this deadline bounds that, and a checkout that takes the lock after the
+///   first deadline. So does it a checkout seen between taking the lock and
+///   marking it: both checkouts mark it right after they take it, and clear the
+///   mark right before they let go, so the report may then wait until the
+///   second deadline though the checkout has the lock.
+///
+/// So a report waits at most 6 s. A stop that gives up reports at most twice
+/// (when it gives up, and after the unmount if something was written since),
+/// so this adds at most 10 s to the 1 s per report of before. No signal
+/// shortens it: the wait for jj-daemon is over by then, and a count given up
+/// keeps the store lock, which the end of the mount waits for anyway.
+///
+/// A count given up keeps running on a blocking thread, with the store lock
+/// and its walk guard, and may still write the manifest. If it finds nothing,
+/// it marks the overlay clean and deletes the manifest and the origins file,
+/// but only for the generation it counted at (`Overlay::mark_clean`): a write
+/// since then keeps both and the overlay dirty, so nothing left loses its
+/// record. It holds the overlay's state mutex while it deletes them, and the
+/// report reads the generation under that mutex: a disk that stands still
+/// there holds the report past its deadline, as it holds the end of the mount.
+/// The process exit (`shutdown_timeout`) abandons whatever still runs.
+async fn count_within(
+    handler: &Arc<dyn CountsChanges>,
+    overlay: &Overlay,
+    started: tokio::time::Instant,
+) -> Option<ChangesLeft> {
+    let count = count_changes(handler);
+    tokio::pin!(count);
+    tokio::select! {
+        counted = &mut count => counted,
+        () = tokio::time::sleep_until(started + FINAL_COUNT_WAIT) => {
+            if overlay.checkout_has_store() {
+                return None;
+            }
+            overlay.test_point("report:waits-for-the-disk");
+            let deadline = started + FINAL_COUNT_WAIT + DISK_COUNT_WAIT;
+            tokio::time::timeout_at(deadline, count).await.unwrap_or(None)
+        }
+    }
 }
 
 /// Warns about what a stop leaves behind, if anything; returns whether nothing
@@ -539,8 +588,17 @@ const WRITTEN_AFTER_THE_WAIT: &str = "they came when the wait was over";
 const WRITTEN_AT_THE_END: &str = "some came after the first count";
 const NOT_MOUNTED: &str = "jj-daemon had not sent its settings yet";
 
-/// How long the count after an unsuccessful wait may take.
+/// How long the count after an unsuccessful wait may take while a checkout
+/// runs (see [`count_within`]).
 const FINAL_COUNT_WAIT: Duration = Duration::from_secs(1);
+
+/// How much longer than [`FINAL_COUNT_WAIT`] a report's count may take when no
+/// checkout runs (see [`count_within`]). Local work with no RPC, like a
+/// retiring checkout, so the same as [`APPLY_WAIT`]. On a disk whose syncs take
+/// 0.7 s, a count's three syncs take about 2 s. This bounds only the report:
+/// the rest of the stop has its own limits (`--shutdown-wait`, [`APPLY_WAIT`],
+/// `DETACH_WAIT`).
+const DISK_COUNT_WAIT: Duration = APPLY_WAIT;
 
 /// "1 change", "3 changes", or "changes" when the count is unknown.
 fn changes(count: Option<usize>) -> String {
@@ -672,6 +730,7 @@ mod tests {
     use crate::checkout::JjControlHandler;
     use crate::core_backends::test_support::Fixture;
     use crate::core_backends::test_support::changed_fixture;
+    use crate::overlay::StoreWalk;
 
     /// What a stop works on, with no mount and no jj-daemon.
     struct Stop {
@@ -683,7 +742,7 @@ mod tests {
         handler: Arc<dyn CountsChanges>,
         signals: Signals,
         /// The runtime of the workspace of [`Self::on_core_vfs`].
-        _workspace: Option<Fixture>,
+        workspace: Option<Fixture>,
     }
 
     impl Stop {
@@ -713,9 +772,16 @@ mod tests {
         }
 
         fn on_core_vfs() -> Self {
+            Self::on_core_vfs_with(|_| vec![])
+        }
+
+        /// On `core_vfs`, with `entries` in the root directory.
+        fn on_core_vfs_with(
+            entries: impl FnOnce(&crate::fake_cas::FakeCas) -> Vec<crate::cas::TreeEntry>,
+        ) -> Self {
             let root = crate::fake_cas::FakeCas::new().insert_tree(vec![]);
             Self::with(root, |overlay, _| {
-                let fixture = changed_fixture(overlay, |_| vec![]);
+                let fixture = changed_fixture(overlay, entries);
                 (fixture.workspace.clone(), Some(fixture))
             })
         }
@@ -745,7 +811,7 @@ mod tests {
                 overlay,
                 handler,
                 signals,
-                _workspace: workspace,
+                workspace,
             }
         }
 
@@ -893,6 +959,378 @@ mod tests {
             assert!(!settled);
             assert!(!stop.overlay.changed_since_told(), "nobody was told");
         }
+    }
+
+    /// Where a fake count waits, with the store lock.
+    #[derive(Clone, Copy, Debug)]
+    enum Waits {
+        /// In its walk: the manifest and its syncs.
+        InItsWalk,
+        /// After its walk: deleting the manifest when it marks the overlay
+        /// clean.
+        AfterItsWalk,
+    }
+
+    /// A count that takes `store`, if any, says so on `entered`, if any, and
+    /// then waits `hold` where `waits` says, or until the test drops the
+    /// sender of `release`.
+    struct SlowCount {
+        overlay: Arc<Overlay>,
+        store: Option<Arc<std::sync::Mutex<()>>>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        waits: Waits,
+        hold: Duration,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl SlowCount {
+        fn new(
+            overlay: &Arc<Overlay>,
+            waits: Waits,
+            hold: Duration,
+        ) -> (Self, std::sync::mpsc::Sender<()>) {
+            let (sender, release) = std::sync::mpsc::channel();
+            let count = Self {
+                overlay: overlay.clone(),
+                store: None,
+                entered: None,
+                waits,
+                hold,
+                release: std::sync::Mutex::new(release),
+            };
+            (count, sender)
+        }
+
+        fn hold(&self) {
+            let release = self.release.lock().unwrap();
+            let _ = release.recv_timeout(self.hold);
+        }
+    }
+
+    impl CountsChanges for SlowCount {
+        fn changes_left(&self) -> VfsResult<Option<ChangesLeft>> {
+            let _store = self.store.as_ref().map(|store| store.lock().unwrap());
+            if let Some(entered) = &self.entered {
+                let _ = entered.send(());
+            }
+            match self.waits {
+                Waits::InItsWalk => {
+                    let _walk = self.overlay.begin_walk(StoreWalk::Count);
+                    self.hold();
+                }
+                Waits::AfterItsWalk => {
+                    drop(self.overlay.begin_walk(StoreWalk::Count));
+                    self.hold();
+                }
+            }
+            // Older than the overlay: the stop notes it as what it told.
+            Ok(Some(ChangesLeft {
+                count: 1,
+                kept_in_place: 0,
+                generation: 0,
+            }))
+        }
+
+        fn at_the_next_start(&self) -> NextStart {
+            NextStart::ShowsThem
+        }
+    }
+
+    /// Runs the report of a stop that gave up with `count`. Returns whether
+    /// it said the count (not "an unknown number") and how long it took.
+    fn report(stop: &Stop, count: SlowCount) -> (bool, Duration) {
+        let handler: Arc<dyn CountsChanges> = Arc::new(count);
+        let started = std::time::Instant::now();
+        let nothing_left = stop.runtime.block_on(say_what_is_left(
+            &handler,
+            &stop.overlay,
+            stop.state_dir.path(),
+            TIMED_OUT,
+        ));
+        assert!(!nothing_left);
+        // An unknown count covers every change up to now.
+        (stop.overlay.changed_since_told(), started.elapsed())
+    }
+
+    /// Starts `waits` on a thread of its own with `store`, as a count that an
+    /// earlier report gave up, and returns once it has the store.
+    fn earlier_count(
+        stop: &Stop,
+        store: &Arc<std::sync::Mutex<()>>,
+        waits: Waits,
+    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+        let (mut count, release) = SlowCount::new(&stop.overlay, waits, FINAL_COUNT_WAIT * 2);
+        let (entered, has_store) = std::sync::mpsc::channel();
+        count.store = Some(store.clone());
+        count.entered = Some(entered);
+        let thread = std::thread::spawn(move || drop(count.changes_left()));
+        let started = has_store.recv_timeout(Duration::from_secs(10));
+        started.expect("the earlier count did not start");
+        (thread, release)
+    }
+
+    /// The stop's count, behind `store`.
+    fn count_behind(stop: &Stop, store: &Arc<std::sync::Mutex<()>>) -> SlowCount {
+        let (mut count, _) = SlowCount::new(&stop.overlay, Waits::InItsWalk, Duration::ZERO);
+        count.store = Some(store.clone());
+        count
+    }
+
+    /// A count that waits for a slow disk is said after the first deadline
+    /// too, but not after the second.
+    #[test]
+    fn a_count_that_waits_for_the_disk_is_waited_for_until_the_deadline() {
+        let slow = FINAL_COUNT_WAIT * 2;
+        let stuck = FINAL_COUNT_WAIT + DISK_COUNT_WAIT + Duration::from_secs(1);
+        for (waits, hold, is_said) in [
+            (Waits::InItsWalk, slow, true),
+            (Waits::AfterItsWalk, slow, true),
+            (Waits::InItsWalk, stuck, false),
+        ] {
+            let stop = Stop::on_core_vfs();
+            stop.overlay.record_mutation();
+            let (count, release) = SlowCount::new(&stop.overlay, waits, hold);
+            let (said, took) = report(&stop, count);
+            drop(release);
+            let what = format!("waits {waits:?} for {hold:?}");
+            assert_eq!(said, is_said, "{what}");
+            if !is_said {
+                assert!(took < hold, "{what}: {took:?}");
+            }
+        }
+    }
+
+    /// The settle's first count was given up at `--shutdown-wait`, in its walk
+    /// or as it marks the overlay clean, and still has the store. The stop's
+    /// count waits for the store behind it: only the disk holds it up.
+    #[test]
+    fn a_count_behind_a_given_up_count_is_waited_for() {
+        for waits in [Waits::InItsWalk, Waits::AfterItsWalk] {
+            let stop = Stop::on_core_vfs();
+            stop.overlay.record_mutation();
+            let store = Arc::new(std::sync::Mutex::new(()));
+            let (earlier, release) = earlier_count(&stop, &store, waits);
+            let (said, _) = report(&stop, count_behind(&stop, &store));
+            drop(release);
+            earlier.join().unwrap();
+            assert!(
+                said,
+                "behind a count that waits {waits:?}: said to be unknown"
+            );
+        }
+    }
+
+    /// A checkout holds the store across calls to jj-daemon. The stop's count
+    /// behind it is given up at the first deadline.
+    #[test]
+    fn a_count_behind_a_checkout_is_given_up_at_the_first_deadline() {
+        let stop = Stop::on_core_vfs();
+        stop.overlay.record_mutation();
+        let store = Arc::new(std::sync::Mutex::new(()));
+        let (end_checkout, checkout_ends) = std::sync::mpsc::channel::<()>();
+        let (has_store, checkout_has_store) = std::sync::mpsc::channel();
+        let checkout = {
+            let (store, overlay) = (store.clone(), stop.overlay.clone());
+            std::thread::spawn(move || {
+                let _store = store.lock().unwrap();
+                let _held = overlay.hold_store_for_checkout();
+                let _ = has_store.send(());
+                let _ = checkout_ends.recv_timeout(FINAL_COUNT_WAIT * 4);
+            })
+        };
+        let started = checkout_has_store.recv_timeout(Duration::from_secs(10));
+        started.expect("the checkout did not start");
+        let (said, took) = report(&stop, count_behind(&stop, &store));
+        drop(end_checkout);
+        checkout.join().unwrap();
+        assert!(!said, "the count behind the checkout was waited for");
+        assert!(took < FINAL_COUNT_WAIT * 2, "{took:?}");
+    }
+
+    /// A checkout that only waits for the store behind the stop's count does
+    /// not end the wait: the count, at the disk, has the store.
+    #[test]
+    fn a_count_with_a_checkout_queued_behind_it_is_waited_for() {
+        let stop = Stop::on_core_vfs();
+        stop.overlay.record_mutation();
+        let store = Arc::new(std::sync::Mutex::new(()));
+        let (mut count, _release) =
+            SlowCount::new(&stop.overlay, Waits::InItsWalk, FINAL_COUNT_WAIT * 2);
+        let (entered, count_has_store) = std::sync::mpsc::channel();
+        count.store = Some(store.clone());
+        count.entered = Some(entered);
+        let checkout = {
+            let (store, overlay) = (store.clone(), stop.overlay.clone());
+            std::thread::spawn(move || {
+                let started = count_has_store.recv_timeout(Duration::from_secs(10));
+                started.expect("the count did not start");
+                overlay.start_checkout(&crate::cas::TreeId::new(b"next".to_vec()));
+                let _store = store.lock().unwrap();
+                let _held = overlay.hold_store_for_checkout();
+                overlay.fail_checkout();
+            })
+        };
+        let (said, _) = report(&stop, count);
+        checkout.join().unwrap();
+        assert!(said, "the count was given up for a checkout behind it");
+    }
+
+    /// A kernel that has nothing cached.
+    struct NoCaches;
+
+    impl crate::core_backends::KernelCaches for NoCaches {
+        fn entry(&self, _parent: core_vfs::core_vfs::types::InodeId, _name: &std::ffi::OsStr) {}
+        fn lookups(&self, _parent: core_vfs::core_vfs::types::InodeId) {}
+        fn attributes(&self, _ino: core_vfs::core_vfs::types::InodeId) {}
+        fn inode(&self, _ino: core_vfs::core_vfs::types::InodeId) {}
+        fn flush(&self, _limit: Duration) -> VfsResult<()> {
+            Ok(())
+        }
+        fn refused(&self) -> Option<core_vfs::core_vfs::types::InodeId> {
+            None
+        }
+    }
+
+    /// A checkout on `core_vfs` reads the trees it lacks between its rounds,
+    /// without the store lock. A count that has the lock meanwhile, and waits
+    /// for the disk, is waited for.
+    #[test]
+    fn a_count_while_a_checkout_reads_outside_the_store_is_waited_for() {
+        use crate::cas::TreeEntry;
+        use crate::cas::TreeEntryKind;
+        let dir = |fake: &crate::fake_cas::FakeCas, content: &[u8]| {
+            let kind = TreeEntryKind::File {
+                file_id: fake.insert_file(content),
+                executable: false,
+                size: Some(content.len() as u64),
+            };
+            let tree_id = fake.insert_tree(vec![TreeEntry {
+                name: "b".to_owned(),
+                kind,
+            }]);
+            let kind = TreeEntryKind::Tree { tree_id };
+            TreeEntry {
+                name: "dir".to_owned(),
+                kind,
+            }
+        };
+        let stop = Stop::on_core_vfs_with(|fake| vec![dir(fake, b"old")]);
+        stop.overlay.record_mutation();
+        let fixture = stop.workspace.as_ref().unwrap();
+        // Listed, so the checkout needs the new tree of `dir` to merge.
+        let root_dir = core_vfs::core_vfs::types::InodeId::ROOT;
+        let looked_up = fixture
+            .workspace
+            .lookup(&fixture.op, root_dir, "dir".as_ref());
+        crate::core_backends::test_support::answer_soon(looked_up).unwrap();
+        let fake = &fixture.daemon.fake;
+        let root = fake.insert_tree(vec![dir(fake, b"new")]);
+        let (lacks, checkout_lacks) = std::sync::mpsc::channel();
+        let (go_on, checkout_goes_on) = std::sync::mpsc::channel::<()>();
+        let held_when_applying = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = std::sync::Mutex::new((lacks, checkout_goes_on));
+        let (overlay, held) = (stop.overlay.clone(), held_when_applying.clone());
+        stop.overlay.set_test_hook(Some(Arc::new(move |point| {
+            if point == "checkout:lacks" {
+                let gate = gate.lock().unwrap();
+                let _ = gate.0.send(overlay.checkout_has_store());
+                let _ = gate.1.recv_timeout(Duration::from_secs(10));
+            } else if point == "checkout:applying" {
+                held.store(
+                    overlay.checkout_has_store(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        })));
+        let checkout = {
+            let workspace = fixture.workspace.clone();
+            let keep = stop.overlay.current_generation();
+            std::thread::spawn(move || {
+                let waits = crate::core_backends::Waits {
+                    reads_may_take: Duration::from_secs(1),
+                    is_awaited: &|| true,
+                };
+                workspace.checkout(&root, Some(keep), &[], &NoCaches, &waits)
+            })
+        };
+        let has_store = checkout_lacks.recv_timeout(Duration::from_secs(10));
+        let has_store = has_store.expect("the checkout lacked no tree");
+        assert!(!has_store, "a checkout that reads trees has the store");
+        assert_eq!(stop.overlay.checkout_phase(), CheckoutPhase::Reading);
+        let (count, _release) =
+            SlowCount::new(&stop.overlay, Waits::InItsWalk, FINAL_COUNT_WAIT * 2);
+        let (said, _) = report(&stop, count);
+        drop(go_on);
+        checkout.join().unwrap().unwrap();
+        stop.overlay.set_test_hook(None);
+        assert!(
+            said,
+            "the count was given up for a checkout without the store"
+        );
+        let held = held_when_applying.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(held, "a checkout that applies does not have the store");
+    }
+
+    /// The limit [`count_within`] documents: a checkout that takes the store
+    /// after the first deadline, here from an earlier count, holds the report
+    /// until the second deadline, and no longer.
+    #[test]
+    fn a_checkout_that_takes_the_store_late_holds_the_report_until_the_second_deadline() {
+        let stop = Stop::on_core_vfs();
+        stop.overlay.record_mutation();
+        let store = Arc::new(std::sync::Mutex::new(()));
+        let (entered, has_store) = std::sync::mpsc::channel();
+        let (end_checkout, checkout_ends) = std::sync::mpsc::channel::<()>();
+        let (checked, report_checked) = std::sync::mpsc::channel();
+        let checked = std::sync::Mutex::new(checked);
+        stop.overlay.set_test_hook(Some(Arc::new(move |point| {
+            if point == "report:waits-for-the-disk" {
+                let _ = checked.lock().unwrap().send(());
+            }
+        })));
+        let peer = {
+            let (store, overlay) = (store.clone(), stop.overlay.clone());
+            std::thread::spawn(move || {
+                let _store = store.lock().unwrap();
+                let walk = overlay.begin_walk(StoreWalk::Count);
+                let _ = entered.send(());
+                // Until the report has decided at its first deadline.
+                let _ = report_checked.recv_timeout(Duration::from_secs(10));
+                drop(walk);
+                let _held = overlay.hold_store_for_checkout();
+                let _ = checkout_ends.recv_timeout(Duration::from_secs(10));
+            })
+        };
+        let started = has_store.recv_timeout(Duration::from_secs(10));
+        started.expect("the earlier count did not start");
+        let (said, took) = report(&stop, count_behind(&stop, &store));
+        drop(end_checkout);
+        peer.join().unwrap();
+        stop.overlay.set_test_hook(None);
+        assert!(!said, "the count behind the checkout was said");
+        let deadline = FINAL_COUNT_WAIT + DISK_COUNT_WAIT;
+        assert!(took >= deadline - Duration::from_millis(100), "{took:?}");
+        assert!(took < deadline + FINAL_COUNT_WAIT, "{took:?}");
+    }
+
+    /// A report that resumes only after both deadlines, as on a busy runtime,
+    /// gives its count no fresh time.
+    #[test]
+    fn a_report_that_resumes_late_gets_no_new_deadline() {
+        let stop = Stop::on_core_vfs();
+        let (count, release) =
+            SlowCount::new(&stop.overlay, Waits::InItsWalk, FINAL_COUNT_WAIT * 3);
+        let handler: Arc<dyn CountsChanges> = Arc::new(count);
+        let left = stop.runtime.block_on(async {
+            let now = tokio::time::Instant::now();
+            let started = now - FINAL_COUNT_WAIT - DISK_COUNT_WAIT;
+            let left = count_within(&handler, &stop.overlay, started).await;
+            (left, now.elapsed())
+        });
+        drop(release);
+        let (left, took) = left;
+        assert!(left.is_none(), "{left:?}");
+        assert!(took < FINAL_COUNT_WAIT, "{took:?}");
     }
 
     /// The bytes are where the message says, which is not the same with both.

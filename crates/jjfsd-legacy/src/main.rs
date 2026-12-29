@@ -299,7 +299,8 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     // Bound of the whole stop, not counting how long a process keeps the
     // mount in use, and with W for `--shutdown-wait`:
     // * one settle: 3 W (W if jj-daemon is not busy with a request), plus
-    //   APPLY_WAIT and FINAL_COUNT_WAIT if it gives up;
+    //   APPLY_WAIT and 6 s for its report (`count_within` in settling.rs) if it
+    //   gives up;
     // * a second one only if the first settled everything;
     // * the unmount: a snapshot that waits for jj-daemon holds the store lock.
     //   After a settle that gave up that is one CALL_TIMEOUT, for a read that
@@ -308,9 +309,9 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     //   uses the mount. It is refused reads once it has run for a CALL_TIMEOUT
     //   (`Overlay::limit_snapshot_reads`), so the last one ends after two at
     //   most. Neither is one per ignored file;
-    // * the end: APPLY_WAIT, FINAL_COUNT_WAIT, ANSWER_GRACE and 2 s for the
+    // * the end: APPLY_WAIT, 6 s for its report, ANSWER_GRACE and 2 s for the
     //   runtime.
-    // So 3 W + 24.2 s with one settle, and 6 W + 40.2 s with two, also with a
+    // So 3 W + 34.2 s with one settle, and 6 W + 55.2 s with two, also with a
     // frozen jj-daemon and a busy mount.
     //
     // Not covered, as they hold the store lock for longer: a checkout that is

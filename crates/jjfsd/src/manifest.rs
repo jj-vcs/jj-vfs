@@ -23,7 +23,10 @@
 //!   left behind at a stop. Each replacement is synced, with `origins` and the
 //!   state directory, so both survive a crash of the machine as of the last
 //!   walk. A staging file keeps its name across writes, so the bytes it holds
-//!   may be newer than the walk.
+//!   may be newer than the walk. A changed file whose path the overlay index
+//!   has is in `overlay/data` instead, and a start leaves it there: all of them
+//!   in a mount of [`crate::core_backends`], and in one of the default backends
+//!   those that a checkout turned from ignored files into changes.
 //! * `origins`: one line per staging file, appended when it is made, with what
 //!   it was made for: `committed <path>` for a committed file's first change
 //!   (its path in the committed tree; it may have moved since), `new <name>`
@@ -87,6 +90,24 @@ pub fn escape(text: &str) -> String {
     escaped
 }
 
+/// Whether the overlay index has the path of `file`, so that the next start
+/// leaves it where it is.
+fn is_in_overlay(file: &Path) -> bool {
+    file.parent()
+        .is_some_and(|dir| dir.ends_with("overlay/data"))
+}
+
+/// Where the bytes `file` are, from the state directory.
+fn place_of(file: &Path) -> String {
+    let dir = if is_in_overlay(file) {
+        "overlay/data"
+    } else {
+        "staging"
+    };
+    let name = file.file_name().unwrap_or_default();
+    format!("{dir}/{}", name.to_string_lossy())
+}
+
 /// The manifest's text for `entries`, the changes a walk at `generation`
 /// saw on `root_tree_id`. `staging` names, by entry index, the staging file
 /// of each dirty file; a file without one is a committed file under a
@@ -103,6 +124,12 @@ pub fn render(
          <staging file or file id> <x if executable, else -> <path>\n# symlink <path> <target>; \
          deleted <path>; tree <tree id> <path>\n",
     );
+    if staging.iter().any(|(_, file)| is_in_overlay(file)) {
+        text.push_str(
+            "# overlay/data/<file> is in the state directory, also if this list is in lost-*. A \
+             start that has no place for it moves it to lost-*/overlay/<file>.\n",
+        );
+    }
     let _ = writeln!(text, "root-tree\t{root_tree_id}");
     let _ = writeln!(text, "generation\t{generation}");
     let mut staging = staging.iter().peekable();
@@ -114,10 +141,7 @@ pub fn render(
                 executable,
             } => {
                 let content = match staging.next_if(|(at, _)| *at == index) {
-                    Some((_, file)) => format!(
-                        "staging/{}",
-                        file.file_name().unwrap_or_default().to_string_lossy()
-                    ),
+                    Some((_, file)) => place_of(file),
                     None => format!("id:{file_id}"),
                 };
                 let mode = if *executable { "x" } else { "-" };

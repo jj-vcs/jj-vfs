@@ -62,6 +62,7 @@ pub mod control;
 pub mod core_backends;
 pub mod fake_cas;
 pub mod ignore;
+mod kept_records;
 pub mod local_file;
 pub mod manifest;
 pub mod marker;

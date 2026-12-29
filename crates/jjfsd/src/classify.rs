@@ -90,6 +90,7 @@ use crate::ignore::RuleSource;
 use crate::ignore::base_matcher;
 use crate::ignore::enter;
 use crate::ignore::entry_matches;
+use crate::kept_records::KeptRecords;
 use crate::overlay_index::Change;
 use crate::overlay_index::Journal;
 use crate::overlay_index::Persist;
@@ -428,7 +429,7 @@ struct State {
     /// to a tracked file, and nothing has made its bytes safe elsewhere. The
     /// record goes when the checkout retires the file (`discard_bytes`); a
     /// restart before that finds the file where it was.
-    retained: BTreeMap<String, (String, Persist, INodeNo)>,
+    retained: KeptRecords<(String, Persist)>,
     /// The same for a symlink, which has no bytes file to name it: by the
     /// path of its record, with the generation the snapshot that promoted it
     /// took (`None` until that snapshot names it, see
@@ -446,7 +447,7 @@ struct State {
     /// too) keeps a record with no generation: that checkout cannot release
     /// it, so it waits for the next snapshot and the checkout after it.
     /// Nothing shows in the meantime.
-    retained_links: BTreeMap<String, (Persist, Option<u64>, INodeNo)>,
+    retained_links: KeptRecords<(Persist, Option<u64>)>,
     /// An overlay entry lost its last name since the last cleanup.
     orphans: HashSet<INodeNo>,
     /// Entries halfway through a rename, by the path their records are at:
@@ -587,8 +588,8 @@ impl Classifier {
                 before_delete: None,
                 bytes_users: HashMap::new(),
                 keep: HashSet::new(),
-                retained: BTreeMap::new(),
-                retained_links: BTreeMap::new(),
+                retained: KeptRecords::default(),
+                retained_links: KeptRecords::default(),
                 orphans: HashSet::new(),
                 moving: HashMap::new(),
                 moving_paths: HashMap::new(),
@@ -837,7 +838,7 @@ impl Classifier {
     /// leaves the index, unless it is at `keep` (the entry is recorded there
     /// again) or names other bytes by now.
     fn release_retained(state: &mut State, data: &str, keep: Option<&str>) {
-        let Some((stored, ..)) = state.retained.remove(data) else {
+        let Some((_, (stored, _))) = state.retained.remove(data) else {
             return;
         };
         let path = Self::retained_path(state, data, &stored);
@@ -880,7 +881,7 @@ impl Classifier {
         if matches!(entry.kind, PersistKind::File { .. }) && !entry.data.is_empty() {
             self.state()
                 .retained
-                .insert(entry.data.clone(), (path.to_owned(), entry.clone(), ino));
+                .insert(&entry.data, ino, (path.to_owned(), entry.clone()));
         }
     }
 
@@ -891,8 +892,8 @@ impl Classifier {
     pub fn record_change(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
         let mut state = self.state();
         Self::journal_change(&mut state, path, entry)?;
-        let kept = (path.to_owned(), entry.clone(), ino);
-        state.retained.insert(entry.data.clone(), kept);
+        let kept = (path.to_owned(), entry.clone());
+        state.retained.insert(&entry.data, ino, kept);
         Self::settle_discards(&mut state);
         Ok(())
     }
@@ -903,8 +904,9 @@ impl Classifier {
     pub fn record_changed_link(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
         let mut state = self.state();
         Self::journal_change(&mut state, path, entry)?;
-        let kept = (entry.clone(), None, ino);
-        state.retained_links.insert(path.to_owned(), kept);
+        state
+            .retained_links
+            .insert(path, ino, (entry.clone(), None));
         Self::settle_discards(&mut state);
         Ok(())
     }
@@ -914,16 +916,19 @@ impl Classifier {
     /// is as before.
     pub fn record_change_perm(&self, data: &str, perm: u16) -> io::Result<()> {
         let mut state = self.state();
-        let Some((stored, mut entry, ino)) = state.retained.get(data).cloned() else {
+        let Some((ino, (stored, entry))) = state.retained.get(data) else {
             return Err(io::Error::other("a changed file has no record"));
         };
-        entry.kind = PersistKind::File {
-            executable: perm & 0o111 != 0,
+        let entry = Persist {
+            kind: PersistKind::File {
+                executable: perm & 0o111 != 0,
+            },
+            perm: Some(perm),
+            ..entry.clone()
         };
-        entry.perm = Some(perm);
-        let path = Self::retained_path(&state, data, &stored);
+        let path = Self::retained_path(&state, data, stored);
         Self::journal_change(&mut state, &path, &entry)?;
-        state.retained.insert(data.to_owned(), (path, entry, ino));
+        state.retained.insert(data, ino, (path, entry));
         Ok(())
     }
 
@@ -1063,11 +1068,11 @@ impl Classifier {
         let covered: Vec<String> = state
             .retained_links
             .iter()
-            .filter(|(_, (_, promoted_at, _))| promoted_at.is_some_and(|at| at <= generation))
-            .map(|(path, _)| path.clone())
+            .filter(|(_, (_, promoted_at))| promoted_at.is_some_and(|at| at <= generation))
+            .map(|(path, _)| path.to_owned())
             .collect();
         for path in covered {
-            let Some((entry, ..)) = state.retained_links.remove(&path) else {
+            let Some((_, (entry, _))) = state.retained_links.remove(&path) else {
                 continue;
             };
             // Only the record that was kept: not one another entry has at the
@@ -1091,7 +1096,7 @@ impl Classifier {
         let Some(path) = Self::child_path(&state, parent, &name.to_owned()) else {
             return;
         };
-        if let Some((_, promoted_at, _)) = state.retained_links.get_mut(&path) {
+        if let Some((_, promoted_at)) = state.retained_links.get_mut(&path) {
             promoted_at.get_or_insert(generation);
         }
     }
@@ -1204,12 +1209,12 @@ impl Classifier {
             }
         }
         // The records of files that only stopped being overlay entries.
-        for (data, (stored, entry, _)) in &state.retained {
+        for (data, (stored, entry)) in state.retained.iter() {
             entries.insert(Self::retained_path(&state, data, stored), entry.clone());
         }
-        for (link_path, (entry, ..)) in &state.retained_links {
+        for (link_path, (entry, _)) in state.retained_links.iter() {
             entries
-                .entry(link_path.clone())
+                .entry(link_path.to_owned())
                 .or_insert_with(|| entry.clone());
         }
         // An entry that lost its name has no record to keep; one with hard
@@ -1550,14 +1555,14 @@ impl Classifier {
         let below = format!("{old}/");
         let moved: Vec<String> = state
             .retained_links
-            .keys()
-            .filter(|path| path.starts_with(&below))
-            .cloned()
+            .iter()
+            .filter(|(path, _)| path.starts_with(&below))
+            .map(|(path, _)| path.to_owned())
             .collect();
         for path in moved {
-            if let Some(kept) = state.retained_links.remove(&path) {
+            if let Some((ino, kept)) = state.retained_links.remove(&path) {
                 let there = format!("{new}/{}", &path[below.len()..]);
-                state.retained_links.insert(there, kept);
+                state.retained_links.insert(&there, ino, kept);
             }
         }
     }
@@ -1994,8 +1999,7 @@ impl Classifier {
     /// stopped being an overlay entry (see `retained_links`).
     pub fn keeps_link_record(&self, ino: INodeNo) -> bool {
         let state = self.state();
-        !state.ignored.contains_key(&ino)
-            && state.retained_links.values().any(|(.., kept)| *kept == ino)
+        !state.ignored.contains_key(&ino) && !state.retained_links.keys_of(ino).is_empty()
     }
 
     /// Takes the kept record of the promoted symlink `ino` out of the map and
@@ -2012,15 +2016,12 @@ impl Classifier {
     ) -> Option<String> {
         let by_name = parent
             .and_then(|parent| Self::child_path(state, parent, &name.to_owned()))
-            .filter(|path| (state.retained_links.get(path)).is_some_and(|(.., kept)| *kept == ino));
+            .filter(|path| (state.retained_links.get(path)).is_some_and(|(kept, _)| kept == ino));
         let path = by_name.or_else(|| {
-            state
-                .retained_links
-                .iter()
-                .find(|(_, (_, _, kept))| *kept == ino)
-                .map(|(path, _)| path.clone())
+            let kept = state.retained_links.keys_of(ino);
+            kept.first().map(|path| path.to_string())
         })?;
-        let (entry, ..) = state.retained_links.remove(&path)?;
+        let (_, (entry, _)) = state.retained_links.remove(&path)?;
         let is_ours = state
             .journal
             .as_ref()
@@ -2075,13 +2076,7 @@ impl Classifier {
         {
             Self::journal_rm(&mut state, Some(path));
         }
-        let retained: Vec<String> = state
-            .retained
-            .iter()
-            .filter(|(_, (.., ino))| *ino == old)
-            .map(|(data, _)| data.clone())
-            .collect();
-        for data in retained {
+        for data in state.retained.keys_of(old) {
             Self::release_retained(&mut state, &data, None);
         }
     }
@@ -2746,45 +2741,10 @@ impl Classifier {
                 Self::drop_name(state, *target, to);
                 lost_a_kid.push(to.0);
             }
-            state.retained.retain(|_, (.., kept)| kept != target);
-            state.retained_links.retain(|_, (.., kept)| kept != target);
+            state.retained.remove_of(*target);
+            state.retained_links.remove_of(*target);
         }
-        if is_ignored {
-            Self::drop_name(state, *ino, from);
-            if let Some(node) = state.ignored.get_mut(ino) {
-                node.names.push(to.clone());
-            }
-            state.kids.entry(to.0).or_default().insert(*ino);
-        }
-        if *is_dir {
-            state.dirs.entry(*ino).or_default().link = Some(to.clone());
-            // Everything below it has a new path.
-            state.chains.clear();
-            Self::move_retained_links(state, &old, &new);
-            let below = format!("{old}/");
-            for (path, ..) in state.retained.values_mut() {
-                if let Some(rest) = path.strip_prefix(&below) {
-                    *path = format!("{new}/{rest}");
-                }
-            }
-            if !is_ignored {
-                // What is in it may be ignored differently there.
-                Self::ask(state);
-            }
-        } else {
-            for (path, _, kept) in state.retained.values_mut() {
-                if kept == ino {
-                    path.clone_from(&new);
-                }
-            }
-            let mut links = state.retained_links.iter();
-            let link = links.find(|(_, (.., kept))| kept == ino);
-            if let Some(path) = link.map(|(path, _)| path.clone())
-                && let Some(kept) = state.retained_links.remove(&path)
-            {
-                state.retained_links.insert(new.clone(), kept);
-            }
-        }
+        Self::relocate(state, &[(entry, &old, &new)]);
         for dir in lost_a_kid {
             Self::forget_emptied(state, dir);
         }
@@ -2794,6 +2754,149 @@ impl Classifier {
             self.unmark(*ino);
         }
         Ok((old, new))
+    }
+
+    /// Makes `one` and `other` change places, as [`Self::rename`] makes a
+    /// rename: `other` comes from where `one` goes, and the other way round.
+    /// Returns the path that `one` had, and the one that it has now.
+    ///
+    /// The append has up to three lines. One of the two is set aside in
+    /// between, under a path that names both places. So a start that finds only
+    /// the first line or two puts everything back, or finishes the exchange.
+    pub(crate) fn exchange(
+        &self,
+        one: &RenamedEntry,
+        other: &RenamedEntry,
+    ) -> io::Result<(String, String)> {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let no_place = || io::Error::other("a directory has no known place");
+        let old = Self::child_path(state, one.from.0, &one.from.1).ok_or_else(no_place)?;
+        let new = Self::child_path(state, one.to.0, &one.to.1).ok_or_else(no_place)?;
+        let journal = state.journal.as_mut();
+        let journal = journal.ok_or_else(|| io::Error::other("there is no index"))?;
+        // As in a rename.
+        let ends = [(one, &old, &new), (other, &new, &old)].map(|(entry, from, to)| {
+            let ends = state.ignored.contains_key(&entry.ino) && entry.is_dir && !entry.stays;
+            (ends && !journal.holds_below(from)).then(|| to.clone())
+        });
+        let mv = |from: &str, to: &str| Change::Mv(from.to_owned(), to.to_owned());
+        let lines = match [&old, &new].map(|path| journal.holds_at_or_below(path)) {
+            [true, true] => {
+                let aside = aside_path(one.ino.as_u64(), &old, Some(&new));
+                vec![mv(&old, &aside), mv(&new, &old), mv(&aside, &new)]
+            }
+            [true, false] => vec![mv(&old, &new)],
+            [false, true] => vec![mv(&new, &old)],
+            [false, false] => Vec::new(),
+        };
+        if !lines.is_empty() {
+            journal.changes_ahead(&lines)?;
+            state.index_lines += lines.len();
+        }
+        for path in ends.into_iter().flatten() {
+            Self::journal_rm(state, Some(path));
+        }
+
+        let entries = [one, other];
+        let leave = entries.map(|entry| state.ignored.contains_key(&entry.ino) && !entry.stays);
+        Self::relocate(state, &[(one, &old, &new), (other, &new, &old)]);
+        for dir in [one.from.0, one.to.0] {
+            Self::forget_emptied(state, dir);
+        }
+        Self::settle_discards(state);
+        drop(guard);
+        for (entry, _) in entries.iter().zip(leave).filter(|(_, leaves)| *leaves) {
+            self.unmark(entry.ino);
+        }
+        Ok((old, new))
+    }
+
+    /// Gives each entry its new name here, all at once. Its old path and its
+    /// new one are with it.
+    fn relocate(state: &mut State, moves: &[(&RenamedEntry, &str, &str)]) {
+        let is_ignored =
+            |state: &State, entry: &RenamedEntry| state.ignored.contains_key(&entry.ino);
+        for (entry, ..) in moves {
+            if is_ignored(state, entry) {
+                Self::drop_name(state, entry.ino, &entry.from);
+            }
+        }
+        let mut asks = false;
+        for (entry, ..) in moves {
+            let to = &entry.to;
+            if let Some(node) = state.ignored.get_mut(&entry.ino) {
+                node.names.push(to.clone());
+                state.kids.entry(to.0).or_default().insert(entry.ino);
+            }
+            if entry.is_dir {
+                state.dirs.entry(entry.ino).or_default().link = Some(to.clone());
+                // Everything below it has a new path.
+                state.chains.clear();
+                asks |= !is_ignored(state, entry);
+            }
+        }
+        Self::relocate_retained(state, moves);
+        if asks {
+            // What is in it may be ignored differently there.
+            Self::ask(state);
+        }
+    }
+
+    /// Notes for each changed file and symlink that has moved where it is now.
+    fn relocate_retained(state: &mut State, moves: &[(&RenamedEntry, &str, &str)]) {
+        // Nothing says which records are below a directory, so all are looked
+        // at, but not for a file: there is one for each that has changed.
+        let all = moves.iter().any(|(entry, ..)| entry.is_dir);
+        // Where the file or symlink `kept`, which was at `path`, is now.
+        let moved = |path: &str, kept: INodeNo| {
+            moves.iter().find_map(|(entry, old, new)| {
+                if !entry.is_dir {
+                    return (kept == entry.ino).then(|| (*new).to_owned());
+                }
+                let rest = path.strip_prefix(old)?.strip_prefix('/')?;
+                Some(format!("{new}/{rest}"))
+            })
+        };
+        let own = |keys: &dyn Fn(INodeNo) -> Vec<Arc<str>>| {
+            let inodes = moves.iter().map(|(entry, ..)| entry.ino);
+            inodes.flat_map(keys).collect::<Vec<_>>()
+        };
+
+        let files = &mut state.retained;
+        let keys = if all {
+            files.iter().map(|(data, _)| data.into()).collect()
+        } else {
+            own(&|ino| files.keys_of(ino))
+        };
+        for data in keys {
+            if let Some((kept, (path, _))) = files.get(&data)
+                && let Some(there) = moved(path, kept)
+                && let Some((path, _)) = files.get_mut(&data)
+            {
+                *path = there;
+            }
+        }
+
+        let links = &mut state.retained_links;
+        let keys = if all {
+            links.iter().map(|(path, _)| path.into()).collect()
+        } else {
+            own(&|ino| links.keys_of(ino))
+        };
+        // All go first: two may change places.
+        let mut arrive = Vec::new();
+        for path in keys {
+            if let Some((kept, _)) = links.get(&path)
+                && let Some(there) = moved(&path, kept)
+                && let Some((_, link)) = links.remove(&path)
+            {
+                arrive.push((there, kept, link));
+            }
+        }
+        for (there, kept, link) in arrive {
+            links.insert(&there, kept, link);
+        }
     }
 
     /// Takes the name `(dir, name)` from the overlay entry `ino`.
@@ -2969,13 +3072,12 @@ impl Classifier {
                     if matches!(record.kind, PersistKind::File { .. })
                         && !record.data.is_empty() =>
                 {
-                    state
-                        .retained
-                        .insert(record.data.clone(), (path, record, ino));
+                    let data = record.data.clone();
+                    state.retained.insert(&data, ino, (path, record));
                 }
                 // A symlink's record stays the same way, by its path.
                 (Some(path), Some(record)) if record.kind == PersistKind::Symlink => {
-                    state.retained_links.insert(path, (record, None, ino));
+                    state.retained_links.insert(&path, ino, (record, None));
                 }
                 (path, Some(_)) => Self::journal_rm(&mut state, path),
                 // Nothing to remove when the record left the index already (a
@@ -3636,5 +3738,181 @@ mod tests {
         }
         assert_eq!(state.moving_paths.keys().collect::<Vec<_>>(), [&next]);
         assert_eq!(state.moving_from.keys().collect::<Vec<_>>(), [&next]);
+    }
+
+    fn link(target: &str) -> Persist {
+        Persist {
+            kind: PersistKind::Symlink,
+            data: target.to_owned(),
+            perm: None,
+        }
+    }
+
+    /// `from` and `to` are names, `d/` those in the directory `d`.
+    fn renamed(ino: INodeNo, is_dir: bool, from: &str, to: &str) -> RenamedEntry {
+        let place = |path: &str| match path.strip_prefix("d/") {
+            Some(name) => (INodeNo::new(2), name.into()),
+            None => (INodeNo::ROOT, path.into()),
+        };
+        RenamedEntry {
+            ino,
+            is_dir,
+            from: place(from),
+            to: place(to),
+            stays: false,
+            replaced: None,
+        }
+    }
+
+    /// Where the changed files and symlinks are, by the data of their records.
+    fn places(classifier: &Classifier) -> Vec<(String, String)> {
+        let state = classifier.state();
+        let files = state.retained.iter();
+        let files = files.map(|(data, (path, _))| (data.to_owned(), path.clone()));
+        let links = state.retained_links.iter();
+        let links = links.map(|(path, (entry, _))| (entry.data.clone(), path.to_owned()));
+        files.chain(links).collect()
+    }
+
+    /// Changed files `d/a` (3, data 1) and `d/b` (4, data 2), and symlinks
+    /// `d/l` (5, to x) and `d/m` (6, to y).
+    fn changed_entries(classifier: &Classifier) {
+        for (ino, path, data) in [(3, "d/a", "1"), (4, "d/b", "2")] {
+            let ino = INodeNo::new(ino);
+            classifier.record_change(path, &file(data), ino).unwrap();
+        }
+        for (ino, path, target) in [(5, "d/l", "x"), (6, "d/m", "y")] {
+            let ino = INodeNo::new(ino);
+            let entry = link(target);
+            classifier.record_changed_link(path, &entry, ino).unwrap();
+        }
+    }
+
+    fn assert_places(classifier: &Classifier, expected: [(&str, &str); 4]) {
+        let expected = expected.map(|(data, path)| (data.to_owned(), path.to_owned()));
+        assert_eq!(places(classifier), expected);
+    }
+
+    #[test]
+    fn a_rename_moves_the_records_of_its_own_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        changed_entries(&classifier);
+        let rename = |ino, is_dir, from: &str, to: &str| {
+            let entry = renamed(INodeNo::new(ino), is_dir, from, to);
+            classifier.rename(&entry).unwrap();
+        };
+
+        rename(3, false, "d/a", "c");
+        rename(5, false, "d/l", "k");
+        assert_places(
+            &classifier,
+            [("1", "c"), ("2", "d/b"), ("y", "d/m"), ("x", "k")],
+        );
+        // With a directory goes what is below it, whatever its inode.
+        rename(2, true, "d", "e");
+        assert_places(
+            &classifier,
+            [("1", "c"), ("2", "e/b"), ("y", "e/m"), ("x", "k")],
+        );
+    }
+
+    #[test]
+    fn an_exchange_swaps_the_records_of_both_inodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        changed_entries(&classifier);
+        let exchange = |[(one, from), (other, to)]: [(u64, &str); 2]| {
+            let one = renamed(INodeNo::new(one), false, from, to);
+            let other = renamed(INodeNo::new(other), false, to, from);
+            classifier.exchange(&one, &other).unwrap();
+        };
+        exchange([(3, "d/a"), (4, "d/b")]);
+        exchange([(5, "d/l"), (6, "d/m")]);
+        assert_places(
+            &classifier,
+            [("1", "d/b"), ("2", "d/a"), ("y", "d/l"), ("x", "d/m")],
+        );
+    }
+
+    #[test]
+    fn a_rename_over_a_changed_file_drops_the_records_of_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        changed_entries(&classifier);
+        for (ino, from, to, over) in [(3, "d/a", "d/b", 4), (5, "d/l", "d/m", 6)] {
+            let mut entry = renamed(INodeNo::new(ino), false, from, to);
+            entry.replaced = Some(INodeNo::new(over));
+            classifier.rename(&entry).unwrap();
+        }
+        let expected = [("1", "d/b"), ("x", "d/m")];
+        let expected = expected.map(|(data, path)| (data.to_owned(), path.to_owned()));
+        assert_eq!(places(&classifier), expected);
+    }
+
+    /// A clean file has no record that would take the place of the link's. If
+    /// that one is kept, the next compaction writes it into the index again.
+    #[test]
+    fn a_rename_of_a_clean_file_over_a_changed_link_drops_the_record_of_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        changed_entries(&classifier);
+        let mut entry = renamed(INodeNo::new(9), false, "clean", "d/l");
+        entry.replaced = Some(INodeNo::new(5));
+        classifier.rename(&entry).unwrap();
+        let expected = [("1", "d/a"), ("2", "d/b"), ("y", "d/m")];
+        let expected = expected.map(|(data, path)| (data.to_owned(), path.to_owned()));
+        assert_eq!(places(&classifier), expected);
+    }
+
+    /// Nothing may bring back what another entry has taken the name of.
+    #[test]
+    fn a_replaced_name_ends_the_records_of_its_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let classifier = classifier(dir.path());
+        changed_entries(&classifier);
+        let parent = INodeNo::new(2);
+        for (name, old) in [("a", 3), ("l", 5)] {
+            classifier.name_replaced(parent, &name.into(), INodeNo::new(old), false, false);
+        }
+        let expected = [("2", "d/b"), ("y", "d/m")];
+        let expected = expected.map(|(data, path)| (data.to_owned(), path.to_owned()));
+        assert_eq!(places(&classifier), expected);
+        let left = crate::overlay_index::load(&dir.path().join("index")).unwrap();
+        assert!(left.keys().eq(["d/b", "d/m"]), "{left:?}");
+    }
+
+    /// A removal and a rename look for the records of their inode. With a
+    /// search through all records, 100 times as many take about 100 times as
+    /// long.
+    #[test]
+    fn a_change_costs_the_same_with_many_changed_files() {
+        const FEW: u64 = 200;
+        const MANY: u64 = 100 * FEW;
+        // The shortest of some runs: other programs only add to it.
+        let time = |count: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let classifier = classifier(dir.path());
+            for ino in 10..10 + count {
+                let (path, data) = (format!("d/{ino}"), ino.to_string());
+                classifier.retain_record(&path, &file(&data), INodeNo::new(ino));
+                let state = &mut *classifier.state();
+                let ino = INodeNo::new(ino + MANY);
+                state.retained_links.insert(&path, ino, (link("x"), None));
+            }
+            let run = || {
+                let start = std::time::Instant::now();
+                for turn in 0..50 {
+                    let ino = INodeNo::new(3);
+                    let (from, to) = [("a", "b"), ("b", "a")][turn % 2];
+                    classifier.rename(&renamed(ino, false, from, to)).unwrap();
+                    classifier.name_replaced(INodeNo::ROOT, &to.into(), ino, false, false);
+                }
+                start.elapsed()
+            };
+            (0..10).map(|_| run()).min().unwrap()
+        };
+        let (few, many) = (time(FEW), time(MANY));
+        assert!(many < few * 10, "{few:?} with few, {many:?} with many");
     }
 }

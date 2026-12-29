@@ -14,6 +14,7 @@
 
 //! What is ignored after the rules have changed, and names that jj reserves.
 
+use core_vfs::core_vfs::types::TimeOrNow;
 use jj_lib::gitignore::GitIgnoreError;
 use jjfsd::settings::IgnoreFile;
 
@@ -133,6 +134,106 @@ fn every_change_of_a_rule_file_counts_at_once_and_is_noted() {
             assert_eq!(shown["newdir/deep/kept.a"].3, b"kept", "{what}");
         }
     }
+}
+
+/// The same for one that is as in the tree, whose first change is another way
+/// than any later one. A change that keeps the bytes is none of the rules.
+#[test]
+fn the_first_change_of_a_rule_file_of_the_tree_counts_at_once_and_is_noted() {
+    type Change = fn(&Target);
+    const RULES: &str = "*.a\n*.b\n";
+    let changes: [(&str, Change, bool, [bool; 2]); 10] = [
+        (
+            "emptied",
+            |t| t.truncate(".gitignore", 0),
+            true,
+            [false, false],
+        ),
+        ("cut", |t| t.truncate(".gitignore", 4), true, [true, false]),
+        (
+            "cut in a line",
+            |t| t.truncate(".gitignore", 6),
+            true,
+            [true, false],
+        ),
+        (
+            "longer",
+            |t| t.truncate(".gitignore", 10),
+            true,
+            [true, true],
+        ),
+        (
+            "one byte",
+            |t| t.write(".gitignore", 1, b"x"),
+            true,
+            [false, true],
+        ),
+        (
+            "emptied after a chmod",
+            |t| {
+                t.chmod(".gitignore", 0o755);
+                t.truncate(".gitignore", 0);
+            },
+            true,
+            [false, false],
+        ),
+        (
+            "same length",
+            |t| t.truncate(".gitignore", 8),
+            false,
+            [true, true],
+        ),
+        (
+            "executable",
+            |t| t.chmod(".gitignore", 0o755),
+            false,
+            [true, true],
+        ),
+        (
+            "other mode",
+            |t| t.chmod(".gitignore", 0o600),
+            false,
+            [true, true],
+        ),
+        (
+            "other time",
+            |t| {
+                let changes = AttrChanges {
+                    mtime: Some(TimeOrNow::Now),
+                    ..Default::default()
+                };
+                t.set(".gitignore", changes);
+            },
+            false,
+            [true, true],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, change, noted, expected) in changes {
+        let (cas, root) = fixture_with_rules(RULES);
+        let state = tempfile::tempdir().unwrap();
+        let target = Target::start(&cas, &root, state.path());
+        apply_excludes(&target, "");
+        target.create("kept.a", b"kept");
+        target.create("kept.b", b"kept");
+        assert!(target.is_ignored("kept.a"), "{what}");
+        look_again(&target, RULES, &[]);
+        let classifier = target.overlay.classifier();
+        assert!(!classifier.reclassify_pending(), "{what}");
+
+        change(&target);
+        if classifier.reclassify_pending() != noted {
+            wrong.push(what);
+        }
+        assert_eq!(hides(&target, ["n.a", "n.b"]), expected, "{what}");
+        look_again(&target, RULES, &[]);
+        let ignored = ["kept.a", "kept.b"].map(|path| target.is_ignored(path));
+        assert_eq!(ignored, expected, "{what}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "noted, or not, against the rule: {wrong:?}"
+    );
 }
 
 /// The excludes of the user count before any `.gitignore`, from the moment they

@@ -22,9 +22,9 @@
 //! * **What was removed goes, too,** once nobody can get to it: it has no name,
 //!   no open handle and no reference. A program may have looked a file up just
 //!   before and open it just after, so the bytes stay as long as the inode.
-//!   They are deleted only once the index says so and is synced. If that fails,
-//!   a later turn tries again. What is left at the end is in `lost-*` after the
-//!   next start.
+//!   They are deleted only once the index says so and is synced. If that or the
+//!   deletion fails, a later turn or snapshot tries again. What is left at the
+//!   end is in `lost-*` after the next start.
 //! * **What is not known stays.** The states say what they can be made again
 //!   from (`made_again_from`), and name each of their fields for it, so that a
 //!   new field does not compile before somebody has decided. A node without a
@@ -395,10 +395,6 @@ impl Workspace {
     /// Lets go of what lost its last name without a request of the kernel for
     /// it, as in a checkout or a snapshot. All else is queued by the end of its
     /// last use, and so is what somebody still uses.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no snapshot and no checkout yet")
-    )]
     pub(super) fn retire_removed(self: &Arc<Self>) {
         let Some(overlay) = self.states.overlay() else {
             return;
@@ -458,13 +454,19 @@ impl Workspace {
 
     /// Deletes the bytes of the removed files that are out of the store. Waits
     /// for the disk, so call it without a guard.
-    fn delete_bytes(&self) {
+    pub(super) fn delete_bytes(&self) {
         let deleting = &self.uses.deleting;
         let _alone = deleting.lock().unwrap_or_else(PoisonError::into_inner);
-        let files = std::mem::take(&mut self.uses.table().removed);
-        let Some(overlay) = self.states.overlay().filter(|_| !files.is_empty()) else {
+        let Some(overlay) = self.states.overlay() else {
             return;
         };
+        if overlay.classifier().has_undeleted() {
+            overlay.classifier().delete_again();
+        }
+        let files = std::mem::take(&mut self.uses.table().removed);
+        if files.is_empty() {
+            return;
+        }
         overlay.test_point("bytes:left");
         // A restart must not find a record without its bytes.
         if let Err(error) = overlay.classifier().sync_index_apart() {

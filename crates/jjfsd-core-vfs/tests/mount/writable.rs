@@ -137,7 +137,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("refuses every snapshot"), "{log}");
+    assert!(log.contains("--writable is unfinished"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop(ours);
@@ -201,7 +201,7 @@ fn each_start_attaches_with_another_instance_id() {
 }
 
 #[test]
-fn a_snapshot_and_a_checkout_are_refused_and_what_was_left_is_announced() {
+fn a_checkout_is_refused_and_what_was_left_is_announced() {
     if !can_mount() {
         return;
     }
@@ -238,7 +238,16 @@ fn a_snapshot_and_a_checkout_are_refused_and_what_was_left_is_announced() {
                 msg: Some(request.clone()),
                 ..Default::default()
             });
-            let Some(FromJjfsd::Error(error)) = session.next().await.msg else {
+            let answer = session.next().await.msg;
+            if matches!(request, ToJjfsd::SnapshotRequest(_)) {
+                // What was left are ignored files.
+                let Some(FromJjfsd::SnapshotResult(result)) = answer else {
+                    panic!("no snapshot: {answer:?}");
+                };
+                assert_eq!(result.entries, []);
+                continue;
+            }
+            let Some(FromJjfsd::Error(error)) = answer else {
                 panic!("{request:?} is not refused");
             };
             assert_eq!(error.code(), ControlErrorCode::Internal);

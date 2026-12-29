@@ -137,6 +137,42 @@ impl<T> NodeState<T> {
     }
 }
 
+impl<'a, T> NodeGuard<'a, T> {
+    /// The lock, for one part of what it guards.
+    pub(super) fn part<U>(
+        self,
+        part: fn(&T) -> &U,
+        part_mut: fn(&mut T) -> &mut U,
+    ) -> Part<'a, T, U> {
+        Part {
+            guard: self,
+            part,
+            part_mut,
+        }
+    }
+}
+
+/// See [`NodeGuard::part`].
+pub(super) struct Part<'a, T, U> {
+    guard: NodeGuard<'a, T>,
+    part: fn(&T) -> &U,
+    part_mut: fn(&mut T) -> &mut U,
+}
+
+impl<T, U> Deref for Part<'_, T, U> {
+    type Target = U;
+
+    fn deref(&self) -> &U {
+        (self.part)(&self.guard)
+    }
+}
+
+impl<T, U> DerefMut for Part<'_, T, U> {
+    fn deref_mut(&mut self) -> &mut U {
+        (self.part_mut)(&mut self.guard)
+    }
+}
+
 impl<T> Deref for NodeGuard<'_, T> {
     type Target = T;
 

@@ -846,7 +846,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 continue;
             }
             if let Some(change) = changes.get(&name)
-                && change.generation > self.keep
+                && self.keeps(change, cur.map(|(_, kind)| kind), &child_path)
             {
                 new_changes.insert(
                     name.clone(),
@@ -938,6 +938,25 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             }
         }
         Ok(kept_inside)
+    }
+
+    /// The changes at `path` with a higher generation stay; `None` stands for
+    /// all of them. A snapshot leaves out what is at a name that jj reserves
+    /// (see `snapshot::Walk::leaves_out`), so no tree ever has a change there.
+    fn keep_at(&self, path: &str) -> Option<u64> {
+        let reserved = self.overlay.classifier().is_reserved(path);
+        (!reserved).then_some(self.keep)
+    }
+
+    /// Whether the `change` of the name at `path` stays, where something of
+    /// the kind `now` is, if anything.
+    fn keeps(&self, change: &EntryChange, now: Option<FileType>, path: &str) -> bool {
+        // An earlier checkout kept the directory for what is in it: nobody made
+        // or moved it, so the merge looks at each entry.
+        if now == Some(FileType::Directory) && change.generation == 0 {
+            return false;
+        }
+        Some(change.generation) > self.keep_at(path)
     }
 
     /// Keeps the file or symlink `child`, entry `name` of `parent`, as an
@@ -1105,7 +1124,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 }
             }
             (FileType::RegularFile, new) => {
-                let keep = self.keep;
+                let keep = self.keep_at(path);
                 let apply = self.apply;
                 let upload = self.uploads.get(&ino).cloned();
                 let overlay = self.overlay;
@@ -1117,7 +1136,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 // what the snapshot committed, so it is kept.
                 file.heal_unseen_writes(overlay);
                 if let Some(generation) = file.generation()
-                    && generation > keep
+                    && Some(generation) > keep
                     && !(self.clearing && generation == OVERLAY_GENERATION)
                 {
                     return Ok(match new {
@@ -1166,12 +1185,12 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 Ok(Outcome::Merged { kept: false })
             }
             (FileType::Symlink, new) => {
-                let keep = self.keep;
+                let keep = self.keep_at(path);
                 let Some(symlink) = self.nodes.symlink(ino)? else {
                     return Ok(Outcome::Replace);
                 };
                 if let Some(generation) = symlink.generation()
-                    && generation > keep
+                    && Some(generation) > keep
                     && !(self.clearing && generation == OVERLAY_GENERATION)
                 {
                     return Ok(Outcome::Kept { generation });
@@ -1220,7 +1239,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
         for (name, child, kind) in self.nodes.children(ino)? {
             let child_path = join_path(path, &name.to_string_lossy());
             let change = changes.get(&name);
-            if change.is_some_and(|change| change.generation > self.keep)
+            if change.is_some_and(|change| self.keeps(change, Some(kind), &child_path))
                 || self.keep_paths.contains(&child_path)
             {
                 return Ok(true);
@@ -1251,7 +1270,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                 _ => None,
             };
             let generation = generation.filter(|generation| *generation != OVERLAY_GENERATION);
-            if generation.is_some_and(|generation| generation > self.keep) {
+            if generation.is_some() && generation > self.keep_at(&child_path) {
                 return Ok(true);
             }
         }

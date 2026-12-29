@@ -34,7 +34,9 @@ use core_vfs_reimpl::types::INodeNo;
 
 use super::super::AttrChanges;
 use super::super::Reply;
+use super::super::WrittenTo;
 use super::super::file::ChangePlan;
+use super::super::file::leave_written_to;
 use super::super::order::Held as HeldLock;
 use super::super::test_support::*;
 use super::*;
@@ -621,6 +623,52 @@ fn writes_at_the_same_time_fetch_the_content_once_and_all_count() {
     assert_eq!(file.read(), b"xxxxxxxxxx");
     assert_eq!(files.f.daemon.fake.calls().read_file, 1);
     assert_eq!(files.bytes_files(), 1);
+}
+
+/// The kernel hears where each write was, also if another one of the same file
+/// ends before anybody has looked.
+#[test]
+fn each_write_tells_its_own_place() {
+    let files = Files::new();
+    let file = files.open(TOLD);
+    let write = |fh, offset, flags| {
+        let place = WrittenTo::default();
+        let (ws, op) = (&files.f.workspace, &files.f.op);
+        let flags = OpenFlags::new(libc::O_RDWR | flags);
+        let reply = ws.write_and_note(op, (file.ino, fh), offset, b"abc", flags, &place);
+        (place, reply)
+    };
+    let hold = files.f.daemon.hold(|_, _| true);
+    let (append, first) = write(file.fh, 1, libc::O_APPEND);
+    let (plain, second) = write(file.fh, 4, 0);
+    let (first, second) = (start(pending(first)), start(pending(second)));
+    hold.wait_for(1);
+    assert_eq!((append.get(), plain.get()), (None, None));
+    drop(hold);
+    assert_eq!(soon(&first).unwrap(), 3);
+    assert_eq!(soon(&second).unwrap(), 3);
+    assert_eq!((append.get(), plain.get()), (Some(13), Some(7)));
+    // On the same thread, and this one does not reach the file.
+    let (last, reply) = write(file.fh, 0, 0);
+    reply.wait().unwrap();
+    let (refused, reply) = write(FileHandle::new(12345), 0, 0);
+    reply.wait().unwrap_err();
+    assert_eq!((last.get(), refused.get()), (Some(3), None));
+}
+
+/// Nor that of one which panicked.
+#[test]
+fn a_refused_write_does_not_tell_the_place_of_an_earlier_one() {
+    let files = Files::new();
+    let file = files.open(TOLD);
+    let (ws, op) = (&files.f.workspace, &files.f.op);
+    leave_written_to(7);
+    let place = WrittenTo::default();
+    let nowhere = (file.ino, FileHandle::new(12345));
+    let flags = OpenFlags::new(libc::O_RDWR);
+    let reply = ws.write_and_note(op, nowhere, 0, b"abc", flags, &place);
+    reply.wait().unwrap_err();
+    assert_eq!(place.get(), None);
 }
 
 /// The kernel drops a page of a mapping whose write is refused, so an error

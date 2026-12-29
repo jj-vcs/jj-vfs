@@ -28,10 +28,12 @@ use crate::fixture::Tree;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::end;
 use crate::subject::end_default;
 use crate::subject::output_of;
+use crate::subject::quoted;
 use crate::subject::stop;
 
 const WINDOW: usize = 4 << 20;
@@ -81,6 +83,32 @@ fn read_all(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Seen>) {
         };
         out.insert(path, seen);
     }
+}
+
+/// A line for each path, without what the test or the machine decides: the
+/// user, and the path of the socket. Of the many files that are alike there is
+/// one, and of long content only the size.
+fn lines(seen: &BTreeMap<String, Seen>, server: &Server) -> String {
+    let socket = server.daemon.socket.as_os_str().as_bytes();
+    let alike = |path: &str| path.starts_with("many/file-") && path != "many/file-0000";
+    let seen = seen.iter().filter(|(path, _)| !alike(path));
+    let lines = seen.map(|(path, seen)| {
+        let content = match &seen.content[..] {
+            content if content == socket => "(socket)".to_owned(),
+            content if content.len() > 100 => "(long)".to_owned(),
+            content => quoted(content),
+        };
+        let size = match &content[..] {
+            "(socket)" => "-".to_owned(),
+            _ => seen.size.to_string(),
+        };
+        let (blocks, block) = seen.blocks;
+        let (mode, links) = (seen.mode, seen.links);
+        format!(
+            "{path:?} {mode:o} links {links} size {size} blocks {blocks} of {block} {content}\n"
+        )
+    });
+    lines.collect()
 }
 
 fn ls(dir: &Path) -> String {
@@ -157,6 +185,11 @@ fn a_program_sees_the_same_through_both_mounts() {
         assert_eq!(found.get(path), Some(seen), "{path}");
     }
     assert_eq!(found.len(), expected.len());
+    let user = (rustix::process::geteuid(), rustix::process::getegid());
+    let user = (user.0.as_raw(), user.1.as_raw());
+    assert!(found.values().all(|seen| seen.owner == user));
+    let [default, ours] = [&expected, &found].map(|seen| lines(seen, &server));
+    both_as_recorded("a-whole-tree", &default, &ours);
     assert!(found["big"].content == big);
     assert_eq!(found["sub/tool"].mode & 0o777, 0o755);
     assert_eq!(found["dangling"].content, b"nowhere");

@@ -35,6 +35,8 @@ mod fixture;
 mod grpc_common;
 #[path = "../../../jjfsd/tests/jjfsd_guard/mod.rs"]
 mod jjfsd_guard;
+#[path = "../../../jjfsd/tests/recorded/mod.rs"]
+mod recorded;
 
 mod changes_refused;
 mod checkouts;

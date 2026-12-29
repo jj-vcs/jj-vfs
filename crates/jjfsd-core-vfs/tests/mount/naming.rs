@@ -36,6 +36,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::checkouts::lines;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
@@ -45,6 +46,8 @@ use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
+use crate::subject::answers;
+use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::contents;
 use crate::subject::exit_within;
@@ -232,6 +235,7 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
         let jjfsd = begin();
         let results = change_names(&place.mount());
         let now = shown(&place);
+        let text = answers(&results) + &lines(&server, &place);
         kill(jjfsd);
         let jjfsd = begin();
         let after = shown(&place);
@@ -243,13 +247,12 @@ fn names_change_as_with_the_default_jjfsd_and_stay_after_a_kill() {
         };
         assert_eq!(shown(&place), after, "{which:?}");
         kill(other);
-        seen.push((results, now, after));
+        seen.push((text, now, after));
     }
     let [legacy, ours] = &seen[..] else {
         unreachable!()
     };
-    assert_eq!(ours.0, legacy.0);
-    assert_eq!(ours.1, legacy.1);
+    both_as_recorded("names-that-change", &legacy.0, &ours.0);
     // After a kill the default one has set aside what no snapshot took.
     let of = |name: &str| ours.2.iter().find(|(path, ..)| path == name);
     for new in [

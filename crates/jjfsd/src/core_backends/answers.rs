@@ -80,6 +80,8 @@ pub(super) struct Answers {
     trees: HashMap<TreeId, Option<Arc<TreeListing>>>,
     /// The files whose content could not be fetched.
     unread: HashSet<InodeId>,
+    /// The symlinks whose target could not be fetched, and why.
+    no_target: HashMap<InodeId, VfsError>,
     /// jj-daemon did not answer. Then nothing more is fetched.
     no_answer: bool,
 }
@@ -93,11 +95,14 @@ pub(super) struct Missed {
     ///
     /// [`Workspace::fetch_missed`]: super::workspace::Workspace::fetch_missed
     pub(super) contents: BTreeSet<InodeId>,
+    /// Symlinks whose target is needed. The same gets it.
+    pub(super) targets: BTreeSet<InodeId>,
 }
 
 impl Missed {
     pub(super) fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.trees.is_empty() && self.contents.is_empty()
+        let nodes = self.contents.is_empty() && self.targets.is_empty();
+        nodes && self.rules.is_empty() && self.trees.is_empty()
     }
 }
 
@@ -236,6 +241,18 @@ impl Answers {
     pub(super) fn note_unread(&mut self, ino: InodeId, error: Option<&VfsError>) {
         self.unread.insert(ino);
         self.no_answer |= error.is_some_and(is_no_answer);
+    }
+
+    /// Why the target of the symlink `ino` could not be fetched, if it could
+    /// not.
+    pub(super) fn target_error(&self, ino: InodeId) -> Option<&VfsError> {
+        self.no_target.get(&ino)
+    }
+
+    /// The target of `ino` could not be fetched because of `error`.
+    pub(super) fn note_no_target(&mut self, ino: InodeId, error: VfsError) {
+        self.no_answer |= is_no_answer(&error);
+        self.no_target.insert(ino, error);
     }
 
     /// Whether jj-daemon did not answer. Then nothing more is fetched, as each

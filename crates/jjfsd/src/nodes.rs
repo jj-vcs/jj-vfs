@@ -188,6 +188,8 @@ pub trait Nodes {
     }
 
     /// Reads the target of the symlink `ino` if the tree did not inline it.
+    /// An implementation that cannot wait for it notes it as missed, returns
+    /// without it, and the walk is not whole.
     fn load_target(&mut self, ino: INodeNo) -> VfsResult<()>;
 
     /// Whether the store has `ino`.

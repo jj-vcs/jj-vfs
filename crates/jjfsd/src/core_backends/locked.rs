@@ -278,8 +278,9 @@ impl Nodes for LockedNodes<'_> {
         symlink.map(Some)
     }
 
-    /// Fails if the target is not here. It always is: a rename has looked the
-    /// symlink up, and so has a checkout that is to keep it.
+    /// Notes it as missed if it is not here. A lookup fetches it, but a name
+    /// can move without one: until the kernel has forgotten what a checkout
+    /// replaced, it renames by what it has cached.
     fn load_target(&mut self, ino: INodeNo) -> VfsResult<()> {
         let known = self
             .symlink(ino)?
@@ -287,8 +288,13 @@ impl Nodes for LockedNodes<'_> {
         if known {
             return Ok(());
         }
-        let missing = VfsError::unavailable("the target of a symlink is not known");
-        self.noted(ino, Err(missing))
+        let id = InodeId::from(ino);
+        if let Some(error) = self.answers.target_error(id) {
+            let error = error.clone();
+            return self.noted(ino, Err(error));
+        }
+        self.missed.borrow_mut().targets.insert(id);
+        Ok(())
     }
 
     /// One lookup, where the default takes three.

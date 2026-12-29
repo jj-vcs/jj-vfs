@@ -640,8 +640,10 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         let target = self
             .nodes
             .symlink(ino)?
-            .and_then(|symlink| symlink.target().map(str::to_owned))
-            .ok_or_else(|| VfsError::internal("symlink target not loaded"))?;
+            .and_then(|symlink| symlink.target().map(str::to_owned));
+        // Without one it is noted as missed (see [`Nodes::load_target`]): the
+        // walk comes back with it, and what it found now is dropped.
+        let target = target.unwrap_or_default();
         self.push(path, ChangedEntryKind::Symlink { target });
         Ok(())
     }

@@ -96,6 +96,7 @@ mod scenarios {
     pub mod missing_object;
     pub mod namespace_errnos;
     pub mod namespace_listing;
+    pub mod open_write_handle_checkout;
     pub mod other_version;
     pub mod outage;
     pub mod overlay_promotion;

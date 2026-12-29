@@ -146,6 +146,7 @@ fn a_linked_file_is_one_file_and_lives_as_long_as_its_last_name() {
 /// without bytes. Who has it open keeps the bytes.
 #[test]
 fn a_removed_file_gets_no_new_name() {
+    let _recording = set_aside::recording("a_removed_file_gets_no_new_name");
     let (cas, root) = fixture_with_rules(RULES);
     let legacy = Mount::new(cas.clone(), root.clone());
     let state = tempfile::tempdir().unwrap();
@@ -183,7 +184,7 @@ fn a_file_that_is_linked_while_its_name_goes_is_whole_or_gone() {
     let (cas, root) = fixture_with_rules(RULES);
     let state = tempfile::tempdir().unwrap();
     let target = Target::start(&cas, &root, state.path());
-    let (mut linked, mut gone) = (0, 0);
+    let (mut linked, mut gone) = (0, Vec::new());
     for n in 0..200 {
         let (from, to) = (format!("f{n}.o"), format!("g{n}.o"));
         target.create(&from, from.as_bytes());
@@ -210,12 +211,25 @@ fn a_file_that_is_linked_while_its_name_goes_is_whole_or_gone() {
                 linked += 1;
                 assert_eq!(target.read(&to).unwrap(), from.as_bytes());
             }
-            libc::ENOENT => gone += 1,
+            libc::ENOENT => gone.push(from),
             other => panic!("{other}"),
         }
     }
-    eprintln!("MEASURED {linked} linked, {gone} gone");
-    let shown = same_in_both(&cas, &root, state.path());
+    let (shown, set_aside) = set_aside::during(|| same_in_both(&cas, &root, state.path()));
+    // The bytes of removed files are deleted in the background, so any number
+    // of them may still be there.
+    let set_aside: Vec<_> = set_aside.split('"').skip(1).step_by(2).collect();
+    eprintln!(
+        "MEASURED {linked} linked, {} gone, {} set aside",
+        gone.len(),
+        set_aside.len()
+    );
+    assert!(
+        set_aside
+            .iter()
+            .all(|bytes| gone.iter().any(|it| it == bytes)),
+        "{set_aside:?}, but only these are gone: {gone:?}"
+    );
     let names = shown.keys().filter(|name| name.starts_with('g')).count();
     assert_eq!(names, linked);
     assert!(

@@ -1,0 +1,1 @@
+[lost-0/origins="symlink\ta.txt\tinstead of a.txt\t0\nsymlink\tlink\tinstead of link\t0\n", lost-0/overlay/<run>-symlink-1="instead of a.txt", lost-0/overlay/<run>-symlink-2="instead of link"]

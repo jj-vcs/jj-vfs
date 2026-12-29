@@ -311,6 +311,8 @@ pub(super) fn in_tree(bytes: &[u8]) -> bool {
 /// or edited here is at its new path.
 #[test]
 fn every_rename_is_as_with_the_default_jjfsd_and_survives_a_crash() {
+    let _recording =
+        set_aside::recording("every_rename_is_as_with_the_default_jjfsd_and_survives_a_crash");
     let (cas, root) = fixture_with_rules(RULES);
     let mut done = 0;
     let mut wrong = Vec::new();
@@ -582,6 +584,7 @@ fn a_renamed_file_is_changed_where_it_is_now() {
 /// snapshot, and ignores nothing until then. So there the file is made again.
 #[test]
 fn a_rule_file_that_moves_takes_its_rules_along() {
+    let _recording = set_aside::recording("a_rule_file_that_moves_takes_its_rules_along");
     let (cas, root) = fixture_with_rules(RULES);
     let moves: [&[(&str, &str)]; 6] = [
         &[(".gitignore", "rules")],
@@ -723,6 +726,7 @@ pub(super) const STEPS: [&str; 3] = ["rename:begin", "rename:recorded", "rename:
 /// ones, whole, and never neither.
 #[test]
 fn a_rename_that_ends_early_happens_or_not() {
+    let _recording = set_aside::recording("a_rename_that_ends_early_happens_or_not");
     let (cas, root) = fixture_with_rules(RULES);
     for (from, to) in [
         ("one.o", "moved.o"),
@@ -834,6 +838,8 @@ fn a_rename_that_waits_holds_up_nobody() {
 /// A name of a file with others stays among the ignored ones, or `mv` copies.
 #[test]
 fn a_name_of_a_hard_linked_file_moves_only_where_it_is_ignored() {
+    let _recording =
+        set_aside::recording("a_name_of_a_hard_linked_file_moves_only_where_it_is_ignored");
     for (cas, root, state) in left() {
         let mut texts = [String::new(), String::new()];
         for (from, to) in [
@@ -1123,6 +1129,8 @@ fn a_file_renamed_over_that_was_looked_up_can_still_be_opened() {
 /// default jjfsd.
 #[test]
 fn a_rule_file_that_goes_does_not_judge_what_takes_its_name() {
+    let _recording =
+        set_aside::recording("a_rule_file_that_goes_does_not_judge_what_takes_its_name");
     let (cas, root) = fixture_with_rules("*.o\n.gitignore\n");
     let mut texts = [String::new(), String::new()];
     // Rules in `src`, what moves, and whether it is ignored then.

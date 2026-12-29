@@ -49,6 +49,8 @@ const OF_THE_TREE: [&str; 5] = ["src/main.rs", "a.txt", "link", "src/deep", "src
 /// of them would be at neither name.
 #[test]
 fn every_exchange_is_as_with_the_default_jjfsd_and_survives_a_crash() {
+    let _recording =
+        set_aside::recording("every_exchange_is_as_with_the_default_jjfsd_and_survives_a_crash");
     let (cas, root) = fixture_with_rules(RULES);
     let (mut done, mut refused, mut wrong) = (0, 0, Vec::new());
     let mut texts = [String::new(), String::new()];

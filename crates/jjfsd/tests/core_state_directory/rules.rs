@@ -52,6 +52,8 @@ fn hides<const N: usize>(target: &Target, paths: [&str; N]) -> [bool; N] {
 /// the next snapshot asks them for what is ignored already.
 #[test]
 fn every_change_of_a_rule_file_counts_at_once_and_is_noted() {
+    let _recording =
+        set_aside::recording("every_change_of_a_rule_file_counts_at_once_and_is_noted");
     type Change = fn(&Target);
     let changes: [(&str, Change, [bool; 2]); 9] = [
         (
@@ -240,6 +242,7 @@ fn the_first_change_of_a_rule_file_of_the_tree_counts_at_once_and_is_noted() {
 /// change. What is a change stays one.
 #[test]
 fn excludes_that_change_count_at_once() {
+    let _recording = set_aside::recording("excludes_that_change_count_at_once");
     let (cas, root) = fixture_with_rules("!keep.a\n");
     let state = tempfile::tempdir().unwrap();
     let target = Target::start(&cas, &root, state.path());
@@ -285,6 +288,7 @@ fn excludes_that_change_count_at_once() {
 /// whatever the rules and the tree say, and stays that over a restart.
 #[test]
 fn reserved_names_are_ignored_whatever_the_rules_say() {
+    let _recording = set_aside::recording("reserved_names_are_ignored_whatever_the_rules_say");
     let cas = Arc::new(FakeCas::new());
     let jj = cas.insert_tree(vec![file("x", cas.insert_file(b"of the tree"))]);
     let sub = cas.insert_tree(vec![tree(".jj", jj)]);

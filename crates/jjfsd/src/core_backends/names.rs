@@ -48,10 +48,13 @@ use super::Missing;
 use super::NotLocal;
 use super::answers::NewName;
 use super::change::Prepared;
+use super::directory::Children;
 use super::directory::DirectoryBinding;
+use super::directory::DirectoryState;
 use super::file::FileState;
 use super::inode_states::InodeStates;
 use super::inode_states::Node;
+use super::inode_states::Registration;
 use super::read_only;
 use crate::classify::GITIGNORE_NAME;
 use crate::classify::index_error;
@@ -86,6 +89,26 @@ impl Before<'_> {
     /// Its path in the tree, which is what times are stored for.
     fn tree_path(&self) -> Option<String> {
         Some(join_path(self.base_path.as_ref()?, self.text))
+    }
+
+    /// Its path in the mount, which is what records are for.
+    fn path(&self) -> String {
+        join_path(&self.dir_path, self.text)
+    }
+}
+
+/// An entry that is about to be made.
+struct NewEntry<'a> {
+    states: Arc<InodeStates>,
+    overlay: Arc<Overlay>,
+    before: Before<'a>,
+    ignored: bool,
+    registration: Registration,
+}
+
+impl NewEntry<'_> {
+    fn ino(&self) -> INodeNo {
+        INodeNo::from(self.registration.ino())
     }
 }
 
@@ -136,6 +159,9 @@ impl DirectoryBinding {
             .dir_path(INodeNo::from(self.ino()))
             .ok_or_else(gone)?;
         let mut inner = self.lock()?;
+        if inner.unlinked {
+            return Err(gone());
+        }
         let children = self.children(&mut inner)?;
         let child = children.get(name).map(|child| (child.ino, child.kind));
         inner.capture_base(classifier);
@@ -173,8 +199,8 @@ impl DirectoryBinding {
         })
     }
 
-    /// Makes an empty file with the mode `perm`.
-    pub(super) fn make_file(&self, name: &OsStr, perm: u16) -> VfsResult<InodeId> {
+    /// Looks whether `name` is free, and what a new entry there is.
+    fn new_entry<'a>(&self, name: &'a OsStr, is_dir: bool) -> VfsResult<NewEntry<'a>> {
         let (states, overlay) = self.changes()?;
         if name.len() > NAME_MAX {
             return Err(VfsError::from_errno(libc::ENAMETOOLONG));
@@ -183,12 +209,23 @@ impl DirectoryBinding {
         if before.child.is_some() {
             return Err(already_exists(name));
         }
-        let ignored = self.is_ignored(&states, &overlay, &before, false)?;
-
-        let classifier = overlay.classifier();
+        let ignored = self.is_ignored(&states, &overlay, &before, is_dir)?;
         let registration = states.reserve(self.ino())?;
-        let (dir, ino) = (INodeNo::from(self.ino()), INodeNo::from(registration.ino()));
-        let bytes = Prepared::empty(&overlay, 0)?;
+        Ok(NewEntry {
+            states,
+            overlay,
+            before,
+            ignored,
+            registration,
+        })
+    }
+
+    /// Makes an empty file with the mode `perm`.
+    pub(super) fn make_file(&self, name: &OsStr, perm: u16) -> VfsResult<InodeId> {
+        let new = self.new_entry(name, false)?;
+        let (overlay, ino) = (&new.overlay, new.ino());
+        let classifier = overlay.classifier();
+        let bytes = Prepared::empty(overlay, 0)?;
         let data = bytes.path().file_name().unwrap_or_default();
         let entry = Persist {
             kind: PersistKind::File {
@@ -198,18 +235,16 @@ impl DirectoryBinding {
             perm: Some(perm),
         };
         overlay.test_point("create:kept");
-        let owned = before.name.to_owned();
-        let recorded = if ignored {
-            classifier.record_new(dir, &owned, &entry)
+        let recorded = if new.ignored {
+            classifier.record_new(self.ino().into(), &name.to_owned(), &entry)
         } else {
-            let path = join_path(&before.dir_path, before.text);
-            classifier.record_change(&path, &entry, ino)
+            classifier.record_change(&new.before.path(), &entry, ino)
         };
         recorded.map_err(|error| index_error(&error))?;
         overlay.test_point("create:recorded");
 
         let bytes = bytes.use_up();
-        let (mut file, change) = if ignored {
+        let (mut file, change) = if new.ignored {
             (LocalFile::new_overlay(bytes, perm, ino), None)
         } else {
             let generation = overlay.record_mutation();
@@ -221,38 +256,82 @@ impl DirectoryBinding {
         if name == GITIGNORE_NAME {
             file.attach_rules(classifier.cell_for(ino));
         }
-        if ignored {
-            classifier.mark_ignored(ino, dir, owned, entry);
-        }
         let node = Node::File(Arc::new(FileState::local(file)));
+        self.show(new, node, entry, change)
+    }
+
+    /// Makes an empty directory with the mode `perm`. Only an ignored one has a
+    /// record: jj has no empty directories, so another one lives as long as
+    /// this jjfsd, as with the default one. What is made in it brings it back.
+    pub(super) fn make_directory(&self, name: &OsStr, perm: u16) -> VfsResult<InodeId> {
+        let new = self.new_entry(name, true)?;
+        let classifier = new.overlay.classifier();
+        let entry = Persist {
+            kind: PersistKind::Dir,
+            data: String::new(),
+            perm: Some(perm),
+        };
+        let (parent, owned) = (INodeNo::from(self.ino()), name.to_owned());
+        if new.ignored {
+            let recorded = classifier.record_new(parent, &owned, &entry);
+            recorded.map_err(|error| index_error(&error))?;
+        }
+        new.overlay.test_point("mkdir:recorded");
+        classifier.link_dir(new.ino(), parent, owned);
+        let mut children = Children::default();
+        // It has no rules yet, which is not the same as rules nobody knows.
+        let ino = new.registration.ino();
+        new.states.bind_rules(ino, None, &mut children)?;
+        let node = Node::Directory(Arc::new(DirectoryState::local(children, perm)));
+        let change = (!new.ignored).then(|| new.overlay.record_mutation());
+        self.show(new, node, entry, change)
+    }
+
+    /// Lists the new entry, whose record is written, if it has one.
+    fn show(
+        &self,
+        new: NewEntry<'_>,
+        node: Node,
+        entry: Persist,
+        change: Option<u64>,
+    ) -> VfsResult<InodeId> {
+        let kind = match node {
+            Node::File(_) => FileType::RegularFile,
+            Node::Symlink(_) => FileType::Symlink,
+            Node::Directory(_) => FileType::Directory,
+        };
+        let NewEntry {
+            states,
+            overlay,
+            before,
+            ignored,
+            registration,
+        } = new;
+        if ignored {
+            let (ino, dir) = (registration.ino().into(), self.ino().into());
+            let name = before.name.to_owned();
+            overlay.classifier().mark_ignored(ino, dir, name, entry);
+        }
         let ino = states.publish_local(self.ino(), registration, node)?;
         overlay.test_point("create:published");
         {
             let mut inner = self.lock()?;
             let children = self.children(&mut inner)?;
-            children.add(before.text.to_owned(), ino, FileType::RegularFile);
+            children.add(before.text.to_owned(), ino, kind);
         }
         overlay.test_point("create:listed");
-        self.changed(
-            &states,
-            &overlay,
-            &before,
-            change,
-            Some(FileType::RegularFile),
-        )?;
+        self.changed(&states, &overlay, &before, change, Some(kind))?;
         Ok(ino)
     }
 
-    /// Takes the name of a file or symlink away. `None` if nothing has it.
+    /// Takes the name of a file, a symlink or an empty directory away. `None`
+    /// if nothing has it.
     pub(super) fn remove(&self, name: &OsStr) -> VfsResult<Option<InodeId>> {
         let (states, overlay) = self.changes()?;
         let before = self.before(&overlay, name)?;
         let Some((child, kind)) = before.child else {
             return Ok(None);
         };
-        if kind == FileType::Directory {
-            return Err(read_only());
-        }
         overlay.test_point("remove:begin");
         let classifier = overlay.classifier();
         let (dir, ino) = (INodeNo::from(self.ino()), INodeNo::from(child));
@@ -266,11 +345,12 @@ impl DirectoryBinding {
         classifier.removed(ino, Some(dir), name, false);
         // The record of a changed file goes too: nothing may bring it back.
         classifier.name_replaced(dir, &before.name.to_owned(), ino, false, false);
-        if !ignored || classifier.name_count(ino) == 0 {
+        if kind == FileType::Directory || !ignored || classifier.name_count(ino) == 0 {
             match states.node(child) {
                 Some(Node::File(state)) => state.unlink()?,
                 Some(Node::Symlink(state)) => state.unlink()?,
-                Some(Node::Directory(_)) | None => {}
+                Some(Node::Directory(state)) => state.unlink()?,
+                None => {}
             }
         }
         overlay.test_point("remove:recorded");

@@ -408,6 +408,40 @@ fn start_on(daemon: &RemoteDaemon, place: &Place) -> Jjfsd {
     place.start_command(Which::CoreVfs, &mut command_on(daemon, place))
 }
 
+/// `> file` keeps nothing of the file, so it needs no jj-daemon, and what is
+/// written then is there after a crash.
+#[test]
+fn a_file_is_emptied_and_written_while_jj_daemon_is_down() {
+    if !can_mount() {
+        return;
+    }
+    let mut daemon = RemoteDaemon::start(None);
+    let place = Place::new();
+    let ours = start_on(&daemon, &place);
+    let at = |name: &str| place.mount().join(name);
+    for name in ["big-0", "big-1"] {
+        fs::metadata(at(name)).unwrap();
+    }
+    daemon.kill();
+    let (emptied, written) = (at("big-0"), at("big-1"));
+    let (_, took) = within(Duration::from_secs(5), move || {
+        File::create(emptied).unwrap();
+        fs::write(written, "new").unwrap();
+    });
+    eprintln!("MEASURED two files written without jj-daemon: {took:?}");
+    let shown = || {
+        assert_eq!(fs::read(at("big-0")).unwrap(), b"");
+        assert_eq!(fs::read(at("big-1")).unwrap(), b"new");
+    };
+    shown();
+    kill(ours);
+    daemon.start_again();
+    let ours = start_on(&daemon, &place);
+    shown();
+    assert!(lost(&place.state()).is_empty());
+    kill(ours);
+}
+
 #[test]
 fn a_frozen_or_killed_daemon_fails_first_changes_only_and_changes_nothing() {
     if !can_mount() {

@@ -66,6 +66,7 @@ use crate::snapshots::attached;
 use crate::snapshots::excluding;
 use crate::snapshots::snapshot;
 use crate::state_directory::expect_refused;
+use crate::state_directory::lost;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
@@ -736,6 +737,75 @@ fn a_read_only_mount_starts_only_if_it_hides_nothing() {
         assert_eq!(set_aside(&place), recorded.set_aside, "{}", case.name);
         stop(jjfsd);
     }
+}
+
+/// The changes of an earlier jjfsd that was killed are never passed over. A
+/// read-only start says where they are. A writable one cannot show them, as
+/// they were kept in another way, so it moves them to `lost-*`, where the list
+/// leads to each.
+#[test]
+fn the_changes_of_a_killed_jjfsd_are_refused_and_can_still_be_saved() {
+    if !can_mount() {
+        return;
+    }
+    let server = server();
+    for (name, files) in [
+        (
+            "two-changes",
+            &[("new", "new bytes"), ("a.txt", "changed")][..],
+        ),
+        ("empty-new-file", &[("new", "")]),
+    ] {
+        let place = Recorded::read(name).unpack();
+        expect_refused(&place, &server, "unsaved changes");
+        let staging = place.state().join("staging");
+        let refusal = place.log();
+        assert!(refusal.contains(staging.to_str().unwrap()), "{refusal}");
+        assert!(refusal.contains("lost-<seconds>, to copy back by hand"));
+        assert!(!refusal.contains("shows them: start it"), "{refusal}");
+
+        // Nor does a later start lose them.
+        for _ in 0..3 {
+            kill(writable::start(&place, &server));
+            let lost = lost(&place.state());
+            let [lost] = &lost[..] else {
+                panic!("{name}: {lost:?}")
+            };
+            let origins = fs::read_to_string(lost.join("origins")).unwrap();
+            assert_eq!(origins.lines().count(), files.len(), "{origins}");
+            for (path, bytes) in files {
+                let end = format!("\t{path}");
+                let line = origins.lines().find(|line| line.ends_with(&end));
+                let kept = line.unwrap().split('\t').next().unwrap();
+                // A file that nobody wrote to has no bytes file.
+                let found = fs::read_to_string(lost.join(kept));
+                assert!(found.is_ok() || bytes.is_empty(), "{path}: {found:?}");
+                assert_eq!(&found.unwrap_or_default(), bytes, "{path}");
+            }
+        }
+    }
+}
+
+/// What could not be shown is in `lost-*` for good, so each start says so.
+#[test]
+fn a_start_tells_of_what_an_earlier_one_set_aside() {
+    if !can_mount() {
+        return;
+    }
+    let server = server();
+    let place = Recorded::read("lost").unpack();
+    let lost = lost(&place.state());
+    let [lost] = &lost[..] else {
+        panic!("{lost:?}")
+    };
+    let before = contents(lost);
+    let jjfsd = place.start(Which::CoreVfs, &server);
+    let log = place.log();
+    assert!(log.contains(lost.to_str().unwrap()), "{log}");
+    assert!(log.contains("copy back by hand what you need"), "{log}");
+    assert_eq!(fs::read(place.mount().join("a.txt")).unwrap(), b"alpha");
+    stop(jjfsd);
+    assert_eq!(contents(lost), before);
 }
 
 /// Whatever is in a file comes out again.

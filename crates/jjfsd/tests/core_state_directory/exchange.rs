@@ -20,7 +20,7 @@ use core_vfs::core_vfs::types::RenameFlags;
 use super::rename::*;
 use super::*;
 
-const SWAP: RenameFlags = RenameFlags::EXCHANGE;
+pub(super) const SWAP: RenameFlags = RenameFlags::EXCHANGE;
 
 const ENTRIES: [&str; 16] = [
     "one.o",

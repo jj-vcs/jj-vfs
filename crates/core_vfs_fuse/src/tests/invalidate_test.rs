@@ -356,3 +356,64 @@ fn a_part_of_a_file_is_told_as_that() {
     let (whole, parts) = ("inode 11", ["data 10 0 1", "data 10 4096 10"]);
     assert_eq!(told, [parts[0], parts[1], whole]);
 }
+
+/// The kernel would wait for the answer with it, for example for the lock of a
+/// directory in which a change has failed.
+#[test]
+fn what_a_request_records_is_sent_once_it_is_answered() {
+    let f = Fixture::new();
+    let serving = Serving::start();
+    f.invalidator.entry(A, OsStr::new("name"));
+    assert!(f.asked.recv_timeout(SHORT).is_err());
+    let other = f.invalidator.clone();
+    std::thread::scope(|scope| {
+        let flushed = scope.spawn(|| other.flush(PATIENCE));
+        std::thread::sleep(SHORT);
+        assert!(!flushed.is_finished(), "it is recorded already");
+        serving.answered();
+        assert_eq!(f.next(), "entry 10 name");
+        f.finish(Ok(()));
+        flushed.join().unwrap().unwrap();
+    });
+    // The same thread serves the next request.
+    f.invalidator.attributes(B);
+    assert!(f.asked.recv_timeout(SHORT).is_err());
+    drop(serving);
+    assert_eq!(f.next(), "attributes 11");
+    f.finish(Ok(()));
+}
+
+#[test]
+fn after_the_end_nothing_is_sent_and_the_last_one_is_waited_for() {
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.next();
+    f.invalidator.inode(B);
+    assert!(!f.invalidator.end(SHORT), "the kernel has not taken it");
+    // It never comes, so nobody waits for it.
+    let begun = Instant::now();
+    let error = f.invalidator.flush(PATIENCE).unwrap_err();
+    assert_eq!(error.errno(), libc::ETIMEDOUT);
+    assert!(begun.elapsed() < PATIENCE);
+    std::thread::scope(|scope| {
+        let ended = scope.spawn(|| f.invalidator.end(PATIENCE));
+        std::thread::sleep(SHORT);
+        assert!(!ended.is_finished());
+        f.finish(Ok(()));
+        assert!(ended.join().unwrap());
+    });
+    assert!(f.asked.recv_timeout(SHORT).is_err());
+}
+
+#[test]
+fn the_end_waits_for_the_last_one_also_when_the_session_is_over() {
+    let f = Fixture::new();
+    assert!(f.invalidator.end(Duration::ZERO), "there is none");
+    let f = Fixture::new();
+    f.invalidator.inode(A);
+    f.next();
+    f.invalidator.detach();
+    assert!(!f.invalidator.end(SHORT));
+    f.finish(Ok(()));
+    assert!(f.invalidator.end(PATIENCE));
+}

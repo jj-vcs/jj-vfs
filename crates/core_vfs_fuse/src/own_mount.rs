@@ -262,6 +262,45 @@ impl Connection {
     }
 }
 
+/// Ends the connection of a mount, however many programs use it. It has the
+/// number that the mount had when it was made: nothing is looked up by path.
+///
+/// Linux before 6.16 does not say which number is ours, so that one was found
+/// at the path. If another mount is there too, it may be the number of that
+/// one, whose programs an abort would hit.
+#[derive(Clone, Debug)]
+pub(crate) struct Abort {
+    pub(crate) number: u32,
+    is_certain: bool,
+    connection: Connection,
+}
+
+impl Abort {
+    /// Only the user who mounted may write to it.
+    pub(crate) fn path(&self) -> PathBuf {
+        let number = match self.is_certain {
+            true => self.number.to_string(),
+            false => "<number of the mount>".to_owned(),
+        };
+        PathBuf::from(format!("/sys/fs/fuse/connections/{number}/abort"))
+    }
+
+    pub(crate) fn abort(&self) -> io::Result<()> {
+        // Someone else can have the number once ours is dead.
+        if !self.connection.is_alive() {
+            return Ok(());
+        }
+        if !self.is_certain {
+            return Err(io::Error::other(
+                "there are several mounts at the path, and this kernel does not say which is ours",
+            ));
+        }
+        // Not `fs::write`, which would make the file if it were not there.
+        let mut file = fs::OpenOptions::new().write(true).open(self.path())?;
+        file.write_all(b"1")
+    }
+}
+
 /// What a look says about our mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Whereabouts {
@@ -324,6 +363,19 @@ impl OwnMount {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn abort(&self) -> Abort {
+        let device = self.id.device;
+        let is_certain = match self.connection.device_number() {
+            Some(ours) => ours == device,
+            None => fs::read(MOUNTS).is_ok_and(|mounts| is_alone(&mounts, device)),
+        };
+        Abort {
+            number: device.1,
+            is_certain,
+            connection: self.connection.clone(),
+        }
     }
 
     /// Takes the mount out of the tree if it is still there. Lazily, so nobody
@@ -462,6 +514,29 @@ fn id_of(mountinfo: &[u8], device: (u32, u32)) -> Option<u64> {
         let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
         (fields.nth(1)? == device.as_bytes()).then_some(id)
     })
+}
+
+/// Whether the mount with the number `device` is in `mountinfo`, and no other
+/// one at the same path that could be ours. Only a FUSE mount could: the
+/// directory below a mount can be a mount point of its own.
+fn is_alone(mountinfo: &[u8], device: (u32, u32)) -> bool {
+    let device = format!("{}:{}", device.0, device.1);
+    let mounts = || {
+        mountinfo.split(|byte| *byte == b'\n').filter_map(|line| {
+            // ID, parent, device, root, mount point.
+            let mut fields = line.split(|byte| *byte == b' ').skip(2);
+            let (of, place) = (fields.next()?, fields.nth(1)?);
+            // Then options, how many are there varies, a dash and the type.
+            let kind = fields.skip_while(|field| *field != b"-").nth(1)?;
+            Some((of, place, kind == b"fuse" || kind.starts_with(b"fuse.")))
+        })
+    };
+    let ours = |of: &[u8]| of == device.as_bytes();
+    let mut places = mounts().filter(|(of, ..)| ours(of)).peekable();
+    places.peek().is_some()
+        && places.all(|(_, place, _)| {
+            mounts().all(|(of, other, is_fuse)| ours(of) || !is_fuse || other != place)
+        })
 }
 
 /// Where `mountinfo` has mounts with the numbers of `id`.

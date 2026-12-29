@@ -43,6 +43,20 @@ impl Connection {
     }
 }
 
+/// There is no way to end a connection here.
+#[derive(Debug)]
+pub(crate) struct Abort(PathBuf);
+
+impl Abort {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+
+    pub(crate) fn abort(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// What is known about our mount. See `own_mount` for Linux.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Whereabouts {
@@ -78,6 +92,10 @@ impl OwnMount {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn abort(&self) -> Abort {
+        Abort(self.path.clone())
     }
 
     pub(crate) fn remove(&self) -> io::Result<()> {

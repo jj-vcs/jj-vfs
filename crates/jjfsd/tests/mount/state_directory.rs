@@ -125,6 +125,39 @@ fn after_a_clean_stop_of_jjfsd_it_starts_and_shows_the_same_times() {
     assert!(lost(&place.state()).is_empty());
 }
 
+/// A launcher can give the state directory of one workspace to another.
+#[test]
+fn neither_starts_on_the_state_directory_of_another_workspace() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = writable::start(&place, &server);
+    fs::write(place.mount().join("a.txt"), "changed").unwrap();
+    kill(ours);
+    let owner = place.state().join("workspace");
+    assert_eq!(fs::read_to_string(&owner).unwrap(), "repo/ws\n");
+    // As the one of the server is `repo/ws`, let the directory be the other.
+    fs::write(&owner, "repo/other\n").unwrap();
+
+    let before = contents(&place.state());
+    let socket = &server.daemon.socket;
+    for mut command in [
+        place.writable_command_to(socket, &place.state()),
+        place.command(Which::Legacy, &server),
+    ] {
+        let log = place.log().len();
+        let mut jjfsd = Jjfsd::spawn(&mut command, &place.mount());
+        let status = exit_within(&mut jjfsd, Duration::from_secs(20));
+        let text = &place.log()[log..];
+        assert_eq!(status.code(), Some(1), "{text}");
+        assert!(text.contains("of the workspace \"repo/other\""), "{text}");
+        assert_eq!(mounted_source(&place.mount()), None);
+        assert_eq!(contents(&place.state()), before);
+    }
+}
+
 /// `make` compares times, so a file that changed must never look older than it
 /// did in between, whichever jjfsd showed it.
 #[test]

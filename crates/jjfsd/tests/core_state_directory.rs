@@ -19,6 +19,8 @@
 mod exchange;
 #[path = "core_state_directory/link.rs"]
 mod link;
+#[path = "core_state_directory/owner.rs"]
+mod owner;
 mod recorded;
 #[path = "core_state_directory/rename.rs"]
 mod rename;

@@ -25,14 +25,16 @@
 //!   `JjSymlinkState::Local`). Core's backend methods never learn their own
 //!   inode number, so a side table keyed by inode could not be written from
 //!   them.
+//! * This part is about jjfsd-legacy. The default jjfsd keeps written bytes in
+//!   `<state dir>/overlay/data`, with a record in the overlay index, and shows
+//!   them again after a crash.
 //! * Written bytes live in staging files under `<state dir>/staging`; a crash
-//!   before a snapshot loses them from the workspace (no write-ahead log for
-//!   the demo). [`Overlay::new`] never deletes what a previous run left: it
-//!   moves it, with the `manifest` and `origins` files that name the staging
-//!   files' paths (see `manifest`), to `<state dir>/lost-<unix seconds>/` and
-//!   logs the path, so a user can still put the changes back by hand. `<state
-//!   dir>/overlay` ([`OVERLAY_DIR_NAME`], reserved for ignored files) is never
-//!   moved.
+//!   before a snapshot loses them from the workspace. [`Overlay::new`] never
+//!   deletes what a previous run left: it moves it, with the `manifest` and
+//!   `origins` files that name the staging files' paths (see `manifest`), to
+//!   `<state dir>/lost-<unix seconds>/` and logs the path, so a user can still
+//!   put the changes back by hand. `<state dir>/overlay` ([`OVERLAY_DIR_NAME`],
+//!   reserved for ignored files) is never moved.
 //! * One jjfsd per state directory: [`Overlay::new`] takes an exclusive `flock`
 //!   on `<state dir>/lock`, held as long as the overlay lives, and a second
 //!   instance fails instead of moving the live one's files away.
@@ -438,6 +440,54 @@ pub(crate) fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
         return Err(error);
     }
     Ok(file)
+}
+
+/// Name, under the state directory, of the file that says which workspace it is
+/// of, as `<repository id>/<workspace name>`.
+pub(crate) const OWNER: &str = "workspace";
+
+/// The same while it is written.
+pub(crate) const OWNER_IN_PROGRESS: &str = "workspace.new";
+
+fn owner_line(workspace: &WorkspaceRef) -> String {
+    format!("{workspace}\n")
+}
+
+/// Fails if `state_dir` says that it is of another workspace than `workspace`:
+/// the changes in there would show in this one, and end in its commits. Returns
+/// whether it says of whom it is.
+fn check_owner(state_dir: &Path, workspace: &WorkspaceRef) -> io::Result<bool> {
+    let path = state_dir.join(OWNER);
+    let owner = match fs::read(&path) {
+        Ok(owner) => owner,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if owner == owner_line(workspace).as_bytes() {
+        return Ok(true);
+    }
+    let owner = String::from_utf8_lossy(&owner);
+    let owner = owner.trim_end_matches('\n');
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "it keeps the changes of the workspace {owner:?}, not of {workspace}, and this start \
+             left them as they are. To go on with them, start jjfsd with that --workspace. For \
+             {workspace}, pass another --state-dir. Only if this is the same workspace under a \
+             new name, delete {}.",
+            path.display()
+        ),
+    ))
+}
+
+/// Notes in `state_dir` that it is of `workspace`.
+fn note_owner(state_dir: &Path, workspace: &WorkspaceRef) -> io::Result<()> {
+    let new = state_dir.join(OWNER_IN_PROGRESS);
+    let mut file = fs::File::create(&new)?;
+    file.write_all(owner_line(workspace).as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&new, state_dir.join(OWNER))?;
+    sync_dir(state_dir)
 }
 
 /// Name, under the state directory, of the directory that holds ignored files
@@ -2185,6 +2235,41 @@ impl Overlay {
     ) -> io::Result<Self> {
         create_state_dir(state_dir)?;
         let lock = lock_state_dir(state_dir)?;
+        Self::open_locked(state_dir, root_tree_id, signal, next_start, lock)
+    }
+
+    /// [`Self::open`] for `workspace` alone: fails, and changes nothing, if the
+    /// state directory is of another one. One that does not say whose it is, as
+    /// jjfsd did not note that before, is taken for this workspace, with all
+    /// that is in it. It says so from now on, unless `next_start` moves the
+    /// changes away, as they show in no workspace then.
+    pub fn open_of(
+        workspace: &WorkspaceRef,
+        state_dir: &Path,
+        root_tree_id: TreeId,
+        signal: DirtySignal,
+        next_start: NextStart,
+    ) -> io::Result<Self> {
+        create_state_dir(state_dir)?;
+        let lock = lock_state_dir(state_dir)?;
+        let has_owner = check_owner(state_dir, workspace)?;
+        let shows_them = matches!(next_start, NextStart::ShowsThem);
+        let overlay = Self::open_locked(state_dir, root_tree_id, signal, next_start, lock)?;
+        // Before anything can be changed, but not in a directory that this
+        // start cannot use.
+        if shows_them && !has_owner {
+            note_owner(state_dir, workspace)?;
+        }
+        Ok(overlay)
+    }
+
+    fn open_locked(
+        state_dir: &Path,
+        root_tree_id: TreeId,
+        signal: DirtySignal,
+        next_start: NextStart,
+        lock: fs::File,
+    ) -> io::Result<Self> {
         let [staging_name, pins_name] = LEFTOVER_DIRS;
         let staging_dir = state_dir.join(staging_name);
         let pins_dir = state_dir.join(pins_name);

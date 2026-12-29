@@ -2,8 +2,9 @@
 
 ## Summary
 
-Keep [jjfsd](../crates/jjfsd) on the legacy dispatcher by default.
-Build a second, opt-in path through the unchanged [core](../crates/core_vfs).
+[jjfsd](../crates/jjfsd) runs on the unchanged [core](../crates/core_vfs).
+Only tests still use the legacy dispatcher, as
+[jjfsd-legacy](../crates/jjfsd-legacy), to compare the two.
 Keep the existing wire schema and the same workspace state.
 Use external tests to decide whether writable operations can ship.
 A worker is a thread that serves FUSE requests. jjfsd runs eight by default
@@ -18,7 +19,8 @@ on Linux. One worker is a comparison setting. Every contract must hold for both.
 | What changes on disk or on the wire? | Preserve existing formats and test both restart directions | A new format needs version negotiation and a downgrade plan |
 
 The legacy dispatcher is core_vfs_reimpl. The target is core_vfs. The
-candidate is the jjfsd build using that target: `jjfsd-core-vfs`. The consumer is
+candidate is the jjfsd build using that target: `jjfsd`. The default jjfsd
+here is the one of before, now `jjfsd-legacy`, for tests only. The consumer is
 jjfsd plus its transport adapter. jjfsd serves the mount and jj-daemon
 owns repository operations. The inode store maps IDs to local nodes.
 The object store supplies content. A backing loan lets the kernel access
@@ -29,7 +31,7 @@ consumer requirements and acceptance checks describe proposed changes.
 
 ## Current call paths
 
-* The [binary](../crates/jjfsd/src/main.rs) owns composition and the stop.
+* The [binary](../crates/jjfsd/src/bin/jjfsd/main.rs) owns composition and the stop.
   It shares the [startup](../crates/jjfsd/src/startup.rs) with the candidate.
   The [manifest](../crates/jjfsd/Cargo.toml) selects the legacy library.
 * A Linux request enters `Dispatch` in [core_vfs_fuse](../crates/core_vfs_fuse/src/dispatch.rs),
@@ -47,10 +49,10 @@ consumer requirements and acceptance checks describe proposed changes.
   Keep the root marker out of object requests and snapshots.
 * The [control stream](../crates/jjfsd/src/control.rs) dispatches to
   [JjControlHandler](../crates/jjfsd/src/checkout.rs) and [snapshot capture](../crates/jjfsd/src/snapshot.rs).
-* The [candidate](../crates/jjfsd-core-vfs/src/main.rs) mounts the target core.
+* The [candidate](../crates/jjfsd/src/bin/jjfsd/main.rs) mounts the target core.
   Its requests go through [ReadWrite](../crates/core_vfs_fuse/src/read_write.rs), or
   [ReadOnly](../crates/core_vfs_fuse/src/read_only.rs) with `--read-only`, and
-  [MountedWorkspace](../crates/jjfsd-core-vfs/src/mounted.rs) to the
+  [MountedWorkspace](../crates/jjfsd/src/bin/jjfsd/mounted.rs) to the
   [core backends](../crates/jjfsd/src/core_backends/workspace.rs).
   [WorkspaceControl](../crates/jjfsd/src/core_backends/control.rs) answers jj-daemon, or
   [ReadOnlyControl](../crates/jjfsd/src/read_only_control.rs) with `--read-only`.
@@ -236,9 +238,9 @@ The external fuser trait and the local Filesystem trait have separate rows.
   * [ReadWrite in read_write.rs](../crates/core_vfs_fuse/src/read_write.rs), for every WriteOperations
 * [ReadOperations](../crates/core_vfs_fuse/src/read_only.rs)
   * [VfsCore of the target core in read_only.rs](../crates/core_vfs_fuse/src/read_only.rs)
-  * [MountedWorkspace in mounted.rs](../crates/jjfsd-core-vfs/src/mounted.rs)
+  * [MountedWorkspace in mounted.rs](../crates/jjfsd/src/bin/jjfsd/mounted.rs)
 * [WriteOperations](../crates/core_vfs_fuse/src/read_write.rs)
-  * [MountedWorkspace in mounted.rs](../crates/jjfsd-core-vfs/src/mounted.rs)
+  * [MountedWorkspace in mounted.rs](../crates/jjfsd/src/bin/jjfsd/mounted.rs)
 * [fuser::Filesystem](../crates/core_vfs_fuse/src/dispatch.rs)
   * [Dispatch in dispatch.rs](../crates/core_vfs_fuse/src/dispatch.rs)
 
@@ -455,7 +457,7 @@ with existing state without imposing that layout on every future writer.
    name, parent link, alias nor byte sequence changes on error.
 3. Kill the process at every step. For ignored names a restart must show the
    whole old state or the whole new state.
-4. Keep the writable candidate blocked until this holds.
+4. No jjfsd that takes changes may ship before this holds.
 
 Step 3 does not cover tracked names. Crash safety for their renames and
 deletions comes after the migration. Until then a crash has the same result as

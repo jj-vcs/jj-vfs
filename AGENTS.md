@@ -10,9 +10,9 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 
 * **Core VFS ([crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs), `core_vfs_reimpl`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs_reimpl/README.md) is binding.
 * **FUSE Transport ([crates/core_vfs_fuse](crates/core_vfs_fuse/src/lib.rs), `core_vfs_fuse`):** Mounts a file system, turns kernel requests into calls of its `Operations` with owned replies, counts the kernel's references and sends cache invalidations. Its `ReadOnly` serves a `core_vfs` file system for reading, its `ReadWrite` one that also implements `WriteOperations`. Depends on `core_vfs` for its types, never on jjfsd, an object store client or protobuf.
-* **Read-only jjfsd on `core_vfs` ([crates/jjfsd-core-vfs](crates/jjfsd-core-vfs/src/main.rs), `jjfsd-core-vfs`):** A second binary with the command line of `jjfsd`. It serves the committed tree through `core_vfs` and `core_vfs_fuse`, refuses every change and every checkout to another tree, and does not start on a state directory with local changes. `jjfsd` stays the default; neither falls back to the other.
+* **Legacy jjfsd ([crates/jjfsd-legacy](crates/jjfsd-legacy/src/main.rs), `jjfsd-legacy`):** The jjfsd of before, on `core_vfs_reimpl`. Only tests use it, to compare `jjfsd` with it. It goes with `core_vfs_reimpl`. Neither falls back to the other.
 * **Protocol ([crates/jjfsd-proto](crates/jjfsd-proto/src/lib.rs), `jjfsd-proto`):** The `jjfsd.v1alpha` gRPC protocol between jjfsd and jj-daemon.
-* **FUSE Daemon ([crates/jjfsd](crates/jjfsd/src/lib.rs), `jjfsd`):** Serves one jj workspace from jj-daemon over Linux FUSE. Links `jj_lib` only for the gitignore matcher and to know its version, never for a repository.
+* **FUSE Daemon ([crates/jjfsd](crates/jjfsd/src/lib.rs), `jjfsd`):** Serves one jj workspace from jj-daemon over Linux FUSE, through `core_vfs` and `core_vfs_fuse`. Links `jj_lib` only for the gitignore matcher and to know its version, never for a repository.
 * **Prototype ([crates/jjfsd-prototype](crates/jjfsd-prototype/src/lib.rs), `jjfsd-prototype`):** The earlier read-only FUSE prototype backed by `jj_lib` repositories, kept until `jjfsd` replaces it.
 
 ## Codebase and Comment Conventions

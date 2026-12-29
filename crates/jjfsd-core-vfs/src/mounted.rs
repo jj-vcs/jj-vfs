@@ -38,6 +38,7 @@ use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::OpenFlags;
+use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::vfs_core::AttrResult;
 use core_vfs::core_vfs::vfs_core::EntryResult;
 use core_vfs::core_vfs::vfs_core::LookupResult;
@@ -168,7 +169,7 @@ impl ReadOperations for MountedWorkspace {
     }
 }
 
-/// Files can change. Every change of a name is refused, as the defaults do.
+/// Files and names can change. Hard links are refused, as the default does.
 impl WriteOperations for MountedWorkspace {
     fn open_with(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
         Answer::Ready(self.open(op, ino, flags))
@@ -226,6 +227,20 @@ impl WriteOperations for MountedWorkspace {
 
     fn rmdir(&self, op: &OpContext, parent: InodeId, name: &OsStr) -> Answer<()> {
         answer(self.workspace.rmdir(op, parent, name), identity)
+    }
+
+    fn rename(
+        &self,
+        op: &OpContext,
+        parent: InodeId,
+        name: &OsStr,
+        new_parent: InodeId,
+        new_name: &OsStr,
+        flags: RenameFlags,
+    ) -> Answer<()> {
+        let workspace = &self.workspace;
+        let renamed = workspace.rename(op, parent, name, new_parent, new_name, flags);
+        answer(renamed, identity)
     }
 
     fn write(

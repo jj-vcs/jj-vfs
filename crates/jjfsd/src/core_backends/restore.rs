@@ -169,7 +169,7 @@ impl Place<'_> {
                 );
                 file.local.unwritten = false;
                 file.own_bytes_by(self.overlay.classifier_handle());
-                let state = Arc::new(FileState::local(file));
+                let state = Arc::new(FileState::local(file, self.ino, &name));
                 (FileType::RegularFile, Node::File(state))
             }
             PersistKind::Symlink => {
@@ -234,7 +234,7 @@ impl Place<'_> {
             Some(registration) => registration,
             None => self.states.reserve(self.ino)?,
         };
-        let node = Node::File(Arc::new(FileState::local(file)));
+        let node = Node::File(Arc::new(FileState::local(file, self.ino, name)));
         let ino = self.states.publish_local(self.ino, registration, node)?;
         let owner = INodeNo::from(ino);
         self.overlay.classifier().retain_record(path, entry, owner);

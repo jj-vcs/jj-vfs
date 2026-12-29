@@ -6,11 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The acceptance tests take this binary as the one that they were recorded
-# with. Their files are with the other tests of jjfsd. None is a `main.rs`, or
-# cargo would build them there, too.
+# The acceptance tests of jjfsd, with this binary, which they were recorded
+# with.
 [[test]]
-name = "acceptance"
+name = "acceptance_as_jjfsd"
 path = "../jjfsd/tests/acceptance/acceptance.rs"
 
 [dependencies]

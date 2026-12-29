@@ -36,8 +36,16 @@ use crate::harness::Implementation;
 /// cargo built with the tests.
 pub const BIN_VAR: &str = "JJFSD_ACCEPTANCE_BIN";
 
-/// The binary cargo built with the tests, `jjfsd-legacy`.
-pub const BUILT: &str = env!("CARGO_BIN_EXE_jjfsd-legacy");
+/// The binary cargo built with the tests, and what it is. The crate of
+/// `jjfsd-legacy` runs these files, too, with its own binary.
+pub const BUILT: (&str, Implementation) = match (
+    option_env!("CARGO_BIN_EXE_jjfsd"),
+    option_env!("CARGO_BIN_EXE_jjfsd-legacy"),
+) {
+    (Some(path), None) => (path, Implementation::CoreVfs),
+    (None, Some(path)) => (path, Implementation::Legacy),
+    _ => panic!("cargo builds one of the two for each crate"),
+};
 
 /// A jjfsd binary that proved which implementation it is.
 #[derive(Clone, Debug)]
@@ -124,7 +132,7 @@ impl Binary {
             return Self::under_test(implementation);
         }
         BUILT_ONE
-            .get_or_init(|| Self::identify(Path::new(BUILT), Implementation::Legacy))
+            .get_or_init(|| Self::identify(Path::new(BUILT.0), BUILT.1))
             .as_ref()
             .unwrap_or_else(|error| panic!("{error}"))
     }
@@ -190,7 +198,7 @@ impl Binary {
 
 /// The path in the variable `name`, or the built binary's when it is unset.
 pub fn path_from(name: &str) -> PathBuf {
-    std::env::var_os(name).map_or_else(|| BUILT.into(), PathBuf::from)
+    std::env::var_os(name).map_or_else(|| BUILT.0.into(), PathBuf::from)
 }
 
 fn stamp(path: &Path) -> Result<Stamp, String> {
@@ -220,13 +228,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_built_binary_is_legacy_and_nothing_else() {
-        let built = Path::new(BUILT);
-        let binary = Binary::identify(built, Implementation::Legacy).unwrap();
+    fn the_built_binary_is_what_it_says_and_nothing_else() {
+        let (built, implementation) = (Path::new(BUILT.0), BUILT.1);
+        let (other, dispatcher) = match implementation {
+            Implementation::Legacy => (Implementation::CoreVfs, "\"core_vfs_reimpl\""),
+            _ => (Implementation::Legacy, "\"core_vfs\""),
+        };
+        let binary = Binary::identify(built, implementation).unwrap();
         assert_eq!(binary.jj_lib_version, jjfsd::settings::JJ_LIB_VERSION);
         assert_eq!(binary.sha256.len(), 64);
-        let error = Binary::identify(built, Implementation::CoreVfs).unwrap_err();
-        assert!(error.contains("\"core_vfs_reimpl\""), "{error}");
+        let error = Binary::identify(built, other).unwrap_err();
+        assert!(error.contains(dispatcher), "{error}");
     }
 
     /// A binary is run once however often it is identified, and again once the

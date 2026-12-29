@@ -88,7 +88,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -145,8 +145,9 @@ jobs:
           TESTS_TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
         run: ci/fuse-mounts.sh "$TESTS_TMPDIR"
 
-  # The Test job runs the same tests on the other jjfsd. Apart from it, so that
-  # each has time to spare.
+  # The Test job runs the same tests on jjfsd with changes, and on jjfsd-legacy.
+  # Here jjfsd only reads, and is compared with jjfsd-legacy. Apart from it, so
+  # that each has time to spare.
   acceptance:
     name: Acceptance (jjfsd on core_vfs)
     runs-on: ubuntu-latest
@@ -179,10 +180,10 @@ jobs:
           dir=$(mktemp -d /tmp/fuse-tests.XXXXXX)
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
-      # The Test job tests jjfsd-legacy, which they were recorded with. These
-      # are the same scenarios against jjfsd --read-only, each up to its first change. A scenario
-      # that did not run would pass unseen, so each has to say in the manifest
-      # how it ended. The features are those of the Test job.
+      # The Test job also tests jjfsd-legacy, which they were recorded with (as
+      # acceptance_as_jjfsd). These are the same scenarios against
+      # jjfsd --read-only, each up to its first change. A scenario that did not
+      # run would pass unseen, so each has to say in the manifest how it ended. The features are those of the Test job.
       - name: Run the acceptance scenarios against jjfsd --read-only
         env:
           TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
@@ -212,8 +213,8 @@ jobs:
       #
       # One of those comparisons is red and left out by name: full_profile. The
       # two differ in ways that are meant, see docs/jjfsd-differences.md, and it
-      # does not expect all of them yet. The Test job has it, with jjfsd-legacy
-      # against itself. This step fails if any other test is left out, or if this
+      # does not expect all of them yet. The Test job has it, with each of the
+      # two against itself. This step fails if any other test is left out, or if this
       # one is gone.
       - name: Run the acceptance tests against jjfsd with changes
         env:
@@ -221,10 +222,12 @@ jobs:
           JJ_VFS_REQUIRE_E2E: "1"
           JJFSD_ACCEPTANCE_IMPL: core_vfs
           JJFSD_ACCEPTANCE_BIN: ${{ github.workspace }}/target/debug/jjfsd
+          JJFSD_DIFF_BASELINE_IMPL: legacy
+          JJFSD_DIFF_BASELINE_BIN: ${{ github.workspace }}/target/debug/jjfsd-legacy
           JJFSD_ACCEPTANCE_MANIFEST: ${{ runner.temp }}/acceptance-core-vfs-changes.jsonl
         run: |
           set -o pipefail
-          cargo build --workspace --all-features --bin jjfsd
+          cargo build --workspace --all-features --bin jjfsd --bin jjfsd-legacy
           acceptance() {
             cargo test --workspace --all-features --test acceptance -- "$@"
           }

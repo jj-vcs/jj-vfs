@@ -18,7 +18,6 @@
 use std::time::Instant;
 
 use super::*;
-use crate::overlay::CheckoutPhase;
 
 /// A kernel that is done once the requests in the way have ended.
 struct Behind<T> {
@@ -83,7 +82,7 @@ impl<T: Send> KernelCaches for Behind<T> {
 
 /// The stream goes after a while, so that a checkout that is stuck fails a test
 /// instead of hanging it.
-fn stream_goes_late() -> impl Fn() -> bool {
+pub(super) fn stream_goes_late() -> impl Fn() -> bool {
     let start = Instant::now();
     move || start.elapsed() < SOON
 }

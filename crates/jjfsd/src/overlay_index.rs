@@ -307,6 +307,9 @@ pub struct Journal {
     /// Every append fails as on a full disk while the reserve is held.
     #[cfg(feature = "test-hooks")]
     full_until_reserve_released: bool,
+    /// The file system sets no room aside (see [`Self::reserve`]).
+    #[cfg(feature = "test-hooks")]
+    sets_no_room_aside: bool,
     /// The last append failed by `fail_appends`.
     #[cfg(feature = "test-hooks")]
     injected: bool,
@@ -378,6 +381,8 @@ impl Journal {
             #[cfg(feature = "test-hooks")]
             full_until_reserve_released: false,
             #[cfg(feature = "test-hooks")]
+            sets_no_room_aside: false,
+            #[cfg(feature = "test-hooks")]
             injected: false,
             #[cfg(feature = "test-hooks")]
             fail_reopen: false,
@@ -402,6 +407,12 @@ impl Journal {
     pub fn fail_appends_after(&mut self, pass: usize, count: usize) {
         self.fail_appends = (count, false);
         self.pass_appends = pass;
+    }
+
+    /// Makes [`Self::reserve`] find a file system that sets no room aside.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_no_room_aside(&mut self) {
+        self.sets_no_room_aside = true;
     }
 
     /// Runs `then` as soon as `count` more appends have reached the file, so
@@ -668,6 +679,62 @@ impl Journal {
     /// line is not what fails after the entry it replaces is gone.
     pub fn check_room(&mut self) -> io::Result<()> {
         self.append_ahead("rm\t\n", |_| {})
+    }
+
+    /// Has the file system set `bytes` aside for the next lines, so that a full
+    /// disk does not refuse them. The file stays as long as it is, so whoever
+    /// reads it sees no difference.
+    ///
+    /// Not every file system can. Then this only makes sure that there is room
+    /// now, and fails if not: something else can still use it up before the
+    /// lines come.
+    pub fn reserve(&mut self, bytes: u64) -> io::Result<()> {
+        self.repair()?;
+        let end = self.file.metadata()?.len();
+        if self.allocate(end, bytes)? {
+            return Ok(());
+        }
+        let filled = self.fill(bytes);
+        if let Err(error) = self.file.set_len(end) {
+            self.broken = true;
+            return Err(error);
+        }
+        filled
+    }
+
+    /// Whether the file system has set `bytes` aside from `end` on; `false` if
+    /// it never does.
+    #[cfg(target_os = "linux")]
+    fn allocate(&self, end: u64, bytes: u64) -> io::Result<bool> {
+        #[cfg(feature = "test-hooks")]
+        if self.sets_no_room_aside {
+            return Ok(false);
+        }
+        let keep_size = rustix::fs::FallocateFlags::KEEP_SIZE;
+        match rustix::fs::fallocate(&self.file, keep_size, end, bytes) {
+            Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(false),
+            reserved => Ok(reserved.map(|()| true)?),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn allocate(&self, _end: u64, _bytes: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Writes at least `bytes` of lines that change nothing (see
+    /// [`Self::check_room`]), so a kill leaves an index that reads the same.
+    /// The sync is for file systems that find out only then that there is no
+    /// room.
+    fn fill(&mut self, bytes: u64) -> io::Result<()> {
+        const NOTHING: &str = "rm\t\n";
+        #[cfg(feature = "test-hooks")]
+        if self.fail_appends.0 > 0 && self.pass_appends == 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        let lines = usize::try_from(bytes).map_err(io::Error::other)? / NOTHING.len() + 1;
+        self.file.write_all(NOTHING.repeat(lines).as_bytes())?;
+        self.file.sync_data()
     }
 
     /// Records `entry` at `path` before the entry exists; see
@@ -1308,6 +1375,69 @@ mod tests {
             data: data.to_owned(),
             perm: None,
         }
+    }
+
+    /// Whoever reads the index must not see what is set aside, and lines still
+    /// go to its end.
+    #[test]
+    fn a_reserve_takes_room_and_leaves_the_index_as_it_is() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+        journal.set_ahead("a", &file("1")).unwrap();
+        let before = fs::read(&path).unwrap();
+        journal.reserve(1 << 20).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // In units of 512 bytes. Some file systems can't, and have none.
+        let blocks = fs::metadata(&path).unwrap().blocks();
+        assert!(blocks <= 16 || blocks >= 2 << 10, "{blocks}");
+        journal.set_ahead("b", &file("2")).unwrap();
+        let entries = BTreeMap::from([("a".to_owned(), file("1")), ("b".to_owned(), file("2"))]);
+        assert_eq!(load(&path).unwrap(), entries);
+    }
+
+    /// Not every file system sets room aside. Then the room has to be there
+    /// now.
+    #[test]
+    fn a_reserve_that_cannot_be_set_aside_is_refused_on_a_full_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+        journal.set_ahead("a", &file("1")).unwrap();
+        let before = fs::read(&path).unwrap();
+        journal.set_no_room_aside();
+        journal.reserve(100_000).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        journal.fail_appends(1, false);
+        let error = journal.reserve(100_000).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        journal.fail_appends(0, false);
+        journal.set_ahead("b", &file("2")).unwrap();
+        let entries = BTreeMap::from([("a".to_owned(), file("1")), ("b".to_owned(), file("2"))]);
+        assert_eq!(load(&path).unwrap(), entries);
+    }
+
+    /// What a kill leaves if it comes before the end is cut off again.
+    #[test]
+    fn what_fills_the_index_changes_nothing_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+        journal.set_ahead("a", &file("1")).unwrap();
+        let before = fs::metadata(&path).unwrap().len();
+        journal.fill(1000).unwrap();
+        let filled = fs::metadata(&path).unwrap().len();
+        assert!(filled >= before + 1000, "{before} {filled}");
+        drop(journal);
+        let mut entries = BTreeMap::from([("a".to_owned(), file("1"))]);
+        assert_eq!(load(&path).unwrap(), entries);
+        let mut journal = Journal::open(&path, entries.clone()).unwrap();
+        journal.set_ahead("b", &file("2")).unwrap();
+        entries.insert("b".to_owned(), file("2"));
+        assert_eq!(load(&path).unwrap(), entries);
     }
 
     #[test]

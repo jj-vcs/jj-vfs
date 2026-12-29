@@ -44,6 +44,7 @@ mod backends;
 mod by_hand;
 mod checkout;
 mod client;
+mod edits;
 mod expected;
 mod ignored;
 mod kept_times;

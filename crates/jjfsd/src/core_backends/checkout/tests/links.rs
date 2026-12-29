@@ -268,3 +268,46 @@ fn a_split_link_that_was_committed_is_no_change_after_a_restart() {
     assert_eq!(files.content("x.o"), "built");
     assert_eq!(files.content("dir/y.o"), "built");
 }
+
+/// Before the snapshot that would split it, when it stays a link, and after the
+/// commit, when it leaves that again as a file of its own.
+#[test]
+fn a_name_renamed_to_an_ignored_one_keeps_its_bytes() {
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = linked(dir.path());
+        let mut expected = map([]);
+        if split {
+            let taken = files.snapshot().unwrap();
+            let cas = files.cas();
+            let entries = vec![file(cas, "b", b"old b"), file(cas, "x.user", b"built")];
+            let tree = TreeEntry {
+                name: "dir".to_owned(),
+                kind: TreeEntryKind::Tree {
+                    tree_id: cas.insert_tree(entries),
+                },
+            };
+            let root = cas.insert_tree(vec![file(cas, "a", b"old a"), tree]);
+            files.unlink("", "s.user").unwrap();
+            files.checkout(&root, Some(taken.snapshot_gen)).unwrap();
+            expected = map([("dir/x.user", "(deleted)")]);
+        } else {
+            files.unlink("", "s.user").unwrap();
+        }
+        files.rename("dir/x.user", "dir/z.o");
+        for _ in 0..2 {
+            let taken = files.snapshot().unwrap();
+            assert_eq!(files.reported(&taken), expected, "split: {split}");
+        }
+        files.write("x.o", 0, b"MANY");
+        let check = |files: &Files, when: &str| {
+            let own = if split { "built" } else { "MANYt" };
+            for (path, bytes) in [("x.o", "MANYt"), ("dir/y.o", "MANYt"), ("dir/z.o", own)] {
+                assert_eq!(files.content(path), bytes, "{path} {when}, split: {split}");
+            }
+        };
+        check(&files, "at once");
+        drop(files);
+        check(&start_again(dir.path()), "after a kill");
+    }
+}

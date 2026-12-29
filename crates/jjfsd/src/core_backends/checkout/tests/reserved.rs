@@ -209,3 +209,62 @@ fn a_change_between_a_snapshot_and_its_checkout_stays_too() {
     files.checkout(&root, Some(taken.snapshot_gen)).unwrap();
     check_all(&files, "sub", "after the checkout");
 }
+
+/// With its directory, which jj goes on tracking there: alone a file that jj
+/// has cannot be renamed to a name below a `.git`.
+#[test]
+fn a_repository_that_moves_to_an_ignored_name_stays_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let excludes = crate::settings::IgnoreFile {
+        origin: "excludes".to_owned(),
+        content: b"*.log\n".to_vec(),
+    };
+    let settings = Settings {
+        excludes: vec![excludes],
+        ..Settings::default()
+    };
+    let files = start(dir.path());
+    files.overlay.apply_settings(&settings);
+    for repository in REPOSITORIES {
+        files.write(&format!("{repository}/HEAD"), 0, b"NEW");
+        files.create(repository, "index", b"index");
+        files.content(&format!("{repository}/config"));
+    }
+    files.rename("sub", "sub.log");
+    let check = |files: &Files, names: &[(&str, &str)], when: &str| {
+        for (repository, (name, bytes)) in [".git", ".jj"]
+            .into_iter()
+            .flat_map(|repository| names.iter().map(move |name| (repository, name)))
+        {
+            let content = files.content(&format!("sub.log/{repository}/{name}"));
+            assert_eq!(content, *bytes, "{repository}/{name} {when}");
+        }
+    };
+    let own = [("HEAD", "NEW head"), ("index", "index")];
+    let of_the_tree = [
+        ("config", "config"),
+        ("same", "same"),
+        ("refs/main", "main"),
+    ];
+    let expected = map([("sub", "(deleted)"), ("sub.log", "(tree)")]);
+    for _ in 0..2 {
+        let taken = files.snapshot().unwrap();
+        assert_eq!(files.reported(&taken), expected);
+        check(&files, &own, "after a snapshot");
+        check(&files, &of_the_tree, "after a snapshot");
+    }
+    let taken = files.snapshot().unwrap();
+    let moved = with_repository(files.cas(), "sub.log", "old head");
+    let root = tree_with(&files, vec![moved]);
+    files.checkout(&root, Some(taken.snapshot_gen)).unwrap();
+    check(&files, &own, "after the commit");
+    check(&files, &of_the_tree, "after the commit");
+    assert_eq!(files.content("sub.log/x"), "x");
+    drop(files);
+    // The fake serves the first tree again.
+    let files = start(dir.path());
+    files.overlay.apply_settings(&settings);
+    check(&files, &own, "after a kill");
+    files.snapshot().unwrap();
+    check(&files, &own, "after a kill and a snapshot");
+}

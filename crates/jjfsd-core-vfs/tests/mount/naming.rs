@@ -21,14 +21,20 @@ use std::fs::File;
 use std::io;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
@@ -38,7 +44,10 @@ use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
+use crate::subject::contents;
+use crate::subject::exit_within;
 use crate::subject::stop;
+use crate::writable::command;
 use crate::writable::shown;
 use crate::writable::start;
 
@@ -367,4 +376,348 @@ fn many_programs_make_and_remove_files_in_one_directory() {
     assert!(removed.status.success(), "{removed:?}");
     assert!(!dir.exists());
     stop(ours);
+}
+
+/// A program that looked the file up just before it went may open it just
+/// after: it gets the file, or hears that it is gone, but never an I/O error.
+#[test]
+fn a_file_that_goes_while_others_read_it_is_whole_or_gone() {
+    const READERS: usize = 6;
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&Tree::new().file(".gitignore", b"*.o\n".to_vec()));
+    let place = Place::new();
+    let ours = start(&place, &server);
+    for name in ["t.o", "t.txt"] {
+        let path = place.mount().join(name);
+        let done = AtomicBool::new(false);
+        let (mut found, mut gone) = (0, 0);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (mut found, mut gone) = (0, 0);
+                        while !done.load(Ordering::SeqCst) {
+                            match fs::read(&path) {
+                                // It is made empty and then written.
+                                Ok(bytes) if bytes.is_empty() || bytes == b"content" => found += 1,
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => gone += 1,
+                                other => panic!("{name}: {other:?}"),
+                            }
+                        }
+                        (found, gone)
+                    })
+                })
+                .collect();
+            for _ in 0..300 {
+                fs::write(&path, "content").unwrap();
+                fs::remove_file(&path).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+            for reader in readers {
+                let (some, none) = reader.join().unwrap();
+                found += some;
+                gone += none;
+            }
+        });
+        eprintln!("MEASURED {name}: {found} reads found it, {gone} did not");
+        assert!(found > 0 && gone > 0);
+    }
+    stop(ours);
+}
+
+/// The same, but surely in between: a path handle is a lookup without an open.
+#[test]
+fn a_removed_file_that_was_looked_up_can_still_be_opened() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = start(&place, &server);
+    for name in ["new.o", "new.txt", "a.txt"] {
+        let path = place.mount().join(name);
+        fs::write(&path, "content").unwrap();
+        let found = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let again = format!("/proc/self/fd/{}", found.as_raw_fd());
+        assert_eq!(fs::read(&again).unwrap(), b"content", "{name}");
+        drop(found);
+        until_bytes_files(&place, 0);
+    }
+    stop(ours);
+}
+
+/// How many bytes files jjfsd keeps.
+fn bytes_files(place: &Place) -> usize {
+    fs::read_dir(place.state().join("overlay/data"))
+        .unwrap()
+        .count()
+}
+
+pub fn until_bytes_files(place: &Place, count: usize) {
+    let start = Instant::now();
+    while bytes_files(place) != count {
+        let left = bytes_files(place);
+        assert!(start.elapsed() < SOON, "{left} bytes files, not {count}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const SOON: Duration = Duration::from_secs(20);
+
+#[test]
+fn removed_files_leave_the_disk_but_not_while_they_are_open() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let at = |name: &str| place.mount().join(name);
+    let mut held = Vec::new();
+    for name in ["new.o", "new.txt", "a.txt"] {
+        fs::write(at(name), "content").unwrap();
+        held.push(
+            File::options()
+                .read(true)
+                .write(true)
+                .open(at(name))
+                .unwrap(),
+        );
+        fs::remove_file(at(name)).unwrap();
+        fs::write(at("other"), name).unwrap();
+        fs::remove_file(at("other")).unwrap();
+    }
+    until_bytes_files(&place, held.len());
+    std::thread::sleep(Duration::from_millis(200));
+    for file in &mut held {
+        file.write_all(b"CON").unwrap();
+        file.sync_all().unwrap();
+        let mut bytes = [0; 7];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"CONtent");
+    }
+    drop(held);
+    until_bytes_files(&place, 0);
+    assert!(!at("new.o").exists() && !at("a.txt").exists());
+    stop(ours);
+    let ours = start(&place, &server);
+    assert!(lost(&place.state()).is_empty());
+    stop(ours);
+}
+
+/// With programs that still have a removed file open, or only a path to it,
+/// which jjfsd knows as a reference and not as a handle.
+#[test]
+fn a_stop_deletes_what_was_removed_only_if_the_mount_is_gone() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    for (closed, flags) in [
+        (true, 0),
+        (true, libc::O_PATH),
+        (false, 0),
+        (false, libc::O_PATH),
+    ] {
+        let place = Place::new();
+        let wait = if closed { "20" } else { "1" };
+        let mut command = command(&place, &server);
+        command.args(["--shutdown-wait", wait]);
+        let mut ours = place.start_command(Which::CoreVfs, &mut command);
+        let path = place.mount().join("new.o");
+        fs::write(&path, "content").unwrap();
+        let held = File::options()
+            .read(true)
+            .custom_flags(flags)
+            .open(&path)
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        ours.sigterm();
+        if closed {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+            assert!(exit_within(&mut ours, SOON).success());
+        } else {
+            assert!(exit_within(&mut ours, SOON).success());
+            drop(held);
+        }
+        let ours = start(&place, &server);
+        let set_aside = lost(&place.state()).len();
+        assert_eq!(
+            set_aside,
+            usize::from(!closed),
+            "closed: {closed}, flags: {flags}"
+        );
+        stop(ours);
+    }
+}
+
+/// Python, as mapping a file needs `unsafe` here. It closes the file, removes
+/// it, changes the mapping, and lets go.
+#[test]
+fn a_mapping_of_a_removed_file_can_be_written() {
+    if !can_mount() {
+        return;
+    }
+    const SCRIPT: &str = "import mmap, os, sys
+f = open(sys.argv[1], 'r+b')
+m = mmap.mmap(f.fileno(), 0)
+f.close()
+os.unlink(sys.argv[1])
+m[0:3] = b'CON'
+m.flush()
+assert m[:] == b'CONtent'
+m[3:7] = b'TENT'
+m.close()
+";
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = start(&place, &server);
+    for name in ["new.o", "new.txt", "a.txt"] {
+        let path = place.mount().join(name);
+        fs::write(&path, "content").unwrap();
+        let mut python = Command::new("python3");
+        assert!(
+            python
+                .args(["-c", SCRIPT])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!path.exists());
+        until_bytes_files(&place, 0);
+    }
+    stop(ours);
+    let ours = start(&place, &server);
+    assert!(!place.mount().join("new.o").exists() && !place.mount().join("new.txt").exists());
+    assert!(lost(&place.state()).is_empty());
+    stop(ours);
+}
+
+/// The kernel answers for both: a file whose last name went gets no other.
+#[test]
+fn a_removed_file_gets_no_new_name() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    for which in [Which::Legacy, Which::CoreVfs] {
+        let place = Place::new();
+        let jjfsd = match which {
+            Which::Legacy => place.start(which, &server),
+            Which::CoreVfs => start(&place, &server),
+        };
+        let script = "echo content > old.o; exec 3< old.o; rm old.o; ln -L /proc/self/fd/3 \
+                      again.o 2>&1; cat <&3; ls";
+        let mut shell = Command::new("sh");
+        shell.args(["-c", script]).current_dir(place.mount());
+        let output = String::from_utf8(shell.output().unwrap().stdout).unwrap();
+        assert!(output.contains("No such file or directory"), "{output}");
+        assert!(
+            output.contains("content\n") && !output.contains("again.o\n"),
+            "{output}"
+        );
+        kill(jjfsd);
+    }
+}
+
+/// A real kill, wherever it comes.
+#[test]
+fn a_kill_while_files_come_and_go_loses_none_that_has_a_name() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    for round in 0..5 {
+        let place = Place::new();
+        let ours = start(&place, &server);
+        let mount = place.mount();
+        // Each says what it was told about its files.
+        let (first, has_both) = std::sync::mpsc::channel();
+        let (kept, removed) = std::thread::scope(|scope| {
+            let programs: Vec<_> = (0..4)
+                .map(|n| {
+                    let (mount, first) = (&mount, first.clone());
+                    scope.spawn(move || {
+                        let (mut kept, mut removed) = (Vec::new(), Vec::new());
+                        for at in 0.. {
+                            let end = if at % 2 == 0 { "o" } else { "txt" };
+                            let name = format!("{n}-{at}.{end}");
+                            if fs::write(mount.join(&name), &name).is_err() {
+                                break;
+                            }
+                            if at % 3 == 0 {
+                                kept.push(name);
+                            } else if fs::remove_file(mount.join(&name)).is_ok() {
+                                removed.push(name);
+                            } else {
+                                break;
+                            }
+                            if at == 1 {
+                                first.send(()).unwrap();
+                            }
+                        }
+                        (kept, removed)
+                    })
+                })
+                .collect();
+            for _ in 0..4 {
+                has_both.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50 + 70 * round));
+            kill(ours);
+            let all = programs.into_iter().map(|program| program.join().unwrap());
+            let (kept, removed): (Vec<_>, Vec<_>) = all.unzip();
+            (kept.concat(), removed.concat())
+        });
+        assert!(!kept.is_empty() && !removed.is_empty());
+        eprintln!(
+            "MEASURED {} files kept, {} removed",
+            kept.len(),
+            removed.len()
+        );
+
+        let copied = place.state().with_file_name("copied");
+        let copy = Command::new("cp")
+            .arg("-a")
+            .args([&place.state(), &copied])
+            .status();
+        assert!(copy.unwrap().success());
+        let ours = start(&place, &server);
+        for name in &kept {
+            let found = fs::read(mount.join(name)).unwrap();
+            assert_eq!(found, name.as_bytes(), "{name}");
+        }
+        for name in &removed {
+            assert!(!mount.join(name).exists(), "{name}");
+        }
+        for dir in lost(&place.state()) {
+            for (path, (bytes, _)) in contents(&dir) {
+                let named = kept.iter().any(|name| name.as_bytes() == bytes);
+                assert!(!named, "{} is set aside", path.display());
+            }
+        }
+        stop(ours);
+
+        // The default one serves only what is ignored after a kill.
+        let mut legacy = place.command_with_state(Which::Legacy, &server, &copied);
+        let legacy = place.start_command(Which::Legacy, &mut legacy);
+        for name in kept.iter().filter(|name| name.ends_with("o")) {
+            let found = fs::read(mount.join(name)).unwrap();
+            assert_eq!(found, name.as_bytes(), "{name}");
+        }
+        for name in &removed {
+            assert!(!mount.join(name).exists(), "{name}");
+        }
+        kill(legacy);
+    }
 }

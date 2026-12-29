@@ -229,6 +229,15 @@ visited. A crawler over a large tree would never give anything back.
   an inode when the kernel holds no reference to it, no handle is open, and
   its directory can make the same node again from the tree. A directory takes
   its listing along, after the last inode below it has gone.
+* **What was removed goes, too,** and its bytes with it, once the kernel has
+  forgotten it and the last handle is closed. Until then a program may still
+  open what it has just looked up. The bytes go only after the index has the
+  removal and is synced, so a crash never finds a record without its bytes. If
+  the disk refuses that, a later turn tries again.
+* **At a stop** the kernel gives no references back. Once the mount is gone for
+  certain, jjfsd deletes the bytes of everything that was removed. If the stop
+  is cut short, it deletes nothing, and the next start puts those bytes in
+  `lost-*`.
 * **What stays:** whatever memory alone knows: a file, directory or symlink
   that was changed, made or removed since the tree, and every directory above
   it. Each state names the entry it can be made from again, or nothing, and a
@@ -357,10 +366,11 @@ and gate access, drains in-flight changes and refuses new ones. Resolve
 outstanding writable loans before claiming that a switch stopped writes.
 
 The lock order is: workspace guard, `WriteGate` permit, inodes by ascending
-ID, the state of one node, then overlay, classifier, overlay index, and last
-the rule cell of a `.gitignore`. The code that both binaries share nests the
-last four in that order: the classifier writes the index under its own lock, so
-that both say the same. Never take one against it. The
+ID, the state of one node, then overlay, the classifier's lock for deleting
+bytes (`discarding`), classifier, overlay index, and last the rule cell of a
+`.gitignore`. The code that both binaries share nests the last five in that
+order: the classifier writes the index under its own lock, so that both say the
+same. Never take one against it. The
 [guard](../crates/jjfsd/src/core_backends/guard.rs) and the locks of node states
 exist today. Debug builds [check their
 order](../crates/jjfsd/src/core_backends/order.rs), and that no request holds

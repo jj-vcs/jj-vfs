@@ -60,8 +60,9 @@
 //!   that gives way to a tree entry leaves alone ([`Classifier::take_name`]). A
 //!   rename never moves a linked name, alone or inside a directory, to where it
 //!   would not stay ignored (`EXDEV`, see `jj_directory`).
-//! * Lock order: store lock, then this mutex, then a cell's. Index lines are
-//!   written under this mutex; rule bytes are read outside it.
+//! * Lock order: store lock, then `discarding`
+//!   ([`Classifier::hold_deletions`]), then this mutex, then a cell's. Index
+//!   lines are written under this mutex; rule bytes are read outside it.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -414,6 +415,8 @@ struct State {
     /// Bytes files of overlay files gone for good, waiting for the index on
     /// disk to drop their records (lines queued after a failed append).
     discards: Vec<PathBuf>,
+    #[cfg(feature = "test-hooks")]
+    before_delete: Option<Box<dyn FnOnce() + Send>>,
     /// How many live inodes use each bytes file (see
     /// [`Classifier::add_bytes_user`]).
     bytes_users: HashMap<PathBuf, usize>,
@@ -529,6 +532,8 @@ pub fn index_error(error: &io::Error) -> VfsError {
 /// The classifier of one workspace; see the module documentation.
 pub struct Classifier {
     state: Mutex<State>,
+    /// See [`Classifier::hold_deletions`].
+    discarding: Mutex<()>,
 }
 
 impl Default for Classifier {
@@ -565,6 +570,8 @@ impl Classifier {
                 examined: 0,
                 reported: BTreeMap::new(),
                 discards: Vec::new(),
+                #[cfg(feature = "test-hooks")]
+                before_delete: None,
                 bytes_users: HashMap::new(),
                 keep: HashSet::new(),
                 retained: BTreeMap::new(),
@@ -590,6 +597,7 @@ impl Classifier {
                 #[cfg(feature = "test-hooks")]
                 full_disk: false,
             }),
+            discarding: Mutex::new(()),
         }
     }
 
@@ -772,6 +780,7 @@ impl Classifier {
     /// the index on disk no longer records it: at once, or after the queued
     /// lines are written. Keeps a file a set-aside failed to move.
     pub fn discard_bytes(&self, path: PathBuf) {
+        let _alone = self.hold_deletions();
         let mut state = self.state();
         // Another inode still uses the same bytes file (a name restored after
         // a restart got an inode of its own while the old one, unlinked, is
@@ -791,7 +800,17 @@ impl Classifier {
             Self::release_retained(&mut state, name, None);
         }
         state.discards.push(path);
-        Self::settle_discards(&mut state);
+        let discards = Self::take_discards(&mut state);
+        #[cfg(feature = "test-hooks")]
+        let then = state.before_delete.take();
+        // Every change of a name needs the state, and a disk can take longer
+        // to delete a file than all the rest of such a change.
+        drop(state);
+        #[cfg(feature = "test-hooks")]
+        if let Some(then) = then {
+            then();
+        }
+        Self::delete(&discards);
     }
 
     /// Notes that one more inode uses the bytes file `path`, so that
@@ -927,10 +946,17 @@ impl Classifier {
 
     /// Deletes the waiting bytes files, if the index on disk is up to date.
     fn settle_discards(state: &mut State) {
+        Self::delete(&Self::take_discards(state));
+    }
+
+    /// Takes out the waiting bytes files to delete now: none while the index
+    /// on disk is not up to date.
+    fn take_discards(state: &mut State) -> Vec<PathBuf> {
         if state.discards.is_empty() || state.journal.as_ref().is_some_and(Journal::has_unwritten) {
-            return;
+            return Vec::new();
         }
-        for path in std::mem::take(&mut state.discards) {
+        let mut discards = std::mem::take(&mut state.discards);
+        discards.retain(|path| {
             // A record still names it (a further name of the file restored
             // after a restart, not linked yet): its bytes are that name's.
             let named = path
@@ -944,16 +970,23 @@ impl Classifier {
                 });
             if named {
                 tracing::debug!("keeping {}: a record still names it", path.display());
-                continue;
+                return false;
             }
-            if state.keep.contains(&path) {
+            if state.keep.contains(path) {
                 tracing::warn!(
                     "keeping {}: it could not be set aside into lost-",
                     path.display()
                 );
-                continue;
+                return false;
             }
-            match fs::remove_file(&path) {
+            true
+        });
+        discards
+    }
+
+    fn delete(discards: &[PathBuf]) {
+        for path in discards {
+            match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -961,6 +994,25 @@ impl Classifier {
                 }
             }
         }
+    }
+
+    /// Until the guard goes, [`Self::discard_bytes`] deletes nothing. For who
+    /// gives a bytes file its record back: between the look for a record and
+    /// the deletion, the file would be lost. Taken before `state`.
+    ///
+    /// It does not stop the deletion of a file that waits in `discards`: every
+    /// change that settles the index makes that, without this lock. So call
+    /// [`Self::cancel_discard`] too, before the file is back.
+    pub(crate) fn hold_deletions(&self) -> MutexGuard<'_, ()> {
+        self.discarding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The bytes file `path` comes back, so if it waits to be deleted, it does
+    /// not any more. Called while [`Self::hold_deletions`] is held.
+    pub(crate) fn cancel_discard(&self, path: &Path) {
+        self.state().discards.retain(|waiting| waiting != path);
     }
 
     /// Notes what a snapshot at `generation` reported: a file or symlink at
@@ -1252,6 +1304,30 @@ impl Classifier {
             Some(journal) => journal.sync(),
             None => Ok(()),
         }
+    }
+
+    /// The same, but nobody else waits for the disk meanwhile.
+    pub fn sync_index_apart(&self) -> io::Result<()> {
+        let unsynced = match &mut self.state().journal {
+            Some(journal) => journal.sync_later()?,
+            None => return Ok(()),
+        };
+        unsynced.sync()
+    }
+
+    /// Runs `then` where the next [`Self::sync_index_apart`] would wait.
+    #[cfg(feature = "test-hooks")]
+    pub fn before_index_sync(&self, then: Box<dyn FnOnce() -> io::Result<()> + Send>) {
+        if let Some(journal) = &mut self.state().journal {
+            journal.before_sync(then);
+        }
+    }
+
+    /// Runs `then` before the next deletion of the bytes of a file that is
+    /// gone for good.
+    #[cfg(feature = "test-hooks")]
+    pub fn before_delete(&self, then: Box<dyn FnOnce() + Send>) {
+        self.state().before_delete = Some(then);
     }
 
     /// How many times the index was synced so far.

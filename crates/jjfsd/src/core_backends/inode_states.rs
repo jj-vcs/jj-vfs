@@ -188,6 +188,15 @@ impl TreeNode {
 }
 
 impl Node {
+    /// Whether it has lost its last name.
+    pub(super) fn is_unlinked(&self) -> VfsResult<bool> {
+        match self {
+            Self::File(state) => state.is_unlinked(),
+            Self::Symlink(state) => state.is_unlinked(),
+            Self::Directory(state) => state.is_unlinked(),
+        }
+    }
+
     /// What the node can be made from again, as it is now. `None` if anything
     /// would be lost: the node must stay in memory then. The parent has to say
     /// that it has the same (see [`DirectoryState::makes`]).
@@ -327,6 +336,12 @@ impl InodeStates {
 
     pub(super) fn inode(&self, ino: InodeId) -> Option<Arc<Mutex<Inode>>> {
         self.store.get_inode(ino)
+    }
+
+    /// Takes the inode `ino`, which has no name any more, out of the store. For
+    /// the caller the same holds as for [`Self::evict`].
+    pub(super) fn remove(&self, ino: InodeId) {
+        drop(self.store.remove_inode(ino));
     }
 
     /// Takes the inode `ino` below `parent` out of the store. The caller has

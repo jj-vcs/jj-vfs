@@ -18,9 +18,9 @@
 //!   same directory or file. Sent from the callback that serves that request,
 //!   it waits for itself. So requests only record, and a thread of its own
 //!   sends.
-//! * What a request records is sent once the request is answered. Until then
-//!   the sender waits here, not in the kernel. It can still wait there for
-//!   another request.
+//! * What a request records is sent once the request is answered, also if
+//!   something had recorded the same before. Until then the sender waits here,
+//!   not in the kernel. It can still wait there for another request.
 //! * In the kernel no signal reaches the sender, not even the end of the
 //!   process. If that ends with a request unanswered for which the sender
 //!   waits, neither ever goes on. So a process that leaves a mount in use calls
@@ -29,13 +29,15 @@
 //!   kernel, so it is allowed under inode locks.
 //! * The queue holds each pending invalidation once, or once more after a new
 //!   wait for lookups, so a blocked sender costs memory for what changed, not
-//!   for how often.
+//!   for how often. The first in the queue, once it waits for answers, is
+//!   closed: a later request queues its own, or requests that overlap without
+//!   end could keep the first from ever being sent.
 
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry as MapEntry;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -73,7 +75,7 @@ impl Serving {
     /// another one now.
     pub(crate) fn answered(&self) {
         for (shared, number) in RECORDED.take() {
-            shared.queue().held.remove(&number);
+            shared.queue().let_go(number);
             shared.changed.notify_all();
         }
     }
@@ -165,13 +167,15 @@ struct Queue {
     /// was still in the kernel when the next one came.
     mounts: u64,
     pending: VecDeque<Invalidation>,
-    /// The numbers of those in `pending` whose request has no answer yet.
-    held: HashSet<u64>,
+    /// The numbers of those in `pending` that a request without an answer has
+    /// recorded, and how often such requests did.
+    held: HashMap<u64, usize>,
     /// How many senders are in the kernel: also those of earlier mounts.
     sending: usize,
     /// Nothing more is sent to this mount.
     ended: bool,
-    /// What is in `pending`, each with the number of its last delivery.
+    /// What is in `pending` and not closed, each with the number of its last
+    /// delivery.
     known: HashMap<Invalidation, u64>,
     /// The number of the last [`Invalidation::Lookups`].
     lookups: u64,
@@ -184,6 +188,34 @@ struct Queue {
     refused: Option<(u64, InodeId, VfsError)>,
 }
 
+impl Queue {
+    /// One record of `number` has its answer. Nothing to do if the mount of
+    /// that request is gone.
+    fn let_go(&mut self, number: u64) {
+        if let MapEntry::Occupied(mut records) = self.held.entry(number) {
+            *records.get_mut() -= 1;
+            if *records.get() == 0 {
+                records.remove();
+            }
+        }
+    }
+
+    /// Takes the next one to deliver. `None` if there is none, or if it waits
+    /// for an answer. It is closed in any case: what is recorded from now on
+    /// needs another one.
+    fn take_next(&mut self) -> Option<Invalidation> {
+        let number = self.delivered + 1;
+        let next = self.pending.front()?;
+        if self.known.get(next) == Some(&number) {
+            self.known.remove(next);
+        }
+        if self.held.contains_key(&number) {
+            return None;
+        }
+        self.pending.pop_front()
+    }
+}
+
 struct Shared {
     origin: OpOrigin,
     queue: Mutex<Queue>,
@@ -193,6 +225,14 @@ struct Shared {
 impl Shared {
     fn queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// If this thread serves a request, `number` waits for its answer.
+    fn hold(self: &Arc<Self>, queue: &mut Queue, number: u64) {
+        if SERVING.get() {
+            *queue.held.entry(number).or_default() += 1;
+            RECORDED.with_borrow_mut(|all| all.push((Arc::clone(self), number)));
+        }
     }
 }
 
@@ -375,8 +415,9 @@ impl Invalidator {
         }
         // Not enough if it comes before a wait for lookups.
         let is_wait = matches!(invalidation, Invalidation::Lookups(_));
-        let known = queue.known.get(&invalidation);
-        if known.is_some_and(|number| is_wait || *number >= queue.lookups) {
+        let known = queue.known.get(&invalidation).copied();
+        if let Some(number) = known.filter(|number| is_wait || *number >= queue.lookups) {
+            self.shared.hold(&mut queue, number);
             return;
         }
         queue.queued += 1;
@@ -384,10 +425,7 @@ impl Invalidator {
         if is_wait {
             queue.lookups = number;
         }
-        if SERVING.get() {
-            queue.held.insert(number);
-            RECORDED.with_borrow_mut(|all| all.push((Arc::clone(&self.shared), number)));
-        }
+        self.shared.hold(&mut queue, number);
         queue.known.insert(invalidation.clone(), number);
         queue.pending.push_back(invalidation);
         self.shared.changed.notify_all();
@@ -438,9 +476,7 @@ impl Invalidator {
             if ended(&queue) {
                 return;
             }
-            let is_held = queue.held.contains(&(queue.delivered + 1));
-            let next = (!is_held).then(|| queue.pending.pop_front()).flatten();
-            let Some(next) = next else {
+            let Some(next) = queue.take_next() else {
                 queue = self
                     .shared
                     .changed
@@ -448,10 +484,6 @@ impl Invalidator {
                     .unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            // A change from now on needs another invalidation.
-            if queue.known.get(&next) == Some(&(queue.delivered + 1)) {
-                queue.known.remove(&next);
-            }
             queue.sending += 1;
             drop(queue);
             let result = match &next {

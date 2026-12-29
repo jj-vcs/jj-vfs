@@ -123,6 +123,48 @@ fn the_walk_reports_what_changed_and_nothing_else() {
     assert!(dry.uploads.is_empty());
 }
 
+/// Most nodes are as in the base, and the walk passes over them. These differ
+/// from those only by what is in them.
+#[test]
+fn a_change_below_a_name_without_one_is_reported() {
+    let mut memory = Memory::new("*.o\n");
+    let read = Directory {
+        base: Some(at("read")),
+        ..Directory::default()
+    };
+    let read = memory.put(ROOT, "read", Node::Directory(read));
+    for dir in [ROOT, read] {
+        let local = JjSymlinkState::Local {
+            target: "there".to_owned(),
+            generation: 1,
+        };
+        memory.put(dir, "link", Node::Symlink(local));
+        let edited = memory.dirty_file("edited");
+        memory.put(dir, "file", edited);
+        memory.put(dir, "same", Memory::clean_file("same"));
+        memory.put(dir, "same.o", Memory::clean_file("same"));
+    }
+    // The rules ignore it, and no tree has it for certain: it goes, and so
+    // does what the base had there.
+    let untracked = memory.dirty_file("untracked");
+    let untracked = memory.put(read, "untracked.o", untracked);
+    let listing = memory.trees.get_mut(&tree("root")).unwrap();
+    listing.insert("read".to_owned(), Some(tree("read")));
+    memory.trees.insert(tree("read"), Default::default());
+    let found = snapshot(&mut memory);
+    assert_eq!(
+        reported(&found),
+        [
+            "file edited",
+            "link -> there",
+            "read/file edited",
+            "read/link -> there",
+            "read/untracked.o deleted",
+        ]
+    );
+    assert!(memory.overlay.classifier().is_ignored_node(untracked));
+}
+
 /// The rules ignore both files, and both came without anybody asking them (a
 /// rename, a rule that changed).
 #[test]

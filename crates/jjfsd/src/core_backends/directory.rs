@@ -100,8 +100,11 @@ use crate::nodes::DirectoryNode;
 use crate::overlay::Overlay;
 use crate::tree_pages::read_whole_tree;
 
+mod checkout;
 #[cfg(test)]
 mod tests;
+
+pub(super) use checkout::Placed;
 
 /// The handle of every directory: none keeps anything for one.
 pub(super) const DIRECTORY_HANDLE: FileHandle = FileHandle::new(0);
@@ -476,18 +479,20 @@ impl DirectoryState {
 
     /// Its entries; none if they are not in memory.
     pub(super) fn entries(&self) -> VfsResult<Vec<(OsString, INodeNo, FileType)>> {
+        self.each_child(|child| {
+            let name = OsString::from(&child.name);
+            (name, INodeNo::from(child.ino), child.kind)
+        })
+    }
+
+    /// The same without the names.
+    pub(super) fn child_nodes(&self) -> VfsResult<Vec<(INodeNo, FileType)>> {
+        self.each_child(|child| (INodeNo::from(child.ino), child.kind))
+    }
+
+    fn each_child<T>(&self, of: impl Fn(&Child) -> T) -> VfsResult<Vec<T>> {
         match &self.lock()?.listing {
-            Listing::Loaded(children) => Ok(children
-                .entries
-                .values()
-                .map(|child| {
-                    (
-                        OsString::from(&child.name),
-                        INodeNo::from(child.ino),
-                        child.kind,
-                    )
-                })
-                .collect()),
+            Listing::Loaded(children) => Ok(children.entries.values().map(of).collect()),
             Listing::Broken => Err(broken()),
             Listing::Cold | Listing::Failed(..) => Ok(Vec::new()),
         }
@@ -524,6 +529,11 @@ impl DirectoryState {
         };
         inner.table.record(name.to_owned(), change);
         Ok(())
+    }
+
+    /// `None` also if a panic left this broken, which whoever reads it hears.
+    pub(super) fn marker(&self) -> Option<InodeId> {
+        self.lock().ok()?.marker
     }
 
     /// Lists the inode `marker` as `.jj`, whatever the tree has there.
@@ -790,6 +800,15 @@ impl DirectoryState {
             && *mode == MODE
             && *times == recorded.map(Times::all);
         Ok(tree.clone().filter(|_| same))
+    }
+
+    /// The number that the listing has for `name`.
+    #[cfg(test)]
+    pub(super) fn number_of(&self, name: &str) -> VfsResult<Option<InodeId>> {
+        Ok(match &self.lock()?.listing {
+            Listing::Loaded(children) => children.get(OsStr::new(name)).map(|child| child.ino),
+            Listing::Cold | Listing::Failed(..) | Listing::Broken => None,
+        })
     }
 
     /// How many entries are in memory.

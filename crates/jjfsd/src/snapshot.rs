@@ -194,12 +194,16 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         let changes = self.nodes.changes(ino)?;
         let changes = changes.map_or_else(BTreeMap::new, |table| table.changes().clone());
         let entries = self.entries(ino)?;
-        let names: BTreeSet<&OsString> = entries.keys().chain(changes.keys()).collect();
+        let names: Vec<&OsString> = if changes.is_empty() {
+            entries.keys().collect()
+        } else {
+            let names: BTreeSet<_> = entries.keys().chain(changes.keys()).collect();
+            names.into_iter().collect()
+        };
         for name in names {
             if path.is_empty() && name == MARKER_NAME {
                 continue;
             }
-            let child_path = join_path(path, &name.to_string_lossy());
             let current = entries.get(name).copied();
             // Overlay directories are still walked: a dirty entry renamed into
             // one is not an overlay entry and must reach the snapshot.
@@ -231,11 +235,23 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
                             table.restamp(name, || overlay.take_generation());
                         }
                     } else {
+                        let child_path = join_path(path, &name.to_string_lossy());
                         self.push(child_path, ChangedEntryKind::Deleted);
                     }
                 }
                 continue;
             }
+            // Most of a large workspace: a file or symlink of the base, at its
+            // name. If it is not dirty, `demote` leaves it and `unchanged`
+            // reports nothing, so it need not be looked up again for them.
+            if let Some((child, kind)) = current
+                && kind != FileType::Directory
+                && !changes.contains_key(name)
+                && !self.nodes.is_dirty(child, kind)?
+            {
+                continue;
+            }
+            let child_path = join_path(path, &name.to_string_lossy());
             if let Some((child, kind)) = current
                 && kind != FileType::Directory
                 && self.nodes.is_known(child)

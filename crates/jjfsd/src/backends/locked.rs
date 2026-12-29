@@ -55,6 +55,8 @@ use super::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
+use crate::checkout::TreeEntries;
+use crate::checkout::kind_of;
 use crate::classify::clean_reader;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
@@ -323,10 +325,13 @@ impl MergeNodes for LockedNodes<'_, '_, '_> {
         &mut self,
         ino: INodeNo,
         base: Option<JjNotHydrated>,
-        base_kinds: BTreeMap<OsString, FileType>,
+        entries: &TreeEntries,
         changes: BTreeMap<OsString, EntryChange>,
     ) -> VfsResult<Vec<(OsString, INodeNo)>> {
-        Ok(self.merged(ino)?.rebase(base, base_kinds, changes))
+        let kinds = entries.iter();
+        let kinds = kinds.map(|(name, entry)| (name.into(), kind_of(entry)));
+        let kinds = kinds.collect();
+        Ok(self.merged(ino)?.rebase(base, kinds, changes))
     }
 
     fn settle_times(

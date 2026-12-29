@@ -2293,6 +2293,7 @@ dependencies = [
  "clap",
  "core_vfs",
  "core_vfs_reimpl",
+ "foldhash 0.2.0",
  "fuser",
  "futures",
  "getrandom 0.4.3",

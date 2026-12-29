@@ -23,6 +23,7 @@ use std::collections::HashSet;
 
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs_reimpl::types::INodeNo;
+use jjfsd::backends::jj_directory::JjNotHydrated;
 use jjfsd::cas::FileId;
 use jjfsd::cas::TreeEntryKind;
 use jjfsd::cas::TreeId;
@@ -189,6 +190,69 @@ fn a_checkout_takes_the_new_tree_and_keeps_what_changed_since_the_snapshot() {
     assert_eq!(numbers.map(|name| memory.child(ROOT, name)), before);
     // What was never read needs no tree.
     assert_eq!(trees.missed, [""; 0]);
+}
+
+/// Both directories have the tree that they have in the new root, and only one
+/// is as in it.
+#[test]
+fn a_directory_without_changes_is_looked_through_once() {
+    let mut memory = Memory::new("");
+    let mut read = |parent, path: &str| {
+        let (_, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let base = JjNotHydrated {
+            origin_path: path.to_owned(),
+            tree_id: tree(name),
+        };
+        let directory = Directory {
+            base: Some(base),
+            ..Directory::default()
+        };
+        let ino = memory.put(parent, name, Node::Directory(directory));
+        memory.put(ino, "file", Memory::clean_file("file"));
+        ino
+    };
+    let still = read(ROOT, "still");
+    let below = read(still, "still/below");
+    let touched = read(ROOT, "touched");
+    let deep = read(touched, "touched/deep");
+    let committed = memory.dirty_file("committed");
+    memory.put(deep, "committed", committed);
+    let keep = memory.overlay.current_generation();
+    let later = memory.dirty_file("later");
+    memory.put(deep, "later", later);
+
+    let mut trees = Trees::default();
+    trees.add(
+        "target",
+        &[
+            ("still", directory("still")),
+            ("touched", directory("touched")),
+        ],
+    );
+    let deep_tree = ("deep", directory("deep"));
+    trees.add("touched", &[("file", file("file")), deep_tree]);
+    let names = ["committed", "file", "later"];
+    trees.add("deep", &names.map(|name| (name, file(name))));
+    let (overlay, paths) = (memory.overlay.clone(), HashSet::new());
+    let mut merge = Merge::new(&mut memory, &mut trees, &overlay, keep, &paths);
+    assert!(merge.prepare(&tree("target")).unwrap());
+    merge.publish(&tree("target"), HashMap::new()).unwrap();
+    drop(merge);
+    // Once for changes, and once for what could not be read.
+    for dir in [still, below] {
+        let listed = memory.listed.iter().filter(|listed| **listed == dir);
+        assert_eq!(listed.count(), 2);
+    }
+    assert_eq!(
+        shown(&mut memory, touched, ""),
+        [
+            "deep/",
+            "deep/committed committed",
+            "deep/file file",
+            "deep/later changed: later",
+            "file file",
+        ]
+    );
 }
 
 #[test]

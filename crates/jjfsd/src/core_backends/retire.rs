@@ -49,6 +49,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -186,7 +187,7 @@ impl Uses {
 
 /// A map keeps the room it once needed. Frees most of it once few entries are
 /// left, seldom enough to cost nothing.
-pub(super) fn give_back_room<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+pub(super) fn give_back_room<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, S>) {
     if map.capacity() > 1024 && map.len() < map.capacity() / 8 {
         map.shrink_to(map.len() * 2);
     }
@@ -393,15 +394,18 @@ impl Workspace {
     }
 
     /// Lets go of what lost its last name without a request of the kernel for
-    /// it, as in a checkout or a snapshot. All else is queued by the end of its
-    /// last use, and so is what somebody still uses.
+    /// it, as in a checkout or a snapshot, and of what those have made for
+    /// themselves. All else is queued by the end of its last use, and so is
+    /// what somebody still uses.
     pub(super) fn retire_removed(self: &Arc<Self>) {
         let Some(overlay) = self.states.overlay() else {
             return;
         };
-        for ino in overlay.orphans() {
-            if !self.uses.is_used(ino.into()) {
-                self.unused(ino.into());
+        let made = std::mem::take(&mut *self.states.made_unasked());
+        let removed = overlay.orphans().into_iter().map(InodeId::from);
+        for ino in removed.chain(made) {
+            if !self.uses.is_used(ino) {
+                self.unused(ino);
             }
         }
     }
@@ -512,7 +516,7 @@ impl Workspace {
         else {
             return Ok(());
         };
-        if !above.makes(ino, &tree)? {
+        if !above.makes(ino, &tree)? || self.states.lacks_time(&tree) {
             return Ok(());
         }
         let number = self.states.evict(ino, parent)?;

@@ -53,6 +53,7 @@ use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
+use crate::checkout::TreeEntries;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
 use crate::name_rules::EntryChange;
@@ -85,6 +86,12 @@ pub trait Nodes {
     /// memory.
     fn children(&mut self, ino: INodeNo) -> VfsResult<Vec<(OsString, INodeNo, FileType)>>;
 
+    /// The same without the names, for whoever needs none.
+    fn child_nodes(&mut self, ino: INodeNo) -> VfsResult<Vec<(INodeNo, FileType)>> {
+        let children = self.children(ino)?.into_iter();
+        Ok(children.map(|(_, ino, kind)| (ino, kind)).collect())
+    }
+
     /// The recorded changes of the directory `ino`.
     fn changes(&mut self, ino: INodeNo) -> VfsResult<Option<impl DerefMut<Target = ChangeTable>>>;
 
@@ -96,6 +103,23 @@ pub trait Nodes {
         &mut self,
         ino: INodeNo,
     ) -> VfsResult<Option<impl DerefMut<Target = JjSymlinkState>>>;
+
+    /// Whether the file or symlink `ino`, which its directory has as `kind`,
+    /// has bytes or a target of its own. Not if the store does not have it:
+    /// nobody has changed it then. Fails as [`Self::file`] does.
+    fn is_dirty(&mut self, ino: INodeNo, kind: FileType) -> VfsResult<bool> {
+        if !self.is_known(ino) {
+            return Ok(false);
+        }
+        Ok(match kind {
+            FileType::RegularFile => self.file(ino)?.is_some_and(|file| file.is_dirty()),
+            FileType::Symlink => {
+                let symlink = self.symlink(ino)?;
+                symlink.is_some_and(|symlink| symlink.is_dirty())
+            }
+            _ => false,
+        })
+    }
 
     /// Reads the target of the symlink `ino` if the tree did not inline it.
     fn load_target(&mut self, ino: INodeNo) -> VfsResult<()>;
@@ -180,14 +204,14 @@ pub trait MergeNodes: Nodes {
     /// See [`ChangeTable::capture_base`], unless that is done already.
     fn capture_base(&mut self, ino: INodeNo) -> VfsResult<()>;
 
-    /// Gives the merged directory `ino` its new base and its changes against
-    /// that. Returns the names of overlay entries that gave way to the tree's
-    /// entry, each with the inode it named.
+    /// Gives the merged directory `ino` its new base, a tree with `entries`,
+    /// and its changes against that. Returns the names of overlay entries that
+    /// gave way to the tree's entry, each with the inode it named.
     fn rebase(
         &mut self,
         ino: INodeNo,
         base: Option<JjNotHydrated>,
-        base_kinds: BTreeMap<OsString, FileType>,
+        entries: &TreeEntries,
         changes: BTreeMap<OsString, EntryChange>,
     ) -> VfsResult<Vec<(OsString, INodeNo)>>;
 

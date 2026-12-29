@@ -83,7 +83,7 @@ impl Files {
         let (signal, announced) = DirtySignal::new();
         let overlay = Overlay::new(state.path(), TreeId::new(vec![1]), signal).unwrap();
         let overlay = Arc::new(overlay);
-        let f = changed_fixture_by(clock, &overlay, |_| Vec::new());
+        let f = changed_fixture_by(clock, &overlay, None, |_| Vec::new());
         let ten = b"0123456789";
         let files = [
             f.tree_file(TOLD, ten, true),
@@ -1139,6 +1139,24 @@ fn a_slow_fsync_holds_up_nobody() {
     soon(&start(sync)).unwrap();
     assert!(during.load(Ordering::SeqCst));
     assert_eq!(flushes(&files), (1, 1));
+}
+
+/// A checkout ends the requests that hold it up. One for the size must not ask
+/// again, for that would hold it up as long.
+#[test]
+fn a_getattr_that_a_checkout_ends_does_not_ask_again() {
+    let files = Files::new();
+    let ino = files.ino(UNTOLD);
+    let hold = files.f.daemon.hold(|rpc, _| rpc == Rpc::StatFile);
+    let attr = start(pending(files.f.workspace.getattr(&files.f.op, ino)));
+    hold.wait_for(1);
+    let ended = files.f.states.file(ino).unwrap().end_waits().unwrap();
+    assert_eq!(ended.as_deref(), Some(UNTOLD));
+    assert_eq!(soon(&attr).unwrap_err().errno(), libc::EIO);
+    // Who comes after that asks.
+    files.f.daemon.nothing_held();
+    let attr = files.f.workspace.getattr(&files.f.op, ino).wait();
+    assert_eq!(attr.unwrap().attr.size, 10);
 }
 
 /// What cannot be flushed is an error of this fsync. A later one tries again.

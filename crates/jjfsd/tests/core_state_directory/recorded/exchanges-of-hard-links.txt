@@ -1,0 +1,34 @@
+# target/top.o <-> target/secret: 0
+- "target/secret" RegularFile 600 1 "for me", ignored
+- "target/top.o" RegularFile 644 3 "top", ignored
++ "target/secret" RegularFile 644 3 "top", ignored
++ "target/top.o" RegularFile 600 1 "for me", ignored
+after a crash:
+# target/top.o <-> target/debug/top-again.o: 0
+after a crash:
+# target/top.o <-> a.txt: 18
+after a crash:
+# a.txt <-> target/top.o: 18
+after a crash:
+# target/debug <-> target/secret: 0
+- "target/debug" Directory 755 1 "", ignored
+- "target/debug/app.o" RegularFile 644 1 "object code", ignored
+- "target/debug/deep" Directory 755 1 "", ignored
+- "target/debug/deep/x.o" RegularFile 644 1 "deep", ignored
+- "target/debug/top-again.o" RegularFile 644 3 "top", ignored
+- "target/secret" RegularFile 600 1 "for me", ignored
++ "target/debug" RegularFile 600 1 "for me", ignored
++ "target/secret" Directory 755 1 "", ignored
++ "target/secret/app.o" RegularFile 644 1 "object code", ignored
++ "target/secret/deep" Directory 755 1 "", ignored
++ "target/secret/deep/x.o" RegularFile 644 1 "deep", ignored
++ "target/secret/top-again.o" RegularFile 644 3 "top", ignored
+after a crash:
+# target/debug <-> src: 18
+after a crash:
+# src/deep/top.env <-> target/secret: 0
+- "src/deep/top.env" RegularFile 644 3 "top", ignored
+- "target/secret" RegularFile 600 1 "for me", ignored
++ "src/deep/top.env" RegularFile 600 1 "for me", ignored
++ "target/secret" RegularFile 644 3 "top", ignored
+after a crash:

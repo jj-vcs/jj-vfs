@@ -489,3 +489,48 @@ pub fn end_with(left: Left, which: Which, place: &Place, server: &Server, jjfsd:
         Which::Legacy => end_default(jjfsd),
     }
 }
+
+/// Compares both answers with the recording `name`, see [`crate::recorded`].
+#[track_caller]
+pub fn both_as_recorded(name: &str, default: &str, ours: &str) {
+    crate::recorded::both_as_recorded("tests/mount/recorded", name, default, ours);
+}
+
+/// What each attempt gave: its errno, or 0.
+pub fn answers(results: &[(impl std::fmt::Display, i32)]) -> String {
+    let results = results.iter();
+    let lines = results.map(|(what, errno)| format!("{what}: {errno}\n"));
+    lines.collect()
+}
+
+/// Bytes as the recordings have them. No two contents look alike: the quotes
+/// leave no single backslash before a parenthesis or an `x`.
+pub fn quoted(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for chunk in bytes.utf8_chunks() {
+        let valid = format!("{:?}", chunk.valid());
+        text += &valid[1..valid.len() - 1];
+        for byte in chunk.invalid() {
+            text += &format!("\\x{byte:02x}");
+        }
+    }
+    let text = text.replace("(1000 zeros)", "\\(1000 zeros)");
+    format!("\"{}\"", text.replace(&"\\0".repeat(1000), "(1000 zeros)"))
+}
+
+#[test]
+fn different_bytes_are_quoted_differently() {
+    let contents: [&[u8]; 9] = [
+        &[0; 1000],
+        b"(1000 zeros)",
+        b"\\(1000 zeros)",
+        b"\xff",
+        b"\xfe",
+        "\u{fffd}".as_bytes(),
+        b"\\xff",
+        b"\0",
+        b"\\0",
+    ];
+    let quoted: std::collections::BTreeSet<_> = contents.iter().map(|it| quoted(it)).collect();
+    assert_eq!(quoted.len(), contents.len(), "{quoted:?}");
+}

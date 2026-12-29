@@ -936,29 +936,40 @@ impl LocalFile {
         changes: LocalChanges,
         fetch: Fetch<'_>,
     ) -> VfsResult<Option<BackendAttr>> {
-        // An overlay file's mode is kept in the index for a restart: the line
-        // is written first, and a chmod whose line cannot be written is
-        // refused, changing nothing.
-        let recorded = match (changes.perm, self.overlay_ino, overlay) {
-            (Some(perm), Some(ino), Some(overlay)) if self.is_overlay(overlay) => {
-                overlay
-                    .classifier()
-                    .record_perm(ino, perm & 0o7777)
-                    .map_err(|error| crate::classify::index_error(&error))?;
-                Some((ino, overlay))
-            }
-            _ => None,
+        let recorded = match (changes.perm, overlay) {
+            (Some(perm), Some(overlay)) => self.record_overlay_perm(overlay, perm)?,
+            _ => false,
         };
-        let result = self.setattr_apply(clock, overlay, changes, fetch);
-        if result.is_err()
-            && let Some((ino, overlay)) = recorded
-        {
-            overlay.classifier().unrecord_perm(ino);
+        let result = self.setattr_recorded(clock, overlay, changes, fetch);
+        if let Some(overlay) = overlay.filter(|_| recorded && result.is_err()) {
+            self.unrecord_overlay_perm(overlay);
         }
         result
     }
 
-    fn setattr_apply(
+    /// Writes the mode `perm` of an overlay file into the index, which keeps it
+    /// for a restart, at each of its names. That comes before the change: a
+    /// chmod whose line cannot be written is refused, changing nothing. Returns
+    /// whether it is an overlay file.
+    pub(crate) fn record_overlay_perm(&self, overlay: &Overlay, perm: u16) -> VfsResult<bool> {
+        let Some(ino) = self.overlay_ino.filter(|_| self.is_overlay(overlay)) else {
+            return Ok(false);
+        };
+        let recorded = overlay.classifier().record_perm(ino, perm & 0o7777);
+        recorded.map_err(|error| crate::classify::index_error(&error))?;
+        Ok(true)
+    }
+
+    /// Takes back what [`Self::record_overlay_perm`] wrote.
+    pub(crate) fn unrecord_overlay_perm(&self, overlay: &Overlay) {
+        if let Some(ino) = self.overlay_ino {
+            overlay.classifier().unrecord_perm(ino);
+        }
+    }
+
+    /// [`Self::setattr`], once a new mode of an overlay file is in the index
+    /// (see [`Self::record_overlay_perm`]).
+    pub(crate) fn setattr_recorded(
         &mut self,
         clock: &dyn Clock,
         overlay: Option<&Overlay>,

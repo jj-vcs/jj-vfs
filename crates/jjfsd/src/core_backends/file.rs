@@ -1192,9 +1192,13 @@ impl FileBackend for FileBinding {
         };
         // The mode to put back into the record if the rest fails.
         let mut mode_was = None;
+        let mut is_ignored = false;
         if inner.file.is_dirty() {
-            if let Some(perm) = perm.filter(|_| !inner.file.is_overlay(&overlay)) {
-                mode_was = Some(self.record_mode(&inner, &overlay, perm)?);
+            if let Some(perm) = perm {
+                is_ignored = inner.file.record_overlay_perm(&overlay, perm)?;
+                if !is_ignored {
+                    mode_was = Some(self.record_mode(&inner, &overlay, perm)?);
+                }
             }
         } else if inner.file.size.is_none() && size != Some(0) {
             return Err(self.lacks(Missing::Size, &inner));
@@ -1211,7 +1215,8 @@ impl FileBackend for FileBinding {
             }
             mode_was = perm.and(before);
         }
-        // The size first: only that can fail, and then nothing else may change.
+        // The size first: the mode is in the index already, so only that can
+        // fail, and then nothing else may change.
         let sized = match changes.size.take() {
             Some(_) => {
                 let changes = LocalChanges {
@@ -1219,14 +1224,21 @@ impl FileBackend for FileBinding {
                     ..Default::default()
                 };
                 let fetch = &mut nothing_to_fetch;
-                inner.file.setattr(clock, Some(&overlay), changes, fetch)
+                inner
+                    .file
+                    .setattr_recorded(clock, Some(&overlay), changes, fetch)
             }
             None => Ok(None),
         };
         let changed = sized.and_then(|_| {
             let fetch = &mut nothing_to_fetch;
-            inner.file.setattr(clock, Some(&overlay), changes, fetch)
+            inner
+                .file
+                .setattr_recorded(clock, Some(&overlay), changes, fetch)
         });
+        if changed.is_err() && is_ignored {
+            inner.file.unrecord_overlay_perm(&overlay);
+        }
         if changed.is_err()
             && let Some(mode) = mode_was
             && let Err(error) = self.record_mode(&inner, &overlay, mode)

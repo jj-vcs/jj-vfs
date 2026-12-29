@@ -89,7 +89,7 @@ fn both_binaries_take_the_same_options() {
 fn the_help_is_about_this_binary() {
     let text = help(Which::CoreVfs);
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for wrong in ["staging", "lost-", "by default on Linux"] {
+    for wrong in ["staging", "lost-", "by default on Linux", "Changes nothing"] {
         assert!(!words.contains(wrong), "{wrong}: {text}");
     }
     for right in [
@@ -97,7 +97,8 @@ fn the_help_is_about_this_binary() {
         "shows new and edited files again",
         "for reading only",
         "take none of them",
-        "Changes nothing",
+        "Turns FUSE passthrough off, so that jjfsd serves the reads and writes of ignored files",
+        "Without this option it is on wherever the kernel allows it",
     ] {
         assert!(words.contains(right), "{right}: {text}");
     }

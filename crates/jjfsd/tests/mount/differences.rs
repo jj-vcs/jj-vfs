@@ -34,6 +34,9 @@ use rustix::fs::StatxFlags;
 use crate::checkouts::checkout;
 use crate::checkouts::start_which;
 use crate::fixture::workspace_tree;
+use crate::lent::is_lent;
+use crate::lent::lending;
+use crate::lent::may_lend;
 use crate::snapshots::attached;
 use crate::snapshots::snapshot;
 use crate::state_directory::lost_bytes;
@@ -281,15 +284,43 @@ fn a_restart_moves_only_the_ctime_of_a_file_renamed_to_an_ignored_name() {
 /// The same on both. The upload reads the bytes through a further link to them.
 #[test]
 fn each_snapshot_moves_the_ctime_and_atime_of_a_file_that_is_no_longer_ignored() {
+    if can_mount() {
+        snapshots_of_a_file_that_is_no_longer_ignored_move("off", [false, true, true]);
+    }
+}
+
+/// Nor its modification time, the same on both.
+#[test]
+fn no_snapshot_moves_the_ctime_and_atime_of_such_a_file_that_was_lent() {
     if !can_mount() {
         return;
     }
+    if !may_lend() {
+        eprintln!("the kernel allows no passthrough here; nothing to check");
+        return;
+    }
+    snapshots_of_a_file_that_is_no_longer_ignored_move("on", [false; 3]);
+}
+
+/// Whether each snapshot moves the times of modification, change and access.
+/// `passthrough` is what both are told about it. With `on` the kernel has to
+/// allow it.
+fn snapshots_of_a_file_that_is_no_longer_ignored_move(passthrough: &str, expected: [bool; 3]) {
     for which in BOTH {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let mut command = match which {
+            Which::Legacy => place.command(which, &server),
+            Which::CoreVfs => lending(&place, &server),
+        };
+        command.env("JJFSD_PASSTHROUGH", passthrough);
+        let jjfsd = place.start_command(which, &mut command);
         let mut session = attached(&mut server);
         let at = |name: &str| place.mount().join(name);
+        if passthrough == "on" {
+            fs::write(at("probe.env"), [b'p'; 4096]).unwrap();
+            assert!(is_lent(&jjfsd, &at("probe.env")), "{which:?}");
+        }
         fs::write(at("a.env"), "text").unwrap();
         let shown = || {
             let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_FORCE_SYNC;
@@ -297,11 +328,7 @@ fn each_snapshot_moves_the_ctime_and_atime_of_a_file_that_is_no_longer_ignored()
             [it.stx_mtime, it.stx_ctime, it.stx_atime].map(|time| (time.tv_sec, time.tv_nsec))
         };
         let mut last = shown();
-        for (is_ignored, moves) in [
-            (true, [false; 3]),
-            (false, [false, true, true]),
-            (false, [false, true, true]),
-        ] {
+        for (is_ignored, moves) in [(true, [false; 3]), (false, expected), (false, expected)] {
             if !is_ignored && at(".gitignore").exists() {
                 fs::remove_file(at(".gitignore")).unwrap();
                 assert_eq!(shown(), last, "{which:?}");

@@ -17,19 +17,27 @@
 //! afterwards, or the program hears of the error.
 
 use std::fs;
+use std::fs::File;
 use std::io::BufRead as _;
 use std::io::BufReader;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::path::Path;
 use std::process::Child;
 use std::process::ChildStdin;
-use std::process::ChildStdout;
 use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
+use std::sync::mpsc;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
+use std::time::Instant;
 
 use jjfsd::cas_grpc::CALL_TIMEOUT;
+use rustix::process::Pid;
 
 use crate::checkouts::checkout;
 use crate::checkouts::start_which;
@@ -47,6 +55,8 @@ use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
+use crate::subject::connection_file;
+use crate::subject::freeze;
 use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
@@ -56,11 +66,16 @@ use crate::writing::kill;
 /// Maps the file `$1`, reads its first byte, and does what each line says.
 /// Python, as a mapping needs `unsafe` here.
 const PROGRAM: &str = r#"
-import mmap, sys
+import mmap, os, sys
 f = open(sys.argv[1], "r+b")
 m = mmap.mmap(f.fileno(), 0)
 f.close()
 m[0]
+if sys.argv[2:] == ["alone"]:
+    # `mmap` keeps a descriptor of its own.
+    fds = ["/proc/self/fd/" + fd for fd in os.listdir("/proc/self/fd")]
+    [fd] = [fd for fd in fds if os.path.lexists(fd) and os.readlink(fd) == sys.argv[1]]
+    os.close(int(os.path.basename(fd)))
 print("mapped", flush=True)
 for line in sys.stdin:
     order, _, data = line.rstrip("\n").partition(" ")
@@ -77,53 +92,171 @@ for line in sys.stdin:
         print("error", error.errno, flush=True)
 "#;
 
-struct Mapping {
+/// How long the program gets for an answer. Nothing here takes this long.
+const ANSWER: Duration = Duration::from_secs(120);
+
+/// How long it gets to end.
+const END: Duration = Duration::from_secs(10);
+
+pub struct Mapping {
     program: Child,
     orders: ChildStdin,
-    answers: BufReader<ChildStdout>,
+    answers: Receiver<String>,
+    patience: Duration,
+    /// Of the connection of the mount that the file is on.
+    abort: Option<File>,
+    /// It gave no answer in time.
+    is_stuck: bool,
 }
 
 impl Mapping {
-    fn new(path: &Path) -> Self {
+    pub fn new(path: &Path) -> Self {
+        Self::with(path, &[])
+    }
+
+    /// One that no open handle belongs to any more.
+    pub fn alone(path: &Path) -> Self {
+        Self::with(path, &["alone"])
+    }
+
+    fn with(path: &Path, options: &[&str]) -> Self {
         let mut program = Command::new("python3")
             .args(["-c", PROGRAM])
             .arg(path)
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .expect("the tests need python3");
         let orders = program.stdin.take().unwrap();
-        let answers = BufReader::new(program.stdout.take().unwrap());
+        let output = BufReader::new(program.stdout.take().unwrap());
+        // On a thread, as a read of a pipe has no deadline.
+        let (said, answers) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                if said.send(line).is_err() {
+                    return;
+                }
+            }
+        });
         let mut mapping = Self {
             program,
             orders,
             answers,
+            patience: ANSWER,
+            abort: abort_of(path),
+            is_stuck: false,
         };
         assert_eq!(mapping.heard(), "mapped");
         mapping
     }
 
     fn heard(&mut self) -> String {
-        let mut line = String::new();
-        self.answers.read_line(&mut line).unwrap();
-        line.trim_end().to_owned()
+        match self.answers.recv_timeout(self.patience) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                self.is_stuck = true;
+                panic!("the program with the mapping gives no answer");
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("the program with the mapping is gone"),
+        }
     }
 
-    fn ask(&mut self, order: &str) -> String {
+    pub fn ask(&mut self, order: &str) -> String {
         writeln!(self.orders, "{order}").unwrap();
         self.heard()
     }
 
-    fn store(&mut self, data: &str) {
+    pub fn store(&mut self, data: &str) {
         assert_eq!(self.ask(&format!("store {data}")), "stored");
     }
 }
 
+impl Mapping {
+    fn abort_the_connection(&mut self) {
+        if let Some(abort) = &mut self.abort {
+            let _ = abort.write_all(b"1");
+        }
+    }
+
+    /// Whether it has ended by the end of [`END`].
+    fn is_reaped(&mut self) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < END {
+            if !matches!(self.program.try_wait(), Ok(None)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+}
+
+/// To abort the connection of the mount that `path` is on. A file system of a
+/// disk can have the number of somebody else's connection, so it has none. Nor
+/// is there one where this may not be written.
+fn abort_of(path: &Path) -> Option<File> {
+    let device = fs::metadata(path).ok()?.dev();
+    let is_on_a_disk = rustix::fs::major(device) != 0;
+    let mut options = File::options();
+    let abort = || options.write(true).open(connection_file(path, "abort"));
+    (!is_on_a_disk).then(abort)?.ok()
+}
+
+/// A program that waits for an answer of jjfsd ends only once it has that, not
+/// even if it is killed. So if it is stuck, the mount goes first.
 impl Drop for Mapping {
     fn drop(&mut self) {
+        if self.is_stuck {
+            self.abort_the_connection();
+        }
         let _ = self.program.kill();
-        let _ = self.program.wait();
+        if !self.is_reaped() {
+            self.abort_the_connection();
+            if !self.is_reaped() {
+                eprintln!("the program {} does not end", self.program.id());
+            }
+        }
     }
+}
+
+/// Neither if the program stands still, nor if it waits for a jjfsd that does.
+#[test]
+fn a_mapping_without_an_answer_holds_no_test_up() {
+    let gives_up = |mut mapping: Mapping, order: &str| {
+        let start = Instant::now();
+        mapping.patience = Duration::from_millis(500);
+        let asked = catch_unwind(AssertUnwindSafe(|| mapping.ask(order)));
+        assert!(asked.is_err(), "{asked:?}");
+        let id = mapping.program.id();
+        drop(mapping);
+        assert!(!Path::new(&format!("/proc/{id}")).exists(), "it is reaped");
+        assert!(start.elapsed() < END, "{:?}", start.elapsed());
+    };
+    let pid = |id: u32| Pid::from_raw(id.try_into().unwrap()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, "content").unwrap();
+    let mapping = Mapping::new(&path);
+    freeze(pid(mapping.program.id()));
+    gives_up(mapping, "read 1");
+
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let ours = start(&place, &server);
+    let mut mapping = Mapping::new(&place.mount().join("a.txt"));
+    if mapping.abort.is_none() {
+        eprintln!("this process may abort no connection; nothing to check");
+        return;
+    }
+    mapping.store("KEPT");
+    freeze(pid(ours.id()));
+    gives_up(mapping, "sync");
+    kill(ours);
 }
 
 #[test]

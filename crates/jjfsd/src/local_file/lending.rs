@@ -49,6 +49,7 @@ pub(super) struct Offers {
     count: usize,
     /// What the file was like before, to put back if none is used.
     lent: bool,
+    mapped: bool,
     unwritten: bool,
     /// The first offer made the (empty) data file of a file never written.
     created: bool,
@@ -57,8 +58,12 @@ pub(super) struct Offers {
 impl LocalFile {
     /// The data file of an overlay file that is no rule file, for one open or
     /// create, or `None` if jjfsd must serve that itself. For every open the
-    /// same one, until [`Self::end_loan`].
-    pub fn lend(&mut self, clock: &dyn Clock, overlay: &Overlay) -> Option<fs::File> {
+    /// same one, until [`Self::end_loan`]. `maps` says that the program can
+    /// store through a mapping: it opens the file for reading and writing.
+    ///
+    /// While the kernel has the file, it serves this open as well, also with
+    /// `None`. So what `maps` says is noted either way.
+    pub fn lend(&mut self, clock: &dyn Clock, overlay: &Overlay, maps: bool) -> Option<fs::File> {
         if !self.is_overlay(overlay) {
             return None;
         }
@@ -78,8 +83,11 @@ impl LocalFile {
                 Ok(()) => overlay.note_offer_declined(),
             }
             self.withdraw_offer(overlay);
+            // Still lent: this open joins the others.
+            self.mapped |= maps && self.is_lent_now();
             return None;
         };
+        self.mapped |= maps;
         Some(file)
     }
 
@@ -124,6 +132,7 @@ impl LocalFile {
         self.offers = Some(Box::new(Offers {
             count: 0,
             lent: self.lent,
+            mapped: self.mapped,
             unwritten: self.local.unwritten,
             created,
         }));
@@ -157,6 +166,7 @@ impl LocalFile {
         };
         if let Some(before) = offers {
             self.lent = before.lent;
+            self.mapped = before.mapped;
             self.local.unwritten = before.unwritten;
             if before.created
                 && held.metadata().is_ok_and(|metadata| metadata.len() == 0)
@@ -175,7 +185,16 @@ impl LocalFile {
     /// instead of being deleted.
     pub fn may_be_mapped(&mut self, aside: crate::overlay::LostDir, lent: bool) {
         self.lent = lent;
+        self.mapped = lent;
         self.aside = Some(Box::new(aside));
+    }
+
+    /// Whether a program may change the bytes and times of the file without
+    /// jjfsd or the kernel's FUSE side hearing of it: it may have mapped the
+    /// file while that was lent, and the mapping outlives the handle, and jjfsd
+    /// as well: see [`Self::may_be_mapped`].
+    pub fn changes_unseen(&self) -> bool {
+        self.lent && self.mapped
     }
 
     /// The last handle is released: nothing writes through a handle behind

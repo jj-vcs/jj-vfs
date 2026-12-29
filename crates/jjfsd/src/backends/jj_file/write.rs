@@ -309,7 +309,8 @@ impl JjFile {
     /// See [`LocalFile::lend`].
     pub(super) fn offer_backing_file(&mut self, context: &FsContext<'_>) -> Option<BackingFile> {
         let overlay = overlay(context).ok()?;
-        let file = self.file.lend(context.clock, &overlay)?;
+        // Nobody asks here whether it may be mapped.
+        let file = self.file.lend(context.clock, &overlay, false)?;
         Some(BackingFile {
             file,
             scope: BackingScope::Overlay,

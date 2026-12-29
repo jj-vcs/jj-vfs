@@ -328,6 +328,39 @@ fn the_bytes_of_a_file_that_was_never_lent_are_deleted_by_a_checkout() {
     }
 }
 
+/// Its bytes went to `lost-*`, where a mapping still writes to them. The file
+/// has those of the commit then.
+#[test]
+fn a_lent_file_that_a_checkout_retires_is_not_mapped_any_more() {
+    let m = with_rules("*.o\n");
+    m.write("a.o", b"v1");
+    let (ino, fh, _) = lend(&m, "a.o");
+    m.fs.release(owner(), ino, fh).unwrap();
+    assert!(m.fs.changes_unseen(ino));
+    m.write(".gitignore", b"*.tmp\n");
+    let first = m.handler().snapshot().unwrap();
+    assert!(m.fs.changes_unseen(ino));
+    let cas = &m.env.cas;
+    let tree = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(b"*.tmp\n")),
+        file("a.o", cas.insert_file(b"v1")),
+    ]);
+    let handler = m.handler();
+    handler.checkout(&tree, Some(first.snapshot_gen)).unwrap();
+    let ino = m.ino("a.o");
+    assert!(!m.fs.changes_unseen(ino));
+    // Nor when it is an ignored file again, which that snapshot makes it, and
+    // is lent to a program that only reads.
+    m.write("a.o", b"v2");
+    m.rename("a.o", "a.tmp");
+    m.handler().snapshot().unwrap();
+    let reads = OpenFlags::new(libc::O_RDONLY);
+    let fh = m.fs.open(owner(), ino, reads).unwrap().fh;
+    assert!(m.fs.backing_file(owner(), ino, reads).is_some());
+    assert!(!m.fs.changes_unseen(ino));
+    m.fs.release(owner(), ino, fh).unwrap();
+}
+
 /// While the directory of its other name cannot be read, the checkout that
 /// takes the directory of a lent file away fails. Then it goes through, and the
 /// other name has the bytes.

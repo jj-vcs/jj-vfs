@@ -313,6 +313,10 @@ impl VfsCore {
         }
     }
 
+    pub fn changes_unseen(&self, ino: INodeNo) -> bool {
+        self.workspace.changes_unseen(ino.into())
+    }
+
     /// Whether anything else holds the workspace, and so the state directory. A
     /// job lets go of it between its turns, so ask first whether one runs.
     fn has_a_job(&self) -> bool {
@@ -523,8 +527,8 @@ impl Filesystem for VfsCore {
         true
     }
 
-    fn backing_file(&self, _: UserContext, ino: INodeNo, _: OpenFlags) -> Option<BackingFile> {
-        let file = self.workspace.lend(ino.into())?;
+    fn backing_file(&self, _: UserContext, ino: INodeNo, flags: OpenFlags) -> Option<BackingFile> {
+        let file = self.workspace.lend(ino.into(), flags)?;
         let scope = BackingScope::Overlay;
         Some(BackingFile { file, scope })
     }

@@ -888,13 +888,21 @@ impl FileState {
     }
 
     /// The data file of an ignored file for one handle; `None` if it is not
-    /// lent, or not open: only the last close ends a loan.
-    pub(super) fn lend(&self, overlay: &Overlay) -> Option<std::fs::File> {
+    /// lent, or not open: only the last close ends a loan. See
+    /// [`LocalFile::lend`] for `maps`.
+    pub(super) fn lend(&self, overlay: &Overlay, maps: bool) -> Option<std::fs::File> {
         let mut inner = self.lock().ok()?;
         if inner.opens == 0 {
             return None;
         }
-        inner.file.lend(&RealClock, overlay)
+        inner.file.lend(&RealClock, overlay, maps)
+    }
+
+    /// See [`LocalFile::changes_unseen`].
+    pub(super) fn changes_unseen(&self) -> bool {
+        // Behind a poisoned lock nobody knows.
+        self.lock()
+            .map_or(true, |inner| inner.file.changes_unseen())
     }
 
     /// Whether the kernel has it now, so that a new handle is served by the

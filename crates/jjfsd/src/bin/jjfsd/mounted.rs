@@ -30,6 +30,12 @@
 //!   something else in it through a mapping: it would write the page back
 //!   first, and lose it if that is refused. What it could not write back itself
 //!   ([`Writer::Kernel`]) stays, as the program can store it again.
+//! * **Ignored files are lent to the kernel** unless the user turned FUSE
+//!   passthrough off ([`MountedWorkspace::lending`]). A program that could map
+//!   one can change it behind everybody's back, so the kernel forgets what it
+//!   knows of its attributes then, and keeps nothing of it from there on. Nor
+//!   does it of an ignored or changed file from before a restart, if the state
+//!   directory has ever lent one, whether this mount lends or not.
 //! * **The end of the connection** cancels each answer that the session waits
 //!   for (see [`Pending::canceller`]), and nothing else that uses the
 //!   workspace. The session drops the file system when it is over, and that
@@ -43,6 +49,7 @@ use std::collections::HashSet;
 use std::convert::identity;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fs::File;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -88,6 +95,8 @@ pub struct MountedWorkspace {
     /// Files whose pages the kernel has to forget when no program can have a
     /// mapping of them any more. Locked before [`Workspace::may_be_mapped`].
     later: Arc<Mutex<HashSet<InodeId>>>,
+    /// Whether ignored files are lent to the kernel.
+    lends: bool,
     /// Closed by dropping it.
     _in_use: oneshot::Sender<()>,
 }
@@ -104,9 +113,15 @@ impl MountedWorkspace {
             kernel,
             refused: Arc::default(),
             later: Arc::default(),
+            lends: false,
             _in_use: in_use,
         };
         (mounted, over)
+    }
+
+    /// The same, but ignored files are lent to the kernel if `lends`.
+    pub fn lending(self, lends: bool) -> Self {
+        Self { lends, ..self }
     }
 
     /// Before a change of the entries `names`: what to do with its result. If
@@ -316,10 +331,39 @@ impl ReadOperations for MountedWorkspace {
     fn forgotten(&self, ino: InodeId, references: u64) {
         self.workspace.forgotten(ino, references);
     }
+
+    fn changes_unseen(&self, ino: InodeId) -> bool {
+        // Also if this mount lends nothing: an earlier one may have.
+        self.workspace.changes_unseen(ino)
+    }
 }
 
 /// Files and names can change.
 impl WriteOperations for MountedWorkspace {
+    fn lends_files(&self) -> bool {
+        self.lends
+    }
+
+    fn lend(&self, _: &OpContext, ino: InodeId, flags: OpenFlags) -> Option<File> {
+        // Without passthrough no program gets it, so none can map it.
+        let flags = match self.lends {
+            true => flags,
+            false => OpenFlags::new(libc::O_RDONLY),
+        };
+        let file = self.workspace.lend(ino, flags);
+        // Also without a file: the kernel serves this handle all the same if it
+        // has one from before.
+        if self.changes_unseen(ino) {
+            // Those it got before.
+            self.kernel.attributes(ino);
+        }
+        file
+    }
+
+    fn loan_unused(&self, _: &OpContext, ino: InodeId) {
+        self.workspace.loan_unused(ino);
+    }
+
     fn open_with(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> Answer<FileHandle> {
         Answer::Ready(self.open(op, ino, flags))
     }
@@ -555,6 +599,7 @@ mod tests {
     use core_vfs::core_vfs::user_context::UserContext;
     use jjfsd::cas::TreeEntry;
     use jjfsd::cas::TreeEntryKind;
+    use jjfsd::cas::TreeId;
     use jjfsd::cas::WorkspaceRef;
     use jjfsd::clean_times::CleanTimes;
     use jjfsd::control::DirtySignal;
@@ -871,6 +916,227 @@ mod tests {
             (refused(), None, vec![(100, 10)]),
         ] {
             assert_eq!(not_taken(&written, 100, 10, began), expected);
+        }
+    }
+
+    /// Only a program that reads and writes can map the file to store in it.
+    /// The mapping stays when its handle goes.
+    #[test]
+    fn the_kernel_keeps_no_attributes_of_a_lent_file_that_may_be_mapped() {
+        for lends in [true, false] {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let cas = Arc::new(FakeCas::new());
+            let rules = TreeEntry {
+                name: ".gitignore".to_owned(),
+                kind: TreeEntryKind::File {
+                    file_id: cas.insert_file(b"*.o"),
+                    executable: false,
+                    size: Some(3),
+                },
+            };
+            let root = cas.insert_tree(vec![rules]);
+            let tree = CommittedTree {
+                root: root.clone(),
+                cas,
+                workspace: WorkspaceRef::new("repo", "ws"),
+                marker: None,
+                times: None,
+                owner: op().user,
+            };
+            let state_dir = tempfile::tempdir().unwrap();
+            let overlay = Overlay::new(state_dir.path(), root, DirtySignal::new().0);
+            let workspace = tree.open_with_changes(Arc::new(overlay.unwrap()), runtime.handle());
+            let told = Arc::new(Told::default());
+            let (mounted, _over) = MountedWorkspace::new(workspace.unwrap(), told.clone());
+            let (fs, op) = (mounted.lending(lends), &op());
+            assert_eq!(fs.lends_files(), lends);
+
+            let [reads, maps] = [libc::O_RDONLY, libc::O_RDWR].map(OpenFlags::new);
+            let name = OsStr::new("x.o");
+            let created = fs.create(op, InodeId::ROOT, name, 0o644, 0, reads).wait();
+            let Created { entry, fh } = created.unwrap();
+            let ino = entry.attr.ino;
+            told.take();
+            assert!(fs.lend(op, ino, reads).is_some());
+            assert!(!fs.changes_unseen(ino));
+            assert_eq!(told.take(), [""; 0]);
+            assert!(fs.lend(op, ino, maps).is_some());
+            assert_eq!(fs.changes_unseen(ino), lends);
+            fs.release(op, ino, fh).unwrap();
+            assert_eq!(fs.changes_unseen(ino), lends);
+            let expected = format!("attributes {ino}");
+            assert_eq!(told.take(), if lends { vec![expected] } else { vec![] });
+        }
+    }
+
+    /// What a mount of a workspace with the rules `*.o` needs.
+    struct Lending {
+        runtime: tokio::runtime::Runtime,
+        cas: Arc<FakeCas>,
+        root: TreeId,
+        state_dir: tempfile::TempDir,
+    }
+
+    impl Lending {
+        fn new() -> Self {
+            let cas = Arc::new(FakeCas::new());
+            let rules = TreeEntry {
+                name: ".gitignore".to_owned(),
+                kind: TreeEntryKind::File {
+                    file_id: cas.insert_file(b"*.o"),
+                    executable: false,
+                    size: Some(3),
+                },
+            };
+            Self {
+                runtime: tokio::runtime::Runtime::new().unwrap(),
+                root: cas.insert_tree(vec![rules]),
+                cas,
+                state_dir: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        /// A mount on what the one before has left.
+        fn mount(&self, lends: bool) -> (MountedWorkspace, Arc<Told>) {
+            let tree = CommittedTree {
+                root: self.root.clone(),
+                cas: self.cas.clone(),
+                workspace: WorkspaceRef::new("repo", "ws"),
+                marker: None,
+                times: None,
+                owner: op().user,
+            };
+            let overlay = Overlay::new(
+                self.state_dir.path(),
+                self.root.clone(),
+                DirtySignal::new().0,
+            );
+            let overlay = Arc::new(overlay.unwrap());
+            let workspace = tree.open_with_changes(overlay, self.runtime.handle());
+            let told = Arc::new(Told::default());
+            let (mounted, _over) = MountedWorkspace::new(workspace.unwrap(), told.clone());
+            (mounted.lending(lends), told)
+        }
+    }
+
+    fn create(fs: &MountedWorkspace, name: &str, flags: OpenFlags) -> (InodeId, FileHandle) {
+        let name = OsStr::new(name);
+        let created = fs.create(&op(), InodeId::ROOT, name, 0o644, 0, flags);
+        let Created { entry, fh } = created.wait().unwrap();
+        (entry.attr.ino, fh)
+    }
+
+    const READS: OpenFlags = OpenFlags::new(libc::O_RDONLY);
+    const MAPS: OpenFlags = OpenFlags::new(libc::O_RDWR);
+
+    /// The kernel uses the file that it has for every open, whatever
+    /// [`WriteOperations::lend`] answers. The mount becomes read-only between
+    /// the open and that.
+    #[test]
+    fn a_handle_that_joins_a_loan_of_a_mount_that_is_read_only_now_can_map_the_file() {
+        let place = Lending::new();
+        let (fs, told) = place.mount(true);
+        let (ino, first) = create(&fs, "x.o", READS);
+        assert!(fs.lend(&op(), ino, READS).is_some());
+        let second = fs.open(&op(), ino, MAPS).unwrap();
+        fs.workspace.set_read_only(true);
+        told.take();
+        fs.lend(&op(), ino, MAPS);
+        assert!(fs.changes_unseen(ino));
+        assert_eq!(told.take(), [format!("attributes {ino}")]);
+        fs.release(&op(), ino, first).unwrap();
+        fs.release(&op(), ino, second).unwrap();
+        assert!(fs.changes_unseen(ino), "the mapping stays");
+    }
+
+    /// The same with too many open files, for which this needs a process of its
+    /// own.
+    #[test]
+    fn a_handle_that_joins_a_loan_without_a_descriptor_to_spare_can_map_the_file() {
+        const CHILD: &str = "JJFSD_TEST_WITHOUT_DESCRIPTORS";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let place = Lending::new();
+        let (fs, told) = place.mount(true);
+        let (ino, _) = create(&fs, "x.o", READS);
+        assert!(fs.lend(&op(), ino, READS).is_some());
+        fs.open(&op(), ino, MAPS).unwrap();
+        let few = rustix::process::Rlimit {
+            current: Some(128),
+            maximum: Some(128),
+        };
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, few).unwrap();
+        let taken: Vec<_> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        told.take();
+        assert!(fs.lend(&op(), ino, MAPS).is_none(), "no descriptor is left");
+        drop(taken);
+        assert!(fs.changes_unseen(ino));
+        assert_eq!(told.take(), [format!("attributes {ino}")]);
+    }
+
+    /// Every ignored file of a user without the right to use passthrough.
+    #[test]
+    fn a_file_that_the_kernel_did_not_take_is_not_mapped() {
+        let place = Lending::new();
+        let (fs, _) = place.mount(true);
+        let (ino, fh) = create(&fs, "x.o", MAPS);
+        assert!(fs.lend(&op(), ino, MAPS).is_some());
+        assert!(fs.changes_unseen(ino));
+        fs.loan_unused(&op(), ino);
+        assert!(!fs.changes_unseen(ino));
+        fs.release(&op(), ino, fh).unwrap();
+        // Nor after a restart: it leaves no marker.
+        drop(fs);
+        let (fs, _) = place.mount(true);
+        let ino = ino_of(&fs, "x.o");
+        assert!(!fs.changes_unseen(ino));
+        // Nor if the kernel did take it before, for a program that only read.
+        for (flags, is_taken) in [(READS, true), (MAPS, false)] {
+            let fh = fs.open(&op(), ino, flags).unwrap();
+            assert!(fs.lend(&op(), ino, flags).is_some());
+            if !is_taken {
+                fs.loan_unused(&op(), ino);
+            }
+            fs.release(&op(), ino, fh).unwrap();
+            assert!(!fs.changes_unseen(ino), "taken: {is_taken}");
+        }
+    }
+
+    fn ino_of(fs: &MountedWorkspace, name: &str) -> InodeId {
+        let found = fs.lookup(&op(), InodeId::ROOT, OsStr::new(name)).wait();
+        let Ok(LookupResult::Found(entry)) = found else {
+            panic!("{name} is gone");
+        };
+        entry.attr.ino
+    }
+
+    /// A program that has the file mapped outlives jjfsd, and the next one may
+    /// have been told to lend nothing.
+    #[test]
+    fn a_file_that_an_earlier_mount_lent_may_still_be_mapped() {
+        for lends in [true, false] {
+            let place = Lending::new();
+            let (fs, _) = place.mount(true);
+            let (ino, fh) = create(&fs, "x.o", MAPS);
+            assert!(fs.lend(&op(), ino, MAPS).is_some());
+            fs.release(&op(), ino, fh).unwrap();
+            drop(fs);
+            let (fs, _) = place.mount(lends);
+            assert!(fs.changes_unseen(ino_of(&fs, "x.o")), "lends: {lends}");
+            // What is new was never lent.
+            let (new, _) = create(&fs, "new.o", READS);
+            assert!(!fs.changes_unseen(new), "lends: {lends}");
         }
     }
 

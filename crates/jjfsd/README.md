@@ -46,11 +46,19 @@ jjfsd --daemon-socket <path> --workspace <repository_id>/<workspace_name> \
 * `--read-only`: serve the committed files alone. Every change is refused, and
   so is a checkout to another tree. jjfsd does not start if the state directory
   holds changes or ignored files.
-* `--no-passthrough`: changes nothing. jjfsd never asks the kernel for FUSE
-  passthrough. The option and the environment variable `JJFSD_PASSTHROUGH` are
-  accepted, so that older command lines work. A value of the variable other than
-  `on`, `1`, `true`, `yes`, `off`, `0`, `false`, `no` or empty is an error at
-  startup.
+* `--no-passthrough`: do not ask the kernel for FUSE passthrough. Without the
+  option, jjfsd asks, and the kernel then reads and writes ignored files, such as
+  build output, without jjfsd. The kernel allows that only to a jjfsd with
+  `CAP_SYS_ADMIN` in the first user namespace, and with a state directory on a
+  file system that is not stacked, as an overlayfs is. Otherwise jjfsd serves the
+  files itself, and the log says so.
+  `JJFSD_PASSTHROUGH` set to `off`, `0`, `false` or `no` in the environment does
+  the same as the option. `on`, `1`, `true`, `yes`, empty or unset leave
+  passthrough on. The option wins over the variable, but any other value is an
+  error at startup, even with the option. With passthrough, a file that stops
+  being ignored while a program has it open is in no snapshot before the last
+  close. On a tmpfs, a store through a mapping changes no file time, as is usual
+  there.
 
 jjfsd runs in the foreground until SIGINT, SIGTERM, SIGHUP or SIGQUIT, an
 unmount from outside, or jj-daemon refusing the workspace on the `Control`
@@ -128,6 +136,9 @@ Stores into a `mmap(MAP_SHARED)` mapping of a file do not: the kernel accepts
 them into its page cache without asking jjfsd. Once the mount is read-only the
 kernel's later writeback of those pages fails with `EROFS` and the bytes are
 dropped; only a process that calls `msync` or `fsync` sees the error.
+Nor does it cover ignored files that are open with FUSE passthrough: the handles
+and mappings that programs have of one go on writing to it, and nothing of that
+is lost. Another open of such a file for writing fails with `EROFS`.
 
 Limitation: one jj-daemon runs per OS user and serves all of that user's mounts,
 so every mount gets the same global settings. A different `$HOME` or

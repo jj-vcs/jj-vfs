@@ -272,6 +272,9 @@ pub struct LocalFile {
     /// pin and never replaced, and where it would be deleted it is set aside in
     /// `lost-`.
     lent: bool,
+    /// It was lent to a program that could map it to store in it, see
+    /// [`Self::changes_unseen`]. Says nothing unless `lent`.
+    mapped: bool,
     /// The state of the data file when jjfsd last looked at it, for a lent
     /// file.
     digest: Option<Digest>,
@@ -332,6 +335,7 @@ impl LocalFile {
             lent: false,
             digest: None,
             removed_by_checkout: false,
+            mapped: false,
             offers: None,
             floor: None,
             aside: None,
@@ -404,6 +408,7 @@ impl LocalFile {
             lent,
             digest,
             removed_by_checkout,
+            mapped,
             offers,
             floor,
             // Says nothing of this file.
@@ -424,7 +429,7 @@ impl LocalFile {
         } = local;
         matches!(state, JjFileState::Clean { .. })
             && time == recorded
-            && !(*fresh_time || *moved || *lent || *removed_by_checkout)
+            && !(*fresh_time || *moved || *lent || *mapped || *removed_by_checkout)
             && !(*pinned || *unwritten || *fsynced)
             && overlay_ino.is_none()
             && bytes_owner.is_none()
@@ -1970,6 +1975,7 @@ impl LocalFile {
         }
         if set_aside {
             self.lent = false;
+            self.mapped = false;
             self.digest = None;
         }
         self.local.pinned = false;
@@ -1994,7 +2000,7 @@ mod tests {
         assert!(as_from_tree(&|_| {}));
         assert!(as_from_tree(&|file| file.size = None));
         type Change<'a> = &'a dyn Fn(&mut LocalFile);
-        let changes: [(&str, Change<'_>); 22] = [
+        let changes: [(&str, Change<'_>); 23] = [
             ("content", &|file| {
                 let (staging, generation) = (PathBuf::from("1"), 1);
                 file.state = JjFileState::Dirty {
@@ -2029,6 +2035,7 @@ mod tests {
                 file.held = Some(tempfile::tempfile().unwrap())
             }),
             ("lent", &|file| file.lent = true),
+            ("mapped", &|file| file.mapped = true),
             ("removed_by_checkout", &|file| {
                 file.removed_by_checkout = true
             }),

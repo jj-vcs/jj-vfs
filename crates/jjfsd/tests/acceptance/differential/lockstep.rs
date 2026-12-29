@@ -133,6 +133,10 @@ impl Pair<'_> {
     /// baseline showed last (in [`Mode::Sparse`], at the start).
     pub fn run(&self, mode: Mode, mut next: impl FnMut(&View) -> Option<String>) -> Report {
         let mut marks = Marks::start();
+        // The start is a step for both sides together, from before the first
+        // mount is there: anything may look into a mount as soon as it is, such
+        // as the volume monitor of a desktop, and the baseline is there first.
+        marks.next();
         let mut report = Report::default();
         let mut sides = Vec::new();
         for binary in [self.baseline, self.candidate] {
@@ -166,9 +170,9 @@ impl Pair<'_> {
         let mut added = VecDeque::new();
         while let Some((step, given)) = upcoming {
             let is_added = !given && matches!(&*step, "edit-again" | "commit");
-            if !is_added {
+            if !is_added && step != "start" {
                 marks.next();
-                number += usize::from(step != "start");
+                number += 1;
             }
             watch::progress();
             if given {

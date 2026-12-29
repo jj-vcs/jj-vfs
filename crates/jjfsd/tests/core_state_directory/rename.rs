@@ -1035,8 +1035,10 @@ fn writes_go_on_while_the_file_is_renamed_and_renamed_over() {
         populate(&target);
         let (ws, op, ino) = (&target.workspace, &target.op, target.ino(name));
         let done = std::sync::atomic::AtomicBool::new(false);
+        let (begun, begins) = std::sync::mpsc::channel();
         let written = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
+            let done = &done;
+            let writer = scope.spawn(move || {
                 let fh = ws.open(op, ino, flags).unwrap().fh;
                 let mut at = 0;
                 while !done.load(std::sync::atomic::Ordering::SeqCst) && at < 800_000 {
@@ -1044,10 +1046,13 @@ fn writes_go_on_while_the_file_is_renamed_and_renamed_over() {
                     let wrote = wait(ws.write(op, ino, fh, at, line.as_bytes(), flags));
                     assert_eq!(wrote.unwrap(), 8, "{name}");
                     at += 8;
+                    let _ = begun.send(());
                 }
                 ws.release(op, ino, fh).unwrap();
                 at
             });
+            // It may get to run only after all the renames.
+            begins.recv_timeout(SOON).expect("nothing is written");
             for _ in 0..ROUNDS {
                 assert_eq!(target.mv(name, other, PLAIN), 0);
                 assert_eq!(target.mv(other, name, PLAIN), 0);

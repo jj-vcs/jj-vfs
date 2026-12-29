@@ -814,10 +814,15 @@ fn every_call_has_the_caller_and_the_origin() {
         "lookup", "getattr", "readlink", "open", "read", "opendir", "readdir",
     ] {
         let calls: Vec<_> = state.calls.iter().filter(|(name, _)| *name == op).collect();
-        assert!(!calls.is_empty(), "{op}");
+        // Not all of them: any program of this user may look at the mount, for
+        // example one that goes through all mounts.
+        let ours = calls
+            .iter()
+            .any(|(_, caller)| caller.user.pid == Some(thread));
+        assert!(ours, "{op}: none from this thread: {calls:?}");
         for (_, caller) in calls {
             assert_eq!((caller.user.uid, caller.user.gid), owner, "{op}");
-            assert_eq!(caller.user.pid, Some(thread), "{op}");
+            assert!(caller.user.pid.is_some_and(|pid| pid != 0), "{op}");
         }
     }
     for op in ["release", "releasedir"] {
@@ -1031,8 +1036,8 @@ fn a_second_mount_of_the_same_adapter_is_refused_and_does_not_harm_the_first() {
     refused(mount(&other));
 }
 
-/// [`ReadOnly`] serves no `readdirplus`. A kernel that is told to use it fails
-/// a listing with the `ENOSYS` that it gets.
+/// [`ReadOnly`] serves no `readdirplus`, and a kernel that is told to use it
+/// would fail every listing. So the mount itself is refused, with `EINVAL`.
 #[test]
 fn a_read_only_session_with_readdirplus_does_not_mount() {
     if !can_mount() {

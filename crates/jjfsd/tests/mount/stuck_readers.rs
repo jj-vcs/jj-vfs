@@ -18,11 +18,14 @@
 use std::fs;
 use std::fs::File;
 use std::io::Read as _;
+use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::fixture::Tree;
 use crate::subject::Place;
@@ -188,6 +191,77 @@ fn every_reader_on_a_slow_link_gets_its_file() {
         assert!(bytes.unwrap() == vec![n as u8; SIZE], "{n}");
     }
     eprintln!("MEASURED {READERS} readers of 1 MiB over a slow link: {took:?}");
+    stop(jjfsd);
+}
+
+/// As many files come slowly as there are threads that take requests. None of
+/// those threads waits for them: whatever needs no jj-daemon answers at once.
+#[test]
+fn slow_downloads_hold_no_thread_that_takes_requests() {
+    if !can_mount() {
+        return;
+    }
+    const THREADS: usize = 8;
+    const SIZE: usize = 1 << 20;
+    let mut tree = Tree::new()
+        .file("cached", "cached")
+        .file("not looked at", "text");
+    for n in 0..THREADS {
+        tree = tree.file(&format!("slow-{n}"), vec![n as u8; SIZE]);
+    }
+    let server = Server::new(&tree);
+    let fake = server.daemon.fake.clone();
+    let place = Place::new();
+    let threads = THREADS.to_string();
+    let mut command = place.command_with_threads(Which::CoreVfs, &server, Some(&threads));
+    let jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    let reads_of = move |what: &str| {
+        let seen = fake.seen();
+        let reads = seen.iter().filter(|call| call.starts_with("read_file"));
+        reads.filter(|call| call.contains(what)).count()
+    };
+    // Past the page cache, so that each read reaches jjfsd.
+    let mut direct = File::options();
+    direct.read(true).custom_flags(libc::O_DIRECT);
+    let cached = Arc::new(direct.open(place.mount().join("cached")).unwrap());
+    let read_cached = move || {
+        let mut bytes = [0; 4096];
+        let count = cached.read_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes[..count], b"cached");
+    };
+    read_cached();
+    assert_eq!(reads_of("cached"), 1);
+
+    // 8 s for each, all at the same time. That is longer than `LIMIT`.
+    *server.daemon.fake.read_chunk.lock().unwrap() = Some(64 << 10);
+    *server.daemon.fake.read_delay.lock().unwrap() = Duration::from_millis(500);
+    let readers: Vec<_> = (0..THREADS)
+        .map(|n| {
+            let path = place.mount().join(format!("slow-{n}"));
+            std::thread::spawn(move || fs::read(path))
+        })
+        .collect();
+    let start = Instant::now();
+    while reads_of("slow-") < THREADS {
+        assert!(start.elapsed() < LIMIT, "not all of them download");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let path = place.mount().join("not looked at");
+    let (found, stat_took) = within(LIMIT, move || fs::metadata(path).unwrap());
+    assert_eq!(found.len(), 4);
+    let ((), read_took) = within(LIMIT, read_cached);
+    assert_eq!(reads_of("cached"), 1, "it was not cached");
+    assert!(readers.iter().all(|reader| !reader.is_finished()));
+    eprintln!("MEASURED next to {THREADS} slow downloads: stat {stat_took:?}, read {read_took:?}");
+
+    let (read, _) = within(Duration::from_secs(60), move || {
+        let join = |reader: std::thread::JoinHandle<_>| reader.join().unwrap();
+        readers.into_iter().map(join).collect::<Vec<_>>()
+    });
+    for (n, bytes) in read.into_iter().enumerate() {
+        assert!(bytes.unwrap() == vec![n as u8; SIZE], "{n}");
+    }
     stop(jjfsd);
 }
 

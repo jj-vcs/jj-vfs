@@ -80,7 +80,7 @@ macOS is not covered either. The current code was only checked with
 `cargo check` for macOS, on Linux. It was not built or run on a Mac.
 
 A test that calls the dispatcher skips the kernel, so these cases are required
-on a mount. The [read-only binary](../crates/jjfsd-core-vfs/tests/mount/main.rs)
+on a mount. The [candidate](../crates/jjfsd-core-vfs/tests/mount/main.rs)
 covers the second one, and its [tests with the kernel caches](../crates/jjfsd-core-vfs/tests/mount/writable_caches.rs)
 the last two. The first one needs tests before rollout.
 

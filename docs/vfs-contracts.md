@@ -18,8 +18,7 @@ on Linux. One worker is a comparison setting. Every contract must hold for both.
 | What changes on disk or on the wire? | Preserve existing formats and test both restart directions | A new format needs version negotiation and a downgrade plan |
 
 The legacy dispatcher is core_vfs_reimpl. The target is core_vfs. The
-candidate is the jjfsd build using that target: `jjfsd-core-vfs`, which only
-reads so far. The consumer is
+candidate is the jjfsd build using that target: `jjfsd-core-vfs`. The consumer is
 jjfsd plus its transport adapter. jjfsd serves the mount and jj-daemon
 owns repository operations. The inode store maps IDs to local nodes.
 The object store supplies content. A backing loan lets the kernel access
@@ -31,7 +30,7 @@ consumer requirements and acceptance checks describe proposed changes.
 ## Current call paths
 
 * The [binary](../crates/jjfsd/src/main.rs) owns composition and the stop.
-  It shares the [startup](../crates/jjfsd/src/startup.rs) with the read-only binary.
+  It shares the [startup](../crates/jjfsd/src/startup.rs) with the candidate.
   The [manifest](../crates/jjfsd/Cargo.toml) selects the legacy library.
 * A Linux request enters `Dispatch` in [core_vfs_fuse](../crates/core_vfs_fuse/src/dispatch.rs),
   which calls the [adapter](../crates/core_vfs_reimpl/src/fuser_adapter.rs) of the legacy library.
@@ -48,11 +47,13 @@ consumer requirements and acceptance checks describe proposed changes.
   Keep the root marker out of object requests and snapshots.
 * The [control stream](../crates/jjfsd/src/control.rs) dispatches to
   [JjControlHandler](../crates/jjfsd/src/checkout.rs) and [snapshot capture](../crates/jjfsd/src/snapshot.rs).
-* The [read-only binary](../crates/jjfsd-core-vfs/src/main.rs) mounts the target core.
-  Its requests go through [ReadOnly](../crates/core_vfs_fuse/src/read_only.rs) and
+* The [candidate](../crates/jjfsd-core-vfs/src/main.rs) mounts the target core.
+  Its requests go through [ReadWrite](../crates/core_vfs_fuse/src/read_write.rs), or
+  [ReadOnly](../crates/core_vfs_fuse/src/read_only.rs) with `--read-only`, and
   [MountedWorkspace](../crates/jjfsd-core-vfs/src/mounted.rs) to the
   [core backends](../crates/jjfsd/src/core_backends/workspace.rs).
-  [ReadOnlyControl](../crates/jjfsd/src/read_only_control.rs) answers jj-daemon.
+  [WorkspaceControl](../crates/jjfsd/src/core_backends/control.rs) answers jj-daemon, or
+  [ReadOnlyControl](../crates/jjfsd/src/read_only_control.rs) with `--read-only`.
 
 ## Proposed ownership
 

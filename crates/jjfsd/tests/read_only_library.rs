@@ -145,6 +145,7 @@ fn local_changes_are_refused_and_left_alone() {
         let text = error.to_string();
         assert!(text.contains(named), "{named}: {text}");
         assert!(text.contains(advice), "{named}: {text}");
+        assert!(text.contains("without `--read-only`"), "{named}: {text}");
         assert_eq!(contents(dir.path()), before, "{named}");
 
         run_default(dir.path()).unwrap();
@@ -263,6 +264,7 @@ fn only_a_checkout_to_another_tree_is_refused() {
         };
         assert!(message.contains("read-only"), "{message}");
         assert!(message.contains("--ignore-working-copy"), "{message}");
+        assert!(message.contains("without `--read-only`"), "{message}");
         assert_eq!(control.current_root(), root);
     }
     assert!(!control.keeps_paths());

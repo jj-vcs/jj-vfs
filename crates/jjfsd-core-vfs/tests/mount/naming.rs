@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Names that come and go with `--writable`, next to the default jjfsd.
+//! Names that come and go on a writable mount, next to the default jjfsd.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

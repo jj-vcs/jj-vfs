@@ -45,7 +45,7 @@ use crate::classify::Classifier;
 use crate::classify::CleanReader;
 use crate::classify::GITIGNORE_NAME;
 use crate::classify::OVERLAY_GENERATION;
-use crate::marker::MARKER_NAME;
+use crate::marker_tree::MARKER_NAME;
 use crate::overlay::Overlay;
 use crate::overlay_index::PersistKind;
 use crate::snapshot::join_path;

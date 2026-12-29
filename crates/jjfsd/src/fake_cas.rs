@@ -41,8 +41,8 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_vfs_reimpl::error::VfsError;
-use core_vfs_reimpl::error::VfsResult;
+use core_vfs::core_vfs::error::VfsError;
+use core_vfs::core_vfs::error::VfsResult;
 use jjfsd_proto::PROTOCOL_VERSION;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt as _;

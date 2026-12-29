@@ -22,7 +22,6 @@ clap = { workspace = true }
 core_vfs = { workspace = true }
 core_vfs_reimpl = { workspace = true }
 foldhash = "0.2.0"
-fuser = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
 hyper-util = { workspace = true }
@@ -46,6 +45,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 expected-failures = { workspace = true }
+fuser = { workspace = true }
 jjfsd = { path = ".", features = ["test-hooks"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rustix = { workspace = true, features = ["fs"] }

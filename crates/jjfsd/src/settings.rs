@@ -41,7 +41,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use core_vfs_reimpl::error::VfsError;
+use core_vfs::core_vfs::error::VfsError;
 use jj_lib::gitignore::GitIgnoreError;
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::repo_path::RepoPath;

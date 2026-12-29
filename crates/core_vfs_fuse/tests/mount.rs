@@ -25,6 +25,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -34,6 +35,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::MountPoint;
+use common::abort;
 use common::abort_connection;
 use common::can_mount;
 use common::fusermount;
@@ -340,6 +342,51 @@ fn a_session_whose_connection_is_aborted_ends_cleanly() {
     let result = session.join();
     result.unwrap();
     assert_eq!(mount_entry(&f.mnt), None);
+    f.assert_ended();
+}
+
+/// Without `FUSE_ABORT_ERROR` a sysfs abort fails the reads of `/dev/fuse` with
+/// `ENODEV`, which ends the session cleanly too, also while requests are in
+/// flight on several workers.
+#[test]
+fn a_session_aborted_without_abort_error_ends_cleanly() {
+    if !can_mount() {
+        return;
+    }
+    let f = Fixture::new();
+    const WORKERS: usize = 4;
+    let mut config = config(WORKERS);
+    config.kernel.abort_error = false;
+    let hello = Hello {
+        // The last one is this test, after the abort.
+        readers_wanted: WORKERS + 1,
+        ..f.hello()
+    };
+    let session = Session::mount(Arc::new(hello), &f.mnt, &config, &Invalidator::new()).unwrap();
+    // Asked for now: later no worker is free to answer.
+    let device = fs::metadata(&f.mnt).unwrap().dev();
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let hello = f.mnt.join("hello");
+            std::thread::spawn(move || while read_direct(&hello).is_ok() {})
+        })
+        .collect();
+    let held = f.seen.readers.lock().unwrap();
+    let soon = Duration::from_secs(5);
+    let (held, timeout) = f
+        .seen
+        .reader_came
+        .wait_timeout_while(held, soon, |held| *held < WORKERS)
+        .unwrap();
+    assert!(!timeout.timed_out(), "only {held} workers hold a read");
+    drop(held);
+    abort(device);
+    *f.seen.readers.lock().unwrap() += 1;
+    f.seen.reader_came.notify_all();
+    session.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
     f.assert_ended();
 }
 

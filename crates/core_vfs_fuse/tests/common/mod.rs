@@ -87,8 +87,8 @@ pub fn can_mount() -> bool {
 
 /// The line of `/proc/self/mountinfo` for `path`, if it is a mount point.
 pub fn mount_entry(path: &Path) -> Option<String> {
-    fs::read_to_string("/proc/self/mountinfo")
-        .unwrap()
+    // Not a string: any mount of the machine may have a path that is not UTF-8.
+    String::from_utf8_lossy(&fs::read("/proc/self/mountinfo").unwrap())
         .lines()
         .find(|line| line.split(' ').nth(4) == path.to_str())
         .map(str::to_owned)

@@ -48,6 +48,8 @@ pub struct Binary {
     pub jj_lib_version: String,
     /// Of the file's bytes, as `sha256sum` prints it.
     pub sha256: String,
+    /// What tells it to be `implementation`, where one program can be several.
+    pub options: &'static [&'static str],
     stamp: Stamp,
 }
 
@@ -164,6 +166,11 @@ impl Binary {
             path: path.to_owned(),
             jj_lib_version,
             sha256,
+            options: if implementation.only_reads() {
+                &["--read-only"]
+            } else {
+                &[]
+            },
             stamp,
         })
     }

@@ -1,0 +1,633 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The differences between the default jjfsd and the one on core_vfs that are
+//! meant to be there. A run of any other two binaries has none.
+//!
+//! * **Not left out, but expected.** Where one applies, what was seen of the
+//!   baseline is changed to what the candidate has to show, and the two are
+//!   compared exactly after that. [`Meant::AccessTimes`] and
+//!   [`Meant::IgnoredDirectories`] are weaker, and say so.
+//! * **Each profile names its own.** Any other difference fails the run.
+//! * **None outlives its cause.** If the baseline shows by itself what is
+//!   expected of the candidate, the run fails ([`Aspect::Failure`]). A profile
+//!   also fails if one that it names never applied.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use super::side::Aspect;
+use super::side::Facts;
+use super::trace::Mode;
+use crate::subject::Change;
+use crate::subject::Exit;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Meant {
+    /// A tracked, unchanged file that is renamed to an ignored name keeps its
+    /// three times: a rename writes nothing. The default jjfsd copies the file,
+    /// and shows the time of that.
+    TimesOfRenamed,
+    /// An edit that a stop leaves behind is served again after the start, at
+    /// its path, as a change. The default jjfsd moves its bytes to `lost-*`.
+    /// Then it is made again on both and committed, so that all after it is
+    /// compared as before.
+    EditsKept,
+    /// After a restart the access time of a directory is the stored time of
+    /// its last change. The default jjfsd shows the time of the first look, or
+    /// 0. So it is not compared until one of the two shows another one than at
+    /// the first look after the restart. Listing a directory changes it on
+    /// neither.
+    AccessTimes,
+    /// Nothing stores the times of an ignored directory, so after a restart it
+    /// shows when jjfsd made it again: at the start, or at the first look. They
+    /// only may not be from before the restart, nor change between two looks.
+    IgnoredDirectories,
+}
+
+/// The times of one path as [`super::side`] writes them: `modified`,
+/// `changed`, `accessed`.
+type Times = [String; 3];
+
+fn times_of(value: &str) -> Option<Times> {
+    let rest = value.strip_prefix("modified ")?;
+    let (modified, rest) = rest.split_once(", changed ")?;
+    let (changed, accessed) = rest.split_once(", accessed ")?;
+    Some([modified, changed, accessed].map(str::to_owned))
+}
+
+fn times_text([modified, changed, accessed]: &Times) -> String {
+    format!("modified {modified}, changed {changed}, accessed {accessed}")
+}
+
+/// The step a time falls into; `None` for one that is from before the run, or
+/// that a step has set.
+fn step_of(time: &str) -> Option<usize> {
+    time.strip_prefix("during step ")?.parse().ok()
+}
+
+fn is_at_or_below(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What a file shows on each side since it was renamed.
+#[derive(Clone, Debug)]
+struct Renamed {
+    step: usize,
+    /// Known only if there was a look before the rename and one after it.
+    times: Option<[Times; 2]>,
+}
+
+/// What a run has done so far, as far as the differences depend on it.
+pub struct Expected {
+    meant: &'static [Meant],
+    mode: Mode,
+    applied: BTreeSet<Meant>,
+    renamed: BTreeMap<String, Renamed>,
+    /// The step of the last restart, and by path the access times that both
+    /// sides showed at the first look after it.
+    restarted: Option<usize>,
+    accessed: BTreeMap<String, [String; 2]>,
+    /// Whether a snapshot has judged the ignored files since a checkout may
+    /// have made one of them a change.
+    is_judged: bool,
+    /// What both showed at the last look, as it was seen.
+    before: Option<[Facts; 2]>,
+}
+
+impl Expected {
+    pub fn new(meant: &'static [Meant], mode: Mode) -> Self {
+        Self {
+            meant,
+            mode,
+            applied: BTreeSet::new(),
+            renamed: BTreeMap::new(),
+            restarted: None,
+            accessed: BTreeMap::new(),
+            is_judged: true,
+            before: None,
+        }
+    }
+
+    pub fn has(&self, meant: Meant) -> bool {
+        self.meant.contains(&meant)
+    }
+
+    /// Those that applied in this run.
+    pub fn applied(&self) -> &BTreeSet<Meant> {
+        &self.applied
+    }
+
+    /// Changes `facts` of the baseline at `key` to `value`, which the candidate
+    /// has to show.
+    fn expect(
+        &mut self,
+        meant: Meant,
+        facts: &mut Facts,
+        key: (Aspect, String),
+        value: Option<String>,
+    ) {
+        self.applied.insert(meant);
+        if facts.get(&key) == value.as_ref() {
+            let stale = format!(
+                "the baseline shows {:?} of {:?} like the candidate, so {meant:?} is no \
+                 difference any more",
+                key.0, key.1
+            );
+            facts.insert((Aspect::Failure, format!("{meant:?}")), stale);
+        } else if let Some(value) = value {
+            facts.insert(key, value);
+        } else {
+            facts.remove(&key);
+        }
+    }
+
+    /// Takes in the step `step`, the number `number` of the run, and changes
+    /// what it showed of the baseline to what the candidate has to show.
+    pub fn after(&mut self, step: &str, number: usize, baseline: &mut Facts, candidate: &Facts) {
+        if self.meant.is_empty() {
+            return;
+        }
+        let seen = [baseline.clone(), candidate.clone()];
+        let words: Vec<&str> = step.split(' ').collect();
+        let result = baseline.get(&(Aspect::Result, String::new()));
+        let is_ok = result.is_some_and(|result| result.starts_with("ok"));
+        if self.has(Meant::TimesOfRenamed) {
+            if is_ok {
+                self.follow_names(&words, number, &seen);
+            }
+            self.times_of_renamed(baseline, candidate);
+        }
+        if words[0] == "restart" && is_ok {
+            self.restarted = Some(number);
+            self.accessed.clear();
+        }
+        if let Some(restarted) = self.restarted {
+            self.times_after_restart(&words, restarted, baseline, candidate);
+            if let ["stat", path] = *words {
+                self.access_time_of_stat(path, baseline, candidate);
+            }
+        }
+        match words[0] {
+            "commit" | "checkout" | "restart" => self.is_judged = false,
+            "snapshot" => self.is_judged = true,
+            _ => {}
+        }
+        if seen[0].keys().any(|key| key.0 == Aspect::Kind) {
+            self.is_judged = true;
+            self.before = Some(seen);
+        }
+    }
+
+    /// Notes where a file is after a rename or a link, and what it showed
+    /// before.
+    fn follow_names(&mut self, words: &[&str], number: usize, seen: &[Facts; 2]) {
+        match *words {
+            ["rename", from, to, how] => {
+                let moved = |renamed: &BTreeMap<String, Renamed>, from: &str, to: &str| {
+                    let below = renamed
+                        .iter()
+                        .filter(|(path, _)| is_at_or_below(path, from));
+                    below
+                        .map(|(path, file)| (format!("{to}{}", &path[from.len()..]), file.clone()))
+                        .collect::<Vec<_>>()
+                };
+                let mut now = moved(&self.renamed, from, to);
+                if how == "exchange" {
+                    now.extend(moved(&self.renamed, to, from));
+                }
+                self.renamed
+                    .retain(|path, _| !is_at_or_below(path, from) && !is_at_or_below(path, to));
+                self.renamed.extend(now);
+                if how != "exchange" && !self.renamed.contains_key(to) {
+                    self.note_renamed(from, to, number, seen);
+                }
+            }
+            ["link", from, to] => {
+                if let Some(file) = self.renamed.get(from).cloned() {
+                    self.renamed.insert(to.to_owned(), file);
+                }
+            }
+            ["unlink", path] => {
+                self.renamed.remove(path);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_renamed(&mut self, from: &str, to: &str, step: usize, seen: &[Facts; 2]) {
+        let key = |aspect, path: &str| (aspect, path.to_owned());
+        if self.mode == Mode::Sparse {
+            let file = Renamed { step, times: None };
+            self.renamed.insert(to.to_owned(), file);
+            return;
+        }
+        let Some([_, before]) = &self.before else {
+            return;
+        };
+        let is_file = before
+            .get(&key(Aspect::Kind, from))
+            .is_some_and(|kind| kind.contains("is_file: true"));
+        let is_unchanged = before.contains_key(&key(Aspect::SnapshotTree, from))
+            && !before.contains_key(&key(Aspect::SnapshotChange, from));
+        let is_ignored = !seen[1].contains_key(&key(Aspect::SnapshotTree, to));
+        if !is_file || !is_unchanged || !is_ignored {
+            return;
+        }
+        let shown = |facts: &Facts, path| {
+            let value = facts.get(&key(Aspect::Times, path))?;
+            times_of(value)
+        };
+        if let (Some(theirs), Some(ours)) = (shown(&seen[0], to), shown(before, from)) {
+            let times = Some([theirs, ours]);
+            self.renamed.insert(to.to_owned(), Renamed { step, times });
+        }
+    }
+
+    /// A time that a later step changes is compared again: the baseline shows
+    /// another one then than right after the rename.
+    fn times_of_renamed(&mut self, baseline: &mut Facts, candidate: &Facts) {
+        for (path, file) in self.renamed.clone() {
+            let key = (Aspect::Times, path);
+            let shown = |facts: &Facts| facts.get(&key).and_then(|value| times_of(value));
+            let (Some(theirs), Some(ours)) = (shown(baseline), shown(candidate)) else {
+                continue;
+            };
+            let mut expected = theirs.clone();
+            for (index, time) in expected.iter_mut().enumerate() {
+                match &file.times {
+                    Some([copied, kept]) if *time == copied[index] => {
+                        time.clone_from(&kept[index]);
+                    }
+                    Some(_) => {}
+                    // Nobody looked before the rename, so all that is known is
+                    // that a kept time is older than it.
+                    None => {
+                        let is_kept = step_of(time).is_some_and(|theirs| theirs >= file.step)
+                            && step_of(&ours[index]).is_none_or(|ours| ours < file.step);
+                        if is_kept {
+                            time.clone_from(&ours[index]);
+                        }
+                    }
+                }
+            }
+            let is_right_after = file
+                .times
+                .as_ref()
+                .is_some_and(|[copied, _]| *copied == theirs);
+            if expected != theirs || is_right_after {
+                let expected = Some(times_text(&expected));
+                self.expect(Meant::TimesOfRenamed, baseline, key, expected);
+            }
+        }
+    }
+
+    fn times_after_restart(
+        &mut self,
+        words: &[&str],
+        restarted: usize,
+        baseline: &mut Facts,
+        candidate: &Facts,
+    ) {
+        let paths: Vec<String> = baseline
+            .keys()
+            .filter(|key| key.0 == Aspect::Times)
+            .map(|key| key.1.clone())
+            .collect();
+        for path in paths {
+            let key = |aspect| (aspect, path.clone());
+            let is_dir = baseline
+                .get(&key(Aspect::Kind))
+                .is_some_and(|kind| kind.contains("is_dir: true"));
+            let shown = |facts: &Facts| {
+                facts
+                    .get(&key(Aspect::Times))
+                    .and_then(|value| times_of(value))
+            };
+            let (Some(theirs), Some(ours)) = (shown(baseline), shown(candidate)) else {
+                continue;
+            };
+            if !is_dir {
+                continue;
+            }
+            let mut expected = theirs.clone();
+            if self.has(Meant::AccessTimes) {
+                let shown = [theirs[2].clone(), ours[2].clone()];
+                let first = self.accessed.entry(path.clone());
+                let is_as_at_first = *first.or_insert_with(|| shown.clone()) == shown;
+                if is_as_at_first && theirs[2] != ours[2] {
+                    expected[2].clone_from(&ours[2]);
+                    self.applied.insert(Meant::AccessTimes);
+                }
+            }
+            let has_tree_entry = baseline.keys().any(|(aspect, file)| {
+                *aspect == Aspect::SnapshotTree && is_at_or_below(file, &path)
+            });
+            let is_ignored = !path.is_empty() && !has_tree_entry;
+            if self.has(Meant::IgnoredDirectories) && is_ignored && theirs[..2] != ours[..2] {
+                // A step in it changes the times of both, to the same.
+                let names_it = |word: &&str| {
+                    word.rsplit_once('/').is_some_and(|(dir, _)| dir == path) || **word == path
+                };
+                let is_quiet = !words.iter().any(names_it);
+                let is_later = ours[..2]
+                    .iter()
+                    .all(|time| step_of(time).is_some_and(|step| step >= restarted));
+                let last = self.before.as_ref().filter(|_| words[0] != "restart");
+                let is_stable = last
+                    .and_then(|[_, ours]| ours.get(&key(Aspect::Times)))
+                    .and_then(|value| times_of(value))
+                    .is_none_or(|last| last[..2] == ours[..2]);
+                if is_quiet && is_later && is_stable {
+                    expected[..2].clone_from_slice(&ours[..2]);
+                    self.applied.insert(Meant::IgnoredDirectories);
+                }
+            }
+            baseline.insert(key(Aspect::Times), times_text(&expected));
+        }
+    }
+
+    /// The result of a `stat` ends with the times that a look shows as well.
+    fn access_time_of_stat(&mut self, path: &str, baseline: &mut Facts, candidate: &Facts) {
+        let key = (Aspect::Result, String::new());
+        let split = |facts: &Facts| {
+            let (rest, accessed) = facts.get(&key)?.rsplit_once(", accessed ")?;
+            Some((rest.to_owned(), accessed.to_owned()))
+        };
+        let (Some((rest, theirs)), Some((_, ours))) = (split(baseline), split(candidate)) else {
+            return;
+        };
+        let shown = [theirs, ours];
+        if shown[0] != shown[1] && self.accessed.get(path) == Some(&shown) {
+            baseline.insert(key, format!("{rest}, accessed {}", shown[1]));
+        }
+    }
+
+    /// The restart left the edits `left` behind, by path, as a snapshot of the
+    /// baseline said just before it. `served` is what a snapshot of the
+    /// candidate says after it. To be called before [`Self::after`].
+    pub fn restarted_with(
+        &mut self,
+        left: &BTreeMap<String, Change>,
+        served: &BTreeMap<String, Change>,
+        baseline: &mut Facts,
+        candidate: &Facts,
+    ) {
+        if served != left {
+            let wrong = format!("the edits left were {left:?}, the start serves {served:?}");
+            baseline.insert((Aspect::Failure, "edits".to_owned()), wrong);
+            return;
+        }
+        // Status 3 says that changes are left, and only that.
+        let result = candidate.get(&(Aspect::Result, String::new()));
+        let says_left = result.is_some_and(|said| *said == format!("ok {:?}", Exit::Code(3)));
+        if says_left == left.is_empty() {
+            let wrong = format!("the stop said {result:?} with the edits {left:?}");
+            baseline.insert((Aspect::Failure, "status".to_owned()), wrong);
+        }
+        if left.is_empty() {
+            // The snapshot for `left` has judged those of the baseline only.
+            let unchecked = format!("ok {:?}", Exit::Unchecked);
+            if !self.is_judged && result == Some(&unchecked) {
+                baseline.insert((Aspect::Result, String::new()), unchecked);
+            }
+            return;
+        }
+        self.applied.insert(Meant::EditsKept);
+        let Some([_, before]) = self.before.clone().filter(|_| self.mode == Mode::EveryStep) else {
+            return;
+        };
+        for path in left.keys() {
+            let key = |aspect| (aspect, path.clone());
+            for aspect in [Aspect::Kind, Aspect::Mode, Aspect::Size] {
+                if let Some(shown) = before.get(&key(aspect)) {
+                    baseline.insert(key(aspect), shown.clone());
+                }
+            }
+            for aspect in [
+                Aspect::Content,
+                Aspect::SnapshotChange,
+                Aspect::SnapshotTree,
+            ] {
+                let shown = before.get(&key(aspect)).cloned();
+                self.expect(Meant::EditsKept, baseline, key(aspect), shown);
+            }
+            // The time of the edit stays, as a build goes by it. The last
+            // access is not recorded. The change of the status is that of the
+            // bytes file, which an `fsync` moves, too: not before the edit.
+            let shown = |facts: &Facts| {
+                facts
+                    .get(&key(Aspect::Times))
+                    .and_then(|value| times_of(value))
+            };
+            if let (Some([modified, edited, _]), Some([_, changed, accessed])) =
+                (shown(&before), shown(candidate))
+            {
+                let is_later = step_of(&changed) >= step_of(&edited);
+                let changed = if is_later { changed } else { edited };
+                let expected = times_text(&[modified, changed, accessed]);
+                baseline.insert(key(Aspect::Times), expected);
+            }
+        }
+        let announced = "changed: true, announced: true".to_owned();
+        baseline.insert((Aspect::Dirty, String::new()), announced);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: &[Meant] = &[
+        Meant::TimesOfRenamed,
+        Meant::EditsKept,
+        Meant::AccessTimes,
+        Meant::IgnoredDirectories,
+    ];
+    const FILE: &str = "FileType { is_file: true, is_dir: false }";
+    const DIR: &str = "FileType { is_file: false, is_dir: true }";
+
+    fn facts(entries: &[(Aspect, &str, &str)]) -> Facts {
+        entries
+            .iter()
+            .map(|(aspect, path, value)| ((*aspect, (*path).to_owned()), (*value).to_owned()))
+            .collect()
+    }
+
+    fn times(steps: [usize; 3]) -> String {
+        times_text(&steps.map(|step| format!("during step {step}")))
+    }
+
+    fn differ(baseline: &Facts, candidate: &Facts) -> bool {
+        baseline != candidate || baseline.keys().any(|key| key.0 == Aspect::Failure)
+    }
+
+    fn of_result(result: &str) -> Facts {
+        facts(&[(Aspect::Result, "", result)])
+    }
+
+    /// Whether the run fails if `x.env` shows these times on the two sides
+    /// after the rename of `f`, which showed 1, 2 and 3.
+    fn rename_fails(is_changed: bool, theirs: [usize; 3], ours: [usize; 3]) -> bool {
+        let mut run = Expected::new(ALL, Mode::EveryStep);
+        let mut before = facts(&[
+            (Aspect::Result, "", "ok"),
+            (Aspect::Kind, "f", FILE),
+            (Aspect::SnapshotTree, "f", "3 bytes"),
+            (Aspect::Times, "f", &times([1, 2, 3])),
+        ]);
+        if is_changed {
+            before.insert((Aspect::SnapshotChange, "f".to_owned()), "3".to_owned());
+        }
+        run.after("observe", 3, &mut before.clone(), &before);
+        let after = |shown| {
+            facts(&[
+                (Aspect::Result, "", "ok "),
+                (Aspect::Kind, "x.env", FILE),
+                (Aspect::Times, "x.env", &times(shown)),
+            ])
+        };
+        let (mut theirs, ours) = (after(theirs), after(ours));
+        run.after("rename f x.env plain", 4, &mut theirs, &ours);
+        differ(&theirs, &ours)
+    }
+
+    #[test]
+    fn only_an_unchanged_file_keeps_exactly_its_times() {
+        assert!(!rename_fails(false, [4, 4, 4], [1, 2, 3]));
+        for ours in [[4, 4, 4], [1, 2, 4], [1, 3, 3], [0, 2, 3]] {
+            assert!(rename_fails(false, [4, 4, 4], ours), "{ours:?}");
+        }
+        assert!(rename_fails(true, [4, 4, 4], [1, 2, 3]));
+        // The default one keeps them as well: no difference any more.
+        assert!(rename_fails(false, [1, 2, 3], [1, 2, 3]));
+    }
+
+    #[test]
+    fn an_edit_that_was_left_is_the_only_difference() {
+        let shown = |content: &str, change: Option<&str>, other: &str| {
+            let mut facts = facts(&[
+                (Aspect::Result, "", "ok Code(3)"),
+                (Aspect::Kind, "f", FILE),
+                (Aspect::Content, "f", content),
+                (Aspect::Content, "g", other),
+                (Aspect::SnapshotTree, "f", change.unwrap_or("old")),
+                (Aspect::Times, "f", &times([2, 2, 2])),
+                (Aspect::Dirty, "", "changed: true, announced: true"),
+            ]);
+            if let Some(change) = change {
+                facts.insert((Aspect::SnapshotChange, "f".to_owned()), change.to_owned());
+            }
+            facts
+        };
+        let edits = |bytes: &str| BTreeMap::from([("f".to_owned(), Change::file(bytes))]);
+        for (theirs, ours, served, expected) in [
+            (("old", None), ("new", Some("new"), "g"), "new", false),
+            (("old", None), ("new", Some("new"), "h"), "new", true),
+            (("old", None), ("old", None, "g"), "new", true),
+            (("old", None), ("new", Some("new"), "g"), "other", true),
+            // The default one serves it as well: no difference any more.
+            (("new", Some("new")), ("new", Some("new"), "g"), "new", true),
+        ] {
+            let mut run = Expected::new(ALL, Mode::EveryStep);
+            let before = shown("new", Some("new"), "g");
+            run.after("write f 3 1", 2, &mut before.clone(), &before);
+            let mut theirs = shown(theirs.0, theirs.1, "g");
+            let ours = shown(ours.0, ours.1, ours.2);
+            run.restarted_with(&edits("new"), &edits(served), &mut theirs, &ours);
+            assert_eq!(differ(&theirs, &ours), expected, "{theirs:?} {ours:?}");
+        }
+        // A stop says so too if no snapshot has judged the ignored files since
+        // the last checkout, but only then.
+        for (steps, expected) in [
+            (&["commit"][..], false),
+            (&["checkout 1", "write f 3 1"], false),
+            (&["commit", "snapshot"], true),
+            (&[], true),
+        ] {
+            let mut run = Expected::new(ALL, Mode::Sparse);
+            for step in steps {
+                run.after(step, 1, &mut of_result("ok"), &of_result("ok"));
+            }
+            let mut theirs = of_result("ok Code(0)");
+            let ours = of_result("ok Unchecked");
+            run.restarted_with(&BTreeMap::new(), &BTreeMap::new(), &mut theirs, &ours);
+            assert_eq!(differ(&theirs, &ours), expected, "{steps:?}");
+        }
+        // Status 3 needs a reason.
+        let mut run = Expected::new(ALL, Mode::Sparse);
+        for (exit, expected) in [("ok Code(0)", false), ("ok Code(3)", true)] {
+            let (mut theirs, ours) = (of_result(exit), of_result(exit));
+            run.restarted_with(&BTreeMap::new(), &BTreeMap::new(), &mut theirs, &ours);
+            assert_eq!(differ(&theirs, &ours), expected, "{exit}");
+        }
+    }
+
+    #[test]
+    fn after_a_restart_only_the_times_that_nobody_kept_may_differ() {
+        let shown = |kind: &str, is_ignored: bool, steps| {
+            let mut facts = facts(&[
+                (Aspect::Result, "", "ok"),
+                (Aspect::Kind, "d", kind),
+                (Aspect::Times, "d", &times(steps)),
+            ]);
+            if !is_ignored {
+                facts.insert((Aspect::SnapshotTree, "d/f".to_owned()), "f".to_owned());
+            }
+            facts
+        };
+        // What it is, whether it is ignored, the step after the restart, and
+        // the times on both then.
+        for (kind, is_ignored, step, theirs, ours, expected) in [
+            (DIR, false, "stat x", [1, 1, 5], [1, 1, 1], false),
+            (DIR, false, "stat x", [1, 1, 6], [1, 1, 1], true),
+            (DIR, false, "stat x", [1, 1, 5], [1, 1, 6], true),
+            (DIR, false, "stat x", [1, 1, 6], [1, 1, 6], false),
+            (DIR, false, "stat x", [1, 5, 5], [1, 1, 1], true),
+            (FILE, false, "stat x", [1, 1, 5], [1, 1, 1], true),
+            (DIR, true, "stat x", [6, 6, 5], [5, 5, 5], false),
+            // From before the restart, or another one than at the last look.
+            (DIR, true, "stat x", [6, 6, 5], [4, 4, 5], true),
+            (DIR, true, "stat x", [5, 5, 5], [6, 6, 5], true),
+            (DIR, true, "create d/n 0644", [6, 6, 5], [5, 5, 5], true),
+        ] {
+            let mut run = Expected::new(ALL, Mode::EveryStep);
+            let ours_at_first = if is_ignored { [5, 5, 5] } else { [1, 1, 1] };
+            let mut start = shown(kind, is_ignored, [ours_at_first[0], ours_at_first[1], 5]);
+            let ours_at_first = shown(kind, is_ignored, ours_at_first);
+            run.after("restart", 5, &mut start, &ours_at_first);
+            let mut theirs = shown(kind, is_ignored, theirs);
+            let ours = shown(kind, is_ignored, ours);
+            run.after(step, 6, &mut theirs, &ours);
+            assert_eq!(
+                differ(&theirs, &ours),
+                expected,
+                "{step} {theirs:?} {ours:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_any_nothing_is_changed() {
+        let mut run = Expected::new(&[], Mode::EveryStep);
+        let (theirs, ours) = (of_result("ok 1 links,"), of_result("ok 0 links,"));
+        for step in ["open s0 f r", "checkout 1", "stat-open s0", "restart"] {
+            let mut seen = theirs.clone();
+            run.after(step, 1, &mut seen, &ours);
+            assert_eq!(seen, theirs, "{step}");
+        }
+        assert!(run.applied().is_empty());
+    }
+}

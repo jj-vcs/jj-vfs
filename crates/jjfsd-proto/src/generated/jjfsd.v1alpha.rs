@@ -508,18 +508,21 @@ pub struct ControlAttach {
     /// attach, on every reconnect. Two attaches with the same non-empty value
     /// mean that jjfsd still holds every dirty entry it had then and no
     /// checkout has retired: a broken stream loses none. jjfsd draws a new value
-    /// when it may have lost some: at a restart (the overlay keeps no dirty
-    /// entry across one), and after a CheckoutRequest whose apply pass failed or
-    /// panicked, which may have retired some entries before it stopped; only the
-    /// next attach carries the new value. A different value thus means that
-    /// jjfsd may hold none of the earlier dirty entries. jj-daemon relies on
+    /// when it may have lost some: at a restart, and after a CheckoutRequest
+    /// whose apply pass failed or panicked, which may have retired some entries
+    /// before it stopped; only the next attach carries the new value. A different
+    /// value thus means that jjfsd may hold none of the earlier dirty entries. It
+    /// does not mean that they are gone: some jjfsds serve them again after a
+    /// restart, and then report them as any other dirty entry. jj-daemon relies on
     /// this to tell, after a lost CheckoutRequest answer, whether the writes of
     /// the snapshot that preceded it are still in the mount. Since an error
     /// answer to a CheckoutRequest may follow a partial retire, and the stream
     /// stays attached, the receiver must not take the attach's value as proof
-    /// for the entries of that checkout's snapshot. A jjfsd that ever keeps
-    /// dirty entries across a restart must keep this value with them, or draw a
-    /// new one only once they are gone.
+    /// for the entries of that checkout's snapshot. A jjfsd that serves dirty
+    /// entries again after a restart may keep this value only if it has every one
+    /// of them, and if its generations (see SnapshotResult) go on from where they
+    /// were. Otherwise it must draw a new one: the generations of two values say
+    /// nothing about each other.
     ///
     /// Empty from a jjfsd older than this field (proto3 default): the receiver
     /// must then treat the instance as unknown, neither the same nor another.

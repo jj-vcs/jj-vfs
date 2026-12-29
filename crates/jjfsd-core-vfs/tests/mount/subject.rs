@@ -58,7 +58,8 @@ pub fn can_mount() -> bool {
 pub enum Which {
     /// The default `jjfsd`, on `core_vfs_reimpl`.
     Legacy,
-    /// `jjfsd-core-vfs`.
+    /// `jjfsd-core-vfs`. The commands here start it with `--read-only`, but
+    /// for [`Place::writable_command_to`].
     CoreVfs,
 }
 
@@ -219,6 +220,12 @@ impl Place {
         self.command_of(which, socket, state, threads.as_deref())
     }
 
+    /// Of ours, for a mount that takes changes.
+    pub fn writable_command_to(&self, socket: &Path, state: &Path) -> Command {
+        let threads = std::env::var("JJFSD_MOUNT_FUSE_THREADS").ok();
+        self.bare_command(Which::CoreVfs, socket, state, threads.as_deref())
+    }
+
     /// With this `--fuse-threads`, or without the option. The others take it
     /// from `JJFSD_MOUNT_FUSE_THREADS`, so that the tests can run with one.
     pub fn command_with_threads(
@@ -231,6 +238,20 @@ impl Place {
     }
 
     fn command_of(
+        &self,
+        which: Which,
+        socket: &Path,
+        state: &Path,
+        threads: Option<&str>,
+    ) -> Command {
+        let mut command = self.bare_command(which, socket, state, threads);
+        if which == Which::CoreVfs {
+            command.arg("--read-only");
+        }
+        command
+    }
+
+    fn bare_command(
         &self,
         which: Which,
         socket: &Path,
@@ -397,7 +418,7 @@ impl Left {
     }
 }
 
-/// Stops ours, which is `--writable`, and expects that it tells of `left`.
+/// Stops ours, which takes changes, and expects that it tells of `left`.
 #[track_caller]
 pub fn stop_and_hear_of(left: Left, place: &Place, mut jjfsd: Jjfsd) {
     let logged = place.log().len();

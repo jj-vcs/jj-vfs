@@ -38,8 +38,8 @@ use super::order::NodeGuard;
 use super::order::NodeState;
 use super::read_only;
 use super::workspace::RequestSource;
-use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::SymlinkId;
+use crate::nodes::JjSymlinkState;
 
 /// A symlink as its tree entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]

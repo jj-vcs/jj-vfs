@@ -48,17 +48,83 @@ use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs_reimpl::types::INodeNo;
 
-use crate::backends::jj_directory::JjNotHydrated;
-use crate::backends::jj_symlink::JjSymlinkState;
 use crate::cas::FileId;
+use crate::cas::SymlinkId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::checkout::TreeEntries;
+use crate::classify::OVERLAY_GENERATION;
 use crate::local_file::LocalFile;
 use crate::name_rules::ChangeTable;
 use crate::name_rules::EntryChange;
 use crate::overlay::TreeListing;
 use crate::overlay_index::Persist;
+
+/// What an unhydrated directory remembers: where its tree is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JjNotHydrated {
+    /// The directory's path in the committed tree, passed to `read_tree`.
+    pub origin_path: String,
+    pub tree_id: TreeId,
+}
+
+/// Where a symlink comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JjSymlinkState {
+    /// From a tree entry; `target` is `None` until read.
+    Clean {
+        symlink_id: SymlinkId,
+        origin_path: String,
+        target: Option<String>,
+    },
+    /// Created locally at `generation` (the workspace `gen` counter).
+    Local { target: String, generation: u64 },
+}
+
+impl JjSymlinkState {
+    /// Makes this symlink a local one with no generation: an overlay entry.
+    /// Does nothing while its target is not loaded.
+    pub fn become_overlay(&mut self) {
+        if let Some(target) = self.target().map(str::to_owned) {
+            *self = Self::Local {
+                target,
+                generation: OVERLAY_GENERATION,
+            };
+        }
+    }
+
+    /// Gives a symlink that stopped being an overlay entry the real
+    /// generation `generation`. Does nothing for any other symlink.
+    pub fn heal_generation(&mut self, generation: u64) {
+        if let Self::Local {
+            generation: own, ..
+        } = self
+            && *own == OVERLAY_GENERATION
+        {
+            *own = generation;
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    /// The `gen` counter value of its creation; `None` while clean.
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Local { generation, .. } => Some(*generation),
+            Self::Clean { .. } => None,
+        }
+    }
+
+    /// The target, if known without a call.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Clean { target, .. } => target.as_deref(),
+            Self::Local { target, .. } => Some(target),
+        }
+    }
+}
 
 /// A directory of the workspace, and the tree that its changes are relative to.
 pub enum DirectoryNode {

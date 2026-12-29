@@ -450,6 +450,9 @@ for _ in $(seq 50); do mv "$from" "$to" 2> /dev/null && break; sleep 0.1; done
 [ "$(cat "$to")" = one ] || fail "no rename with room"
 mv "$to" "$two" || fail "no replacement with room"
 mv dir moved || fail "no directory with room"
+# Bytes whose record is gone already would go to lost-* at the next start. Three
+# files are left.
+for _ in $(seq 100); do [ $(ls "$state/overlay/data" | wc -l) -le 3 ] && break; sleep 0.1; done
 cd /; kill -9 $pid; wait $pid 2> /dev/null; umount -l "$mount"
 
 start "$@"

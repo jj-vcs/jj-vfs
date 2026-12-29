@@ -30,7 +30,7 @@
 //!   the walk saw and a write never waits for an upload.
 //! * **No open files:** staging files are opened for each call, so retiring or
 //!   discarding a file can delete its staging file at once. Only a file lent to
-//!   the kernel is held open, by the one who lends it.
+//!   the kernel is held open (see [`lending`]).
 //! * **`fsync`** syncs the staging file, then the staging directory, then
 //!   `origins`, which names the path the staging file was made for. So the
 //!   bytes survive a crash, and the next start moves them to `lost-*` (of
@@ -65,6 +65,8 @@ use crate::clean_times::CleanTimes;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
+
+mod lending;
 
 /// Brings the first bytes of a clean file, or all of them for `None`. The reply
 /// must be exactly as long as what the file has of that, or an error: it
@@ -260,7 +262,7 @@ pub struct LocalFile {
     /// passthrough): the open data file. Its metadata, not
     /// this node's record, is the size and the times, and it keeps answering
     /// when the path moves (a checkout sets the file aside in `lost-`).
-    pub(crate) held: Option<fs::File>,
+    held: Option<fs::File>,
     /// The data file was lent to the kernel at some time (or may have been: a
     /// file restored after a restart by a state directory that lent files). A
     /// mapping made through passthrough outlives every handle (the kernel keeps
@@ -269,19 +271,22 @@ pub struct LocalFile {
     /// if its content changed since, it is copied (never hard-linked) into a
     /// pin and never replaced, and where it would be deleted it is set aside in
     /// `lost-`.
-    pub(crate) lent: bool,
+    lent: bool,
     /// The state of the data file when jjfsd last looked at it, for a lent
     /// file.
     digest: Option<Digest>,
     /// A checkout removed this file (not the user): see
     /// `discard_unreachable_staging`. Its times are nobody's to remember.
     removed_by_checkout: bool,
+    /// The offers of the data file since it is held (see [`lending`]). In a
+    /// box, as few files are lent and there can be very many.
+    offers: Option<Box<lending::Offers>>,
     /// The times shown when the file was last offered, while it is held: a
     /// held file never shows earlier ones.
-    pub(crate) floor: Option<(SystemTime, SystemTime, SystemTime)>,
+    floor: Option<(SystemTime, SystemTime, SystemTime)>,
     /// Where a lent data file is set aside (`lost-`). In a box, as few files
     /// are lent and there can be very many.
-    pub(crate) aside: Option<Box<crate::overlay::LostDir>>,
+    aside: Option<Box<crate::overlay::LostDir>>,
 }
 
 impl LocalFile {
@@ -327,6 +332,7 @@ impl LocalFile {
             lent: false,
             digest: None,
             removed_by_checkout: false,
+            offers: None,
             floor: None,
             aside: None,
         }
@@ -398,6 +404,7 @@ impl LocalFile {
             lent,
             digest,
             removed_by_checkout,
+            offers,
             floor,
             // Says nothing of this file.
             aside: _,
@@ -424,6 +431,7 @@ impl LocalFile {
             && handed_over.is_none()
             && held.is_none()
             && digest.is_none()
+            && offers.is_none()
             && floor.is_none()
             && perm.is_none()
             && uploaded.is_none()
@@ -1423,16 +1431,6 @@ impl LocalFile {
         file
     }
 
-    /// For a file that an earlier run left: it may have lent the bytes file to
-    /// the kernel, and a mapping made then outlives jjfsd. Assume it did, but
-    /// only if that state directory ever lent anything (`lent`, see
-    /// `Overlay::lent_before_start`). `aside` is where the bytes file goes
-    /// instead of being deleted.
-    pub fn may_be_mapped(&mut self, aside: crate::overlay::LostDir, lent: bool) {
-        self.lent = lent;
-        self.aside = Some(Box::new(aside));
-    }
-
     /// Shows the times of the bytes file, which an earlier jjfsd has written.
     /// As the time of the last access it shows the `mtime`, like any changed
     /// file for which nobody has set one.
@@ -1767,7 +1765,7 @@ impl LocalFile {
     /// jjfsd's record (or, without one, the times shown when the file was
     /// offered: a file restored after a restart has no record, and the clock
     /// would make an untouched file look newer than what was built from it).
-    pub(crate) fn held_times(
+    fn held_times(
         &mut self,
         clock: &dyn Clock,
         metadata: &fs::Metadata,
@@ -1995,7 +1993,7 @@ mod tests {
         assert!(as_from_tree(&|_| {}));
         assert!(as_from_tree(&|file| file.size = None));
         type Change<'a> = &'a dyn Fn(&mut LocalFile);
-        let changes: [(&str, Change<'_>); 21] = [
+        let changes: [(&str, Change<'_>); 22] = [
             ("content", &|file| {
                 let (staging, generation) = (PathBuf::from("1"), 1);
                 file.state = JjFileState::Dirty {
@@ -2036,6 +2034,7 @@ mod tests {
             ("digest", &|file| {
                 file.digest = Some(Digest { len: 1, hash: 1 })
             }),
+            ("offers", &|file| file.offers = Some(Box::default())),
             ("floor", &|file| file.floor = Some((now, now, now))),
         ];
         let missed = changes

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The write side of [`JjFile`]: what a [`LocalFile`] needs from outside, and
-//! lending its data file to the kernel. Owner: package A6.
+//! The write side of [`JjFile`]: what a [`LocalFile`] needs from outside.
+//! Owner: package A6.
 //!
 //! * The content that a change keeps comes with one `ReadFile`. A failed fetch,
 //!   or a reply shorter or longer than the bytes wanted (the prefix, or the
@@ -25,7 +25,6 @@
 //!   and when a checkout retires it.
 //! * The rest is `LocalFile`'s.
 
-use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +37,6 @@ use core_vfs_reimpl::filesystem::BackingScope;
 use core_vfs_reimpl::fs_context::FsContext;
 use core_vfs_reimpl::types::BackendAttr;
 use core_vfs_reimpl::types::INodeNo;
-use core_vfs_reimpl::types::OpenFlags;
 
 use super::JjFile;
 use super::JjFileState;
@@ -47,17 +45,8 @@ use crate::classify::RuleCell;
 use crate::content::reply_error;
 use crate::local_file::LocalChanges;
 use crate::local_file::LocalFile;
-use crate::local_file::remove_if_present;
 use crate::overlay::Overlay;
 use crate::overlay_index::Persist;
-
-/// What a declined offer puts back.
-pub(super) struct OfferUndo {
-    lent: bool,
-    unwritten: bool,
-    /// The offer created the (empty) data file of a file never written.
-    created: bool,
-}
 
 fn overlay(context: &FsContext<'_>) -> VfsResult<Arc<Overlay>> {
     context.extensions.require::<Arc<Overlay>>().cloned()
@@ -317,162 +306,27 @@ impl JjFile {
         self.file.heal_generation(generation);
     }
 
-    /// The data file of an overlay file for the kernel to read and write
-    /// directly (FUSE passthrough), or `None` for the standard path. Offered
-    /// for every open of an overlay file that is not a rule file, and never
-    /// for another class: the kernel's writes bypass jjfsd, so only a file no
-    /// snapshot reads is safe to give away.
-    ///
-    /// Until the inode's last handle is released the file stays an overlay
-    /// file, whatever happens to its class meanwhile (see `Classifier::hold`),
-    /// so the bytes the kernel writes are never pinned, uploaded or retired
-    /// behind its back. Afterwards a mapping can still write (see `lent`).
-    ///
-    /// Nothing about the file changes until the kernel uses the offer, but
-    /// that is only known when it does not (`offer_unused` puts it all back).
-    pub(super) fn offer_backing_file(
-        &mut self,
-        context: &FsContext<'_>,
-        _flags: OpenFlags,
-    ) -> Option<BackingFile> {
+    /// See [`LocalFile::lend`].
+    pub(super) fn offer_backing_file(&mut self, context: &FsContext<'_>) -> Option<BackingFile> {
         let overlay = overlay(context).ok()?;
-        if !self.file.is_overlay(&overlay) {
-            return None;
-        }
-        if self.file.held.is_none() {
-            let ino = self.file.overlay_ino?;
-            // Each held file keeps a descriptor open: past a bound (below the
-            // process's limit, which tracked files and uploads need too) the
-            // file is served by jjfsd, as when the kernel refuses.
-            if !overlay.take_hold_slot() {
-                return None;
-            }
-            // What is shown now is the floor of what is shown while held.
-            let shown = self
-                .file
-                .dirty_attr(context.clock)
-                .ok()
-                .map(|attr| (attr.atime, attr.mtime, attr.ctime));
-            let Ok(path) = self.file.staging_path().map(Path::to_owned) else {
-                overlay.give_back_hold_slot();
-                return None;
-            };
-            let existed = path.exists();
-            // A file created and never written has no data file yet.
-            let Ok(file) = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(self.file.local.unwritten)
-                .truncate(false)
-                .open(&path)
-            else {
-                overlay.give_back_hold_slot();
-                return None;
-            };
-            let created = !existed && self.file.local.unwritten;
-            if !overlay.classifier().hold(ino) {
-                if created {
-                    remove_if_present(&path);
-                }
-                overlay.give_back_hold_slot();
-                return None;
-            }
-            self.undo = Some(OfferUndo {
-                lent: self.file.lent,
-                unwritten: self.file.local.unwritten,
-                created,
-            });
-            self.file.floor = shown;
-            self.file.lent = true;
-            self.file.aside = Some(Box::new(overlay.lost_dir()));
-            self.file.local.unwritten = false;
-            self.file.held = Some(file);
-        }
-        let file = self.file.held.as_ref()?.try_clone().ok();
-        self.offers += 1;
-        // Before the kernel gets the file, so that no run lends one without
-        // leaving the marker a restart reads. Without the marker there is no
-        // offer: the file is served by jjfsd.
-        let marker = overlay.note_offer();
-        let Some(file) = file.filter(|_| marker.is_ok()) else {
-            match marker {
-                Err(error) => {
-                    tracing::warn!("cannot record that a data file is lent, so none is: {error}");
-                }
-                Ok(()) => overlay.note_offer_declined(),
-            }
-            self.withdraw_offer(context);
-            return None;
-        };
+        let file = self.file.lend(context.clock, &overlay)?;
         Some(BackingFile {
             file,
             scope: BackingScope::Overlay,
         })
     }
 
-    /// An offer was not used: the kernel refused the file, so that open is
-    /// served by jjfsd. With no other offer left (each use of one is paid by
-    /// the release), the kernel never had the file: everything the offer did
-    /// is undone, the times and the record included (none was touched).
+    /// See [`LocalFile::loan_unused`].
     pub(super) fn offer_unused(&mut self, context: &FsContext<'_>) {
         if let Ok(overlay) = overlay(context) {
-            overlay.note_offer_declined();
+            self.file.loan_unused(&overlay);
         }
-        self.withdraw_offer(context);
     }
 
-    /// Takes one offer back (see [`Self::offer_unused`]).
-    fn withdraw_offer(&mut self, context: &FsContext<'_>) {
-        self.offers = self.offers.saturating_sub(1);
-        if self.offers > 0 {
-            return;
-        }
-        let Some(held) = self.file.held.take() else {
-            return;
-        };
-        if let Some(undo) = self.undo.take() {
-            self.file.lent = undo.lent;
-            self.file.local.unwritten = undo.unwritten;
-            if undo.created
-                && held.metadata().is_ok_and(|metadata| metadata.len() == 0)
-                && let Ok(path) = self.file.staging_path()
-            {
-                remove_if_present(path);
-            }
-        }
-        self.end_hold(context);
-    }
-
-    /// The last handle is released: nothing writes through a handle behind
-    /// jjfsd's back any more. What jjfsd showed becomes its record (so the
-    /// times never go backwards). A mapping may still write afterwards, which
-    /// `heal_unseen_writes` finds by content.
+    /// See [`LocalFile::end_loan`].
     pub(super) fn release_backing_file(&mut self, context: &FsContext<'_>) {
-        self.offers = 0;
-        self.undo = None;
-        let Some(held) = self.file.held.take() else {
-            return;
-        };
-        if let Ok(metadata) = held.metadata() {
-            let (atime, mtime, ctime) = self.file.held_times(context.clock, &metadata);
-            self.file.local.atime = Some(atime);
-            self.file.local.mtime = Some(mtime);
-            self.file.local.ctime = Some(ctime);
-        }
-        self.end_hold(context);
-    }
-
-    /// Ends the classifier's hold; a class change that waited for it is
-    /// announced, so the next snapshot makes it.
-    fn end_hold(&mut self, context: &FsContext<'_>) {
-        self.file.floor = None;
         if let Ok(overlay) = overlay(context) {
-            overlay.give_back_hold_slot();
-        }
-        if let (Some(ino), Ok(overlay)) = (self.file.overlay_ino, overlay(context))
-            && overlay.classifier().release_hold(ino)
-        {
-            overlay.record_mutation();
+            self.file.end_loan(context.clock, &overlay);
         }
     }
 

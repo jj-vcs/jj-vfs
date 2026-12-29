@@ -160,12 +160,6 @@ pub struct JjFile {
     /// Where the last read of a clean file ended: a read that starts here is
     /// sequential and fetches a window.
     read_end: u64,
-    /// Offers of the data file not yet reported unused; the file stops being
-    /// held when the last one is (the kernel refused the file) or at release.
-    offers: usize,
-    /// What the offers of the current hold change, to put back if the kernel
-    /// refuses them all.
-    undo: Option<write::OfferUndo>,
 }
 
 impl JjFile {
@@ -192,8 +186,6 @@ impl JjFile {
             content: Content::Unasked,
             fetches: Fetches::default(),
             read_end: 0,
-            offers: 0,
-            undo: None,
         }
     }
 
@@ -770,8 +762,8 @@ impl FileBackend for JjFile {
         self.sync_local(context, datasync)
     }
 
-    fn backing_file(&mut self, context: &FsContext<'_>, flags: OpenFlags) -> Option<BackingFile> {
-        self.offer_backing_file(context, flags)
+    fn backing_file(&mut self, context: &FsContext<'_>, _flags: OpenFlags) -> Option<BackingFile> {
+        self.offer_backing_file(context)
     }
 
     fn backing_file_unused(&mut self, context: &FsContext<'_>) {

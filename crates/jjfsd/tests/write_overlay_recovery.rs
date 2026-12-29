@@ -394,6 +394,10 @@ fn a_start_that_cannot_look_at_the_bytes_fails_and_keeps_the_records() {
         std::io::ErrorKind::PermissionDenied,
         "{error}"
     );
+    // Which one, and not only that something was refused.
+    let text = error.to_string();
+    assert!(text.contains(data.to_str().unwrap()), "{text}");
+    assert!(text.contains("x.o"), "{text}");
     assert_eq!(index(), before);
     let m = Mount::over(m.env.cas.clone(), root, dir);
     assert_eq!(m.read("x.o"), b"bytes");

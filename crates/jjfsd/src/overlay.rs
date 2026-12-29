@@ -1124,13 +1124,15 @@ fn settle(
     // no bytes is one whose operation never completed (or failed, and its
     // undo line did not fit). It is dropped.
     let mut unknown = Ok(());
-    entries.retain(|_, entry| {
+    entries.retain(|path, entry| {
         if !matches!(entry.kind, PersistKind::File { .. }) {
             return true;
         }
-        let there = data_dir.join(&entry.data).try_exists();
-        there.unwrap_or_else(|error| {
-            unknown = Err(error);
+        let file = data_dir.join(&entry.data);
+        file.try_exists().unwrap_or_else(|error| {
+            let (kind, file) = (error.kind(), file.display());
+            let text = format!("cannot look at {file}, the bytes of {path:?}: {error}");
+            unknown = Err(io::Error::new(kind, text));
             true
         })
     });

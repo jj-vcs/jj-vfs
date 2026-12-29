@@ -8,7 +8,7 @@ reports its version in errors. jj-daemon owns the repository, the operation log
 and the commits; jjfsd owns the mount, the inodes and the writes not yet
 snapshotted.
 
-Status: proposal for demo 3. Everything here may still change.
+Status: under development. Everything here may still change.
 
 ## Command Line
 
@@ -227,8 +227,10 @@ and deletes its bytes there: from then on its content is only jj-daemon's, as
 durable as jj-daemon's store makes it. On a file unchanged since the last
 checkout they do nothing. `fsync` on a directory syncs the index.
 
-* A snapshot carries every changed path: v1alpha has no ignore filtering, so
-  build outputs are committed too and never dropped by a checkout.
+* A snapshot leaves out untracked paths that a `.gitignore` or jj-daemon's
+  excludes files ignore, such as build output. They stay in the state
+  directory, and a checkout keeps them unless the new tree has something else
+  there. A change of a tracked file is reported whatever the rules say.
 * jj trees hold no empty directories. An empty directory is not in a
   snapshot, and a checkout keeps every directory that held no file or symlink
   at any depth before the checkout (created locally, or emptied locally) as a

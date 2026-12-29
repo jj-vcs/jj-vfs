@@ -58,16 +58,29 @@ impl Process {
     }
 
     /// SIGKILL, unless the child has exited; whether it was sent. For the
-    /// watchdog: the guard still reaps the child.
+    /// watchdog. Waits up to [`KILL_WAIT`] for the child to end, or the
+    /// scenario might take it for one that still runs. The guard reaps a child
+    /// that takes longer.
     pub fn kill_if_running(&mut self) -> bool {
         if self.status.is_none()
             && let Ok(status) = self.child.try_wait()
         {
             self.status = status;
         }
-        self.status.is_none() && self.child.kill().is_ok()
+        if self.status.is_some() || self.child.kill().is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + KILL_WAIT;
+        while self.status.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+            self.status = self.child.try_wait().ok().flatten();
+        }
+        true
     }
 }
+
+/// How long the watchdog waits for a jjfsd that it killed.
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a killed child may take to end before the guard leaves it.
 const REAP_LIMIT: Duration = Duration::from_secs(30);
@@ -325,6 +338,18 @@ mod tests {
         assert!(alive(pid));
         drop(guard);
         assert!(!alive(pid), "the child was left behind (or not reaped)");
+    }
+
+    /// What the watchdog killed counts as ended at once: whoever cleans up
+    /// would ask it to stop otherwise, and wait for it to unmount.
+    #[test]
+    fn a_child_that_the_watchdog_killed_has_ended() {
+        for _ in 0..20 {
+            let mut guard = ChildGuard::new(sleeper(), Path::new("/nonexistent/mount"));
+            assert!(Process::lock(&guard.process).kill_if_running());
+            let status = guard.exited().expect("the child still counts as running");
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
     }
 
     /// A child that does not exit is reported as such within the timeout,

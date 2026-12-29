@@ -46,6 +46,9 @@
 //!   jj-daemon.
 //! * **Not a change:** times, and mode bits other than the executable ones. jj
 //!   records neither, so they stay in memory, as in the default jjfsd.
+//! * **An ignored file** may be lent to the kernel while it is open, which then
+//!   reads and writes the bytes file itself (see [`crate::local_file`]). The
+//!   last close ends that, whoever had it lent.
 //! * Without a state directory every change fails with `EROFS`.
 //!
 //! [`InodeStates::file`]: super::InodeStates::file
@@ -65,6 +68,7 @@ use std::time::SystemTime;
 use core_vfs::core_vfs::backends::FileBackend;
 use core_vfs::core_vfs::backends::FileDescriptor;
 use core_vfs::core_vfs::backends::OpenResult;
+use core_vfs::core_vfs::clock::RealClock;
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsErrorKind;
 use core_vfs::core_vfs::error::VfsResult;
@@ -883,6 +887,31 @@ impl FileState {
         }
     }
 
+    /// The data file of an ignored file for one handle; `None` if it is not
+    /// lent, or not open: only the last close ends a loan.
+    pub(super) fn lend(&self, overlay: &Overlay) -> Option<std::fs::File> {
+        let mut inner = self.lock().ok()?;
+        if inner.opens == 0 {
+            return None;
+        }
+        inner.file.lend(&RealClock, overlay)
+    }
+
+    /// Whether the kernel has it now, so that a new handle is served by the
+    /// kernel as well.
+    pub(super) fn is_lent(&self) -> VfsResult<bool> {
+        Ok(self.lock()?.file.is_lent_now())
+    }
+
+    /// The kernel did not take what [`Self::lend`] gave.
+    pub(super) fn loan_unused(&self, overlay: &Overlay) {
+        // Behind a poisoned lock the file is held until the end, which costs
+        // no write.
+        if let Ok(mut inner) = self.lock() {
+            inner.file.loan_unused(overlay);
+        }
+    }
+
     pub(super) fn is_open(&self) -> VfsResult<bool> {
         Ok(self.lock()?.opens > 0)
     }
@@ -1273,10 +1302,13 @@ impl FileBackend for FileBinding {
     }
 
     /// The core calls this for each handle.
-    fn release(&mut self, _context: &FsContext<'_>, _fd: FileDescriptor) -> VfsResult<()> {
+    fn release(&mut self, context: &FsContext<'_>, _fd: FileDescriptor) -> VfsResult<()> {
         let mut inner = self.state.lock()?;
         inner.opens = inner.opens.saturating_sub(1);
         if inner.opens == 0 {
+            if let Ok(overlay) = self.overlay() {
+                inner.file.end_loan(context.clock, &overlay);
+            }
             inner.forget_content();
             inner.drop_unneeded();
         }

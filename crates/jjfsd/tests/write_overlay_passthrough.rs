@@ -45,6 +45,7 @@ use core_vfs_reimpl::filesystem::SetAttrRequest;
 use core_vfs_reimpl::types::FileHandle;
 use core_vfs_reimpl::types::INodeNo;
 use core_vfs_reimpl::types::OpenFlags;
+use core_vfs_reimpl::types::RenameFlags;
 use jjfsd::cas::CasClient;
 use jjfsd::cas::FileId;
 use jjfsd::cas::HelloInfo;
@@ -552,6 +553,130 @@ fn a_held_file_cannot_be_renamed_to_a_rule_file() {
     assert_eq!(m.read("build/x.bin"), b"still here");
     // Closed, the same rename is fine.
     m.rename("build/x.bin", "build/.gitignore");
+}
+
+/// How a file that a program has mapped becomes a `.gitignore`.
+#[derive(Clone, Copy, Debug)]
+enum Becomes {
+    Renamed,
+    Exchanged,
+}
+
+/// A mount whose rules are `*.a`, in a file that was lent. The descriptor
+/// stands for a mapping, which outlives the handle and the rename: a store
+/// through it reaches nobody. `None` if this exchange is refused: `by_hand`
+/// has one that is not.
+fn with_mapped_rules(becomes: Becomes) -> Option<(Mount, File)> {
+    let m = mount_with_rules("*.tmp\n");
+    m.write("rules.tmp", b"*.a\n");
+    let held = hold(&m, "rules.tmp");
+    let mapping = held.file.try_clone().unwrap();
+    held.release(&m);
+    let flags = match becomes {
+        Becomes::Exchanged => libc::RENAME_EXCHANGE,
+        Becomes::Renamed => 0,
+    };
+    let (root, flags) = (INodeNo::ROOT, RenameFlags::new(flags));
+    let (from, to) = ("rules.tmp".as_ref(), ".gitignore".as_ref());
+    match m.fs.rename(owner(), root, from, root, to, flags) {
+        Err(error) if error.errno() == libc::EXDEV => return None,
+        renamed => renamed.unwrap(),
+    }
+    assert_snapshots(&m, ".gitignore", b"*.a\n");
+    Some((m, mapping))
+}
+
+/// The rules can change without a request: what is ignored has to follow the
+/// bytes, or a snapshot publishes what the user ignores.
+#[test]
+fn rules_stored_through_an_old_mapping_count_at_once() {
+    for becomes in [Becomes::Renamed, Becomes::Exchanged] {
+        let Some((m, mapping)) = with_mapped_rules(becomes) else {
+            assert!(matches!(becomes, Becomes::Exchanged));
+            continue;
+        };
+        m.write("early.a", b"a");
+        m.write("early.b", b"b");
+        let paths = snapshot_paths(&m);
+        assert!(!paths.contains(&"early.a".to_owned()), "{paths:?}");
+        mapping.write_all_at(b"*.b\n", 0).unwrap();
+        assert_eq!(m.read(".gitignore"), b"*.b\n");
+        m.write("later.a", b"a");
+        m.write("later.b", b"b");
+        let paths = snapshot_paths(&m);
+        let has = |name: &str| paths.contains(&name.to_owned());
+        assert!(!has("later.b"), "{becomes:?}, it is ignored: {paths:?}");
+        assert!(has("later.a"), "{becomes:?}, it is not ignored: {paths:?}");
+        assert!(has("early.a"), "{becomes:?}, nor is this: {paths:?}");
+        assert_snapshots(&m, ".gitignore", b"*.b\n");
+    }
+}
+
+/// Nothing else happens in between that would make a snapshot look.
+#[test]
+fn a_snapshot_finds_rules_stored_through_an_old_mapping() {
+    for becomes in [Becomes::Renamed, Becomes::Exchanged] {
+        let Some((m, mapping)) = with_mapped_rules(becomes) else {
+            assert!(matches!(becomes, Becomes::Exchanged));
+            continue;
+        };
+        m.write("one.a", b"a");
+        assert!(!snapshot_paths(&m).contains(&"one.a".to_owned()));
+        mapping.write_all_at(b"*.b\n", 0).unwrap();
+        let paths = snapshot_paths(&m);
+        assert!(
+            paths.contains(&"one.a".to_owned()),
+            "{becomes:?}: {paths:?}"
+        );
+        // And back.
+        mapping.write_all_at(b"*.c\n", 0).unwrap();
+        m.write("one.c", b"c");
+        mapping.write_all_at(b"*.d\n", 0).unwrap();
+        let paths = snapshot_paths(&m);
+        assert!(
+            paths.contains(&"one.c".to_owned()),
+            "{becomes:?}: {paths:?}"
+        );
+    }
+}
+
+/// The mapping outlives jjfsd as well, and the next one knows only that the
+/// state directory has lent files.
+#[test]
+fn rules_stored_through_a_mapping_older_than_a_restart_count() {
+    for renamed_first in [true, false] {
+        // Only an ignored file comes back with the same bytes file.
+        let rules = match renamed_first {
+            true => "*.tmp\nsub/.gitignore\n",
+            false => "*.tmp\n",
+        };
+        let m = mount_with_rules(rules);
+        m.mkdir("sub");
+        m.write("sub/rules.tmp", b"*.a\n");
+        let held = hold(&m, "sub/rules.tmp");
+        let mapping = held.file.try_clone().unwrap();
+        held.release(&m);
+        if renamed_first {
+            m.rename("sub/rules.tmp", "sub/.gitignore");
+        }
+        let root = m.env.overlay.root_tree_id();
+        let m = m.restart(root);
+        if !renamed_first {
+            m.rename("sub/rules.tmp", "sub/.gitignore");
+        }
+        assert_eq!(m.read("sub/.gitignore"), b"*.a\n");
+        let reported = || {
+            let mut paths = snapshot_paths(&m);
+            paths.retain(|path| path != "sub/.gitignore");
+            paths
+        };
+        reported();
+        m.write("sub/early.a", b"a");
+        assert_eq!(reported(), [""; 0], "{renamed_first}");
+        mapping.write_all_at(b"*.b\n", 0).unwrap();
+        m.write("sub/later.b", b"b");
+        assert_eq!(reported(), ["sub/early.a"], "{renamed_first}");
+    }
 }
 
 /// An unlinked file keeps its data file for as long as the handle lives.

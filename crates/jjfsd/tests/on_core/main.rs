@@ -139,6 +139,8 @@ mod grpc_excludes;
 mod read_concurrent;
 #[path = "shared/read_only_on_mismatch.rs"]
 mod read_only_on_mismatch;
+#[path = "shared/read_only_passthrough.rs"]
+mod read_only_passthrough;
 #[path = "shared/write_checkout.rs"]
 mod write_checkout;
 #[path = "shared/write_classify.rs"]
@@ -153,6 +155,8 @@ mod write_model;
 mod write_overlay_kinds;
 #[path = "shared/write_overlay_links.rs"]
 mod write_overlay_links;
+#[path = "shared/write_overlay_passthrough.rs"]
+mod write_overlay_passthrough;
 #[path = "shared/write_overlay_replaced_names.rs"]
 mod write_overlay_replaced_names;
 #[path = "shared/write_replaced_parents.rs"]

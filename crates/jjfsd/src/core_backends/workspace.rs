@@ -90,6 +90,7 @@ use core_vfs::core_vfs::op_context::OpContext;
 use core_vfs::core_vfs::types::FileHandle;
 use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
+use core_vfs::core_vfs::types::OpenAccessMode;
 use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs::core_vfs::types::TimeOrNow;
@@ -540,6 +541,11 @@ impl Workspace {
     }
 
     /// With `O_TRUNC` it makes the file empty first, which needs no jj-daemon.
+    ///
+    /// While the workspace is read-only, a file that the kernel has (see
+    /// [`Self::lend`]) opens for reading alone: the kernel would serve the new
+    /// handle, too, so its writes could not be refused here. Any other file
+    /// opens for writing, and each write is refused.
     pub fn open(&self, op: &OpContext, ino: InodeId, flags: OpenFlags) -> VfsResult<OpenOutcome> {
         if flags.contains(libc::O_TRUNC) {
             let empty = Some(0);
@@ -547,7 +553,15 @@ impl Workspace {
                 core.setattr(op, ino, None, None, None, empty, None, None, None, None)
             })?;
         }
-        self.shared(|core| self.open_in(core, op, ino, flags))
+        self.shared(|core| {
+            if flags.access_mode() != OpenAccessMode::ReadOnly
+                && let Some(file) = self.states.file(ino)
+                && file.is_lent()?
+            {
+                self.check_writable()?;
+            }
+            self.open_in(core, op, ino, flags)
+        })
     }
 
     /// Opens a file that is as `flags` want it already.
@@ -895,6 +909,33 @@ impl Workspace {
         });
         self.file_closed(ino);
         released
+    }
+
+    /// The data file of the ignored file `ino`, for an open or create that has
+    /// just been answered: the kernel may read and write it until the last
+    /// handle of the file is released. `None` if jjfsd is to serve that handle.
+    /// See [`crate::local_file`].
+    ///
+    /// No file is given for the first time while the workspace is read-only.
+    /// What was given before stays with the kernel, which can go on writing to
+    /// it for the handles there are: only ignored files are, and no snapshot
+    /// has those. A new handle joins them, if [`Self::open`] allowed it.
+    pub fn lend(&self, ino: InodeId) -> Option<File> {
+        self.shared(|_core| {
+            let (overlay, file) = (self.states.overlay()?, self.states.file(ino)?);
+            if !file.is_lent().ok()? {
+                self.check_writable().ok()?;
+            }
+            file.lend(overlay)
+        })
+    }
+
+    /// The kernel did not take what [`Self::lend`] gave. Takes no guard, so it
+    /// waits for no other request.
+    pub fn loan_unused(&self, ino: InodeId) {
+        if let (Some(file), Some(overlay)) = (self.states.file(ino), self.states.overlay()) {
+            file.loan_unused(overlay);
+        }
     }
 
     /// Reads the tree of the directory, so that `readdir` finds it here.

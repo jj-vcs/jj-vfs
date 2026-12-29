@@ -14,6 +14,8 @@
 
 //! The root directory of a mount, by the names of the default dispatcher.
 
+pub use default_dispatcher::backends::ReaddirCallback;
+
 pub mod jj_file {
     pub use real_jjfsd::backends::jj_file::*;
 }

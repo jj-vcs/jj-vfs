@@ -285,6 +285,8 @@ const EXPECTED_TO_FAIL: &[(&str, Why)] = &[
     ("write_overlay_links::a_waiting_last_name_whose_directory_a_checkout_removes_is_set_aside", NO_WAITING),
     ("write_overlay_links::a_waiting_name_comes_back_after_its_directory_is_renamed", NO_WAITING),
     ("write_overlay_links::a_waiting_name_never_deletes_bytes_an_open_unlinked_name_still_uses", NO_WAITING),
+    ("write_overlay_passthrough::a_file_never_lent_is_retired_and_deleted_as_before", LAYOUT),
+    ("write_overlay_passthrough::a_lent_file_whose_other_name_waits_keeps_its_bytes_when_its_directory_goes", Documented("a checkout fails while a directory in which an earlier jjfsd left something cannot be read. See `by_hand`")),
     ("write_overlay_replaced_names::a_refused_rename_over_an_unmarked_symlink_keeps_its_target", NO_ROLLBACK),
     ("write_overlay_replaced_names::a_rename_refused_at_the_source_keeps_the_replaced_record", NO_ROLLBACK),
     ("write_overlay_replaced_names::a_rename_refused_at_the_target_keeps_the_replaced_record", NO_ROLLBACK),

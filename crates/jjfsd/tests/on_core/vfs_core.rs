@@ -53,6 +53,8 @@ use crate::error::VfsError;
 use crate::error::VfsResult;
 use crate::extensions::Extensions;
 use crate::extensions::ExtensionsBuilder;
+use crate::filesystem::BackingFile;
+use crate::filesystem::BackingScope;
 use crate::filesystem::FileAttr;
 use crate::filesystem::Filesystem;
 use crate::filesystem::InvalidationNotifier;
@@ -298,6 +300,19 @@ impl VfsCore {
         }
     }
 
+    /// What the kernel does once it was told what a checkout has taken away:
+    /// it forgets those `removed` that nobody has open. The workspace has let
+    /// go of them then, and of those that nobody had looked up.
+    pub fn forget_removed(&self, user: UserContext, removed: Vec<INodeNo>) {
+        for ino in removed {
+            self.forget_if_gone(user, ino.into());
+        }
+        let start = Instant::now();
+        while self.has_a_job() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Whether anything else holds the workspace, and so the state directory. A
     /// job lets go of it between its turns, so ask first whether one runs.
     fn has_a_job(&self) -> bool {
@@ -502,6 +517,20 @@ impl Filesystem for VfsCore {
         let open = self.workspace.open(&op(user), ino.into(), flags)?;
         self.is_open(ino.into());
         Ok(opened(open.fh))
+    }
+
+    fn supports_passthrough(&self) -> bool {
+        true
+    }
+
+    fn backing_file(&self, _: UserContext, ino: INodeNo, _: OpenFlags) -> Option<BackingFile> {
+        let file = self.workspace.lend(ino.into())?;
+        let scope = BackingScope::Overlay;
+        Some(BackingFile { file, scope })
+    }
+
+    fn backing_file_unused(&self, _: UserContext, ino: INodeNo) {
+        self.workspace.loan_unused(ino.into());
     }
 
     fn create(

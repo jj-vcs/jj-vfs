@@ -68,6 +68,28 @@ impl SessionConfig {
         }
     }
 
+    /// [`Self::with_long_waits`] for a file system that says what changed other
+    /// than through the mount, such as [`ReadWrite::invalidated`]. The kernel
+    /// keeps names and attributes for an hour, and symlink targets. An absent
+    /// name it keeps for a second, which bounds what a missed one costs.
+    ///
+    /// [`ReadWrite::invalidated`]: crate::ReadWrite::invalidated
+    pub fn invalidated(fs_name: impl Into<String>, workers: NonZeroUsize) -> Self {
+        let config = Self::with_long_waits(fs_name, workers);
+        Self {
+            cache: CacheTtls {
+                entry: Duration::from_secs(60 * 60),
+                attr: Duration::from_secs(60 * 60),
+                negative: Duration::from_secs(1),
+            },
+            kernel: KernelOptions {
+                cache_symlinks: true,
+                ..config.kernel
+            },
+            ..config
+        }
+    }
+
     /// [`Self::with_long_waits`] for a file system that never changes while it
     /// is mounted, such as [`ReadOnly::unchanging`]. The kernel keeps names,
     /// absent ones too, attributes and symlink targets until it needs the

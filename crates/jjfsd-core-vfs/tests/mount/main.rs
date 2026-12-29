@@ -40,6 +40,7 @@ mod changes_refused;
 mod command_line;
 mod faults;
 mod kernel_cache;
+mod linking;
 mod naming;
 mod remote;
 mod renaming;

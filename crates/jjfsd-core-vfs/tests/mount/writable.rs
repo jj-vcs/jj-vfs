@@ -123,10 +123,10 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
             continue;
         }
         let error: io::Error = result.expect_err(what);
-        let expected = if what.ends_with(".jj") {
-            libc::EACCES
-        } else {
-            libc::EROFS
+        let expected = match what {
+            // As by the default one: `a.txt` is not ignored.
+            "hard link" => libc::EPERM,
+            _ => libc::EACCES,
         };
         assert_eq!(error.raw_os_error(), Some(expected), "{what}");
     }
@@ -137,7 +137,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("refuses every hard link"), "{log}");
+    assert!(log.contains("refuses every snapshot"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop(ours);

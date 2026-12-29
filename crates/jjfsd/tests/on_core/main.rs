@@ -50,6 +50,7 @@ mod locking;
 mod records;
 mod snapshot;
 mod vfs_core;
+mod waiting;
 
 /// See [`locking`].
 mod inode {

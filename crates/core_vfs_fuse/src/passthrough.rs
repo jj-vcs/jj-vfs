@@ -93,6 +93,13 @@ pub trait BackingFiles: Send + Sync {
     /// [`OpenReply::opened`] or [`CreateReply::created`]: it must not take a
     /// lock that the file system holds while it replies.
     ///
+    /// `None` keeps the handle off a new file only. While other handles of the
+    /// inode use one, this one does, too, whatever the answer is: the kernel
+    /// has no other way to serve it. So it is asked for each of them, and has
+    /// to note what the handle may do (map the file, say) even if it has no
+    /// file to give. A handle that must not write has to be refused in the
+    /// open itself.
+    ///
     /// [`OpenReply::opened`]: crate::OpenReply::opened
     /// [`CreateReply::created`]: crate::CreateReply::created
     fn offer(&self, caller: &OpContext, ino: InodeId, flags: OpenFlags) -> Option<File>;

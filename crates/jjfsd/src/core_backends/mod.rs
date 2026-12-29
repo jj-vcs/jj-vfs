@@ -29,8 +29,8 @@
 //!   again.
 //! * **Changes made here** are in an [`crate::overlay::Overlay`], in the format
 //!   that the default jjfsd has, so each can go on after the other. [`restore`]
-//!   brings back what is there. Files can change (see [`file`]), names can't
-//!   yet.
+//!   brings back what is there. Files can change (see [`file`]) and be removed
+//!   (see [`names`]). No other name can change yet.
 //! * **Lock order:** the workspace's guard (see [`guard`]), the turn of one
 //!   file, inodes by ascending number, the state of one node, then the locks of
 //!   the overlay (see [`order`], which checks it). The store's shard locks and
@@ -47,6 +47,7 @@ mod file;
 mod guard;
 mod inode_states;
 mod marker;
+mod names;
 mod order;
 mod restore;
 mod symlink;

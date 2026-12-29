@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! `--writable`, as far as it goes: the changes that an earlier jjfsd left are
-//! served, and each change of a name is refused. [`crate::writing`] has the
-//! changes of files.
+//! served, and what is not supported yet is refused. [`crate::writing`] has the
+//! changes of files, [`crate::naming`] those of names.
 
 use std::fs;
 use std::io;
@@ -88,7 +88,7 @@ pub fn shown(place: &Place) -> Vec<(String, u32, u64, Vec<u8>)> {
 }
 
 #[test]
-fn ignored_files_are_served_and_every_change_of_a_name_is_refused() {
+fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     if !can_mount() {
         return;
     }
@@ -115,10 +115,6 @@ fn ignored_files_are_served_and_every_change_of_a_name_is_refused() {
     let mut attempts = attempts(&place.mount());
     attempts.extend([
         ("create an ignored file", fs::write(target.join("new"), "")),
-        (
-            "unlink an ignored file",
-            fs::remove_file(target.join("out")),
-        ),
         (
             "rename an ignored file",
             fs::rename(target.join("out"), target.join("moved")),
@@ -148,7 +144,7 @@ fn ignored_files_are_served_and_every_change_of_a_name_is_refused() {
     (*mode, *bytes) = (libc::S_IFREG | 0o755, Vec::new());
     assert_eq!(shown(&place), expected);
     let log = place.log();
-    assert!(log.contains("refuses every change of a name"), "{log}");
+    assert!(log.contains("refuses every rename"), "{log}");
     expect_in_use(Which::Legacy, &server, &place.state());
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop(ours);

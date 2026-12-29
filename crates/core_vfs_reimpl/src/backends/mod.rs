@@ -21,6 +21,7 @@ pub mod file_backend;
 pub mod symlink_backend;
 
 pub use directory_backend::DirectoryBackend;
+pub use directory_backend::DirectorySync;
 pub use directory_backend::LookupResult;
 pub use directory_backend::NewChild;
 pub use directory_backend::OpendirResult;

@@ -52,6 +52,7 @@ use std::pin::Pin;
 use std::time::SystemTime;
 
 use crate::backends::DirectoryBackend;
+use crate::backends::DirectorySync;
 use crate::backends::FileBackend;
 use crate::backends::LookupResult;
 use crate::backends::OpendirResult;
@@ -322,13 +323,13 @@ where
         context: &FsContext<'_>,
         directory_handle: FileHandle,
         datasync: bool,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<Option<DirectorySync>> {
         match &mut self.state {
             HydratingState::Hydrated(hydrated) => {
                 hydrated.fsyncdir(context, directory_handle, datasync)
             }
             // Nothing was opened or changed without hydrating.
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 

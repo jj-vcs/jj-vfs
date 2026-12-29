@@ -87,6 +87,7 @@ use std::time::Instant;
 use std::time::SystemTime;
 
 use core_vfs_reimpl::backends::DirectoryBackend;
+use core_vfs_reimpl::backends::DirectorySync;
 use core_vfs_reimpl::backends::FileBackend;
 use core_vfs_reimpl::backends::LookupResult;
 use core_vfs_reimpl::backends::NewChild;
@@ -1974,20 +1975,27 @@ impl DirectoryBackend for JjDirectory {
         })
     }
 
-    /// Makes the `origins` lines of symlinks made so far durable, which is
-    /// what POSIX promises a new symlink after an fsync of its directory. A
-    /// failure (`EIO`, `ENOSPC`) goes back to the caller.
+    /// Makes the `origins` lines of symlinks and the index lines of ignored
+    /// files made so far durable: a program that syncs a directory relies on
+    /// the names that it made or renamed there. A failure (`EIO`, `ENOSPC`)
+    /// goes back to the caller.
     fn fsyncdir(
         &mut self,
         context: &FsContext<'_>,
         _directory_handle: FileHandle,
         _datasync: bool,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<Option<DirectorySync>> {
         let overlay = context.extensions.require::<Arc<Overlay>>()?.clone();
-        overlay.sync_origins().map_err(|error| {
-            tracing::warn!("cannot sync the origins file: {error}");
-            VfsError::from(error)
-        })
+        Ok(Some(Box::new(move || {
+            overlay.sync_origins().map_err(|error| {
+                tracing::warn!("cannot sync the origins file: {error}");
+                VfsError::from(error)
+            })?;
+            overlay.sync_overlay_names().map_err(|error| {
+                tracing::warn!("cannot sync the overlay index: {error}");
+                VfsError::from(error)
+            })
+        })))
     }
 
     fn mknod(

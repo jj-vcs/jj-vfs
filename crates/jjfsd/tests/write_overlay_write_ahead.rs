@@ -796,3 +796,155 @@ fn fsync_of_an_ignored_file_syncs_the_overlay_data_directory_and_the_index() {
     assert_eq!(fsync("x.o"), (1, 1), "an ignored file");
     assert_eq!(fsync("visible.txt"), (0, 0), "a visible file");
 }
+
+fn fsyncdir(m: &Mount) -> core_vfs_reimpl::error::VfsResult<()> {
+    let root = core_vfs_reimpl::types::INodeNo::ROOT;
+    let flags = OpenFlags::new(libc::O_RDONLY | libc::O_DIRECTORY);
+    let opened = m.fs.opendir(owner(), root, flags)?;
+    let result = m.fs.fsyncdir(owner(), root, opened.fh, false);
+    m.fs.releasedir(owner(), root, opened.fh)?;
+    result
+}
+
+/// The usual durable save writes a temporary file, syncs it, renames it over
+/// the old one and syncs the directory. For ignored files the rename is a line
+/// in the index, so that is what has to be on the disk then.
+#[test]
+fn fsyncdir_syncs_the_rename_of_an_ignored_file() {
+    let (m, _root) = mount();
+    m.write("x.o", b"old");
+    let (ino, fh) = m.open_write("new.o");
+    m.fs.write(owner(), ino, fh, 0, b"new").unwrap();
+    m.fs.fsync(owner(), ino, fh, false).unwrap();
+    m.fs.release(owner(), ino, fh).unwrap();
+    rename(&m, "new.o", "x.o").unwrap();
+    let before = m.env.overlay.overlay_syncs();
+    fsyncdir(&m).unwrap();
+    let after = m.env.overlay.overlay_syncs();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+}
+
+fn index_inode(m: &Mount) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(index_path(m)).unwrap().ino()
+}
+
+/// The kernel reports a failed write-back once and takes its pages for clean
+/// then. So another sync of the same file would succeed without the lines.
+#[test]
+fn after_a_failed_index_sync_the_next_one_writes_the_index_anew() {
+    let (m, _root) = mount();
+    m.write("x.o", b"bytes");
+    let classifier = m.env.overlay.classifier();
+    classifier.before_index_sync(Box::new(|| {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }));
+    let before = index_inode(&m);
+    assert_eq!(fsyncdir(&m).unwrap_err().errno(), libc::EIO);
+    fsyncdir(&m).unwrap();
+    let anew = index_inode(&m);
+    assert_ne!(anew, before, "the old file was only synced again");
+    fsyncdir(&m).unwrap();
+    assert_eq!(index_inode(&m), anew, "once is enough");
+}
+
+/// Every change of a name needs the index, so none may wait for the `fsync` of
+/// somebody else.
+#[test]
+fn an_fsync_that_waits_for_the_disk_does_not_keep_the_index() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (m, _root) = mount();
+    let (ino, fh) = m.open_write("x.o");
+    m.fs.write(owner(), ino, fh, 0, b"bytes").unwrap();
+    let classifier = m.env.overlay.classifier();
+    let (waiting, waits) = mpsc::channel();
+    let (go_on, held) = mpsc::channel::<()>();
+    classifier.before_index_sync(Box::new(move || {
+        waiting.send(()).unwrap();
+        // Ends also when the test fails.
+        let _ = held.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    let free = std::thread::scope(|scope| {
+        let fsync = scope.spawn(|| m.fs.fsync(owner(), ino, fh, false));
+        waits
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the fsync does not use the way without the lock");
+        let (used, uses) = mpsc::channel();
+        scope.spawn(move || used.send(classifier.index_unwritten()));
+        let free = uses.recv_timeout(Duration::from_secs(5));
+        drop(go_on);
+        fsync.join().unwrap().unwrap();
+        free
+    });
+    assert_eq!(free, Ok(false), "the index was in use");
+    m.fs.release(owner(), ino, fh).unwrap();
+}
+
+/// A sync that fails is the error of its `fsyncdir`, and the next one tries
+/// again. Once it is made, there is nothing left to wait for.
+#[test]
+fn a_failed_index_sync_at_fsyncdir_is_returned_and_retried() {
+    let (m, _root) = mount();
+    m.write("x.o", b"bytes");
+    let syncs = || m.env.overlay.overlay_syncs().1;
+    m.env.overlay.classifier().before_index_sync(Box::new(|| {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }));
+    let error = fsyncdir(&m).expect_err("the disk failed");
+    assert_eq!(error.errno(), libc::EIO, "{error}");
+    let before = syncs();
+    fsyncdir(&m).unwrap();
+    assert_eq!(syncs(), before + 1, "tried again");
+    fsyncdir(&m).unwrap();
+    assert_eq!(syncs(), before + 1, "nothing is left to sync");
+    m.write("y.o", b"bytes");
+    fsyncdir(&m).unwrap();
+    assert_eq!(syncs(), before + 2, "a new line");
+}
+
+/// A compaction puts another file in the place of the index while an fsyncdir
+/// waits for the disk. What that wait has synced is the old file. Nothing else
+/// waits meanwhile.
+#[test]
+fn a_sync_of_the_index_before_a_compaction_says_nothing_about_the_new_one() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (m, _root) = mount();
+    for n in 0..2 {
+        m.write(&format!("f{n}.o"), b"bytes");
+    }
+    for (from, to) in [("f0.o", "g0.o"), ("g0.o", "h0.o"), ("h0.o", "i0.o")] {
+        rename(&m, from, to).unwrap();
+    }
+    let classifier = m.env.overlay.classifier();
+    let (waiting, waits) = mpsc::channel();
+    let (go_on, held) = mpsc::channel::<()>();
+    classifier.before_index_sync(Box::new(move || {
+        waiting.send(()).unwrap();
+        // Ends when the test lets it go on, or has failed.
+        let _ = held.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    }));
+    std::thread::scope(|scope| {
+        let synced = scope.spawn(|| fsyncdir(&m));
+        let began = waits.recv_timeout(Duration::from_secs(20));
+        began.expect("no sync began");
+        let before = index_inode(&m);
+        classifier.set_compaction_slack(0);
+        m.env.overlay.compact_index();
+        assert_ne!(index_inode(&m), before, "no compaction happened");
+        // A line of the new index, after the old sync began. The rename waits
+        // for no disk, though it is in the directory that is synced.
+        rename(&m, "f1.o", "late.o").unwrap();
+        assert!(go_on.send(()).is_ok(), "the rename waited for the sync");
+        synced.join().unwrap().unwrap();
+    });
+    let before = m.env.overlay.overlay_syncs().1;
+    fsyncdir(&m).unwrap();
+    let after = m.env.overlay.overlay_syncs().1;
+    assert_eq!(after, before + 1, "the rename to late.o was never synced");
+}

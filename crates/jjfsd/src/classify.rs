@@ -1594,14 +1594,29 @@ impl Classifier {
 
     /// The mount path of the entry `name` of the directory `dir`.
     fn child_path(state: &State, dir: INodeNo, name: &OsString) -> Option<String> {
-        let chain = Self::chain_to_root(state, dir)?;
-        let dir_path = chain.last().map_or("", |(path, _)| path.as_str());
-        let name = name.to_str()?;
-        Some(if dir_path.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{dir_path}/{name}")
-        })
+        Self::path_to(state, dir, name.to_str()?)
+    }
+
+    /// The path of `dir`, followed by `name` unless that is empty. `None` when
+    /// the chain of parents is broken.
+    fn path_to(state: &State, dir: INodeNo, name: &str) -> Option<String> {
+        let mut names = Vec::new();
+        let mut at = dir;
+        while at != INodeNo::ROOT {
+            let (parent, name) = state.dirs.get(&at)?.link.as_ref()?;
+            names.push(name.to_str()?);
+            at = *parent;
+        }
+        let length = names.iter().map(|name| name.len() + 1).sum::<usize>() + name.len();
+        let mut path = String::with_capacity(length);
+        let last = Some(name).filter(|name| !name.is_empty());
+        for name in names.into_iter().rev().chain(last) {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(name);
+        }
+        Some(path)
     }
 
     fn write_del(state: &mut State, path: &str) {
@@ -1799,10 +1814,18 @@ impl Classifier {
 
     /// The mount path of the directory `ino`, if known.
     pub fn dir_path(&self, ino: INodeNo) -> Option<String> {
+        Self::path_to(&self.state(), ino, "")
+    }
+
+    /// The mount paths of all names of the overlay entry `ino`; none if it is
+    /// not one.
+    pub fn ignored_paths(&self, ino: INodeNo) -> Vec<String> {
         let state = self.state();
-        Self::chain_to_root(&state, ino)?
-            .last()
-            .map(|(path, _)| path.clone())
+        let names = state.ignored.get(&ino).map(|node| &node.names);
+        let names = names.into_iter().flatten();
+        names
+            .filter_map(|(dir, name)| Self::child_path(&state, *dir, name))
+            .collect()
     }
 
     /// Whether the classifier knows the mount path of the entry `name` of the

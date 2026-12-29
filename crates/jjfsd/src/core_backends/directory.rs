@@ -92,6 +92,7 @@ use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
 use crate::classify::Classifier;
 use crate::classify::GITIGNORE_NAME;
+use crate::clean_times::NewDirectory;
 use crate::content::FAILURE_HOLD;
 use crate::marker_tree::MARKER_NAME;
 use crate::name_rules::ChangeTable;
@@ -223,6 +224,20 @@ impl Inner {
         names.all(|name| self.kept_ignored.contains(name))
     }
 
+    /// What a restart needs of a directory that no tree has. `None` for another
+    /// one.
+    fn new_to_keep(&self) -> Option<NewDirectory> {
+        let (None, Listing::Loaded(children)) = (&self.tree, &self.listing) else {
+            return None;
+        };
+        let time = self.times.filter(|_| !self.changing);
+        let kept = NewDirectory {
+            mode: self.mode,
+            time: time.map(|times| (children.entries.len(), times.mtime)),
+        };
+        (!self.unlinked).then_some(kept)
+    }
+
     /// Whether a restart shows the entries that `times` belong to.
     fn may_store_time(&self) -> bool {
         self.shows_all_after_restart() && !self.unlinked && !self.changing
@@ -261,13 +276,14 @@ enum Listing {
 pub(super) struct Children {
     /// By the offset that each is listed at.
     entries: BTreeMap<u64, Child>,
-    offsets: HashMap<String, u64>,
+    /// Each name is the one of the entry, not a copy.
+    offsets: HashMap<Arc<str>, u64>,
     /// How many entries the tree has.
     tree_len: usize,
 }
 
 pub(super) struct Child {
-    name: String,
+    name: Arc<str>,
     pub(super) ino: InodeId,
     pub(super) kind: FileType,
     /// What the tree has under the name.
@@ -312,7 +328,7 @@ impl Children {
                 TreeEntryKind::Tree { .. } => FileType::Directory,
             };
             children.push(Child {
-                name,
+                name: name.into(),
                 ino: registration.ino(),
                 kind: file_type,
                 in_tree: Some(file_type),
@@ -334,7 +350,7 @@ impl Children {
         let last = self.entries.last_key_value().map_or(DOT_DOT, |(at, _)| *at);
         // The last entry may go. Then the next one gets its offset: a listing
         // that has got there has not seen the new one.
-        self.offsets.insert(child.name.clone(), last + 1);
+        self.offsets.insert(Arc::clone(&child.name), last + 1);
         self.entries.insert(last + 1, child);
     }
 
@@ -347,7 +363,7 @@ impl Children {
     /// Adds the inode `ino`, which the store has, under a name that is free.
     pub(super) fn add(&mut self, name: String, ino: InodeId, kind: FileType) {
         self.push(Child {
-            name,
+            name: name.into(),
             ino,
             kind,
             in_tree: None,
@@ -429,7 +445,7 @@ impl Inner {
             && self.table.base_kinds().is_none()
         {
             let of_the_tree = children.entries.values().filter_map(|child| {
-                let name = OsString::from(&child.name);
+                let name = OsString::from(&*child.name);
                 Some((name, INodeNo::from(child.ino), child.in_tree?))
             });
             self.table.capture_base(of_the_tree, classifier);
@@ -454,6 +470,14 @@ impl DirectoryState {
     /// made.
     pub(super) fn local(children: Children, mode: u16) -> Self {
         Self::with(None, Listing::Loaded(children), None, mode)
+    }
+
+    /// One that no tree has and that an earlier jjfsd has shown.
+    pub(super) fn restored(children: Children, kept: NewDirectory) -> Self {
+        let entries = children.entries.len();
+        let time = kept.time.filter(|(before, _)| *before == entries);
+        let time = time.map(|(_, time)| time);
+        Self::with(None, Listing::Loaded(children), time, kept.mode)
     }
 
     fn with(
@@ -513,7 +537,7 @@ impl DirectoryState {
     /// Its entries; none if they are not in memory.
     pub(super) fn entries(&self) -> VfsResult<Vec<(OsString, INodeNo, FileType)>> {
         self.each_child(|child| {
-            let name = OsString::from(&child.name);
+            let name = OsString::from(&*child.name);
             (name, INodeNo::from(child.ino), child.kind)
         })
     }
@@ -688,6 +712,14 @@ impl DirectoryState {
         let _with_others = guard.shared();
         if self.lock()?.version == version {
             states.bind_rules(ino, Some(tree), &mut children)?;
+            // No new entry is here before the listing is, so what is kept of
+            // one is from before a restart, and it did not come back.
+            if let Some(overlay) = states.overlay()
+                && let Some(path) = overlay.classifier().dir_path(INodeNo::from(ino))
+            {
+                let times = overlay.clean_times();
+                times.retain_new(&path, |name| children.contains(name));
+            }
         }
         let mut inner = self.lock()?;
         if inner.version == version {
@@ -962,6 +994,40 @@ impl DirectoryState {
         Ok(same)
     }
 
+    pub(super) fn mode(&self) -> VfsResult<u16> {
+        Ok(self.lock()?.mode)
+    }
+
+    /// The directories in one that no tree has. `None` for another one.
+    pub(super) fn new_directories(&self) -> VfsResult<Option<Vec<InodeId>>> {
+        let inner = self.lock()?;
+        let (None, Listing::Loaded(children)) = (&inner.tree, &inner.listing) else {
+            return Ok(None);
+        };
+        let children = children.entries.values();
+        let directories = children.filter(|child| child.kind == FileType::Directory);
+        Ok(Some(directories.map(|child| child.ino).collect()))
+    }
+
+    /// As [`Self::time_to_record`], for a directory that no tree has. All its
+    /// entries come back after a restart but empty directories.
+    pub(super) fn new_to_record(&self) -> VfsResult<Option<NewDirectory>> {
+        let inner = self.lock()?;
+        let is_stored =
+            |kept: &NewDirectory| kept.time.is_some_and(|it| inner.recorded == Some(it.1));
+        Ok(inner.new_to_keep().filter(|kept| !is_stored(kept)))
+    }
+
+    /// `kept` is stored now. Returns whether it still may be.
+    pub(super) fn new_recorded(&self, kept: NewDirectory) -> VfsResult<bool> {
+        let mut inner = self.lock()?;
+        let same = inner.new_to_keep() == Some(kept);
+        if same {
+            inner.recorded = kept.time.map(|(_, time)| time);
+        }
+        Ok(same)
+    }
+
     /// No time is stored any more: also not a newer one that another look has
     /// stored meanwhile. The next look stores it again.
     pub(super) fn time_forgotten(&self) -> VfsResult<()> {
@@ -1129,7 +1195,7 @@ impl DirectoryBackend for DirectoryBinding {
         let mut inner = self.state.lock()?;
         let mut entries = self.children(&mut inner)?.entries.values();
         let found = entries.find(|entry| entry.ino == child);
-        Ok(found.map(|entry| OsString::from(&entry.name)))
+        Ok(found.map(|entry| OsString::from(&*entry.name)))
     }
 
     fn opendir(&mut self, _context: &FsContext<'_>, _flags: OpenFlags) -> VfsResult<OpendirResult> {
@@ -1162,7 +1228,7 @@ impl DirectoryBackend for DirectoryBinding {
             }
         }
         for (at, child) in children.entries.range(offset.saturating_add(1)..) {
-            if reply(child.ino, *at, child.kind, OsStr::new(&child.name)) {
+            if reply(child.ino, *at, child.kind, OsStr::new(&*child.name)) {
                 return Ok(());
             }
         }

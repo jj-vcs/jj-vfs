@@ -211,11 +211,12 @@ jobs:
       # scenario may be left out. Then the same operations run on it and on
       # jjfsd-legacy, and are compared.
       #
-      # One of those comparisons is red and left out by name: full_profile. The
-      # two differ in ways that are meant, see docs/jjfsd-differences.md, and it
-      # does not expect all of them yet. The Test job has it, with each of the
-      # two against itself. This step fails if any other test is left out, or if this
-      # one is gone.
+      # One of those comparisons is red and left out by name: full_profile. It
+      # expects the differences that docs/jjfsd-differences.md names, but one of
+      # its seeds finds another one. generated_restarts runs the same with seeds
+      # that agree. The Test job has both, with each of the two jjfsd against
+      # itself. This step fails if any other test is left out, or if this one is
+      # gone.
       - name: Run the acceptance tests against jjfsd with changes
         env:
           TMPDIR: ${{ steps.fuse-tmp.outputs.dir }}
@@ -250,6 +251,7 @@ jobs:
           comparisons=$(printf 'differential/%s\n' \
             {editor-save,cargo-build,restart}/{every-step,sparse} \
             read-only-{1,2}/{every-step,sparse} \
+            full-{8,19,205,207,310}/{every-step,sparse} \
             stress-{1,2} replay/editor-save | jq -R . | jq -s 'sort')
           echo "$expected scenarios and the comparisons, and what became of them:"
           jq -r .outcome "$JJFSD_ACCEPTANCE_MANIFEST" | sort | uniq -c

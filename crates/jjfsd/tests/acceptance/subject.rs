@@ -1336,6 +1336,31 @@ impl Subject {
     }
 }
 
+impl Subject {
+    /// Every file in a `lost-*` of the state directory, the ones with names
+    /// and targets among them, with its content.
+    pub fn lost_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut dirs: Vec<PathBuf> = self
+            .lost_entries()
+            .iter()
+            .map(|name| self.state.join(name))
+            .collect();
+        let mut found = BTreeMap::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).expect("list a lost-* directory") {
+                let path = entry.expect("an entry of a lost-* directory").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let bytes = fs::read(&path).expect("read a file in lost-*");
+                    found.insert(path, bytes);
+                }
+            }
+        }
+        found
+    }
+}
+
 /// Legacy's recovery format: a `lost-*` directory can hold metadata or a
 /// snapshot pin alone. Check the staging file and its original path
 /// together. The fixture paths used here contain no tabs, newlines or

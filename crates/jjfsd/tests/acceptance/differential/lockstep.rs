@@ -22,6 +22,8 @@ use std::panic::catch_unwind;
 
 use super::meant::Expected;
 use super::meant::Meant;
+use super::meant::Start;
+use super::meant::may_refuse_exchange;
 use super::side::Aspect;
 use super::side::CouldNotAct;
 use super::side::Facts;
@@ -183,10 +185,29 @@ impl Pair<'_> {
             // edits of the candidate before they are left behind.
             let left = (step == "restart" && expected.has(Meant::EditsKept))
                 .then(|| caught(|| sides[0].edits()));
+            let left_any = (step == "restart" && expected.has(Meant::ChangesKept)).then(|| {
+                // A snapshot gives what was renamed to an ignored name a
+                // record, without which the restart undoes the rename, and it
+                // judges new directories by the rules of now. So both take it
+                // then.
+                if mode == Mode::Sparse && expected.needs_a_snapshot() {
+                    caught(|| sides[1].edits())?;
+                }
+                caught(|| sides[0].edits_and_tree())
+            });
             let committed = sides[0].committed().clone();
             let mut seen = Vec::new();
-            for side in &mut sides {
-                seen.push(caught(|| side.step(&step, look, &marks)));
+            if let Some(refused) = expected
+                .has(Meant::ExchangeRefused)
+                .then(|| exchange_refused(&mut sides, &step, look, &marks))
+                .flatten()
+            {
+                expected.applies(Meant::ExchangeRefused);
+                seen = refused;
+            } else {
+                for side in &mut sides {
+                    seen.push(caught(|| side.step(&step, look, &marks)));
+                }
             }
             if let Some(Err(CouldNotAct::EmptySlot)) = seen
                 .iter()
@@ -223,9 +244,57 @@ impl Pair<'_> {
                     }
                 }
             }
+            if let Some(left) = left_any {
+                let outcome = left.and_then(|(left, then)| {
+                    let start = Start::after(&left, &committed, &then);
+                    // What both serve is no difference: a rule file that is
+                    // back can make a change of what was ignored.
+                    let theirs = caught(|| sides[0].edits())?;
+                    let mut served = caught(|| sides[1].edits())?;
+                    served.retain(|path, change| {
+                        start.served.contains_key(path) || theirs.get(path) != Some(change)
+                    });
+                    let mut ignored = start.served.clone();
+                    ignored.retain(|path, change| {
+                        start.may_be_ignored.contains(path)
+                            && !served.contains_key(path)
+                            && sides[1].shows(path, change)
+                    });
+                    let mut aside = start.set_aside.clone();
+                    let undone = start.undone(start.set_aside.keys());
+                    aside.retain(|path, _| !undone.contains(path));
+                    let lost = caught(|| Ok(sides[1].lost(&aside)))?;
+                    Ok((left, start, served, ignored, lost))
+                });
+                match outcome {
+                    Ok((left, start, mut served, ignored, lost)) => {
+                        let shown = &mut baseline;
+                        expected.restarted(
+                            &left,
+                            &start,
+                            [&served, &ignored],
+                            &lost,
+                            shown,
+                            &candidate,
+                        );
+                        served.extend(ignored);
+                        if !served.is_empty() {
+                            for side in &mut sides {
+                                side.edits_to_make_again.clone_from(&served);
+                            }
+                            added.extend(["edit-again", "commit"]);
+                        }
+                    }
+                    Err(error) => {
+                        let key = (Aspect::Failure, "edits".to_owned());
+                        baseline.insert(key, error.to_string());
+                    }
+                }
+            }
             if step.starts_with("checkout ") {
                 expected.checked_out(number, [&committed, sides[0].committed()]);
             }
+            expected.serves(sides[0].committed());
             expected.after(&step, number, &mut baseline, &candidate);
             let (differences, kinds) = differences(&baseline, &candidate);
             if !differences.is_empty() {
@@ -259,6 +328,62 @@ impl Pair<'_> {
         sides.into_iter().for_each(discard);
         report.applied.clone_from(expected.applied());
         report
+    }
+}
+
+/// Tries `step` on the candidate first, if it is an exchange that it may
+/// refuse, see [`Meant::ExchangeRefused`]. If it does, the baseline leaves it
+/// out, and this returns what both show. Else nobody has made the step.
+fn exchange_refused(
+    sides: &mut [Side],
+    step: &str,
+    look: bool,
+    marks: &Marks,
+) -> Option<Vec<Result<Facts, CouldNotAct>>> {
+    let words: Vec<&str> = step.split(' ').collect();
+    let ["rename", from, to, "exchange"] = words[..] else {
+        return None;
+    };
+    let [baseline, candidate] = sides else {
+        unreachable!("there are two sides")
+    };
+    // Both are asked, as a look can move the time of the last access.
+    let theirs = caught(|| baseline.there([from, to]));
+    let ours = caught(|| candidate.there([from, to]));
+    let (snapshot, then, there) = match probed(theirs, ours) {
+        Ok(found) => found?,
+        Err(failed) => return Some(failed),
+    };
+    let committed = baseline.committed();
+    if !may_refuse_exchange([from, to], &snapshot.changes, committed, &then, &there) {
+        return None;
+    }
+    let ours = caught(|| candidate.step(step, look, marks));
+    let result = (Aspect::Result, String::new());
+    let refused = std::io::Error::from_raw_os_error(18).to_string();
+    let is_refused = ours
+        .as_ref()
+        .is_ok_and(|facts| facts.get(&result) == Some(&refused));
+    let step = if is_refused { "observe" } else { step };
+    let theirs = caught(|| baseline.step(step, look, marks)).map(|mut facts| {
+        if is_refused {
+            facts.insert(result, refused);
+        }
+        facts
+    });
+    Some(vec![theirs, ours])
+}
+
+/// What the two sides found at the paths of an exchange, as the baseline has
+/// it. `None` if there is nothing at one of them: then the step is refused
+/// alike. An error of a side fails the run.
+fn probed<T>(
+    theirs: Result<Option<T>, CouldNotAct>,
+    ours: Result<Option<T>, CouldNotAct>,
+) -> Result<Option<T>, Vec<Result<Facts, CouldNotAct>>> {
+    match (theirs, ours) {
+        (Ok(theirs), Ok(ours)) => Ok(theirs.filter(|_| ours.is_some())),
+        (theirs, ours) => Err([theirs, ours].map(|side| side.map(|_| Facts::new())).into()),
     }
 }
 
@@ -303,6 +428,26 @@ fn differences(baseline: &Facts, candidate: &Facts) -> (Vec<String>, BTreeSet<Ki
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probe_of_an_exchange_that_fails_is_a_failure() {
+        let failed = || Err(CouldNotAct::Failed("snapshot: refused".to_owned()));
+        for (theirs, ours) in [
+            (failed(), Ok(Some(()))),
+            (Ok(Some(())), failed()),
+            (Ok(None), failed()),
+            (failed(), failed()),
+        ] {
+            let Err(sides) = probed(theirs, ours) else {
+                panic!("the error is gone")
+            };
+            assert!(sides.iter().any(Result::is_err));
+        }
+        for (theirs, ours) in [(None, Some(())), (Some(()), None), (None, None)] {
+            assert!(matches!(probed(Ok(theirs), Ok(ours)), Ok(None)));
+        }
+        assert!(matches!(probed(Ok(Some(())), Ok(Some(()))), Ok(Some(()))));
+    }
 
     fn facts(entries: &[(Aspect, &str)]) -> Facts {
         entries

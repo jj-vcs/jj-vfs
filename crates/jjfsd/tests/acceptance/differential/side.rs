@@ -59,6 +59,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Component;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -527,6 +528,66 @@ fn checkout_tree(number: &str) -> Tree {
     }
 }
 
+/// Those of `changes` that are not among `files`, the files in `lost-*`, apart
+/// from those that were there `before`. An `origins` file there has to name the
+/// path of each, and for a file the one that has its bytes.
+fn not_set_aside(
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+    before: &BTreeSet<PathBuf>,
+    changes: &BTreeMap<String, Change>,
+) -> Vec<String> {
+    let new = |path: &Path| files.get(path).filter(|_| !before.contains(path));
+    let lines: Vec<(&Path, String)> = files
+        .keys()
+        .filter(|path| path.file_name().is_some_and(|name| name == "origins"))
+        .filter_map(|path| Some((path.parent()?, new(path)?)))
+        .flat_map(|(dir, text)| {
+            let text = String::from_utf8_lossy(text).into_owned();
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            lines.into_iter().map(move |line| (dir, line))
+        })
+        .collect();
+    let is_kept = |path: &str, change: &Change| {
+        lines.iter().any(|(dir, line)| {
+            let words: Vec<&str> = line.split('\t').collect();
+            match (change, &words[..]) {
+                (Change::File { bytes, .. }, [data, "at", at]) => {
+                    *at == path && new(&dir.join(data)) == Some(bytes)
+                }
+                (Change::Symlink { target }, ["symlink", at, to, _]) => {
+                    *at == path && *to == target.as_str()
+                }
+                _ => false,
+            }
+        })
+    };
+    changes
+        .iter()
+        .filter(|(_, change)| matches!(change, Change::File { .. } | Change::Symlink { .. }))
+        .filter(|(path, change)| !is_kept(path, change))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// What [`Side::there`] finds.
+pub type There = (Snapshot, Tree, BTreeMap<String, Node>);
+
+/// `None` if there is nothing at the path. Any other error is one.
+fn present(node: io::Result<Node>) -> Result<Option<Node>, CouldNotAct> {
+    match node {
+        Ok(node) => Ok(Some(node)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub struct Side {
     // Dropped first: an open file would keep the mount busy.
     hands: Hands,
@@ -539,6 +600,8 @@ pub struct Side {
     /// The inodes in sight, by number, with their names.
     identities: HashMap<u64, String>,
     nodes: BTreeMap<String, Node>,
+    /// What was in `lost-*` before the last restart.
+    lost_before: BTreeSet<PathBuf>,
     /// The step `edit-again` makes them.
     pub edits_to_make_again: BTreeMap<String, Change>,
 }
@@ -559,6 +622,7 @@ impl Side {
             dirty: false,
             identities: HashMap::new(),
             nodes: BTreeMap::new(),
+            lost_before: BTreeSet::new(),
             edits_to_make_again: BTreeMap::new(),
         }
     }
@@ -566,10 +630,17 @@ impl Side {
     /// The changes that a snapshot reports now, by path. The next step sees
     /// nothing of this.
     pub fn edits(&mut self) -> Result<BTreeMap<String, Change>, CouldNotAct> {
-        let snapshot = self.subject.snapshot_full();
-        snapshot
-            .map(|snapshot| snapshot.changes)
-            .map_err(|refused| CouldNotAct::Failed(format!("snapshot: {refused:?}")))
+        self.edits_and_tree().map(|(edits, _)| edits)
+    }
+
+    /// As [`Self::edits`], with the committed tree after them.
+    pub fn edits_and_tree(&mut self) -> Result<(BTreeMap<String, Change>, Tree), CouldNotAct> {
+        let snapshot = self
+            .subject
+            .snapshot_full()
+            .map_err(|refused| CouldNotAct::Failed(format!("snapshot: {refused:?}")))?;
+        let tree = self.subject.applied(&snapshot);
+        Ok((snapshot.changes, tree))
     }
 
     /// The tree that was committed or checked out last.
@@ -600,6 +671,7 @@ impl Side {
             }
             ["restart"] => {
                 self.hands.open.clear();
+                self.lost_before = self.subject.lost_files().into_keys().collect();
                 let exit = self.subject.restart(&self.served);
                 self.generation = 0;
                 self.identities.clear();
@@ -608,22 +680,31 @@ impl Side {
             // Not a step of a sequence: see `Meant::EditsKept`.
             ["edit-again"] => {
                 for (path, change) in std::mem::take(&mut self.edits_to_make_again) {
-                    let Change::File { bytes, executable } = change else {
-                        return Err(CouldNotAct::Failed(format!("{path} is no edit")));
+                    let (bytes, executable) = match change {
+                        Change::File { bytes, executable } => (bytes, executable),
+                        Change::Symlink { target } => {
+                            self.make_alike(&path)?;
+                            std::os::unix::fs::symlink(target, self.subject.join(&path))?;
+                            continue;
+                        }
+                        _ => return Err(CouldNotAct::Failed(format!("{path} is no edit"))),
                     };
+                    let committed = self.served.entries().get(&path);
+                    if !matches!(committed, Some(Entry::File { .. })) {
+                        self.make_alike(&path)?;
+                    } else {
+                        let at = self.subject.join(&path);
+                        fs::set_permissions(at, fs::Permissions::from_mode(0o644))?;
+                    }
                     let path = self.subject.join(&path);
                     fs::write(&path, bytes)?;
-                    // As `chmod +x` and `chmod -x` do. jj has no other bits.
-                    let mode = fs::metadata(&path)?.permissions().mode();
-                    if executable != (mode & 0o111 != 0) {
-                        let mode = if executable {
-                            mode | 0o111
-                        } else {
-                            mode & !0o111
-                        };
-                        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-                    }
+                    // One side may have the mode from before. jj has only
+                    // these.
+                    let mode = if executable { 0o755 } else { 0o644 };
+                    fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
                 }
+                // One side has the directories from before the restart.
+                self.identities.clear();
                 "ok".to_owned()
             }
             ["snapshot"] => {
@@ -668,6 +749,87 @@ impl Side {
             self.look(step, marks, &mut facts)?;
         }
         Ok(facts)
+    }
+
+    /// Makes the directories above `path` alike on both sides, of which one may
+    /// have to make them, and `path` free.
+    fn make_alike(&mut self, path: &str) -> io::Result<()> {
+        match fs::remove_file(self.subject.join(path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            done => done?,
+        }
+        let mut dirs = Vec::new();
+        for (end, _) in path.match_indices('/') {
+            let dir = self.subject.join(&path[..end]);
+            match fs::create_dir(&dir) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                done => done?,
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+            dirs.push(dir);
+        }
+        // Also the time of the last access.
+        let now = Timespec {
+            tv_sec: 0,
+            tv_nsec: rustix::fs::UTIME_NOW,
+        };
+        let times = Timestamps {
+            last_access: now,
+            last_modification: now,
+        };
+        for dir in dirs {
+            rustix::fs::utimensat(CWD, dir, &times, AtFlags::empty())?;
+        }
+        Ok(())
+    }
+
+    /// Whether what `change` made is at `path`.
+    pub fn shows(&self, path: &str, change: &Change) -> bool {
+        let node = observe::node(&self.subject.join(path));
+        match (node, change) {
+            (
+                Ok(Node::File { perm, bytes }),
+                Change::File {
+                    bytes: made,
+                    executable,
+                },
+            ) => bytes == *made && (perm & 0o111 != 0) == *executable,
+            (Ok(Node::Symlink { target }), Change::Symlink { target: made }) => target == *made,
+            _ => false,
+        }
+    }
+
+    /// Those of `changes` that the last restart has not put in `lost-*`, see
+    /// [`not_set_aside`].
+    pub fn lost(&self, changes: &BTreeMap<String, Change>) -> Vec<String> {
+        not_set_aside(&self.subject.lost_files(), &self.lost_before, changes)
+    }
+
+    /// The tree with what a snapshot reports now, the snapshot, and what is at
+    /// `paths` and below. `None` if there is nothing at one of them.
+    pub fn there(&mut self, paths: [&str; 2]) -> Result<Option<There>, CouldNotAct> {
+        let snapshot = self
+            .subject
+            .snapshot_full()
+            .map_err(|refused| CouldNotAct::Failed(format!("snapshot: {refused:?}")))?;
+        let then = self.subject.applied(&snapshot);
+        let mut there = BTreeMap::new();
+        for path in paths {
+            let at = self.subject.join(path);
+            let Some(node) = present(observe::node(&at))? else {
+                return Ok(None);
+            };
+            if matches!(node, Node::Dir { .. }) {
+                let below = observe::walk(&at)?;
+                there.extend(
+                    below
+                        .into_iter()
+                        .map(|(name, node)| (format!("{path}/{name}"), node)),
+                );
+            }
+            there.insert(path.to_owned(), node);
+        }
+        Ok(Some((snapshot, then, there)))
     }
 
     /// Takes a snapshot; `prefix` tells its facts from another's of the same
@@ -773,6 +935,44 @@ impl Side {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nothing_at_a_path_is_no_error() {
+        let of = |kind: io::ErrorKind| present(Err(kind.into()));
+        assert!(matches!(of(io::ErrorKind::NotFound), Ok(None)));
+        assert!(matches!(of(io::ErrorKind::NotADirectory), Ok(None)));
+        assert!(of(io::ErrorKind::PermissionDenied).is_err());
+        assert!(present(Err(io::Error::from_raw_os_error(libc::EIO))).is_err());
+    }
+
+    #[test]
+    fn only_what_this_restart_set_aside_under_its_path_counts() {
+        let origins = "overlay/1\tat\ta/f\nsymlink\tb/l\ttarget\t0\n";
+        let files = |lost: &str| {
+            BTreeMap::from([
+                (Path::new(lost).join("origins"), origins.into()),
+                (Path::new(lost).join("overlay/1"), b"bytes".to_vec()),
+                (Path::new(lost).join("overlay/2"), b"other".to_vec()),
+            ])
+        };
+        let new = files("lost-2");
+        let missing = |changes: [(&str, Change); 1], before: &BTreeSet<PathBuf>| {
+            let changes = changes.map(|(path, change)| (path.to_owned(), change));
+            !not_set_aside(&new, before, &BTreeMap::from(changes)).is_empty()
+        };
+        let none = BTreeSet::new();
+        assert!(!missing([("a/f", Change::file("bytes"))], &none));
+        assert!(!missing([("b/l", Change::symlink("target"))], &none));
+        // The bytes of another file, or under another path.
+        assert!(missing([("a/f", Change::file("other"))], &none));
+        assert!(missing([("c", Change::file("bytes"))], &none));
+        assert!(missing([("b/l", Change::symlink("overlay/1"))], &none));
+        assert!(missing([("c", Change::symlink("target"))], &none));
+        // From an earlier restart.
+        let old: BTreeSet<_> = new.keys().cloned().collect();
+        assert!(missing([("a/f", Change::file("bytes"))], &old));
+        assert!(missing([("b/l", Change::symlink("target"))], &old));
+    }
 
     /// A replayed trace may make any symlink and go through it later. No step
     /// reaches what is outside the mount that way; steps on the symlink

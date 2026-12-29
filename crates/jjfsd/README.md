@@ -415,6 +415,7 @@ above.
 | Test | What it runs |
 | --- | --- |
 | `full_profile` | Generated sequences of every operation, on tracked and ignored paths, with commits, checkouts and restarts |
+| `generated_restarts` | The same with seeds that agree with a jjfsd on core_vfs. `full_profile` does not yet: some seeds find differences that [jjfsd-differences.md](../../docs/jjfsd-differences.md) does not name |
 | `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that refuses changes there but takes snapshots and checkouts |
 | `workflows` | The sequences in `tests/acceptance/differential/traces`: an editor's saves, a cargo build, restarts |
 | `stress_profile` | Threads that race on each mount while snapshots run, with checks that hold in every order |
@@ -454,7 +455,7 @@ acceptance tests is complete when these hold:
 ```sh
 jq -s -e 'all(.outcome == "green" or .outcome == "known red" or .outcome == "agree")' <file>
 jq -s -e 'map(.name | select(startswith("differential/") | not)) | unique | length == 47' <file>
-jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 21' <file>
+jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 31' <file>
 ```
 
 A run about two binaries has compared them only if this holds too. It is false

@@ -104,7 +104,11 @@ const READ_ONLY: Profile = Profile {
     weights: generate::READ_ONLY,
     seeds: &[1, 2],
     steps: 60,
-    meant: &[],
+    meant: &[
+        Meant::AccessTimes,
+        Meant::TimesOfBroughtDirectories,
+        Meant::TimesNobodySaw,
+    ],
 };
 
 /// The recorded workflows.
@@ -286,7 +290,9 @@ fn run_profile(profile: &Profile) {
         }
         trace.mode = Mode::Sparse;
         run(&format!("{}/sparse", trace.name), profile.meant, |pair| {
-            replay(pair, &trace)
+            let report = pair.run_steps(trace.mode, &trace.steps);
+            applied.extend(report.applied.iter().copied());
+            settle(pair, &trace, &report)
         });
     }
     assert!(

@@ -572,6 +572,11 @@ impl Side {
             .map_err(|refused| CouldNotAct::Failed(format!("snapshot: {refused:?}")))
     }
 
+    /// The tree that was committed or checked out last.
+    pub fn committed(&self) -> &Tree {
+        &self.served
+    }
+
     pub fn view(&self) -> View<'_> {
         View {
             nodes: &self.nodes,

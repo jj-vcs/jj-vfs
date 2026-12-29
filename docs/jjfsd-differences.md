@@ -10,8 +10,9 @@ beyond that is listed here. A difference that is not listed is a fault.
 These five matter most to a user:
 
 1. **Unsaved work comes back by itself.** After a crash, a kill or a stop with changes left, new and
-   edited files are at their paths again. The default moves their bytes to `lost-*` in the state
-   directory, and the user puts them back by hand. See [C1](#restart-and-crash).
+   edited files are at their paths again, apart from a few that change what a tracked name is. The
+   default moves their bytes to `lost-*` in the state directory, and the user puts them back by
+   hand. See [C1](#restart-and-crash).
 2. **A `.git` or `.jj` inside the workspace no longer blocks jj.** Such names are ignored. With the
    default, jj-daemon refuses every snapshot that has one. See [S1](#snapshots).
 3. **A slow or frozen jj-daemon holds up only those who need it.** With the default, 8 stuck reads
@@ -53,7 +54,7 @@ messages and reviews can name one. O2 and P1 are gone: they were about FUSE pass
 
 | | What | Default | New | Why, and what it costs | Test |
 | --- | --- | --- | --- | --- | --- |
-| C1 | A new or edited file that no snapshot has taken, after a crash, a kill or a stop | The bytes go to `lost-*`. The path shows the committed file, or nothing | At its path again, and a change | **Chosen:** nobody should have to search for work. If the workspace is at another commit by then, the edit lies on top of the newer file, and `jj diff` shows that | `naming::what_no_snapshot_has_taken_is_served_again_after_a_kill` |
+| C1 | A new or edited file that no snapshot has taken, after a crash, a kill or a stop | The bytes go to `lost-*`. The path shows the committed file, or nothing | At its path again, and a change. Where one of another kind took the place of a tracked name, it goes to `lost-*`, as with the default: a file where the tree has a directory, or a directory and what is in it where the tree has a file or symlink | **Chosen:** nobody should have to search for work. If the workspace is at another commit by then, the edit lies on top of the newer file, and `jj diff` shows that | `naming::what_no_snapshot_has_taken_is_served_again_after_a_kill` |
 | C2 | A new symlink, in the same case | Its target goes to `lost-*` | At its path again. One in the place of a tracked name still goes to `lost-*`, as with the default | **Chosen**, as C1 | *shared:* `by_hand::a_new_symlink_is_served_again`, `by_hand::a_symlink_in_the_place_of_a_tracked_name_is_set_aside` |
 | C3 | An edited file that was renamed, in the same case | The bytes go to `lost-*` | At the new name. The old name shows the committed file again, see [below](#the-same-on-both) | **Chosen**, as C1 | *state:* `rename::an_edited_file_that_was_renamed_is_at_its_new_name_after_a_crash` |
 | C4 | A new or changed `.gitignore`, in the same case | The rules are gone with it, so files that it ignored become changes | The rules still count, and those files stay ignored | Follows from C1 | *shared:* `write_overlay_restart::a_restored_file_recreated_under_a_rule_before_a_snapshot_stays_tracked` |

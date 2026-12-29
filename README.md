@@ -9,13 +9,13 @@ contents hydrate on demand from a local repository or from [jj-server](https://g
 Unmodified tools can use jj-vfs to read and edit a mounted workspace like any
 local directory, and jj commands operate on the same checkout without scanning
 untouched subtrees. jj-vfs separates its filesystem core in
-[crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs) from VCS metadata and storage
+[crates/core_vfs](crates/core_vfs/src/lib.rs) from VCS metadata and storage
 backends. One daemon can host concurrent workspaces over local repositories or a
 shared jj-server commit store.
 
-In the current PoC state, jjfsd mounts local jj workspaces read-only over Linux
-FUSE. Writable overlays, jj-server integration, and cross-platform transports
-remain in progress; see [Project Status](#project-status).
+In the current PoC state, jjfsd mounts a jj workspace that jj-daemon serves over
+Linux FUSE, for reading and writing. jj-server integration and cross-platform
+transports remain in progress; see [Project Status](#project-status).
 
 <!--
 Diagram styling and update instructions:
@@ -71,12 +71,14 @@ flags, mount layouts, and performance characteristics still change without
 stability guarantees. Use jj-vfs to evaluate and experiment, and keep important
 work in another repository as well.
 
-* **Proof of Concept on `main`:** [jjfsd-prototype](crates/jjfsd-prototype/src/main.rs) runs as a read-only Linux FUSE prototype via
+* **Proof of Concept on `main`:** [jjfsd](crates/jjfsd/README.md) serves one
+workspace of jj-daemon as a writable Linux FUSE mount, with a local overlay and
+`FUSE_PASSTHROUGH` I/O for ignored files.
+[jjfsd-prototype](crates/jjfsd-prototype/src/main.rs) runs as a read-only prototype via
 `jjfsd-prototype <MOUNTPOINT> <WORKSPACE_ROOT>`, backed by `jj_lib`, exposing
 `commits/<commit_id>/` and `workspaces/<workspace_name>/` trees.
-* **In progress:** Writable workspaces with a local crash-safe
-overlay, deadlock-free multi-inode locking, and `FUSE_PASSTHROUGH` I/O;
-jj-server and local Git storage backends with shared caching tiers;
+* **In progress:** jj-server and local Git storage backends with shared caching
+tiers.
 * **Planned:** Background snapshot sync; ranged file reads and partial directory
 reads; macOS and Windows support.
 
@@ -185,7 +187,7 @@ Detailed architectural principles are guided by high-level goals:
 ## Documentation
 
 * **[Design](docs/design.md):** Target architecture, terminology, key design decisions.
-* **[Core VFS Overview](crates/core_vfs_reimpl/README.md):** Target layering and trait boundaries for the transport-agnostic core VFS.
+* **[Core VFS](crates/core_vfs/src/core_vfs/mod.rs):** The transport-agnostic core that jjfsd mounts with.
 
 The proposed jjfsd migration covers [filesystem contracts](docs/vfs-contracts.md),
 [transport and workspace integration](docs/vfs-integration.md) and

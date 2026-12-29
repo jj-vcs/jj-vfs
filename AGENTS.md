@@ -8,7 +8,8 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-vfs](ht
 
 ## Workspace Crates and Binary Surfaces
 
-* **Core VFS ([crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs), `core_vfs_reimpl`):** Transport-agnostic FUSE core: node backend traits, inode store, locking, and the `Filesystem` dispatch. Its [README](crates/core_vfs_reimpl/README.md) is binding.
+* **Core VFS ([crates/core_vfs](crates/core_vfs/src/lib.rs), `core_vfs`):** Transport-agnostic core that `jjfsd` mounts with: node backend traits, inode store, locking and operation semantics.
+* **Legacy core ([crates/core_vfs_reimpl](crates/core_vfs_reimpl/src/lib.rs), `core_vfs_reimpl`):** The core of before, with its own `Filesystem` dispatch. Only `jjfsd-legacy` mounts with it, and the `jjfsd` library still uses it. Its [README](crates/core_vfs_reimpl/README.md) is binding.
 * **FUSE Transport ([crates/core_vfs_fuse](crates/core_vfs_fuse/src/lib.rs), `core_vfs_fuse`):** Mounts a file system, turns kernel requests into calls of its `Operations` with owned replies, counts the kernel's references and sends cache invalidations. Its `ReadOnly` serves a `core_vfs` file system for reading, its `ReadWrite` one that also implements `WriteOperations`. Depends on `core_vfs` for its types, never on jjfsd, an object store client or protobuf.
 * **Legacy jjfsd ([crates/jjfsd-legacy](crates/jjfsd-legacy/src/main.rs), `jjfsd-legacy`):** The jjfsd of before, on `core_vfs_reimpl`. Only tests use it, to compare `jjfsd` with it. It goes with `core_vfs_reimpl`. Neither falls back to the other.
 * **Protocol ([crates/jjfsd-proto](crates/jjfsd-proto/src/lib.rs), `jjfsd-proto`):** The `jjfsd.v1alpha` gRPC protocol between jjfsd and jj-daemon.

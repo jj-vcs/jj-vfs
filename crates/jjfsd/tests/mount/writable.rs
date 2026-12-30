@@ -110,11 +110,17 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     let place = with_recorded_files();
     let legacy = place.start(Which::Legacy, &server);
     let expected = shown(&place);
-    // The kernel looks at the mode of `.jj` before it asks for the change.
+    // The kernel looks at the mode of `.jj` before it asks for the change. It
+    // does not stop root, who gets the refusal of the jjfsd that runs.
+    let in_jj = if rustix::process::geteuid().is_root() {
+        libc::EPERM
+    } else {
+        libc::EACCES
+    };
     let jj = place.mount().join(".jj");
     for name in ["new", "working_copy/type"] {
         let error = fs::write(jj.join(name), "").unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EACCES), "{name}");
+        assert_eq!(error.raw_os_error(), Some(in_jj), "{name}");
     }
     end_default(legacy);
     let secret = expected
@@ -140,6 +146,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
         let expected = match what {
             // As by the default one: `a.txt` is not ignored.
             "hard link" => libc::EPERM,
+            "write into .jj" | "create in .jj" => in_jj,
             _ => libc::EACCES,
         };
         assert_eq!(error.raw_os_error(), Some(expected), "{what}");

@@ -3078,6 +3078,48 @@ fn a_write_after_the_stop_gave_up_is_told_and_in_the_manifest() {
     }
 }
 
+/// The stop gave up, and a snapshot was asked for all the same. A process that
+/// still used the mount writes after that. The next start has both changes and
+/// what was ignored.
+#[test]
+fn a_write_after_the_stop_gave_up_is_there_after_the_next_start() {
+    if !can_mount() {
+        return;
+    }
+    let mut stop = Stopping::start_waiting("1");
+    stop.check_out_new_rules("*.log\n");
+    fs::write(stop.mount().join("fresh.txt"), "fresh\n").unwrap();
+    check_out_rules_again(&mut stop);
+    let dir = fs::File::open(stop.mount()).unwrap();
+    let started = Instant::now();
+    send_signal(&stop.child, libc::SIGTERM);
+    let inside = detached(&stop, &dir);
+    stop.request_snapshot(500);
+    // Whether it can still tell is up to the binary.
+    next_answer(&stop.runtime, &mut stop.session);
+    fs::write(inside.join("late.txt"), "late\n").unwrap();
+    fs::write(inside.join("fresh.txt"), "fresh again\n").unwrap();
+    drop(dir);
+    let (_, stderr) = stop.expect_changes_left_since(started, AT_ONCE);
+    let state = stop.dir.path().join("state");
+    let left = bytes_left(&state);
+    for bytes in ["fresh again\n", "late\n"] {
+        assert!(left.iter().any(|it| it == bytes), "{left:?}: {stderr}");
+    }
+    stop.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = b"again".to_vec();
+    let mut child = spawn_jjfsd_with(&stop.daemon.socket, &stop.mount(), &state, &[]);
+    wait_until_served(&mut child, &stop.mount());
+    let read = |name: &str| fs::read_to_string(stop.mount().join(name)).ok();
+    assert_eq!(read("build.log").as_deref(), Some("precious\n"));
+    let shown = [read("fresh.txt"), read("late.txt")];
+    let shown = shown.each_ref().map(Option::as_deref);
+    if SHOWS_CHANGES {
+        assert_eq!(shown, [Some("fresh again\n"), Some("late\n")]);
+    } else {
+        assert_eq!(shown, [None, None]);
+    }
+}
+
 /// The first wait found nothing left. A process still uses the detached mount
 /// and hides six committed files, whose content the snapshot that jj-daemon
 /// asks for then needs. jj-daemon hangs in the first of these reads: the end

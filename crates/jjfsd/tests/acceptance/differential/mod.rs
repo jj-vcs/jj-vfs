@@ -51,6 +51,8 @@ mod trace;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -72,6 +74,7 @@ use crate::harness;
 use crate::harness::Implementation;
 use crate::manifest;
 use crate::subject::FUSE_THREADS;
+use crate::subject::PASSTHROUGH_VAR;
 use crate::watch;
 
 /// How long one step may take, on both sides together, before the watchdog
@@ -469,6 +472,7 @@ fn replay_command(trace: &Path, var: impl Fn(&str) -> Option<OsString>) -> Strin
         BIN_VAR,
         harness::IMPL_VAR,
         FUSE_THREADS_VAR,
+        PASSTHROUGH_VAR,
     ] {
         let Some(mut value) = var(name) else {
             continue;
@@ -492,14 +496,26 @@ fn replay_command(trace: &Path, var: impl Fn(&str) -> Option<OsString>) -> Strin
         )
 }
 
-/// `value` as one word of a shell.
+/// `value` as one word of a shell. A path need not be UTF-8, and the message
+/// has to be: the shell makes any other byte with `printf`.
 fn quoted(value: &OsStr) -> String {
-    let value = value.to_string_lossy();
     let is_plain = |letter: char| letter.is_ascii_alphanumeric() || "/._-+:,=@".contains(letter);
-    if !value.is_empty() && value.chars().all(is_plain) {
-        return value.into_owned();
+    let mut word = String::new();
+    for chunk in value.as_bytes().utf8_chunks() {
+        let text = chunk.valid();
+        if text.chars().all(is_plain) {
+            word += text;
+        } else {
+            word += &format!("'{}'", text.replace('\'', r"'\''"));
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(word, r#""$(printf '\{byte:03o}')""#);
+        }
     }
-    format!("'{}'", value.replace('\'', r"'\''"))
+    if word.is_empty() {
+        return "''".to_owned();
+    }
+    word
 }
 
 #[test]
@@ -566,6 +582,10 @@ const RESTARTS: [(&str, &str, &[&str]); 3] = [
     ),
 ];
 
+/// What the manifest says of a restart, in `set_aside`, if nobody has looked at
+/// `lost-*`. CI fails then.
+const NOT_CHECKED: &str = "not checked: only for legacy as the baseline and core_vfs";
+
 #[test]
 fn recorded_restarts() {
     for (name, text, set_aside) in RESTARTS {
@@ -575,13 +595,17 @@ fn recorded_restarts() {
             trace.mode = mode;
             run(&format!("{name}/{}", mode.name()), FULL.meant, |pair| {
                 let report = pair.run_steps(trace.mode, &trace.steps);
-                let details = settle(pair, &trace, &report);
+                let mut details = settle(pair, &trace, &report);
                 assert!(report.refused.is_empty(), "{name}: {:?}", report.refused);
                 // Only the two that differ so are asked what is in `lost-*`.
-                if !pair.meant.is_empty() {
+                let said = if pair.meant.is_empty() {
+                    NOT_CHECKED.to_owned()
+                } else {
                     let found: Vec<_> = report.set_aside.iter().map(String::as_str).collect();
                     assert_eq!(found, set_aside, "{name}: what went to lost-*");
-                }
+                    format!("checked: {set_aside:?}")
+                };
+                details.push(("set_aside", said));
                 details
             });
         }
@@ -836,6 +860,7 @@ mod self_test {
             (CANDIDATE_BIN, "/b/jjfsd"),
             (CANDIDATE_IMPL, "core_vfs"),
             (FUSE_THREADS_VAR, "1"),
+            (PASSTHROUGH_VAR, "off"),
         ];
         let mut variables: Vec<String> = all[1..]
             .iter()
@@ -848,6 +873,27 @@ mod self_test {
         assert_eq!(arguments, expected[..6]);
         found.sort();
         assert_eq!(found, variables);
+    }
+
+    #[test]
+    fn a_quoted_value_is_the_same_bytes_to_a_shell() {
+        let values: [&[u8]; 6] = [
+            b"",
+            b"/plain/jjfsd",
+            b"it's $HOME \\ \"a\"\n",
+            "/\u{e9}/\u{fffd}".as_bytes(),
+            b"/a\xff\xfe b/jjfsd\xc3",
+            b"\x80%s\\n\n",
+        ];
+        for value in values {
+            let word = quoted(OsStr::from_bytes(value));
+            let output = Command::new("sh")
+                .args(["-c", &format!("printf %s {word}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{word}: {output:?}");
+            assert_eq!(output.stdout, value, "{word}");
+        }
     }
 
     fn steps(steps: &[&str]) -> Vec<String> {

@@ -569,6 +569,55 @@ fn not_set_aside(
         .collect()
 }
 
+/// The paths whose content is new among `files`, the files in `lost-*`, since
+/// those `before`, as an `origins` file there names them. A file that belongs
+/// to none, or a second one for a path, is there with its own path, so that it
+/// is never taken for one that was expected.
+fn newly_set_aside(
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+    before: &BTreeSet<PathBuf>,
+) -> BTreeSet<String> {
+    let new = files.iter().filter(|(path, _)| !before.contains(*path));
+    let is_named = |path: &Path, name: &str| path.file_name().is_some_and(|it| it == name);
+    let mut found = BTreeSet::new();
+    let mut paths_of = BTreeMap::<PathBuf, Vec<String>>::new();
+    // Each symlink has a line, and a file with its target.
+    let mut targets = Vec::new();
+    for (path, text) in new.clone().filter(|(path, _)| is_named(path, "origins")) {
+        for line in String::from_utf8_lossy(text).lines() {
+            match line.split('\t').collect::<Vec<_>>()[..] {
+                ["symlink", at, target, _] => {
+                    found.insert(at.to_owned());
+                    targets.push(target.as_bytes().to_owned());
+                }
+                [data, "at", at] => {
+                    let file = path.with_file_name(data);
+                    paths_of.entry(file).or_default().push(at.to_owned());
+                }
+                _ => {
+                    found.insert(format!("{}: {line}", path.display()));
+                }
+            }
+        }
+    }
+    for (path, bytes) in new {
+        // These only describe the others.
+        if is_named(path, "origins") || is_named(path, "manifest") {
+            continue;
+        }
+        if let Some(paths) = paths_of.get(path)
+            && !paths.iter().any(|at| found.contains(at))
+        {
+            found.extend(paths.iter().cloned());
+        } else if let Some(nth) = targets.iter().position(|target| target == bytes) {
+            targets.swap_remove(nth);
+        } else {
+            found.insert(path.display().to_string());
+        }
+    }
+    found
+}
+
 /// What [`Side::there`] finds.
 pub type There = (Snapshot, Tree, BTreeMap<String, Node>);
 
@@ -805,6 +854,11 @@ impl Side {
         not_set_aside(&self.subject.lost_files(), &self.lost_before, changes)
     }
 
+    /// All that the last restart has put in `lost-*`, see [`newly_set_aside`].
+    pub fn set_aside(&self) -> BTreeSet<String> {
+        newly_set_aside(&self.subject.lost_files(), &self.lost_before)
+    }
+
     /// The tree with what a snapshot reports now, the snapshot, and what is at
     /// `paths` and below. `None` if there is nothing at one of them.
     pub fn there(&mut self, paths: [&str; 2]) -> Result<Option<There>, CouldNotAct> {
@@ -972,6 +1026,33 @@ mod tests {
         let old: BTreeSet<_> = new.keys().cloned().collect();
         assert!(missing([("a/f", Change::file("bytes"))], &old));
         assert!(missing([("b/l", Change::symlink("target"))], &old));
+    }
+
+    #[test]
+    fn all_that_this_restart_set_aside_is_named() {
+        let origins = "overlay/1\tat\ta/f\nsymlink\tb/l\ttarget\t0\noverlay/3\tat\ta/f\n";
+        let file = |path: &str, bytes: &str| (PathBuf::from(path), Vec::from(bytes));
+        let files = BTreeMap::from([
+            file("lost-1/origins", "overlay/1\tat\told\n"),
+            file("lost-1/overlay/1", "bytes"),
+            file("lost-2/manifest", "root-tree\t1\n"),
+            file("lost-2/origins", origins),
+            file("lost-2/overlay/1", "bytes"),
+            file("lost-2/overlay/2", "no origin"),
+            file("lost-2/overlay/3", "a second one"),
+            file("lost-2/overlay/4", "target"),
+            file("lost-2/overlay/5", "target"),
+        ]);
+        let before = files.keys().filter(|path| path.starts_with("lost-1"));
+        let found = newly_set_aside(&files, &before.cloned().collect());
+        let expected = [
+            "a/f",
+            "b/l",
+            "lost-2/overlay/2",
+            "lost-2/overlay/3",
+            "lost-2/overlay/5",
+        ];
+        assert_eq!(found, expected.map(str::to_owned).into());
     }
 
     /// A replayed trace may make any symlink and go through it later. No step

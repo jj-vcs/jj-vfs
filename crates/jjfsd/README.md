@@ -418,7 +418,7 @@ above.
 | `generated_restarts` | The same with seeds that agree with a jjfsd on core_vfs. `full_profile` does not yet: some seeds find differences that [jjfsd-differences.md](../../docs/jjfsd-differences.md) does not name |
 | `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that refuses changes there but takes snapshots and checkouts |
 | `workflows` | The sequences in `tests/acceptance/differential/traces`: an editor's saves, a cargo build, restarts |
-| `recorded_restarts` | More of those, around restarts. Each names the paths whose content has to be in `lost-*` afterwards |
+| `recorded_restarts` | More of those, around restarts. Each names the paths whose content has to be in `lost-*` afterwards, and nothing else may be there. That is checked only with `legacy` as the baseline and `core_vfs` as the candidate: `set_aside` in the manifest says whether it was |
 | `stress_profile` | Threads that race on each mount while snapshots run, with checks that hold in every order |
 | `self_test::*` | The harness itself: a fault put into what it sees is found, shrunk, saved and replayed |
 | `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
@@ -457,7 +457,7 @@ acceptance tests is complete when these hold:
 ```sh
 jq -s -e 'all(.outcome == "green" or .outcome == "known red" or .outcome == "agree")' <file>
 jq -s -e 'map(.name | select(startswith("differential/") | not)) | unique | length == 47' <file>
-jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 31' <file>
+jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 37' <file>
 ```
 
 A run about two binaries has compared them only if this holds too. It is false

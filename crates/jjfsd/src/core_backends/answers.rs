@@ -57,6 +57,7 @@ use super::workspace::RequestSource;
 use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
+use crate::classify::Listings;
 use crate::classify::tree_tracks;
 use crate::name_rules::Names;
 use crate::name_rules::moves_links;
@@ -77,6 +78,8 @@ pub(super) struct NewName<'a> {
     /// The entry that a rename brings here. Then [`Self::check_links`] is asked
     /// for it, too.
     pub(super) moved: Option<INodeNo>,
+    /// The entry that gives way to that one, if any.
+    pub(super) replaced: Option<INodeNo>,
 }
 
 /// What [`NewName`] asks.
@@ -164,6 +167,7 @@ pub(super) fn settle_doubt(
         name: name.into(),
         is_dir: false,
         moved: None,
+        replaced: None,
     };
     Err(NotLocal::error(dir, missing, path))
 }
@@ -176,14 +180,49 @@ impl NewName<'_> {
         rules: &dyn Fn(&FileId, &str) -> Option<Vec<u8>>,
         listing: &dyn Fn(&str, &TreeId) -> Option<Arc<TreeListing>>,
     ) -> T {
+        let tracks = |path: &str, is_dir: bool| {
+            // Below a directory that moves other names are asked for, and
+            // there only that directory takes the name of something.
+            let replaces = if self.is_dir {
+                Some(false)
+            } else {
+                self.replaces_tracked(overlay, path, listing)
+            };
+            if replaces == Some(false) {
+                tree_tracks(listing, &overlay.root_tree_id(), "", path, is_dir)
+            } else {
+                replaces
+            }
+        };
         let names = Names {
             overlay,
             dir: Some(INodeNo::from(self.dir)),
             base_path: self.base_path,
-            tracks: &|path, is_dir| tree_tracks(listing, &overlay.root_tree_id(), "", path, is_dir),
+            tracks: &tracks,
             reader: rules,
         };
         question(&names)
+    }
+
+    /// Whether the entry that gives way at `path`, where the new name is, is
+    /// one that jj tracks since a snapshot reported its directory at a new
+    /// place. The tree of the commit does not have that yet, but what takes the
+    /// name is a change of the file, as an edit of it is. A name whose file is
+    /// gone is free, and says nothing. So is one whose deletion a snapshot has
+    /// reported, whatever came there since. `None` in doubt, if a listing is
+    /// missing.
+    fn replaces_tracked(
+        &self,
+        overlay: &Overlay,
+        path: &str,
+        listing: Listings<'_>,
+    ) -> Option<bool> {
+        let classifier = overlay.classifier();
+        let gives_way = |replaced: INodeNo| !classifier.is_ignored_node(replaced);
+        if !self.replaced.is_some_and(gives_way) {
+            return Some(false);
+        }
+        classifier.is_in_a_reported_tree(path, listing)
     }
 
     fn links_may_move(&self, overlay: &Overlay, names: &Names<'_>) -> VfsResult<()> {

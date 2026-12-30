@@ -19,6 +19,8 @@ use super::super::super::workspace::AttrChanges;
 use super::*;
 use crate::cas::SymlinkId;
 
+mod replaced;
+
 const RULES: &str = "*.env\nbuild/\n";
 
 /// With `src/lib.rs`, `src/deep/x.rs` and the symlink `src/link` in the tree.
@@ -361,8 +363,10 @@ fn symlink_in(files: &Files, dir: &str, name: &str, target: &str) {
 
 /// What came to the path is another file, which jj has never seen and which a
 /// rule ignores. It may hold secrets, so no start may take it for the edit.
+/// Only what takes the name from the tracked file itself is a change of that,
+/// as many editors save.
 #[test]
-fn an_ignored_file_that_takes_the_path_stays_ignored() {
+fn only_what_replaces_the_tracked_file_itself_is_a_change() {
     for how in ["create", "rename", "rename over", "link", "exchange"] {
         for (restart_first, snapshot) in
             [(false, false), (false, true), (true, false), (true, true)]
@@ -388,6 +392,18 @@ fn an_ignored_file_that_takes_the_path_stays_ignored() {
                 "link" => files.link("s.env", "g.env/lib.rs"),
                 "exchange" => files.exchange("s.env", "g.env/lib.rs"),
                 _ => files.rename("s.env", "g.env/lib.rs"),
+            }
+            if !is_removed {
+                assert!(!is_ignored(&files, "g.env/lib.rs"), "{what}");
+                if snapshot {
+                    assert_eq!(changes(&files)["g.env/lib.rs"], "secret", "{what}");
+                }
+                for _ in 0..2 {
+                    files = restarted(files, dir.path());
+                    assert_eq!(changes(&files)["g.env/lib.rs"], "secret", "{what}");
+                    assert!(!is_ignored(&files, "g.env/lib.rs"), "{what}");
+                }
+                continue;
             }
             assert!(is_ignored(&files, "g.env/lib.rs"), "{what}");
             if snapshot {

@@ -271,6 +271,7 @@ impl Before<'_> {
             is_dir,
             base_kind: self.base_kind,
             moved,
+            replaced: self.child.map(|(ino, _)| ino.into()),
         }
     }
 
@@ -279,6 +280,7 @@ impl Before<'_> {
             name: self.name.to_owned(),
             is_dir: new.is_dir,
             moved: new.moved,
+            replaced: new.replaced,
         };
         NotLocal::error(new.dir, missing, &self.dir_path)
     }

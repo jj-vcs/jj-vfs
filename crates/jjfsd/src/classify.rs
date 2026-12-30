@@ -71,6 +71,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -468,6 +469,9 @@ struct Reported {
     /// The tree of a whole subtree (a `Tree` entry): what moved there. `None`
     /// for a file or symlink.
     subtree: Option<crate::cas::TreeId>,
+    /// What the same snapshot reported as deleted in it. The tree still has
+    /// that, but jj does not track it any more.
+    gone: BTreeSet<String>,
     /// The path came with a directory that was reported before it, as the index
     /// says. Nobody may be left who knows that tree.
     came_along: bool,
@@ -1339,9 +1343,14 @@ impl Classifier {
             let reported = Reported {
                 generation,
                 subtree,
+                gone: BTreeSet::new(),
                 came_along,
             };
             state.reported.insert(path.to_owned(), reported);
+        } else if let Some((above, _)) = Self::reported_above(&state, path)
+            && let Some(reported) = state.reported.get_mut(above)
+        {
+            reported.gone.insert(path.to_owned());
         }
     }
 
@@ -1451,6 +1460,48 @@ impl Classifier {
         came
     }
 
+    /// Whether jj tracks a file at `path` since a snapshot reported a directory
+    /// above it at a new place, by the last snapshot. Unlike
+    /// [`Self::came_with_a_reported_tree`] not if that has reported the file as
+    /// deleted, or something else in the place of its directory: what is at the
+    /// path since then came later. `None` in doubt, if a listing is missing.
+    pub fn is_in_a_reported_tree(&self, path: &str, listing: Listings<'_>) -> Option<bool> {
+        let (prefix, tree_id) = {
+            let state = self.state();
+            if state.reported.get(path).is_some_and(|it| it.came_along) {
+                return Some(true);
+            }
+            let Some((prefix, reported)) = Self::reported_above(&state, path) else {
+                return Some(false);
+            };
+            let mut at = path;
+            while at != prefix {
+                if reported.gone.contains(at) {
+                    return Some(false);
+                }
+                at = at.rsplit_once('/').map_or(prefix, |(parent, _)| parent);
+            }
+            let Some(tree_id) = &reported.subtree else {
+                return Some(false);
+            };
+            (prefix.to_owned(), tree_id.clone())
+        };
+        let below = &path[prefix.len() + 1..];
+        tree_tracks(listing, &tree_id, &prefix, below, false)
+    }
+
+    /// What a snapshot reported nearest above `path`, and where.
+    fn reported_above<'s, 'p>(state: &'s State, path: &'p str) -> Option<(&'p str, &'s Reported)> {
+        let mut at = path;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if let Some(reported) = state.reported.get(parent) {
+                return Some((parent, reported));
+            }
+            at = parent;
+        }
+        None
+    }
+
     /// A snapshot has noted all that it reports with [`Self::note_reported`],
     /// at `generation`. What only came along and is not reported again is not
     /// there any more, so what comes to its path is new. One that is still
@@ -1506,7 +1557,7 @@ impl Classifier {
             // looked, and is a change then.
             let came_along = state.reported.iter().filter(|(_, it)| it.came_along);
             let left = came_along.filter_map(|(path, _)| rest(path, &new));
-            let rests: std::collections::BTreeSet<String> = changes.chain(left).collect();
+            let rests: BTreeSet<String> = changes.chain(left).collect();
             let rests = rests.into_iter();
             let rests = rests.filter(|rest| journal.holds(&format!("{old}{rest}")));
             arrivals.extend(rests.map(|rest| Arrival {
@@ -1948,6 +1999,7 @@ impl Classifier {
             let reported = Reported {
                 generation: BEFORE_START,
                 subtree: None,
+                gone: BTreeSet::new(),
                 came_along: true,
             };
             state.reported.insert(path.clone(), reported);

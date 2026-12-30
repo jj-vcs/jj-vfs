@@ -37,6 +37,7 @@ mod attach;
 mod became_file;
 mod forgetting;
 mod join;
+mod kept_modes;
 mod limit;
 mod links;
 mod lost;

@@ -176,10 +176,8 @@ clean tracked file shows the mode it showed before, if that mode was set by a
 made it clean (a new or edited file committed, a renamed file, a file a rule
 stopped ignoring). A record names the path, content id and executable bit, so
 a mode never shows on other content; without one the file shows 644 or 755.
-
-`jjfsd`, which runs on `core_vfs`, writes these records but does not show them
-yet: after its restart every clean tracked file shows 644 or 755. Only
-`jjfsd-legacy` shows them again.
+A restart with `--read-only` shows every tracked file at 644 or 755: it does
+not read `modes`.
 
 * `modes` is a log: a header, then one line per change, the last line for a
   path wins. A `chmod` of a clean tracked file appends one line and syncs the
@@ -200,9 +198,11 @@ yet: after its restart every clean tracked file shows 644 or 755. Only
   on a network disk, release builds, 3 interleaved runs, median):
   `chmod -R go-r` then `go+r` over 10,000 clean tracked files takes 3.0 s +
   3.0 s (0.16 s + 0.13 s without the store).
-* Limitations: a file committed and then lost to a jjfsd stop before the
-  checkout that follows its snapshot comes back 644/755, or at the mode of a
-  record on file for the same path and content; a path remembers the mode of
+* Limitations: a renamed file whose rename was snapshotted, but which jjfsd
+  lost to a stop before the checkout that follows that snapshot, comes back
+  644/755, or at the mode of a record on file for the same path and content
+  (a new or edited file comes back as a change, with its mode; in
+  `jjfsd-legacy` it comes back 644/755 too); a path remembers the mode of
   one version, so `jj undo`, `jj restore` or a checkout of an older commit
   shows an older version of a file at 644/755 if a newer version of that path
   took a mode (as on `main` and in stock jj, which gives every file a checkout
@@ -210,9 +210,10 @@ yet: after its restart every clean tracked file shows 644 or 755. Only
   in memory until the next write that succeeds; a checkout retried after its
   apply pass failed repeats the move of unread directories, so after an
   exchange a file with the same content at the same place in both can show
-  the other one's mode; a `chmod` through a handle of a file the user has
-  since unlinked or replaced is recorded for the path the file had, replacing
-  the record of the file now there (which then comes back 644/755); records
+  the other one's mode; in `jjfsd-legacy`, a `chmod` through a handle of a
+  file the user has since unlinked or replaced is recorded for the path the
+  file had, replacing the record of the file now there (which then comes back
+  644/755; `jjfsd` changes only the old file); records
   of paths that no longer exist are never pruned. A `chmod` repairs each case. Only regular files are covered:
   directories show the mode they show on `main`. Set-id and sticky bits are
   kept like the others, as for ignored files in the overlay index.

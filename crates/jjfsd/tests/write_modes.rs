@@ -26,6 +26,7 @@ use std::sync::Arc;
 use core_vfs_reimpl::filesystem::Filesystem as _;
 use core_vfs_reimpl::filesystem::SetAttrRequest;
 use core_vfs_reimpl::types::OpenFlags;
+use jjfsd::cas::FileId;
 use jjfsd::cas::TreeEntry;
 use jjfsd::cas::TreeId;
 use jjfsd::control::ControlHandler as _;
@@ -169,13 +170,10 @@ fn a_chmod_that_cannot_be_stored_is_refused_and_changes_nothing() {
             errno: libc::ENOSPC,
             ..Default::default()
         },
+        // A chmod appends to the log; a failed rewrite (rename) is a unit
+        // test of `mode_store`.
         ModeFaults {
             syncs: 1,
-            errno: libc::EIO,
-            ..Default::default()
-        },
-        ModeFaults {
-            renames: 1,
             errno: libc::EIO,
             ..Default::default()
         },
@@ -637,20 +635,32 @@ fn exchanged_unread_directories_with_equal_content_keep_their_own_modes() {
     assert_eq!((perm(&m, "d1/x"), perm(&m, "d2/x")), (0o640, 0o600));
 }
 
+/// A `modes` file cut off by a crash, or damaged, does not stop a start: the
+/// records before the damage are kept, and a copy of the file stays.
 #[test]
-fn an_unreadable_mode_store_fails_the_start() {
+fn a_damaged_mode_store_starts_with_the_records_before_the_damage() {
     let state_dir = tempfile::tempdir().unwrap();
     let path = state_dir.path().join(jjfsd::mode_store::FILE_NAME);
-    std::fs::write(&path, "version 1\nk\t01\tf\t600\n").unwrap();
+    let text = "jjfsd-modes 3\nk\t01\tf\t600\nj\t02\tf\t6";
+    std::fs::write(&path, text).unwrap();
     let (signal, _receiver) = jjfsd::control::DirtySignal::new();
     let root = TreeId::new(b"root".to_vec());
-    let error = jjfsd::overlay::Overlay::new(state_dir.path(), root, signal)
-        .err()
-        .expect("the start fails");
-    assert!(
-        error.to_string().contains(&path.display().to_string()),
-        "{error}"
-    );
+    let overlay = jjfsd::overlay::Overlay::new(state_dir.path(), root, signal).unwrap();
+    let modes = overlay.modes();
+    assert_eq!(modes.get("k", &FileId::new(vec![1]), false), Some(0o600));
+    assert_eq!(modes.len(), 1);
+    let copies: Vec<Vec<u8>> = std::fs::read_dir(state_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("lost-modes-")
+        })
+        .map(|entry| std::fs::read(entry.path()).unwrap())
+        .collect();
+    assert_eq!(copies, vec![text.as_bytes().to_vec()]);
 }
 
 /// A file a checkout removes and a later checkout brings back is a new node:

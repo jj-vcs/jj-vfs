@@ -25,28 +25,40 @@
 //! * Writers: a chmod of a clean file (refused if its write fails), and a
 //!   checkout, before its apply pass, for the files it retires with a kept mode
 //!   and the directories it moves unread. A snapshot writes nothing.
-//! * Every write rewrites the whole file: `modes.tmp`, `sync_all`, rename over
-//!   `modes`, sync of the directory. The file on disk is always a whole old or
-//!   whole new version; nothing is appended, cut or repaired.
+//! * The file is a log: a header, then one line per change, the last line of a
+//!   path wins. A chmod appends one line and syncs the file's data before it
+//!   answers, so its cost does not grow with the number of records. Appends go
+//!   into zeros written ahead at the end of the file (`ROOM`), so their sync
+//!   writes no file system metadata. A failed append is cut off again.
+//! * Whole rewrites (`modes.tmp`, `sync_all`, rename over `modes`, sync of the
+//!   directory) write the records alone: a checkout, a chmod once the log holds
+//!   more than twice as many lines as records (plus [`SLACK`]), and a start
+//!   that found damage or an older header.
 //! * A checkout never fails for the store: a failed write keeps its changes in
-//!   memory and sets `behind`, and the next write (which writes the whole map)
-//!   clears it. While `behind`, every chmod writes, even to the mode on record.
-//! * Start: a missing file is empty; anything that does not parse in full fails
-//!   the start, naming the file (a start that forgot modes would show a key
-//!   644).
-//! * Locking: one mutex, held across the rewrite. It is a leaf lock, taken
-//!   under the inode store lock and never the other way round, so a rewrite
-//!   delays every other request of the mount. Nothing here waits on another
-//!   process, and there is no await: a cancel cannot leave it half-written.
+//!   memory and sets `behind`, and the next write (a whole rewrite) clears it.
+//!   While `behind`, every chmod writes, even to the mode on record.
+//! * Start: a missing or empty file is empty. A log is read up to the zeros
+//!   after its last line. Its first line that does not parse, or a last line
+//!   without a newline (an append cut off by a crash, never acknowledged), ends
+//!   it: the records before it are kept, the rest is dropped with a warning,
+//!   after a copy of the file is kept as `lost-modes-<seconds>` in the state
+//!   directory. A file that jjfsd cannot read (no permission, a directory)
+//!   fails the start, naming the file.
+//! * Locking: one mutex, held across a write. It is a leaf lock, taken under
+//!   the inode store lock and never the other way round, so a write delays
+//!   every other request of the mount. Nothing here waits on another process,
+//!   and there is no await: a cancel cannot leave it half-written.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::time::SystemTime;
 
 use core_vfs_reimpl::error::VfsError;
 
@@ -61,9 +73,21 @@ pub const FILE_NAME: &str = "modes";
 /// Name of the new version of the store while a write makes it.
 pub const TEMPORARY_NAME: &str = "modes.tmp";
 
-/// First line of the file. Files from unmerged builds (`version 1`) fail the
-/// start like any file jjfsd cannot read.
-const HEADER: &str = "jjfsd-modes 2";
+/// First line of the file.
+const HEADER: &str = "jjfsd-modes 3";
+
+/// First line of files of an earlier build of this store: the same lines, one
+/// per path. Read, then rewritten with [`HEADER`].
+const OLD_HEADER: &str = "jjfsd-modes 2";
+
+/// Lines a log may hold beyond twice its records before a chmod rewrites it.
+pub const SLACK: usize = 1024;
+
+/// Zeros written ahead at the end of the log when an append needs room. An
+/// append into them changes no file size, so its sync writes no file system
+/// metadata: on ext4 that took a quarter of the time of a sync that grows
+/// the file.
+const ROOM: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
@@ -86,9 +110,10 @@ pub struct FileMode {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModeFaults {
-    /// Writing the temporary file (half of it is written first).
+    /// Writing the temporary file or the appended line (half of it is
+    /// written first).
     pub writes: usize,
-    /// `sync_all` of the temporary file.
+    /// `sync_all` of the temporary file, or `sync_data` after an append.
     pub syncs: usize,
     pub renames: usize,
     /// Sync of the directory, after the rename.
@@ -96,11 +121,36 @@ pub struct ModeFaults {
     pub errno: i32,
 }
 
+/// What the writes of the store did, for tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteStats {
+    pub appends: usize,
+    pub rewrites: usize,
+    /// Bytes written to `modes` and `modes.tmp`.
+    pub bytes: u64,
+}
+
+/// The open log, ready for appends.
+struct Log {
+    file: fs::File,
+    /// End of the last line: the next append goes here, and a failed one is
+    /// cut back to it.
+    len: u64,
+    /// Length of the file: zeros after `len` are room for appends.
+    size: u64,
+    /// Lines after the header.
+    lines: usize,
+}
+
 struct Inner {
     records: BTreeMap<String, Record>,
-    /// Memory holds changes the file may not: the next write must happen.
+    /// Memory holds changes the file may not, or the file must not be
+    /// appended to: the next write must be a whole rewrite.
     behind: bool,
+    log: Option<Log>,
     faults: ModeFaults,
+    stats: WriteStats,
 }
 
 /// The persisted modes of clean files. See the module documentation.
@@ -126,10 +176,6 @@ pub fn vfs_error(error: &io::Error) -> VfsError {
     VfsError::from(io::Error::from_raw_os_error(errno))
 }
 
-fn with_path(path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-}
-
 /// Like `clean_times`' unescape, but refuses an unknown or unfinished escape.
 fn unescape_strict(field: &str) -> Option<String> {
     let mut out = String::with_capacity(field.len());
@@ -150,10 +196,15 @@ fn unescape_strict(field: &str) -> Option<String> {
     Some(out)
 }
 
-fn parse(line: &str) -> Option<(String, Record)> {
+/// One line of the log: a path with its record, or a path alone, whose record
+/// is removed.
+fn parse(line: &str) -> Option<(String, Option<Record>)> {
     let mut fields = line.split('\t');
-    let path = unescape_strict(fields.next()?).filter(|path| !path.is_empty())?;
-    let id = fields.next()?;
+    let path =
+        unescape_strict(fields.next()?).filter(|path| !path.is_empty() && !path.contains('\0'))?;
+    let Some(id) = fields.next() else {
+        return Some((path, None));
+    };
     // `unhex` alone would take a sign (`+1`).
     if !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -175,59 +226,144 @@ fn parse(line: &str) -> Option<(String, Record)> {
     }
     Some((
         path,
-        Record {
+        Some(Record {
             id,
             executable,
             perm,
-        },
+        }),
     ))
 }
 
-fn line(path: &str, record: &Record) -> String {
-    format!(
-        "{}\t{}\t{}\t{:o}\n",
-        escape(path),
-        hex(&record.id),
-        if record.executable { 'x' } else { 'f' },
-        record.perm
-    )
+/// The line that gives `path` its state in `records`.
+fn line(path: &str, record: Option<&Record>) -> String {
+    match record {
+        Some(record) => format!(
+            "{}\t{}\t{}\t{:o}\n",
+            escape(path),
+            hex(&record.id),
+            if record.executable { 'x' } else { 'f' },
+            record.perm
+        ),
+        None => format!("{}\n", escape(path)),
+    }
 }
 
-/// The records in `path`: empty if it is missing, an error naming the file
-/// and how to start anyway if it is anything but a whole file of this format.
-fn load(path: &Path) -> io::Result<BTreeMap<String, Record>> {
+/// What a start read.
+struct Loaded {
+    records: BTreeMap<String, Record>,
+    /// End of the last line read.
+    len: u64,
+    /// Lines after the header.
+    lines: usize,
+    /// The file must be rewritten before an append: it is empty, has the old
+    /// header, or is damaged.
+    rewrite: bool,
+    /// What was dropped, if the file is damaged.
+    damage: Option<String>,
+}
+
+/// The records in `path`, as described in the module documentation. Fails
+/// only if the file cannot be read.
+fn load(path: &Path) -> io::Result<Loaded> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(with_path(path, error)),
-    };
-    let invalid = |what: String| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: {what}. jjfsd does not start without the modes of tracked files; to start \
-                 anyway, move the file aside: every tracked file then shows 644 or 755",
-                path.display()
-            ),
-        )
-    };
-    let text = String::from_utf8(bytes).map_err(|_| invalid("not UTF-8".to_owned()))?;
-    let Some(body) = text.strip_prefix(HEADER).and_then(|t| t.strip_prefix('\n')) else {
-        return Err(invalid(format!("the first line is not `{HEADER}`")));
-    };
-    if !body.is_empty() && !body.ends_with('\n') {
-        return Err(invalid("the last line has no newline".to_owned()));
-    }
-    let mut records = BTreeMap::new();
-    for (number, text) in body.lines().enumerate() {
-        let number = number + 2;
-        let (name, record) =
-            parse(text).ok_or_else(|| invalid(format!("line {number} does not parse")))?;
-        if records.insert(name, record).is_some() {
-            return Err(invalid(format!("line {number} repeats a path")));
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Loaded {
+                records: BTreeMap::new(),
+                len: 0,
+                lines: 0,
+                rewrite: false,
+                damage: None,
+            });
         }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{}: {error}. jjfsd does not start without the modes of tracked files; to \
+                     start anyway, move the file aside: every tracked file then shows 644 or 755",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let mut loaded = Loaded {
+        records: BTreeMap::new(),
+        len: 0,
+        lines: 0,
+        rewrite: true,
+        damage: None,
+    };
+    if bytes.is_empty() {
+        return Ok(loaded);
     }
-    Ok(records)
+    let mut rest = &bytes[..];
+    let mut number = 1;
+    let mut header = true;
+    let damage = loop {
+        // Zeros written ahead for appends. No line starts with a zero, so the
+        // whole rest is looked at only once.
+        if rest.is_empty() || (!header && rest[0] == 0 && rest.iter().all(|&byte| byte == 0)) {
+            break None;
+        }
+        let Some(end) = rest.iter().position(|&byte| byte == b'\n') else {
+            break Some(format!("line {number} has no newline"));
+        };
+        let Ok(text) = std::str::from_utf8(&rest[..end]) else {
+            break Some(format!("line {number} is not UTF-8"));
+        };
+        if header {
+            match text {
+                HEADER => loaded.rewrite = false,
+                OLD_HEADER => {}
+                _ => break Some(format!("the first line is not `{HEADER}`")),
+            }
+            header = false;
+        } else {
+            let Some((name, record)) = parse(text) else {
+                break Some(format!("line {number} does not parse"));
+            };
+            match record {
+                Some(record) => loaded.records.insert(name, record),
+                None => loaded.records.remove(&name),
+            };
+            loaded.lines += 1;
+        }
+        rest = &rest[end + 1..];
+        number += 1;
+    };
+    loaded.len = (bytes.len() - rest.len()) as u64;
+    if let Some(what) = damage {
+        loaded.rewrite = true;
+        // Zeros written ahead for appends are no data.
+        let dropped = rest
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |at| at + 1);
+        loaded.damage = Some(format!(
+            "{what}: kept the {} records before it, dropped {dropped} bytes from there on",
+            loaded.records.len(),
+        ));
+    }
+    Ok(loaded)
+}
+
+/// Keeps a copy of a damaged store as `lost-modes-<seconds>` beside it, which
+/// no jjfsd reads. Returns the copy's path.
+fn keep_aside(path: &Path) -> io::Result<PathBuf> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let seconds = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut target = dir.join(format!("lost-modes-{seconds}"));
+    let mut suffix = 1;
+    while target.exists() {
+        target = dir.join(format!("lost-modes-{seconds}-{suffix}"));
+        suffix += 1;
+    }
+    fs::copy(path, &target)?;
+    fs::File::open(&target)?.sync_all()?;
+    Ok(target)
 }
 
 fn fault(count: &mut usize, errno: i32) -> io::Result<()> {
@@ -241,16 +377,20 @@ fn fault(count: &mut usize, errno: i32) -> io::Result<()> {
 /// Replaces `path` with `records` through `modes.tmp` and a rename, then
 /// syncs the directory. Until the rename `path` keeps its old content. An
 /// error keeps its `errno` (a full disk is told apart from other failures).
-fn write(
+/// Returns the log, open for appends, if it could be opened.
+fn rewrite(
     path: &Path,
     records: &BTreeMap<String, Record>,
     faults: &mut ModeFaults,
-) -> io::Result<()> {
+    stats: &mut WriteStats,
+) -> io::Result<Option<Log>> {
     let temporary = path.with_file_name(TEMPORARY_NAME);
     let mut text = format!("{HEADER}\n");
     for (name, record) in records {
-        text.push_str(&line(name, record));
+        text.push_str(&line(name, Some(record)));
     }
+    stats.rewrites += 1;
+    stats.bytes += text.len() as u64;
     let renamed = (|| {
         let mut file = fs::File::create(&temporary)?;
         if faults.writes > 0 {
@@ -274,8 +414,80 @@ fn write(
     let synced =
         fault(&mut faults.dir_syncs, faults.errno).and_then(|()| fs::File::open(dir)?.sync_all());
     match synced {
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
-        synced => synced,
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
+        synced => synced?,
+    }
+    // Without a log to append to, the next chmod rewrites again.
+    Ok(open_log(path, text.len() as u64, records.len()))
+}
+
+fn open_log(path: &Path, len: u64, lines: usize) -> Option<Log> {
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| Ok((file.metadata()?.len(), file)));
+    match opened {
+        Ok((size, file)) => Some(Log {
+            file,
+            len,
+            size,
+            lines,
+        }),
+        Err(error) => {
+            tracing::warn!("cannot open {} for appending: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// Appends `text` after the last line, into zeros written ahead (see
+/// [`ROOM`]), and syncs it. On an error, cuts the file back to the end of the
+/// last line; the caller must rewrite before the next append, since the cut
+/// may have failed too.
+fn append(
+    log: &mut Log,
+    text: &str,
+    faults: &mut ModeFaults,
+    stats: &mut WriteStats,
+) -> io::Result<()> {
+    stats.appends += 1;
+    stats.bytes += text.len() as u64;
+    let end = log.len + text.len() as u64;
+    let appended = (|| {
+        if end > log.size {
+            let room = vec![0; ROOM.max(text.len())];
+            log.file.write_all_at(&room, log.len)?;
+            log.file.sync_data()?;
+            log.size = log.len + room.len() as u64;
+            stats.bytes += room.len() as u64;
+        }
+        if faults.writes > 0 {
+            log.file
+                .write_all_at(&text.as_bytes()[..text.len() / 2], log.len)?;
+        }
+        fault(&mut faults.writes, faults.errno)?;
+        log.file.write_all_at(text.as_bytes(), log.len)?;
+        fault(&mut faults.syncs, faults.errno)?;
+        log.file.sync_data()
+    })();
+    match appended {
+        Ok(()) => {
+            log.len = end;
+            log.lines += 1;
+            Ok(())
+        }
+        Err(error) => {
+            // A start would drop a cut-off line, but not a whole line that
+            // the chmod refused.
+            if let Err(cut) = log
+                .file
+                .set_len(log.len)
+                .and_then(|()| log.file.sync_data())
+            {
+                tracing::warn!("cannot cut back a failed append to the file modes: {cut}");
+            }
+            Err(error)
+        }
     }
 }
 
@@ -303,19 +515,60 @@ fn put(
     records.insert(path.to_owned(), record.clone()) != Some(record)
 }
 
+impl Inner {
+    /// Writes the whole map; clears `behind` on success.
+    fn rewrite(&mut self, path: &Path) -> io::Result<()> {
+        self.log = None;
+        match rewrite(path, &self.records, &mut self.faults, &mut self.stats) {
+            Ok(log) => {
+                self.log = log;
+                self.behind = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.behind = true;
+                Err(error)
+            }
+        }
+    }
+}
+
 impl ModeStore {
-    /// The store under `state_dir`. Fails on anything but a missing file or
-    /// a whole file of this format (see the module documentation).
+    /// The store under `state_dir`. Fails only if `modes` exists and cannot
+    /// be read (see the module documentation).
     pub fn open(state_dir: &Path) -> io::Result<Self> {
         let path = state_dir.join(FILE_NAME);
-        let records = load(&path)?;
+        let loaded = load(&path)?;
+        let mut inner = Inner {
+            records: loaded.records,
+            behind: false,
+            log: None,
+            faults: ModeFaults::default(),
+            stats: WriteStats::default(),
+        };
+        if let Some(damage) = &loaded.damage {
+            let copy = match keep_aside(&path) {
+                Ok(copy) => format!("a copy is at {}", copy.display()),
+                Err(error) => format!("no copy could be kept ({error})"),
+            };
+            tracing::warn!(
+                "{} is damaged, {damage}; {copy}. Files whose modes were dropped show 644 or 755",
+                path.display()
+            );
+        }
+        if loaded.rewrite {
+            if let Err(error) = inner.rewrite(&path) {
+                tracing::warn!(
+                    "cannot rewrite {}; the next chmod tries again: {error}",
+                    path.display()
+                );
+            }
+        } else if path.exists() {
+            inner.log = open_log(&path, loaded.len, loaded.lines);
+        }
         Ok(Self {
             path,
-            inner: Mutex::new(Inner {
-                records,
-                behind: false,
-                faults: ModeFaults::default(),
-            }),
+            inner: Mutex::new(inner),
         })
     }
 
@@ -338,8 +591,9 @@ impl ModeStore {
 
     /// Records the mode a chmod set on a clean file, durably before it
     /// returns. On an error nothing changed in memory and the chmod must be
-    /// refused; the file holds its old version, unless only the directory
-    /// sync failed (the new version may then come back after a restart).
+    /// refused; the file holds its old records, unless only the directory
+    /// sync of a rewrite failed (the new version may then come back after a
+    /// restart).
     pub fn set(&self, path: &str, file_id: &FileId, executable: bool, perm: u16) -> io::Result<()> {
         let inner = &mut *self.lock();
         let old = inner.records.get(path).cloned();
@@ -347,22 +601,34 @@ impl ModeStore {
         if !changed && !inner.behind {
             return Ok(());
         }
-        match write(&self.path, &inner.records, &mut inner.faults) {
-            Ok(()) => {
-                inner.behind = false;
-                Ok(())
+        // A log with more superseded lines than records is rewritten instead,
+        // which keeps the bytes written per chmod constant on average.
+        let limit = 2 * inner.records.len() + SLACK;
+        let log = match inner.log.take() {
+            Some(log) if !inner.behind && log.lines <= limit => Some(log),
+            _ => None,
+        };
+        let written = match log {
+            Some(mut log) => {
+                let text = line(path, inner.records.get(path));
+                let appended = append(&mut log, &text, &mut inner.faults, &mut inner.stats);
+                if appended.is_ok() {
+                    inner.log = Some(log);
+                }
+                appended
             }
-            Err(error) => {
-                match old {
-                    Some(old) => inner.records.insert(path.to_owned(), old),
-                    None => inner.records.remove(path),
-                };
-                // The file may now differ from memory (a failed directory
-                // sync after the rename): the next chmod writes in any case.
-                inner.behind = true;
-                Err(error)
-            }
+            None => inner.rewrite(&self.path),
+        };
+        if written.is_err() {
+            match old {
+                Some(old) => inner.records.insert(path.to_owned(), old),
+                None => inner.records.remove(path),
+            };
+            // The file may now differ from memory (a failed cut or directory
+            // sync): the next chmod rewrites in any case.
+            inner.behind = true;
         }
+        written
     }
 
     /// Writes what a checkout keeps, before it changes anything: `files`
@@ -410,15 +676,11 @@ impl ModeStore {
         if !changed && !inner.behind {
             return;
         }
-        match write(&self.path, &inner.records, &mut inner.faults) {
-            Ok(()) => inner.behind = false,
-            Err(error) => {
-                tracing::warn!(
-                    "cannot write the file modes of a checkout; they are kept in memory until the \
-                     next write: {error}"
-                );
-                inner.behind = true;
-            }
+        if let Err(error) = inner.rewrite(&self.path) {
+            tracing::warn!(
+                "cannot write the file modes of a checkout; they are kept in memory until the \
+                 next write: {error}"
+            );
         }
     }
 
@@ -426,6 +688,12 @@ impl ModeStore {
     #[doc(hidden)]
     pub fn inject_faults(&self, faults: ModeFaults) {
         self.lock().faults = faults;
+    }
+
+    /// What the writes so far did, for tests.
+    #[doc(hidden)]
+    pub fn write_stats(&self) -> WriteStats {
+        self.lock().stats
     }
 
     /// Number of records held.
@@ -465,6 +733,21 @@ mod tests {
         fs::read(dir.path().join(FILE_NAME)).unwrap_or_default()
     }
 
+    /// The `lost-modes-*` copies in `dir`, with their bytes.
+    fn copies(dir: &tempfile::TempDir) -> Vec<Vec<u8>> {
+        fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("lost-modes-")
+            })
+            .map(|path| fs::read(path).unwrap())
+            .collect()
+    }
+
     #[test]
     fn records_come_back_after_a_reopen_with_odd_paths() {
         let (dir, store) = store();
@@ -488,7 +771,8 @@ mod tests {
         assert_eq!(store.get("p", &id(1), false), Some(0o600));
         store.set("p", &id(1), false, 0o644).unwrap();
         assert!(store.is_empty());
-        assert_eq!(bytes(&dir), format!("{HEADER}\n").into_bytes());
+        assert!(ModeStore::open(dir.path()).unwrap().is_empty());
+        assert!(copies(&dir).is_empty());
     }
 
     #[test]
@@ -498,8 +782,77 @@ mod tests {
         assert!(!dir.path().join(FILE_NAME).exists());
     }
 
+    /// A chmod appends a line: its bytes do not grow with the records, and a
+    /// log of superseded lines is rewritten only now and then.
     #[test]
-    fn a_failure_at_each_step_changes_nothing_and_the_next_write_succeeds() {
+    fn a_chmod_writes_about_one_line_however_many_records_there_are() {
+        let (dir, store) = store();
+        let count: u64 = 1500;
+        for n in 0..count {
+            store.set(&format!("d/f{n}"), &id(1), false, 0o600).unwrap();
+        }
+        let before = store.write_stats();
+        store.set("d/last", &id(1), false, 0o600).unwrap();
+        let one = store.write_stats();
+        assert_eq!(one.rewrites, before.rewrites, "{one:?}");
+        assert!(one.bytes - before.bytes < 64, "{before:?} {one:?}");
+        // Lines, and the zeros written ahead for them.
+        assert!(before.bytes < 64 * count + ROOM as u64, "{before:?}");
+
+        // Back and forth on one path: the log is rewritten once it holds more
+        // than twice the records plus `SLACK`, so the bytes stay linear.
+        let flips = 3 * SLACK;
+        for n in 0..flips {
+            let perm = if n % 2 == 0 { 0o640 } else { 0o600 };
+            store.set("d/f0", &id(1), false, perm).unwrap();
+        }
+        let after = store.write_stats();
+        assert!(after.rewrites - one.rewrites <= 1, "{after:?}");
+        let records = count + 1;
+        assert!(
+            after.bytes - one.bytes < 64 * (flips as u64 + records) + 2 * ROOM as u64,
+            "{one:?} {after:?}"
+        );
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.len(), count as usize + 1);
+        assert_eq!(store.get("d/f0", &id(1), false), Some(0o600));
+        assert!(copies(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_failed_append_changes_nothing_and_the_next_write_succeeds() {
+        for faults in [
+            ModeFaults {
+                writes: 1,
+                errno: libc::ENOSPC,
+                ..Default::default()
+            },
+            ModeFaults {
+                syncs: 1,
+                errno: libc::EIO,
+                ..Default::default()
+            },
+        ] {
+            let (dir, store) = store();
+            store.set("a", &id(1), false, 0o600).unwrap();
+            let before = bytes(&dir);
+            store.inject_faults(faults);
+            let error = store.set("a", &id(1), false, 0o640).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(faults.errno), "{faults:?}");
+            // Cut back: not even a partial line is left.
+            assert_eq!(bytes(&dir), before, "{faults:?}");
+            assert_eq!(store.get("a", &id(1), false), Some(0o600), "{faults:?}");
+            // The next write goes through, even to the mode in memory.
+            store.set("a", &id(1), false, 0o600).unwrap();
+            store.set("a", &id(1), false, 0o640).unwrap();
+            let store = ModeStore::open(dir.path()).unwrap();
+            assert_eq!(store.get("a", &id(1), false), Some(0o640), "{faults:?}");
+            assert!(copies(&dir).is_empty(), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_rewrite_at_each_step_changes_nothing_and_the_next_write_succeeds() {
         for faults in [
             ModeFaults {
                 writes: 1,
@@ -520,14 +873,19 @@ mod tests {
             let (dir, store) = store();
             store.set("a", &id(1), false, 0o600).unwrap();
             let before = bytes(&dir);
+            // A failed append: the next write is a rewrite.
+            store.inject_faults(ModeFaults {
+                writes: 1,
+                errno: libc::ENOSPC,
+                ..Default::default()
+            });
+            store.set("a", &id(1), false, 0o640).unwrap_err();
             store.inject_faults(faults);
             let error = store.set("a", &id(1), false, 0o640).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(faults.errno), "{faults:?}");
             assert_eq!(bytes(&dir), before, "{faults:?}");
             assert_eq!(store.get("a", &id(1), false), Some(0o600), "{faults:?}");
             assert!(!dir.path().join("modes.tmp").exists(), "{faults:?}");
-            // The next write goes through, even to the mode in memory.
-            store.set("a", &id(1), false, 0o600).unwrap();
             store.set("a", &id(1), false, 0o640).unwrap();
             let store = ModeStore::open(dir.path()).unwrap();
             assert_eq!(store.get("a", &id(1), false), Some(0o640), "{faults:?}");
@@ -537,37 +895,38 @@ mod tests {
     #[test]
     fn a_temporary_file_that_cannot_be_created_refuses_the_change() {
         let (dir, store) = store();
-        store.set("a", &id(1), false, 0o600).unwrap();
-        let before = bytes(&dir);
         fs::create_dir(dir.path().join("modes.tmp")).unwrap();
         store.set("a", &id(1), false, 0o640).unwrap_err();
-        assert_eq!(bytes(&dir), before);
-        assert_eq!(store.get("a", &id(1), false), Some(0o600));
+        assert!(bytes(&dir).is_empty());
+        assert_eq!(store.get("a", &id(1), false), None);
         fs::remove_dir(dir.path().join("modes.tmp")).unwrap();
         store.set("a", &id(1), false, 0o640).unwrap();
+        assert_eq!(
+            ModeStore::open(dir.path()).unwrap().get("a", &id(1), false),
+            Some(0o640)
+        );
     }
 
     #[test]
     fn a_failed_directory_sync_is_refused_and_the_next_write_repairs() {
         let (dir, store) = store();
-        store.set("a", &id(1), false, 0o600).unwrap();
         store.inject_faults(ModeFaults {
             dir_syncs: 1,
             errno: libc::EIO,
             ..Default::default()
         });
-        store.set("a", &id(1), false, 0o640).unwrap_err();
-        assert_eq!(store.get("a", &id(1), false), Some(0o600));
-        // The new file is in place (limitation): a restart now shows 640.
-        assert_eq!(
-            ModeStore::open(dir.path()).unwrap().get("a", &id(1), false),
-            Some(0o640)
-        );
-        // A chmod to the mode in memory writes, since the file may differ.
-        store.set("a", &id(1), false, 0o600).unwrap();
+        store.set("a", &id(1), false, 0o600).unwrap_err();
+        assert_eq!(store.get("a", &id(1), false), None);
+        // The new file is in place (limitation): a restart now shows 600.
         assert_eq!(
             ModeStore::open(dir.path()).unwrap().get("a", &id(1), false),
             Some(0o600)
+        );
+        // A chmod to the mode in memory writes, since the file may differ.
+        store.set("a", &id(1), false, 0o644).unwrap();
+        assert_eq!(
+            ModeStore::open(dir.path()).unwrap().get("a", &id(1), false),
+            None
         );
     }
 
@@ -619,34 +978,127 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_file_fails_the_start_and_stays() {
-        for text in [
-            "".to_owned(),
-            "version 1\n".to_owned(),
-            format!("{HEADER}\nk\t01\tf\t600"),
-            format!("{HEADER}\nk\t01\tf\n"),
-            format!("{HEADER}\nk\t0g\tf\t600\n"),
-            format!("{HEADER}\nk\t+1\tf\t600\n"),
-            format!("{HEADER}\nk\t01\tz\t600\n"),
-            format!("{HEADER}\nk\t01\tf\t800\n"),
-            format!("{HEADER}\nk\t01\tf\t10000\n"),
-            format!("{HEADER}\nk\\q\t01\tf\t600\n"),
-            format!("{HEADER}\nk\t01\tf\t600\textra\n"),
-            format!("{HEADER}\nk\t01\tf\t600\nk\t02\tf\t600\n"),
-            format!("{HEADER}\nk\t01\tf\t6777\n"),
-            format!("{HEADER}\nk\t01\tx\t600\n"),
+    fn an_empty_file_starts_with_no_records() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE_NAME), "").unwrap();
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert!(store.is_empty());
+        assert_eq!(bytes(&dir), format!("{HEADER}\n").into_bytes());
+        store.set("a", &id(1), false, 0o600).unwrap();
+        assert_eq!(
+            ModeStore::open(dir.path()).unwrap().get("a", &id(1), false),
+            Some(0o600)
+        );
+    }
+
+    /// A crash during an append leaves a line without a newline; any damage
+    /// keeps the records before it, keeps a copy, and rewrites the file.
+    #[test]
+    fn a_damaged_file_keeps_the_records_before_the_damage() {
+        let good = format!("{HEADER}\nk\t01010101\tf\t600\nj\t02020202\tf\t640\nk\n");
+        for damage in [
+            "m\t03\tf\t60",
+            "m\t03\tf\t600\textra\n",
+            "m\t0g\tf\t600\n",
+            "m\t+1\tf\t600\n",
+            "m\t03\tz\t600\n",
+            "m\t03\tf\t800\n",
+            "m\t03\tf\t10000\n",
+            "m\t03\tf\t6777\n",
+            "m\t03\tx\t600\n",
+            "m\\q\t03\tf\t600\n",
+            "m\t03\n",
+            "\n",
+            "m\u{0}\u{0}\u{0}",
+            "\u{0}\u{0}\n",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(FILE_NAME);
+            // Lines after the damage are dropped too.
+            let text = format!("{good}{damage}j\t02\tf\t600\n");
+            let text = if damage.ends_with('\n') {
+                text
+            } else {
+                format!("{good}{damage}")
+            };
             fs::write(&path, &text).unwrap();
-            let error = ModeStore::open(dir.path()).err().expect("the start fails");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{text:?}");
-            assert!(
-                error.to_string().contains(&path.display().to_string()),
-                "{text:?}"
+            let store = ModeStore::open(dir.path()).unwrap();
+            assert_eq!(store.len(), 1, "{damage:?}");
+            assert_eq!(store.get("k", &id(1), false), None, "{damage:?}");
+            assert_eq!(store.get("j", &id(2), false), Some(0o640), "{damage:?}");
+            assert_eq!(copies(&dir), vec![text.clone().into_bytes()], "{damage:?}");
+            // Rewritten: the next start finds no damage.
+            assert_eq!(
+                bytes(&dir),
+                format!("{HEADER}\nj\t02020202\tf\t640\n").into_bytes()
             );
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            drop(ModeStore::open(dir.path()).unwrap());
+            assert_eq!(copies(&dir).len(), 1, "{damage:?}");
         }
+    }
+
+    /// Appends go into zeros written ahead; a start reads them as room, and
+    /// a line cut off in them as an append that never answered.
+    #[test]
+    fn zeros_after_the_last_line_are_room_and_a_line_cut_off_in_them_is_dropped() {
+        let (dir, store) = store();
+        store.set("a", &id(1), false, 0o600).unwrap();
+        store.set("b", &id(2), false, 0o640).unwrap();
+        let text = bytes(&dir);
+        assert!(text.len() >= ROOM, "{}", text.len());
+        let end = text.iter().rposition(|&byte| byte == b'\n').unwrap() + 1;
+        assert!(text[end..].iter().all(|&byte| byte == 0));
+        drop(store);
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.len(), 2);
+        assert!(copies(&dir).is_empty());
+        // The next append goes after the last line, not after the zeros.
+        store.set("c", &id(3), false, 0o600).unwrap();
+        drop(store);
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.get("c", &id(3), false), Some(0o600));
+        assert_eq!(bytes(&dir).len(), text.len());
+        drop(store);
+
+        // A crash in the middle of an append: part of a line, then zeros.
+        let mut torn = bytes(&dir);
+        let end = torn.iter().rposition(|&byte| byte == b'\n').unwrap() + 1;
+        torn[end..end + 5].copy_from_slice(b"d\t04\t");
+        fs::write(dir.path().join(FILE_NAME), &torn).unwrap();
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.get("b", &id(2), false), Some(0o640));
+        assert_eq!(copies(&dir), vec![torn]);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_at_all_starts_with_no_records() {
+        for text in [
+            &b"version 1\nk\t01\tf\t600\n"[..],
+            b"jjfsd-modes 3",
+            b"\xff\xfe garbage\n",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(FILE_NAME), text).unwrap();
+            let store = ModeStore::open(dir.path()).unwrap();
+            assert!(store.is_empty(), "{text:?}");
+            assert_eq!(copies(&dir), vec![text.to_vec()], "{text:?}");
+            assert_eq!(bytes(&dir), format!("{HEADER}\n").into_bytes());
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_earlier_format_is_read_and_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE_NAME), "jjfsd-modes 2\nk\t01\tf\t600\n").unwrap();
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.get("k", &FileId::new(vec![1]), false), Some(0o600));
+        assert_eq!(
+            bytes(&dir),
+            format!("{HEADER}\nk\t01\tf\t600\n").into_bytes()
+        );
+        assert!(copies(&dir).is_empty());
     }
 
     #[test]
@@ -658,6 +1110,7 @@ mod tests {
             .err()
             .expect("a directory fails the start");
         assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("move the file aside"));
         fs::remove_dir(&path).unwrap();
 
         fs::write(&path, format!("{HEADER}\nk\t01\tf\t600\n")).unwrap();

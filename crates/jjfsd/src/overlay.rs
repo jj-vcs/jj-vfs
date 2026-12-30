@@ -2275,7 +2275,8 @@ impl Overlay {
         lock: fs::File,
     ) -> io::Result<Self> {
         // A start that forgot modes would show a private key as 644: an
-        // unreadable store fails it, before anything is changed.
+        // unreadable store fails it, before anything is changed. A damaged
+        // one keeps the records before the damage (see `mode_store`).
         let modes = crate::mode_store::ModeStore::open(state_dir)?;
         let [staging_name, pins_name] = LEFTOVER_DIRS;
         let staging_dir = state_dir.join(staging_name);

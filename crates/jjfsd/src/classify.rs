@@ -43,7 +43,7 @@
 //!   ([`Classifier::reclassify`]); one that no longer matches becomes dirty.
 //!   The snapshot also moves into the overlay a dirty entry that the rules now
 //!   ignore, unless tracked: in the base tree, or reported by a snapshot since
-//!   the checkout that applied it (`note_reported`).
+//!   the checkout that applied it (see `reported`).
 //! * A held overlay file (the kernel writes to its data file directly, FUSE
 //!   passthrough; see [`Classifier::hold`]) never stops being an overlay entry
 //!   while held: [`Classifier::unmark`] defers, the re-evaluation stays
@@ -103,6 +103,9 @@ use crate::overlay_index::Persist;
 use crate::overlay_index::PersistKind;
 use crate::overlay_index::Unsynced;
 use crate::overlay_index::aside_path;
+use crate::reported::Place;
+use crate::reported::Reports;
+use crate::reported::What;
 use crate::settings::IgnoreFile;
 use crate::settings::base_ignores;
 
@@ -459,22 +462,27 @@ struct BaseRules {
 /// jj-daemon refuses a snapshot with one of them in a path.
 const RESERVED_NAMES: [&str; 2] = [".git", ".jj"];
 
-/// Of a path that a snapshot of an earlier jjfsd reported: later than any
-/// checkout, so it counts until a snapshot of this one has looked.
-const BEFORE_START: u64 = u64::MAX;
+/// A directory on the way to a file, by which a directory that is back at its
+/// name is told from another.
+#[derive(Clone, Copy)]
+pub struct DirOnTheWay<'a> {
+    pub dir: INodeNo,
+    /// Its path.
+    pub path: &'a str,
+    /// The directory in it that a rename brings there.
+    pub moving: Option<INodeNo>,
+}
 
-/// What a snapshot reported at a path.
-struct Reported {
-    generation: u64,
-    /// The tree of a whole subtree (a `Tree` entry): what moved there. `None`
-    /// for a file or symlink.
-    subtree: Option<crate::cas::TreeId>,
-    /// What the same snapshot reported as deleted in it. The tree still has
-    /// that, but jj does not track it any more.
-    gone: BTreeSet<String>,
-    /// The path came with a directory that was reported before it, as the index
-    /// says. Nobody may be left who knows that tree.
-    came_along: bool,
+impl<'a> DirOnTheWay<'a> {
+    /// The directory `dir` of the file at `path`.
+    pub fn of(dir: INodeNo, path: &'a str) -> Self {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        Self {
+            dir,
+            path: parent,
+            moving: None,
+        }
+    }
 }
 
 /// A path at which a changed file or symlink arrives by a rename.
@@ -483,6 +491,12 @@ pub(crate) struct Arrival {
     /// Its new directory and name, if it moves itself. In a directory that
     /// moves, the rules of the new place cannot be asked yet.
     pub(crate) place: Option<(INodeNo, OsString)>,
+    /// The directory that the move goes into, and its path.
+    pub(crate) into: (INodeNo, String),
+    /// The directory that moves, if the file is in one.
+    pub(crate) moving: Option<INodeNo>,
+    /// The index says that jj tracks the change where it is now.
+    pub(crate) is_marked: bool,
 }
 
 struct State {
@@ -504,14 +518,16 @@ struct State {
     decided: u64,
     /// `decided`, once what it made a change counts as a mutation.
     examined: u64,
-    /// Paths a snapshot reported since the checkout that applied it, with
-    /// that snapshot's generation: tracked as stock jj's working-copy commit
-    /// tracks them, so a dirty entry there never moves into the overlay.
-    ///
-    /// The index marks the records that a restart must know of (see
-    /// [`Classifier::keep_tracked`]). Their paths come back with the generation
-    /// [`BEFORE_START`].
-    reported: BTreeMap<String, Reported>,
+    /// What the snapshots since the last checkout reported: tracked as stock
+    /// jj's working-copy commit tracks it, so a dirty entry there never moves
+    /// into the overlay. The index marks the records that a restart must know
+    /// of (see [`Classifier::keep_tracked`]).
+    reported: Reports,
+    /// What the snapshot reports that is running, or that failed last. It is
+    /// tracked as well, so no walk during the upload moves an entry into the
+    /// overlay. But it neither frees a name that jj still has nor hides that
+    /// one is free: jj may never get that snapshot.
+    underway: Reports,
     /// Bytes files of overlay files gone for good, waiting for the index on
     /// disk to drop their records (lines queued after a failed append).
     discards: Vec<PathBuf>,
@@ -735,7 +751,8 @@ impl Classifier {
                 asked: 0,
                 decided: 0,
                 examined: 0,
-                reported: BTreeMap::new(),
+                reported: Reports::default(),
+                underway: Reports::default(),
                 discards: Vec::new(),
                 undeleted: Vec::new(),
                 claimed: HashMap::new(),
@@ -1321,46 +1338,46 @@ impl Classifier {
         state.undeleted.retain(|waiting| waiting != path);
     }
 
-    /// Notes what a snapshot at `generation` reported: a file or symlink at
-    /// `path` (`subtree` false), a whole subtree there (`subtree`), or, with
-    /// `deleted`, that nothing is there any more.
-    pub fn note_reported(
+    /// Before the snapshot at `generation` uploads: has what it `reports` as
+    /// there count as tracked. It takes nothing back, as jj does not have the
+    /// snapshot yet, and may never get it.
+    pub(crate) fn note_underway<'e>(
         &self,
-        path: &str,
+        reports: impl Iterator<Item = (&'e str, What)>,
         generation: u64,
-        subtree: Option<crate::cas::TreeId>,
-        deleted: bool,
     ) {
-        let mut state = self.state();
-        let below = format!("{path}/");
-        let came_along = subtree.is_none()
-            && (Self::is_marked(&state, path)
-                || state.reported.get(path).is_some_and(|it| it.came_along));
-        state
-            .reported
-            .retain(|reported, _| reported != path && !reported.starts_with(&below));
-        if !deleted {
-            let reported = Reported {
-                generation,
-                subtree,
-                gone: BTreeSet::new(),
-                came_along,
-            };
-            state.reported.insert(path.to_owned(), reported);
-        } else if let Some((above, _)) = Self::reported_above(&state, path)
-            && let Some(reported) = state.reported.get_mut(above)
-        {
-            reported.gone.insert(path.to_owned());
+        let mut underway = Reports::default();
+        for (path, what) in reports {
+            underway.note(path, generation, what, false);
         }
+        self.state().underway = underway;
+    }
+
+    /// Notes what the snapshot at `generation` `reports`, once it has
+    /// succeeded.
+    pub(crate) fn note_reported<'e>(
+        &self,
+        reports: impl Iterator<Item = (&'e str, What)>,
+        generation: u64,
+    ) {
+        let state = &mut *self.state();
+        for (path, what) in reports {
+            let is_marked = Self::is_marked(state, path);
+            state.reported.note(path, generation, what, is_marked);
+        }
+        let journal = state.journal.as_ref();
+        state.reported.all_noted(generation, |path| {
+            journal.is_some_and(|it| it.tracked().contains(path))
+        });
+        state.underway.forget_up_to(generation);
     }
 
     /// A checkout applied the tree of the snapshots up to `generation`: what
     /// they reported is the tree's now.
     pub fn checkout_applied(&self, generation: u64) {
         let mut state = self.state();
-        state
-            .reported
-            .retain(|_, reported| reported.generation > generation);
+        state.reported.forget_up_to(generation);
+        state.underway.forget_up_to(generation);
         // The links this checkout covers are the tree's now, or it removed
         // them: either way their kept records have done their job. A link
         // whose snapshot has not named it yet (no generation) stays.
@@ -1435,89 +1452,109 @@ impl Classifier {
     /// Whether [`Self::came_with_a_reported_tree`] can say yes at all. It asks
     /// for listings only then.
     pub fn may_have_come_along(&self, path: &str) -> bool {
-        let known = self.state().reported.get(path).map(|it| it.came_along);
-        known == Some(true) || !self.reported_trees_above(path).is_empty()
+        let state = self.state();
+        state.reported.came_along(path)
+            || state.reported.is_in_a_tree(path)
+            || state.underway.is_in_a_tree(path)
     }
 
     /// Whether `path` came with a directory that a snapshot reported: tracked
     /// content that moved with it, which stock jj keeps tracked (an edit of it
     /// is a modification) whatever the rules say now. A name that is new in the
-    /// directory did not. `None` in doubt, if a listing is missing.
-    pub fn came_with_a_reported_tree(&self, path: &str, listing: Listings<'_>) -> Option<bool> {
-        let known = self.state().reported.get(path).map(|it| it.came_along);
-        if known == Some(true) {
-            return known;
+    /// directory did not. jj tracks it by the last snapshot: not if that has
+    /// reported the file as deleted, or has not found its directory there, as
+    /// what is at the path since then came later. Until then jj tracks the
+    /// path, also if nothing is there now. `None` in doubt, if a listing is
+    /// missing.
+    ///
+    /// `dir` is a directory on the way to the file. If one has left its name
+    /// and is back, what counts is what a snapshot last reported in it,
+    /// wherever it was then.
+    pub fn came_with_a_reported_tree(
+        &self,
+        path: &str,
+        dir: DirOnTheWay<'_>,
+        listing: Listings<'_>,
+    ) -> Option<bool> {
+        let by_last = self.came_with_a_tree_in(|state| &state.reported, path, dir, listing);
+        if by_last == Some(true) {
+            return by_last;
         }
-        let mut came = Some(false);
-        for (prefix, tree_id) in self.reported_trees_above(path) {
-            let below = &path[prefix.len() + 1..];
-            match tree_tracks(listing, &tree_id, &prefix, below, false) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => came = None,
-            }
+        // Which has nothing in most cases.
+        match self.came_with_a_tree_in(|state| &state.underway, path, dir, listing) {
+            Some(false) => by_last,
+            by_underway => by_underway,
         }
-        came
     }
 
-    /// Whether jj tracks a file at `path` since a snapshot reported a directory
-    /// above it at a new place, by the last snapshot. Unlike
-    /// [`Self::came_with_a_reported_tree`] not if that has reported the file as
-    /// deleted, or something else in the place of its directory: what is at the
-    /// path since then came later. `None` in doubt, if a listing is missing.
-    pub fn is_in_a_reported_tree(&self, path: &str, listing: Listings<'_>) -> Option<bool> {
-        let (prefix, tree_id) = {
-            let state = self.state();
-            if state.reported.get(path).is_some_and(|it| it.came_along) {
-                return Some(true);
-            }
-            let Some((prefix, reported)) = Self::reported_above(&state, path) else {
-                return Some(false);
-            };
-            let mut at = path;
-            while at != prefix {
-                if reported.gone.contains(at) {
-                    return Some(false);
+    /// The same by one of the two.
+    fn came_with_a_tree_in(
+        &self,
+        reports: fn(&State) -> &Reports,
+        path: &str,
+        dir: DirOnTheWay<'_>,
+        listing: Listings<'_>,
+    ) -> Option<bool> {
+        // The path that the file had in that snapshot, as far as is known.
+        let mut then = path.to_owned();
+        loop {
+            let place = reports(&self.state()).place(&then);
+            let (at, id, left) = match place {
+                Place::Tracked => return Some(true),
+                Place::Free => return Some(false),
+                Place::In { at, id } => {
+                    return tree_tracks(listing, &id, &at, &then[at.len() + 1..], false);
                 }
-                at = at.rsplit_once('/').map_or(prefix, |(parent, _)| parent);
-            }
-            let Some(tree_id) = &reported.subtree else {
+                Place::Left { at, id, left } => (at, id, left),
+            };
+            // What was in it, to tell whether the directory at the name now is
+            // it.
+            let Some(was) = subtree_at(listing, id, &at, &left)? else {
                 return Some(false);
             };
-            (prefix.to_owned(), tree_id.clone())
-        };
-        let below = &path[prefix.len() + 1..];
-        tree_tracks(listing, &tree_id, &prefix, below, false)
-    }
-
-    /// What a snapshot reported nearest above `path`, and where.
-    fn reported_above<'s, 'p>(state: &'s State, path: &'p str) -> Option<(&'p str, &'s Reported)> {
-        let mut at = path;
-        while let Some((parent, _)) = at.rsplit_once('/') {
-            if let Some(reported) = state.reported.get(parent) {
-                return Some((parent, reported));
-            }
-            at = parent;
+            let below = &then[left.len()..];
+            let here = &path[..path.len() - below.len()];
+            let state = self.state();
+            let is_it = |found| Self::is_at(&state, dir, here, found);
+            // It is still there in that snapshot. So only a directory below it
+            // can have left next, and this comes to an end.
+            let Some(at) = reports(&state).last_place_of(&was, is_it) else {
+                return Some(false);
+            };
+            then = format!("{at}{below}");
         }
-        None
     }
 
-    /// A snapshot has noted all that it reports with [`Self::note_reported`],
-    /// at `generation`. What only came along and is not reported again is not
-    /// there any more, so what comes to its path is new. One that is still
-    /// marked is there: the snapshot could not look at it yet.
-    pub fn all_reported(&self, generation: u64) {
-        let mut state = self.state();
-        let State {
-            reported, journal, ..
-        } = &mut *state;
-        reported.retain(|path, it| {
-            !it.came_along
-                || it.generation == generation
-                || journal
-                    .as_ref()
-                    .is_some_and(|it| it.tracked().contains(path))
-        });
+    /// Whether the directory `wanted` is the one at `here`: that of `on`, one
+    /// above it, or the one that moves into it or one below that.
+    fn is_at(state: &State, on: DirOnTheWay<'_>, here: &str, wanted: INodeNo) -> bool {
+        let above = |dir: INodeNo| {
+            let link = state.dirs.get(&dir).and_then(|it| it.link.as_ref());
+            link.map(|(above, name)| (*above, name))
+        };
+        if here.len() <= on.path.len() {
+            let (mut dir, mut path) = (on.dir, on.path);
+            while path.len() > here.len() {
+                let Some((parent, _)) = above(dir) else {
+                    return false;
+                };
+                dir = parent;
+                path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+            return path == here && dir == wanted;
+        }
+        // It is not at its new name yet, but what is below it goes along.
+        let (mut dir, mut path) = (wanted, here);
+        loop {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if parent == on.path {
+                return on.moving == Some(dir);
+            }
+            match above(dir) {
+                Some((up, its)) if its == name => (dir, path) = (up, parent),
+                _ => return false,
+            }
+        }
     }
 
     /// Where changes arrive if `moves` are made.
@@ -1528,7 +1565,7 @@ impl Classifier {
             return arrivals;
         };
         // As for most renames.
-        if state.reported.is_empty() {
+        if state.reported.is_empty() && state.underway.is_empty() {
             return arrivals;
         }
         for entry in moves {
@@ -1537,11 +1574,16 @@ impl Classifier {
             let (Some(old), Some(new)) = (old, new) else {
                 continue;
             };
+            let parent = new.rsplit_once('/').map_or("", |(parent, _)| parent);
+            let into = (entry.to.0, parent.to_owned());
             if !entry.is_dir {
                 if !entry.stays && journal.holds(&old) {
                     arrivals.push(Arrival {
                         path: new,
                         place: Some(entry.to.clone()),
+                        into,
+                        moving: None,
+                        is_marked: journal.tracked().contains(&old),
                     });
                 }
                 continue;
@@ -1555,14 +1597,17 @@ impl Classifier {
             let changes = files.chain(links).filter_map(|path| rest(path, &old));
             // What an earlier jjfsd left counts as ignored until a snapshot has
             // looked, and is a change then.
-            let came_along = state.reported.iter().filter(|(_, it)| it.came_along);
-            let left = came_along.filter_map(|(path, _)| rest(path, &new));
+            let came_along = state.reported.all_that_came_along();
+            let left = came_along.filter_map(|path| rest(path, &new));
             let rests: BTreeSet<String> = changes.chain(left).collect();
             let rests = rests.into_iter();
             let rests = rests.filter(|rest| journal.holds(&format!("{old}{rest}")));
             arrivals.extend(rests.map(|rest| Arrival {
                 path: format!("{new}{rest}"),
                 place: None,
+                into: into.clone(),
+                moving: Some(entry.ino),
+                is_marked: journal.tracked().contains(&format!("{old}{rest}")),
             }));
         }
         arrivals
@@ -1586,11 +1631,9 @@ impl Classifier {
     /// snapshot reported them.
     pub fn reported_records(&self) -> Vec<String> {
         let state = self.state();
-        let files = state.reported.iter();
-        let files = files.filter(|(_, reported)| reported.subtree.is_none());
         let journal = state.journal.as_ref();
-        let holds = |path: &String| journal.is_some_and(|journal| journal.holds(path));
-        files.map(|(path, _)| path.clone()).filter(holds).collect()
+        let holds = |path: &&String| journal.is_some_and(|journal| journal.holds(path));
+        state.reported.entries().filter(holds).cloned().collect()
     }
 
     /// The snapshot that is running took `generation` for the symlink `name`
@@ -1614,21 +1657,7 @@ impl Classifier {
     }
 
     fn is_reported(state: &State, path: &str) -> bool {
-        if state.reported.contains_key(path) {
-            return true;
-        }
-        let mut at = path;
-        while let Some((parent, _)) = at.rsplit_once('/') {
-            if state
-                .reported
-                .get(parent)
-                .is_some_and(|reported| reported.subtree.is_some())
-            {
-                return true;
-            }
-            at = parent;
-        }
-        false
+        state.reported.covers(path) || state.underway.covers(path)
     }
 
     /// Whether a snapshot reported a file or symlink at exactly `path` since
@@ -1636,28 +1665,8 @@ impl Classifier {
     /// reported). Stock jj holds such a path as tracked until its next
     /// snapshot, so a file made again there is not ignored.
     pub fn was_reported_as_file(&self, path: &str) -> bool {
-        self.state()
-            .reported
-            .get(path)
-            .is_some_and(|reported| reported.subtree.is_none())
-    }
-
-    /// The subtrees a snapshot reported above `path` since the checkout that
-    /// applied it, each as its path and the tree that moved there. A file the
-    /// tree holds at the rest of the path came with the directory: stock jj
-    /// holds it as tracked until the next snapshot, whatever the rules say.
-    pub fn reported_trees_above(&self, path: &str) -> Vec<(String, crate::cas::TreeId)> {
         let state = self.state();
-        let mut found = Vec::new();
-        let mut at = path;
-        while let Some((parent, _)) = at.rsplit_once('/') {
-            let reported = state.reported.get(parent);
-            if let Some(tree_id) = reported.and_then(|it| it.subtree.clone()) {
-                found.push((parent.to_owned(), tree_id));
-            }
-            at = parent;
-        }
-        found
+        state.reported.has_entry(path) || state.underway.has_entry(path)
     }
 
     /// Whether any overlay entry exists.
@@ -1996,13 +2005,7 @@ impl Classifier {
     pub fn set_journal(&self, journal: Journal) {
         let mut state = self.state();
         for path in journal.tracked() {
-            let reported = Reported {
-                generation: BEFORE_START,
-                subtree: None,
-                gone: BTreeSet::new(),
-                came_along: true,
-            };
-            state.reported.insert(path.clone(), reported);
+            state.reported.restore(path.clone());
         }
         state.journal = Some(journal);
     }
@@ -4219,6 +4222,18 @@ impl Classifier {
             let held = std::mem::take(&mut state.held);
             state.promotion_deferred.retain(|ino| held.contains(ino));
             state.held = held;
+            let any_marked = state.reported.all_that_came_along().next().is_some();
+            // A file or symlink that the index marks as tracked, in a
+            // directory that is ignored: a restart brings it back as an entry
+            // of the overlay, also if it was a change.
+            let is_marked = |node: &IgnoredNode| {
+                any_marked
+                    && node.entry.kind != PersistKind::Dir
+                    && node.names.iter().any(|(parent, name)| {
+                        let path = Self::child_path(&state, *parent, name);
+                        path.is_some_and(|path| state.reported.came_along(&path))
+                    })
+            };
             state
                 .ignored
                 .iter()
@@ -4226,6 +4241,7 @@ impl Classifier {
                     node.names
                         .iter()
                         .any(|(parent, _)| !state.ignored.contains_key(parent))
+                        || is_marked(node)
                 })
                 .map(|(ino, _)| *ino)
                 .collect()
@@ -4410,6 +4426,28 @@ pub fn base_tracks(
 /// Every name of a tree at a path, or `None` if it is not known whole.
 pub type Listings<'a> =
     &'a dyn Fn(&str, &crate::cas::TreeId) -> Option<Arc<crate::overlay::TreeListing>>;
+
+/// The tree of the directory at `path`, which is `root`, at `root_path`, or
+/// below it. The inner `None` if there is no directory there, the outer one in
+/// doubt.
+fn subtree_at(
+    listing: Listings<'_>,
+    root: crate::cas::TreeId,
+    root_path: &str,
+    path: &str,
+) -> Option<Option<crate::cas::TreeId>> {
+    let mut tree = root;
+    let mut at = root_path.to_owned();
+    let below = path[root_path.len()..].split('/');
+    for part in below.filter(|part| !part.is_empty()) {
+        let Some(Some(sub)) = listing(&at, &tree)?.get(part).cloned() else {
+            return Some(None);
+        };
+        tree = sub;
+        at = format!("{at}/{part}");
+    }
+    Some(Some(tree))
+}
 
 /// Like [`base_tracks`], for `path` relative to the tree `root`, which sits at
 /// `root_path` in the mount, with the trees that `listing` knows.

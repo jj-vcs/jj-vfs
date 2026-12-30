@@ -98,6 +98,8 @@ pub(super) struct LockedNodes<'a> {
     failed: Option<INodeNo>,
     /// Why a name is still a link, although it is not ignored any more.
     unsplit: Option<VfsError>,
+    /// A change that may be of an ignored file (see [`Nodes::note_in_doubt`]).
+    in_doubt: Option<String>,
 }
 
 impl<'a> LockedNodes<'a> {
@@ -121,6 +123,7 @@ impl<'a> LockedNodes<'a> {
             listed: Vec::new(),
             failed: None,
             unsplit: None,
+            in_doubt: None,
         }
     }
 
@@ -131,6 +134,12 @@ impl<'a> LockedNodes<'a> {
 
     pub(super) fn into_missed(self) -> Missed {
         self.missed.into_inner()
+    }
+
+    /// The path of a change that may be of an ignored file, if the walk found
+    /// one.
+    pub(super) fn in_doubt(&self) -> Option<&str> {
+        self.in_doubt.as_deref()
     }
 
     /// Fails if a name could not get a file of its own.
@@ -433,6 +442,10 @@ impl Nodes for LockedNodes<'_> {
         let named = VfsError::new(error.kind(), format!("{text}: {error}"));
         let named = named.with_errno(error.errno());
         self.unsplit.get_or_insert(named);
+    }
+
+    fn note_in_doubt(&mut self, path: &str) {
+        self.in_doubt.get_or_insert_with(|| path.to_owned());
     }
 
     fn listing(&self, path: &str, tree_id: &TreeId) -> Option<Arc<TreeListing>> {

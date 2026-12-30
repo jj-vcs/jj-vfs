@@ -111,6 +111,7 @@ use crate::cas::WorkspaceRef;
 use crate::classify::Arrival;
 use crate::classify::ClaimedBytes;
 use crate::classify::Classifier;
+use crate::classify::DirOnTheWay;
 use crate::classify::Listings;
 use crate::classify::RenamedEntry;
 use crate::classify::Taken;
@@ -2205,7 +2206,8 @@ impl Overlay {
         entry: &Persist,
         ino: INodeNo,
     ) -> io::Result<()> {
-        let tracked = self.is_marked_with(path, Some((dir, name)));
+        let on = DirOnTheWay::of(dir, path);
+        let tracked = self.is_marked_with(path, Some((dir, name)), on);
         self.classifier.record_change_as(path, entry, ino, tracked)
     }
 
@@ -2216,7 +2218,8 @@ impl Overlay {
         entry: &Persist,
         ino: INodeNo,
     ) -> io::Result<()> {
-        let tracked = self.is_marked_with(path, Some((dir, name)));
+        let on = DirOnTheWay::of(dir, path);
+        let tracked = self.is_marked_with(path, Some((dir, name)), on);
         self.classifier
             .record_changed_link_as(path, entry, ino, tracked)
     }
@@ -2230,6 +2233,7 @@ impl Overlay {
         &self,
         path: &str,
         place: Option<(INodeNo, &str)>,
+        dir: DirOnTheWay<'_>,
         listing: Listings<'_>,
     ) -> Option<bool> {
         let is_free = |(dir, name): (INodeNo, &str)| {
@@ -2239,16 +2243,22 @@ impl Overlay {
         if !self.classifier.may_have_come_along(path) || place.is_some_and(is_free) {
             return Some(false);
         }
-        self.classifier.came_with_a_reported_tree(path, listing)
+        self.classifier
+            .came_with_a_reported_tree(path, dir, listing)
     }
 
     /// The same, by what is here. In doubt there is no mark: it would outlive
     /// the doubt, and could turn an ignored file into a change. The next walk
     /// knows. A kill before that leaves the file in place, but it counts as
     /// ignored.
-    fn is_marked_with(&self, path: &str, place: Option<(INodeNo, &str)>) -> bool {
+    fn is_marked_with(
+        &self,
+        path: &str,
+        place: Option<(INodeNo, &str)>,
+        dir: DirOnTheWay<'_>,
+    ) -> bool {
         let listing = |_: &str, tree_id: &TreeId| self.kept_listing(tree_id);
-        self.needs_mark(path, place, &listing) == Some(true)
+        self.needs_mark(path, place, dir, &listing) == Some(true)
     }
 
     /// The paths of changes that need such a mark once `moves` are made. The
@@ -2258,7 +2268,17 @@ impl Overlay {
         let needs_mark = |arrival: &Arrival| {
             let place = arrival.place.as_ref();
             let place = place.and_then(|(dir, name)| Some((*dir, name.to_str()?)));
-            self.is_marked_with(&arrival.path, place)
+            let dir = DirOnTheWay {
+                dir: arrival.into.0,
+                path: &arrival.into.1,
+                moving: arrival.moving,
+            };
+            // A rename of a directory fetches no listing. In doubt whether the
+            // directory is back, the change of a tracked file stays one: a
+            // start would take it for an ignored file.
+            let listing = |_: &str, tree_id: &TreeId| self.kept_listing(tree_id);
+            let needs_mark = self.needs_mark(&arrival.path, place, dir, &listing);
+            needs_mark.unwrap_or(arrival.is_marked && arrival.moving.is_some())
         };
         let arrivals = arrivals.filter(needs_mark);
         arrivals.map(|arrival| arrival.path).collect()

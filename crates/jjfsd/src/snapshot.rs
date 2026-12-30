@@ -93,6 +93,7 @@ use crate::cas::FileId;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::classify::Classifier;
+use crate::classify::DirOnTheWay;
 use crate::classify::GITIGNORE_NAME;
 use crate::classify::OVERLAY_GENERATION;
 use crate::control::ChangedEntry;
@@ -108,6 +109,7 @@ use crate::nodes::SplitCopy;
 use crate::overlay::Overlay;
 use crate::overlay::SnapshotStart;
 use crate::overlay::StoreWalk;
+use crate::reported::What;
 
 /// How many `WriteFile` calls a snapshot runs at once.
 pub const PARALLEL_UPLOADS: usize = 8;
@@ -149,6 +151,8 @@ struct Walk<'n, 'o, N> {
     /// By entry index, the staging file of each dirty file, for the
     /// manifest.
     staging: Vec<(usize, PathBuf)>,
+    /// By entry index, the directory of each `Tree` entry.
+    directories: BTreeMap<usize, INodeNo>,
 }
 
 impl<'o, N: Nodes> Walk<'_, 'o, N> {
@@ -332,7 +336,11 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
                 };
                 if let Some(base) = base {
                     let tree_id = base.tree_id;
+                    let index = self.entries.len();
                     self.push(path.clone(), ChangedEntryKind::Tree { tree_id });
+                    if self.entries.len() > index {
+                        self.directories.insert(index, ino);
+                    }
                     return self.changes_in(ino, &path);
                 }
                 if base_had {
@@ -364,11 +372,16 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
     }
 
     /// See [`Classifier::came_with_a_reported_tree`].
-    fn came_with_a_reported_tree(&self, overlay: &Overlay, path: &str) -> Option<bool> {
+    fn came_with_a_reported_tree(
+        &self,
+        overlay: &Overlay,
+        path: &str,
+        dir: INodeNo,
+    ) -> Option<bool> {
         let listing = |at: &str, tree: &TreeId| self.nodes.listing(at, tree);
         overlay
             .classifier()
-            .came_with_a_reported_tree(path, &listing)
+            .came_with_a_reported_tree(path, DirOnTheWay::of(dir, path), &listing)
     }
 
     /// Moves the file or symlink `child`, the entry `name` of `parent` at
@@ -428,15 +441,24 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         {
             return Ok(false);
         }
-        let came_along = self.came_with_a_reported_tree(overlay, path);
+        let came_along = self.came_with_a_reported_tree(overlay, path, parent);
         // In doubt it stays a change, but a mark would outlive the doubt.
         let needs_mark = came_along == Some(true) && dirty && classifier.lacks_mark(path);
+        // A dirty entry that a moved tree, not to be had, may or may not hold.
+        let in_doubt = came_along.is_none() && dirty;
         // Asked for no more than it takes: each can have to fetch something.
-        if !needs_mark && (came_along != Some(false) || classifier.was_reported_as_file(path))
+        if !needs_mark
+            && (came_along != Some(false) && !in_doubt || classifier.was_reported_as_file(path))
             || classifier.verdict(parent, utf8, false, &|id, at| self.nodes.rule_file(id, at))
                 != crate::classify::Verdict::Ignored
-            || tracks(&*self.nodes, overlay, path) != Some(false)
         {
+            return Ok(false);
+        }
+        let tracked = tracks(&*self.nodes, overlay, path);
+        if in_doubt && tracked != Some(true) {
+            self.nodes.note_in_doubt(path);
+        }
+        if in_doubt || tracked != Some(false) {
             return Ok(false);
         }
         if needs_mark {
@@ -670,6 +692,7 @@ pub struct Found {
     pub entries: Vec<ChangedEntry>,
     pub uploads: Vec<Upload>,
     pub staging: Vec<(usize, PathBuf)>,
+    pub directories: BTreeMap<usize, INodeNo>,
 }
 
 impl Found {
@@ -711,6 +734,7 @@ pub fn walk(nodes: &mut impl Nodes, overlay: Option<&Overlay>, pins: bool) -> Vf
         entries: Vec::new(),
         uploads: Vec::new(),
         staging: Vec::new(),
+        directories: BTreeMap::new(),
     };
     if let Err(error) = walk.changes_in(INodeNo::ROOT, "") {
         delete_pins(&walk.uploads);
@@ -720,6 +744,7 @@ pub fn walk(nodes: &mut impl Nodes, overlay: Option<&Overlay>, pins: bool) -> Vf
         entries: walk.entries,
         uploads: walk.uploads,
         staging: walk.staging,
+        directories: walk.directories,
     })
 }
 
@@ -876,19 +901,21 @@ fn split_links(nodes: &mut impl Nodes, overlay: &Overlay) -> bool {
     done
 }
 
-/// Notes in the classifier what a snapshot at `generation` reports.
-fn note_reported(overlay: &Overlay, entries: &[ChangedEntry], generation: u64) {
-    for entry in entries {
-        let (subtree, deleted) = match &entry.kind {
-            ChangedEntryKind::File { .. } | ChangedEntryKind::Symlink { .. } => (None, false),
-            ChangedEntryKind::Tree { tree_id } => (Some(tree_id.clone()), false),
-            ChangedEntryKind::Deleted => (None, true),
+/// What each of the `entries` of a snapshot says of its path.
+fn reports<'e>(
+    entries: &'e [ChangedEntry],
+    directories: &'e BTreeMap<usize, INodeNo>,
+) -> impl Iterator<Item = (&'e str, What)> {
+    entries.iter().enumerate().map(|(index, entry)| {
+        let what = match &entry.kind {
+            ChangedEntryKind::File { .. } | ChangedEntryKind::Symlink { .. } => What::Entry,
+            ChangedEntryKind::Tree { tree_id } => {
+                What::Tree(tree_id.clone(), directories.get(&index).copied())
+            }
+            ChangedEntryKind::Deleted => What::Deleted,
         };
-        overlay
-            .classifier()
-            .note_reported(&entry.repo_path, generation, subtree, deleted);
-    }
-    overlay.classifier().all_reported(generation);
+        (entry.repo_path.as_str(), what)
+    })
 }
 
 /// The changes a stop finds in the store.
@@ -991,6 +1018,7 @@ pub(crate) struct Taken {
     start: SnapshotStart,
     entries: Vec<ChangedEntry>,
     uploads: Vec<Upload>,
+    directories: BTreeMap<usize, INodeNo>,
     /// `None` if nothing changed.
     manifest: Option<String>,
 }
@@ -1017,13 +1045,19 @@ pub(crate) fn take<N: Nodes>(
     // What this snapshot reports is tracked from now on, as in stock jj's
     // working-copy commit, until a checkout applies it: no dirty entry there
     // moves into the overlay. Noted under the store lock, before the upload, so
-    // no walk in between (a has-changes one, say) can move one; a failed upload
-    // leaves them noted, which errs toward tracked.
-    note_reported(overlay, &found.entries, start.snapshot_gen);
+    // no walk in between (a has-changes one, say) can move one. A failed or
+    // cancelled upload leaves them noted, which errs toward tracked. What it
+    // reports as deleted or gone is noted only once it has succeeded (see
+    // `Taken::finish`): until then jj tracks those names.
+    overlay.classifier().note_underway(
+        reports(&found.entries, &found.directories),
+        start.snapshot_gen,
+    );
     Ok(Taken {
         start,
         entries: found.entries,
         uploads: found.uploads,
+        directories: found.directories,
         manifest,
     })
 }
@@ -1078,6 +1112,10 @@ impl Taken {
             overlay.reannounce();
             return Err(error);
         }
+        overlay.classifier().note_reported(
+            reports(&self.entries, &self.directories),
+            self.start.snapshot_gen,
+        );
         Ok(SnapshotOutcome {
             snapshot_gen: self.start.snapshot_gen,
             base_root_tree_id: self.start.base_root_tree_id,

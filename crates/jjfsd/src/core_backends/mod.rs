@@ -119,12 +119,11 @@ enum Missing {
     /// `keep` bytes, all for `None`.
     Kept { keep: Option<u64> },
     /// What tells whether the new entry `name` of a directory is ignored, and
-    /// whether `moved` may come there, for which `replaced` gives way.
+    /// whether `moved` may come there.
     Answers {
         name: OsString,
         is_dir: bool,
         moved: Option<INodeNo>,
-        replaced: Option<INodeNo>,
     },
 }
 

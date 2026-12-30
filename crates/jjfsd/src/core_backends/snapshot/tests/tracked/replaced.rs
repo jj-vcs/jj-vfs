@@ -217,9 +217,10 @@ fn a_file_that_is_not_ignored_replaces_a_tracked_one() {
     }
 }
 
-/// Nothing that jj tracks gives way in any of these.
+/// Neither does jj track the name in the first two of these. In the others the
+/// last snapshot still has it, so what comes there is a change.
 #[test]
-fn what_replaces_no_tracked_file_stays_ignored() {
+fn what_is_moved_to_a_name_stays_ignored_unless_jj_tracks_it() {
     let stays_ignored = |files: Files, dir: &Path, path: &str| {
         assert!(is_ignored(&files, path), "{path}");
         let is_uploaded = |files: &Files| {
@@ -232,7 +233,8 @@ fn what_replaces_no_tracked_file_stays_ignored() {
         assert_eq!(files.content(path), "secret");
     };
     // A free name, that of an ignored file, and one that was tracked, whose
-    // file is gone. That one was edited, too, so the index had a mark.
+    // file is gone since the last snapshot. That one was edited, too, so the
+    // index had a mark.
     for case in 0..5 {
         let dir = tempfile::tempdir().unwrap();
         let files = moved(dir.path(), "g.env");
@@ -259,7 +261,12 @@ fn what_replaces_no_tracked_file_stays_ignored() {
             }
         };
         files.rename("g.env/tmp", to);
-        stays_ignored(files, dir.path(), to);
+        if case < 2 {
+            stays_ignored(files, dir.path(), to);
+        } else {
+            assert!(!is_ignored(&files, to), "{case}");
+            stays_a_change(files, dir.path(), to, "secret");
+        }
     }
 }
 

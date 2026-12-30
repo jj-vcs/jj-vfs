@@ -783,11 +783,7 @@ impl DirectoryState {
     /// `ino`, on top of the `known`. Called with no lock held.
     pub(super) fn fetch_answers(
         &self,
-        (ino, name, (is_dir, moved, replaced)): (
-            InodeId,
-            &OsStr,
-            (bool, Option<INodeNo>, Option<INodeNo>),
-        ),
+        (ino, name, is_dir, moved): (InodeId, &OsStr, bool, Option<INodeNo>),
         known: Answers,
         overlay: &Overlay,
         source: &RequestSource<'_>,
@@ -804,7 +800,6 @@ impl DirectoryState {
             is_dir,
             base_kind,
             moved,
-            replaced,
         };
         known.fetch(&new, overlay, source)
     }

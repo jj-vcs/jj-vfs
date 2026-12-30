@@ -194,6 +194,140 @@ fn a_save_by_rename_below_a_directory_moved_to_an_ignored_name_is_a_change_only_
     }
 }
 
+/// Row S7, for the editors that move the old file to a backup and create a new
+/// one: Vim, which deletes the backup then, and Emacs, which keeps it. A kill
+/// comes after none of the steps, or after one. The start then finds the commit
+/// from before the snapshot, or the one that jj-daemon made of it.
+#[test]
+fn a_save_with_a_backup_in_a_directory_moved_to_an_ignored_name_is_a_change_only_with_ours() {
+    if !can_mount() {
+        return;
+    }
+    let tree_with = |name: &str| {
+        Tree::new()
+            .file(".gitignore", "*.env\n")
+            .file(&format!("{name}/lib.rs"), "lib")
+    };
+    let vim: [fn(&Path); 3] = [
+        |dir| fs::rename(dir.join("lib.rs"), dir.join("lib.rs~")).unwrap(),
+        |dir| fs::write(dir.join("lib.rs"), "saved").unwrap(),
+        // A restart brings no backup back that is as in the tree.
+        |dir| match fs::remove_file(dir.join("lib.rs~")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            removed => removed.unwrap(),
+        },
+    ];
+    let is_file = |entry: &ChangedEntry| {
+        entry.repo_path == "g.env/lib.rs" && matches!(entry.kind, Some(Kind::File(_)))
+    };
+    let is_deleted = |entry: &ChangedEntry| {
+        entry.repo_path == "g.env/lib.rs" && matches!(entry.kind, Some(Kind::Deleted(_)))
+    };
+    let of_backup = |entry: &ChangedEntry| entry.repo_path == "g.env/lib.rs~";
+
+    // The legacy jjfsd drops the file, so what a kill does to it says nothing.
+    let mut cases = vec![(Which::Legacy, 3, 0, "src")];
+    for steps in [3, 2] {
+        for killed_after in 0..=steps {
+            for tree in ["src", "g.env"] {
+                // The old commit does not have the name.
+                if (killed_after, tree) != (1, "src") {
+                    cases.push((Which::CoreVfs, steps, killed_after, tree));
+                }
+            }
+        }
+    }
+    for (which, steps, killed_after, tree) in cases {
+        let what = format!("{which:?}, {steps} steps, killed after {killed_after}, {tree}");
+        let mut server = Server::new(&tree_with("src"));
+        let place = Place::new();
+        let at = |name: &str| place.mount().join(name);
+        let mut jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        fs::rename(at("src"), at("g.env")).unwrap();
+        snapshot(&server, &mut session).unwrap();
+        let next = tree_with(tree).load(&server.daemon.fake);
+        for (n, step) in vim[..steps].iter().enumerate() {
+            step(&at("g.env"));
+            if n + 1 == killed_after {
+                kill(jjfsd);
+                server.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = next.clone();
+                jjfsd = start_which(which, &place, &server);
+                session = attached(&mut server);
+            }
+        }
+        assert_eq!(fs::read(at("g.env/lib.rs")).unwrap(), b"saved", "{what}");
+        let entries = snapshot(&server, &mut session).unwrap().entries;
+        assert!(!entries.iter().any(of_backup), "{what}: {entries:?}");
+        if which == Which::Legacy {
+            assert!(entries.iter().any(is_deleted), "{what}: {entries:?}");
+            assert!(!entries.iter().any(is_file), "{what}: {entries:?}");
+            kill(jjfsd);
+            continue;
+        }
+        assert!(entries.iter().any(is_file), "{what}: {entries:?}");
+        kill(jjfsd);
+        server.daemon.fake.workspaces.lock().unwrap()[0].root_tree_id = next;
+        jjfsd = start_which(which, &place, &server);
+        session = attached(&mut server);
+        assert_eq!(fs::read(at("g.env/lib.rs")).unwrap(), b"saved", "{what}");
+        let entries = snapshot(&server, &mut session).unwrap().entries;
+        assert!(
+            entries.len() == 1 && is_file(&entries[0]),
+            "{what}: {entries:?}"
+        );
+        kill(jjfsd);
+    }
+}
+
+/// Row S7: the name is free once a snapshot has reported that its file is gone.
+#[test]
+fn an_ignored_file_after_a_reported_deletion_stays_out_of_the_commit() {
+    if !can_mount() {
+        return;
+    }
+    let tree = Tree::new()
+        .file(".gitignore", "*.env\n")
+        .file("src/lib.rs", "lib");
+    for removed in ["g.env/lib.rs", "g.env"] {
+        for moves in [false, true] {
+            let what = format!("{removed}, moves: {moves}");
+            let mut server = Server::new(&tree);
+            let place = Place::new();
+            let at = |name: &str| place.mount().join(name);
+            let mut jjfsd = start_which(Which::CoreVfs, &place, &server);
+            let mut session = attached(&mut server);
+            fs::rename(at("src"), at("g.env")).unwrap();
+            snapshot(&server, &mut session).unwrap();
+            fs::remove_file(at("g.env/lib.rs")).unwrap();
+            if removed == "g.env" {
+                fs::remove_dir(at("g.env")).unwrap();
+            }
+            snapshot(&server, &mut session).unwrap();
+            fs::create_dir_all(at("g.env")).unwrap();
+            if moves {
+                fs::write(at("s.env"), "secret").unwrap();
+                fs::rename(at("s.env"), at("g.env/lib.rs")).unwrap();
+            } else {
+                fs::write(at("g.env/lib.rs"), "secret").unwrap();
+            }
+            for _ in 0..2 {
+                let entries = snapshot(&server, &mut session).unwrap().entries;
+                let is_uploaded = entries.iter().any(|entry| {
+                    entry.repo_path.starts_with("g.env/")
+                        && !matches!(entry.kind, Some(Kind::Deleted(_)))
+                });
+                assert!(!is_uploaded, "{what}: {entries:?}");
+                kill(jjfsd);
+                jjfsd = start_which(Which::CoreVfs, &place, &server);
+                session = attached(&mut server);
+                assert_eq!(fs::read(at("g.env/lib.rs")).unwrap(), b"secret", "{what}");
+            }
+            kill(jjfsd);
+        }
+    }
+}
+
 /// Row C11.
 #[test]
 fn a_new_file_moved_over_an_ignored_one_is_there_after_a_kill_only_with_ours() {

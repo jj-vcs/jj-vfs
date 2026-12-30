@@ -452,6 +452,13 @@ fn a_path_whose_edit_is_deleted_after_a_restart_is_forgotten() {
 /// Until a snapshot has looked, the start's mark says that jj has the path, so
 /// what takes it is a change. Without the restart it is ignored, see
 /// [`an_ignored_file_that_takes_the_path_stays_ignored`].
+///
+/// So a file that a rule ignores can get into a commit here. That is an
+/// accepted exception: jj tracks the path since a snapshot has reported the
+/// directory, and it takes changes of tracked files whatever the rules say. A
+/// start can't tell a program that saves the file by a rename from another file
+/// that takes the path, and the other choice would leave the edit out without
+/// a word.
 #[test]
 fn a_file_that_takes_the_path_right_after_a_restart_is_a_change() {
     for how in ["rename over", "delete and rename", "delete and create"] {

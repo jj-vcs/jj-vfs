@@ -643,6 +643,11 @@ impl Side {
         Ok((snapshot.changes, tree))
     }
 
+    /// The state directory of this side's jjfsd.
+    pub fn state_dir(&self) -> &Path {
+        self.subject.state_dir()
+    }
+
     /// The tree that was committed or checked out last.
     pub fn committed(&self) -> &Tree {
         &self.served
@@ -745,6 +750,13 @@ impl Side {
         };
         facts.insert((Aspect::Result, String::new()), result);
         if look {
+            // The look reads every file. A file system with `relatime`
+            // updates an access time again at the next read only while it is
+            // not after the last change, and without fine-grained timestamps
+            // all three come from the coarse clock: read within the tick of a
+            // change, a file would show the time of the next look, a tick
+            // later the time of this one, by how busy the machine is.
+            std::thread::sleep(Marks::GAP);
             self.snapshot("", &mut facts)?;
             self.look(step, marks, &mut facts)?;
         }

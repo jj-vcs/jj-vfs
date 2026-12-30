@@ -793,6 +793,62 @@ mod self_test {
         );
     }
 
+    /// A look reads every file, and a later look reads it again. Neither may
+    /// move the access time of a file that nothing changed in between, or it
+    /// would depend on whether the first read came within the clock tick of
+    /// the write: a busy machine then made `workflows` differ from itself.
+    /// Only `relatime` and `noatime` keep an access time; a state directory on
+    /// a file system with `strictatime` shows every read.
+    #[test]
+    fn a_look_does_not_move_the_access_time_of_an_unchanged_file() {
+        use std::collections::BTreeMap;
+
+        use rustix::fs::StatVfsMountFlags;
+
+        let _watch = watch::for_self_test(STEP_LIMIT);
+        if !harness::prerequisites("differential self test", harness::MOUNT) {
+            return;
+        }
+        let mut side = side::Side::start(Binary::for_self_tests(), FUSE_THREADS);
+        let flags = rustix::fs::statvfs(side.state_dir()).unwrap().f_flag;
+        if !flags.intersects(StatVfsMountFlags::RELATIME | StatVfsMountFlags::NOATIME) {
+            harness::loud("SKIPPED: the state directory shows every read (strictatime)");
+            return;
+        }
+        let mut marks = side::Marks::start();
+        // Ignored files, which bytes files in the state directory serve: each
+        // is written in a step of its own and looked at in every later one.
+        // Each write is a chance for a look to read within its tick.
+        let files: Vec<String> = (0..8).map(|n| format!("target/f{n}")).collect();
+        let writes = files
+            .iter()
+            .enumerate()
+            .map(|(n, file)| format!("write {file} 177 {n}"));
+        let steps: Vec<String> = std::iter::once("mkdir target 0755".to_owned())
+            .chain(writes)
+            .chain(["observe".to_owned()])
+            .collect();
+        // By file, the times of each look from its write on.
+        let mut shown: BTreeMap<&str, Vec<Option<String>>> = BTreeMap::new();
+        for (index, step) in steps.iter().enumerate() {
+            marks.next();
+            let facts = side.step(step, true, &marks).unwrap();
+            // File `n` is written by step `n + 1`.
+            for file in files.iter().take(index) {
+                let times = facts.get(&(Aspect::Times, file.clone())).cloned();
+                shown.entry(file).or_default().push(times);
+            }
+        }
+        drop(side);
+        for (file, times) in &shown {
+            assert!(
+                times.iter().all(|one| one.is_some() && *one == times[0]),
+                "the access time of {file} moved, or a look missed it: {times:?}"
+            );
+        }
+        assert_eq!(shown.len(), files.len(), "{shown:?}");
+    }
+
     #[test]
     #[should_panic(expected = "no steps")]
     fn a_trace_without_steps_fails() {

@@ -523,6 +523,11 @@ impl Subject {
         &self.mount
     }
 
+    /// The state directory jjfsd keeps its bytes files in.
+    pub fn state_dir(&self) -> &Path {
+        &self.state
+    }
+
     /// `path` below the mount's root.
     pub fn join(&self, path: &str) -> PathBuf {
         self.mount.join(path)

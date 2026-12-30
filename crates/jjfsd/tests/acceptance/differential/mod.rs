@@ -496,6 +496,32 @@ fn workflows() {
     }
 }
 
+/// Sequences around restarts that generated ones have not found.
+const RESTARTS: [(&str, &str); 2] = [
+    (
+        "full-dir-became-file",
+        include_str!("traces/dir_became_file.trace"),
+    ),
+    ("full-set-aside", include_str!("traces/set_aside.trace")),
+];
+
+#[test]
+fn recorded_restarts() {
+    for (name, text) in RESTARTS {
+        let mut trace = Trace::parse(text).unwrap();
+        assert_eq!(trace.name, name);
+        for mode in [Mode::EveryStep, Mode::Sparse] {
+            trace.mode = mode;
+            run(&format!("{name}/{}", mode.name()), FULL.meant, |pair| {
+                let report = pair.run_steps(trace.mode, &trace.steps);
+                let details = settle(pair, &trace, &report);
+                assert!(report.refused.is_empty(), "{name}: {:?}", report.refused);
+                details
+            });
+        }
+    }
+}
+
 #[test]
 fn stress_profile() {
     let rounds = number("JJFSD_DIFF_ROUNDS").unwrap_or(2);

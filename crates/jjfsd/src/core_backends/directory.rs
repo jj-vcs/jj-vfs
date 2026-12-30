@@ -361,6 +361,11 @@ impl Children {
         child.entry.as_ref().map(|_| child.kind)
     }
 
+    /// What has `name` now, of the tree or not.
+    pub(super) fn kind(&self, name: &str) -> Option<FileType> {
+        self.get(OsStr::new(name)).map(|child| child.kind)
+    }
+
     /// Adds the inode `ino`, which the store has, under a name that is free.
     pub(super) fn add(&mut self, name: String, ino: InodeId, kind: FileType) {
         self.push(Child {

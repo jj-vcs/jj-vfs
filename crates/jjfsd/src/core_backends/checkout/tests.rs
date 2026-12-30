@@ -34,6 +34,7 @@ use crate::fake_cas::Rpc;
 use crate::overlay::CheckoutPhase;
 
 mod attach;
+mod became_file;
 mod forgetting;
 mod join;
 mod limit;

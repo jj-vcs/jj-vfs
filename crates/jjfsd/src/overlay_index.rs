@@ -1075,6 +1075,9 @@ pub struct SetAside {
     pub any: bool,
     /// The records that no mount path can take.
     pub homeless: Vec<Homeless>,
+    /// The paths that those of `homeless` are recorded at that had their own
+    /// path only, and none that they were exchanged with.
+    pub without_partner: std::collections::BTreeSet<String>,
     /// The entries found homeless now: the set-aside path each was recorded
     /// at, and the one it has from here on (see [`append_marks`]).
     pub marks: Vec<(String, String)>,
@@ -1109,6 +1112,7 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
     let mut result = SetAside {
         any: !tops.is_empty(),
         homeless: Vec::new(),
+        without_partner: std::collections::BTreeSet::new(),
         marks: Vec::new(),
     };
     for top in &tops {
@@ -1119,7 +1123,8 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
             .find(|path| !gave_way && !path.is_empty() && is_free(entries, path));
         if let Some(target) = known {
             tracing::warn!(
-                "an unfinished rename left an ignored entry without a path: it is at {target}"
+                "an unfinished rename, or a move to lost-* that failed, left an ignored entry \
+                 without a path: it is at {target}"
             );
             apply_mv(entries, top, target);
             continue;
@@ -1154,6 +1159,9 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
                 Some(marked) => format!("{marked}{rest}"),
                 None => key,
             };
+            if aside.partner.is_empty() && !origin.is_empty() {
+                result.without_partner.insert(key.clone());
+            }
             Homeless { key, origin }
         }));
     }

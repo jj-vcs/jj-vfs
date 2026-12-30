@@ -198,6 +198,16 @@ impl JjFile {
         self.file.persist_time(times);
     }
 
+    /// See [`LocalFile::adopt_mode`].
+    pub fn adopt_mode(&mut self, modes: &crate::mode_store::ModeStore) {
+        self.file.adopt_mode(modes);
+    }
+
+    /// See [`LocalFile::mode`].
+    pub fn mode(&self) -> Option<u16> {
+        self.file.mode()
+    }
+
     pub fn state(&self) -> &JjFileState {
         self.file.state()
     }

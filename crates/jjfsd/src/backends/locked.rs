@@ -426,15 +426,13 @@ fn new_node(context: &FsContext<'_>, path: &str, entry: &TreeEntryKind) -> (File
             file_id,
             executable,
             size,
-        } => (
-            FileType::RegularFile,
-            NewChild::File(Box::new(JjFile::clean(
-                file_id,
-                path.to_owned(),
-                executable,
-                size,
-            ))),
-        ),
+        } => {
+            let mut file = JjFile::clean(file_id, path.to_owned(), executable, size);
+            if let Some(overlay) = context.extensions.get::<Arc<Overlay>>() {
+                file.adopt_mode(overlay.modes());
+            }
+            (FileType::RegularFile, NewChild::File(Box::new(file)))
+        }
         TreeEntryKind::Symlink { symlink_id, target } => (
             FileType::Symlink,
             NewChild::Symlink(Box::new(JjSymlink::clean(

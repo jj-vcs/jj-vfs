@@ -875,7 +875,11 @@ impl JjDirectory {
             .ok_or_else(|| VfsError::internal("an unread directory misses entries"))?;
         for entry in found {
             let origin = crate::snapshot::join_path(&base.origin_path, &entry.name);
-            let (kind, child) = super::tree_child(entry.kind, origin, attr);
+            let modes = context
+                .extensions
+                .get::<Arc<crate::overlay::Overlay>>()
+                .map(|overlay| overlay.modes());
+            let (kind, child) = super::tree_child(entry.kind, origin, attr, modes);
             if let Err(error) = directory.insert_new_child(
                 OsString::from(entry.name),
                 allocator.next_for_workspace(None),

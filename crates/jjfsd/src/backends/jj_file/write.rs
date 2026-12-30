@@ -164,8 +164,14 @@ impl JjFile {
         changes: LocalChanges,
     ) -> VfsResult<BackendAttr> {
         let overlay = overlay(context).ok();
-        if overlay.is_some() && self.file.stages(changes.size, changes.perm) {
+        let stages = self.file.stages(changes.size, changes.perm);
+        if overlay.is_some() && stages {
             self.leave_clean();
+        } else if !stages && !self.file.is_dirty() && self.file.size.is_none() {
+            // The answer of a file that stays clean needs its size: asked for
+            // first, so a `StatFile` that fails refuses the call before a mode
+            // is shown or stored.
+            self.getattr(context)?;
         }
         let changed = self.file.setattr(
             context.clock,

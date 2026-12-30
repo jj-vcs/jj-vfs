@@ -38,12 +38,14 @@
 //!   memory and sets `behind`, and the next write (a whole rewrite) clears it.
 //!   While `behind`, every chmod writes, even to the mode on record.
 //! * Start: a missing or empty file is empty. A log is read up to the zeros
-//!   after its last line. Its first line that does not parse, or a last line
-//!   without a newline (an append cut off by a crash, never acknowledged), ends
-//!   it: the records before it are kept, the rest is dropped with a warning,
-//!   after a copy of the file is kept as `lost-modes-<seconds>` in the state
-//!   directory. A file that jjfsd cannot read (no permission, a directory)
-//!   fails the start, naming the file.
+//!   after its last line. A line that does not parse is skipped (each line
+//!   stands alone, so the records after it still count; a skipped removal
+//!   leaves the older record of its path). A last line without a newline (an
+//!   append cut off by a crash, never acknowledged) ends it, and so does a
+//!   wrong first line, which keeps no record. After any of these, jjfsd logs a
+//!   warning, keeps the file under a second name, `lost-modes-<seconds>` in the
+//!   state directory (a hard link), and rewrites `modes`. A file that jjfsd
+//!   cannot read (no permission, a directory) fails the start, naming the file.
 //! * Locking: one mutex, held across a write. It is a leaf lock, taken under
 //!   the inode store lock and never the other way round, so a write delays
 //!   every other request of the mount. Nothing here waits on another process,
@@ -79,6 +81,10 @@ const HEADER: &str = "jjfsd-modes 3";
 /// First line of files of an earlier build of this store: the same lines, one
 /// per path. Read, then rewritten with [`HEADER`].
 const OLD_HEADER: &str = "jjfsd-modes 2";
+
+/// Start of the second name a damaged store is kept under, in the state
+/// directory; a `lost-*`, which no jjfsd reads.
+pub const KEPT_PREFIX: &str = "lost-modes-";
 
 /// Lines a log may hold beyond twice its records before a chmod rewrites it.
 pub const SLACK: usize = 1024;
@@ -129,6 +135,8 @@ pub struct WriteStats {
     pub rewrites: usize,
     /// Bytes written to `modes` and `modes.tmp`.
     pub bytes: u64,
+    /// `sync_data` calls after an append that succeeded.
+    pub syncs: usize,
 }
 
 /// The open log, ready for appends.
@@ -300,6 +308,9 @@ fn load(path: &Path) -> io::Result<Loaded> {
     let mut rest = &bytes[..];
     let mut number = 1;
     let mut header = true;
+    // The first line skipped, and how many.
+    let mut skipped = None;
+    let mut skipped_lines = 0;
     let damage = loop {
         // Zeros written ahead for appends. No line starts with a zero, so the
         // whole rest is looked at only once.
@@ -309,60 +320,77 @@ fn load(path: &Path) -> io::Result<Loaded> {
         let Some(end) = rest.iter().position(|&byte| byte == b'\n') else {
             break Some(format!("line {number} has no newline"));
         };
-        let Ok(text) = std::str::from_utf8(&rest[..end]) else {
-            break Some(format!("line {number} is not UTF-8"));
-        };
+        let text = std::str::from_utf8(&rest[..end]).ok();
         if header {
             match text {
-                HEADER => loaded.rewrite = false,
-                OLD_HEADER => {}
+                Some(HEADER) => loaded.rewrite = false,
+                Some(OLD_HEADER) => {}
                 _ => break Some(format!("the first line is not `{HEADER}`")),
             }
             header = false;
         } else {
-            let Some((name, record)) = parse(text) else {
-                break Some(format!("line {number} does not parse"));
-            };
-            match record {
-                Some(record) => loaded.records.insert(name, record),
-                None => loaded.records.remove(&name),
-            };
+            // Each line stands alone: one that does not parse is skipped, and
+            // the acknowledged chmods after it still count.
+            match text.and_then(parse) {
+                Some((name, Some(record))) => {
+                    loaded.records.insert(name, record);
+                }
+                Some((name, None)) => {
+                    loaded.records.remove(&name);
+                }
+                None => {
+                    skipped.get_or_insert(number);
+                    skipped_lines += 1;
+                }
+            }
             loaded.lines += 1;
         }
         rest = &rest[end + 1..];
         number += 1;
     };
     loaded.len = (bytes.len() - rest.len()) as u64;
+    let mut found = Vec::new();
+    if let Some(first) = skipped {
+        found.push(format!(
+            "skipped {skipped_lines} lines that do not parse, the first is line {first}"
+        ));
+    }
     if let Some(what) = damage {
-        loaded.rewrite = true;
         // Zeros written ahead for appends are no data.
         let dropped = rest
             .iter()
             .rposition(|&byte| byte != 0)
             .map_or(0, |at| at + 1);
+        found.push(format!("{what}: dropped {dropped} bytes from there on"));
+    }
+    if !found.is_empty() {
+        loaded.rewrite = true;
         loaded.damage = Some(format!(
-            "{what}: kept the {} records before it, dropped {dropped} bytes from there on",
-            loaded.records.len(),
+            "{}; kept {} records",
+            found.join("; "),
+            loaded.records.len()
         ));
     }
     Ok(loaded)
 }
 
-/// Keeps a copy of a damaged store as `lost-modes-<seconds>` beside it, which
-/// no jjfsd reads. Returns the copy's path.
+/// Keeps a damaged store under a second name, `lost-modes-<seconds>`, which
+/// no jjfsd reads. A hard link takes no space, so a full disk cannot leave a
+/// partial copy that takes the room of the rewrite; the rewrite then
+/// replaces only `modes`, and its sync of the directory makes the link
+/// durable too. Returns the second name.
 fn keep_aside(path: &Path) -> io::Result<PathBuf> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let seconds = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    let mut target = dir.join(format!("lost-modes-{seconds}"));
+    let mut target = dir.join(format!("{KEPT_PREFIX}{seconds}"));
     let mut suffix = 1;
     while target.exists() {
-        target = dir.join(format!("lost-modes-{seconds}-{suffix}"));
+        target = dir.join(format!("{KEPT_PREFIX}{seconds}-{suffix}"));
         suffix += 1;
     }
-    fs::copy(path, &target)?;
-    fs::File::open(&target)?.sync_all()?;
+    fs::hard_link(path, &target)?;
     Ok(target)
 }
 
@@ -468,7 +496,9 @@ fn append(
         fault(&mut faults.writes, faults.errno)?;
         log.file.write_all_at(text.as_bytes(), log.len)?;
         fault(&mut faults.syncs, faults.errno)?;
-        log.file.sync_data()
+        log.file.sync_data()?;
+        stats.syncs += 1;
+        Ok(())
     })();
     match appended {
         Ok(()) => {
@@ -795,6 +825,9 @@ mod tests {
         store.set("d/last", &id(1), false, 0o600).unwrap();
         let one = store.write_stats();
         assert_eq!(one.rewrites, before.rewrites, "{one:?}");
+        // The line is synced before the chmod answers.
+        assert_eq!(one.appends - before.appends, 1, "{one:?}");
+        assert_eq!(one.syncs - before.syncs, 1, "{one:?}");
         assert!(one.bytes - before.bytes < 64, "{before:?} {one:?}");
         // Lines, and the zeros written ahead for them.
         assert!(before.bytes < 64 * count + ROOM as u64, "{before:?}");
@@ -807,7 +840,8 @@ mod tests {
             store.set("d/f0", &id(1), false, perm).unwrap();
         }
         let after = store.write_stats();
-        assert!(after.rewrites - one.rewrites <= 1, "{after:?}");
+        // Exactly one rewrite: the log grows past the limit once.
+        assert_eq!(after.rewrites - one.rewrites, 1, "{after:?}");
         let records = count + 1;
         assert!(
             after.bytes - one.bytes < 64 * (flips as u64 + records) + 2 * ROOM as u64,
@@ -991,50 +1025,97 @@ mod tests {
         );
     }
 
-    /// A crash during an append leaves a line without a newline; any damage
-    /// keeps the records before it, keeps a copy, and rewrites the file.
+    /// A line that does not parse is skipped; a crash during an append leaves
+    /// a last line without a newline, which ends the log. Either way the file
+    /// is kept under a second name and rewritten.
     #[test]
-    fn a_damaged_file_keeps_the_records_before_the_damage() {
+    fn a_damaged_file_keeps_every_record_that_parses() {
         let good = format!("{HEADER}\nk\t01010101\tf\t600\nj\t02020202\tf\t640\nk\n");
+        let after = "q\t05050505\tf\t600\n";
         for damage in [
-            "m\t03\tf\t60",
-            "m\t03\tf\t600\textra\n",
-            "m\t0g\tf\t600\n",
-            "m\t+1\tf\t600\n",
-            "m\t03\tz\t600\n",
-            "m\t03\tf\t800\n",
-            "m\t03\tf\t10000\n",
-            "m\t03\tf\t6777\n",
-            "m\t03\tx\t600\n",
-            "m\\q\t03\tf\t600\n",
-            "m\t03\n",
-            "\n",
-            "m\u{0}\u{0}\u{0}",
-            "\u{0}\u{0}\n",
+            &b"m\t03\tf\t600\textra\n"[..],
+            b"m\t0g\tf\t600\n",
+            b"m\t+1\tf\t600\n",
+            b"m\t03\tz\t600\n",
+            b"m\t03\tf\t800\n",
+            b"m\t03\tf\t10000\n",
+            b"m\t03\tf\t6777\n",
+            b"m\t03\tx\t600\n",
+            b"m\\q\t03\tf\t600\n",
+            b"m\t03\n",
+            b"\n",
+            b"\x00\x00\n",
+            b"m\xff\t03\tf\t600\n",
+            // Cut off: no newline, so it ends the log.
+            b"m\t03\tf\t60",
+            b"m\x00\x00\x00",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(FILE_NAME);
-            // Lines after the damage are dropped too.
-            let text = format!("{good}{damage}j\t02\tf\t600\n");
-            let text = if damage.ends_with('\n') {
-                text
-            } else {
-                format!("{good}{damage}")
-            };
+            let cut = !damage.ends_with(b"\n");
+            let mut text = good.clone().into_bytes();
+            text.extend_from_slice(damage);
+            if !cut {
+                // A line after a bad one still counts.
+                text.extend_from_slice(after.as_bytes());
+            }
             fs::write(&path, &text).unwrap();
             let store = ModeStore::open(dir.path()).unwrap();
-            assert_eq!(store.len(), 1, "{damage:?}");
+            assert_eq!(store.len(), if cut { 1 } else { 2 }, "{damage:?}");
             assert_eq!(store.get("k", &id(1), false), None, "{damage:?}");
             assert_eq!(store.get("j", &id(2), false), Some(0o640), "{damage:?}");
-            assert_eq!(copies(&dir), vec![text.clone().into_bytes()], "{damage:?}");
+            let q = if cut { None } else { Some(0o600) };
+            assert_eq!(store.get("q", &id(5), false), q, "{damage:?}");
+            assert_eq!(copies(&dir), vec![text.clone()], "{damage:?}");
             // Rewritten: the next start finds no damage.
-            assert_eq!(
-                bytes(&dir),
-                format!("{HEADER}\nj\t02020202\tf\t640\n").into_bytes()
-            );
+            let mut clean = format!("{HEADER}\nj\t02020202\tf\t640\n");
+            if !cut {
+                clean.push_str(after);
+            }
+            assert_eq!(bytes(&dir), clean.into_bytes(), "{damage:?}");
             drop(ModeStore::open(dir.path()).unwrap());
             assert_eq!(copies(&dir).len(), 1, "{damage:?}");
         }
+    }
+
+    /// The case from the review: one bad byte in an early line must not
+    /// show a later key at 644.
+    #[test]
+    fn a_bad_line_in_the_middle_keeps_the_records_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{HEADER}\na\t01010101\tf\t600\nb\t02\tq\t600\nkey\t03030303\tf\t600\n");
+        fs::write(dir.path().join(FILE_NAME), &text).unwrap();
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.get("a", &id(1), false), Some(0o600));
+        assert_eq!(store.get("key", &id(3), false), Some(0o600));
+        assert_eq!(store.len(), 2);
+    }
+
+    /// The damaged file is kept under a second name, not copied: a copy can
+    /// fail half-way on a full disk and take the room the rewrite needs.
+    #[test]
+    fn a_damaged_file_is_kept_by_a_hard_link() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, format!("{HEADER}\nk\t01\tf\t600\nj\t02\tf\t6")).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let store = ModeStore::open(dir.path()).unwrap();
+        assert_eq!(store.len(), 1);
+        let kept: Vec<u64> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("lost-modes-")
+            })
+            .map(|entry| entry.metadata().unwrap().ino())
+            .collect();
+        assert_eq!(kept, vec![inode]);
+        // The rewrite replaced `modes`, not the kept file.
+        assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
     }
 
     /// Appends go into zeros written ahead; a start reads them as room, and

@@ -140,7 +140,17 @@ fn set_aside(state_dir: &Path) -> io::Result<Vec<String>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(state_dir)? {
         let name = entry?.file_name();
-        if is_lost(&name) {
+        if name
+            .as_encoded_bytes()
+            .starts_with(mode_store::KEPT_PREFIX.as_bytes())
+        {
+            found.push(format!(
+                "{} is a damaged file of the modes of tracked files, which a start set aside \
+                 after it kept what it could read; no jjfsd reads it, so delete it when you do \
+                 not need it",
+                state_dir.join(name).display()
+            ));
+        } else if is_lost(&name) {
             found.push(format!(
                 "{} holds files that an earlier jjfsd could neither show nor bring into a commit; \
                  no mount shows them, so copy back by hand what you need, then delete it",
@@ -320,11 +330,17 @@ mod tests {
         // An empty list says nothing.
         assert_eq!(set_aside(dir.path()).unwrap().len(), 1);
         fs::write(dir.path().join(MANIFEST_IN_PROGRESS), "deleted\ta\n").unwrap();
+        fs::write(dir.path().join("lost-modes-1"), "x").unwrap();
         let notes = set_aside(dir.path()).unwrap();
-        let [lost, list] = &notes[..] else {
+        let [lost, modes, list] = &notes[..] else {
             panic!("{notes:?}");
         };
         assert!(lost.contains("lost-1 holds files"), "{lost}");
+        assert!(
+            modes.contains("lost-modes-1 is a damaged file of the modes"),
+            "{modes}"
+        );
+        assert!(!modes.contains("copy back"), "{modes}");
         assert!(list.contains("manifest.new is a list"), "{list}");
         assert!(!list.contains("copy back"), "{list}");
     }

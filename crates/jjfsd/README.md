@@ -223,11 +223,14 @@ yet: after its restart every clean tracked file shows 644 or 755. Only
   flag is `x`. Zeros after the last line are room for appends. A
   `jjfsd-modes 2` file (an earlier build of this store, one
   line per path) is read and rewritten.
-* A damaged `modes` does not stop a start. jjfsd reads it up to the first line
-  that does not parse, or a last line without a newline (an append cut off by
-  a crash, which was never acknowledged), keeps the records before it, keeps
-  a copy of the file as `lost-modes-<seconds>` in the state directory, logs a
-  warning that says how much it dropped, and rewrites the file. Files whose
+* A damaged `modes` does not stop a start. jjfsd skips each line that does
+  not parse (each line stands alone, so the records after it still count; a
+  skipped removal leaves the older record of its path), stops at a last line
+  without a newline (an append cut off by a crash, which was never
+  acknowledged), and starts with no record if the first line is wrong. Then it
+  logs a warning that says what it skipped and dropped, keeps the file under a
+  second name, `lost-modes-<seconds>` in the state directory (a hard link,
+  which needs no space on a full disk), and rewrites `modes`. Files whose
   records were dropped show 644 or 755. An empty file is an empty store. Only
   a `modes` that jjfsd cannot read (no permission, a directory) fails the
   start; the error names the file and says to move it aside.

@@ -15,6 +15,7 @@
 //! Runs a sequence on two mounts, one step at a time on each, and stops at
 //! the first step after which they differ.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
@@ -23,6 +24,7 @@ use std::panic::catch_unwind;
 use super::meant::Expected;
 use super::meant::Meant;
 use super::meant::Start;
+use super::meant::is_unjudged_in_lost;
 use super::meant::may_refuse_exchange;
 use super::side::Aspect;
 use super::side::CouldNotAct;
@@ -123,10 +125,12 @@ pub struct Report {
     pub could_not_act: Option<String>,
     /// The meant differences that the run came across.
     pub applied: BTreeSet<Meant>,
-    /// The paths whose content a restart of the candidate has put in `lost-*`,
-    /// and any file there that belongs to none, see [`Side::set_aside`]. Found
-    /// only if [`Meant::ChangesKept`] is one of the pair's.
-    pub set_aside: BTreeSet<String>,
+    /// For each restart, in their order, the paths whose content it has put in
+    /// `lost-*` of the candidate, and any file there that belongs to none, see
+    /// [`Side::set_aside`]. Found only if [`Meant::EditsKept`] or
+    /// [`Meant::ChangesKept`] is one of the pair's. What is there and did not
+    /// have to be set aside is a difference.
+    pub set_aside: Vec<BTreeSet<String>>,
 }
 
 impl Pair<'_> {
@@ -200,6 +204,22 @@ impl Pair<'_> {
                 caught(|| sides[0].edits_and_tree())
             });
             let committed = sides[0].committed().clone();
+            let looks_at_lost = step == "restart"
+                && (expected.has(Meant::EditsKept) || expected.has(Meant::ChangesKept));
+            // Ignored files that have to go to `lost-*`, although no snapshot
+            // reports them.
+            let changes = left.iter().flatten();
+            let changes = changes.chain(left_any.iter().flatten().map(|(changes, _)| changes));
+            let changes: BTreeMap<_, _> = (changes.flatten())
+                .map(|(path, change)| (path.clone(), change.clone()))
+                .collect();
+            let unreported = looks_at_lost.then(|| {
+                let mut below = caught(|| sides[0].below_replaced_names(&changes))?;
+                below.retain(|path, _| is_unjudged_in_lost(&committed, path));
+                Ok::<_, CouldNotAct>(below)
+            });
+            // Nothing else may be new in `lost-*` of the candidate.
+            let mut may_be_aside = BTreeSet::new();
             let mut seen = Vec::new();
             if let Some(refused) = expected
                 .has(Meant::ExchangeRefused)
@@ -268,10 +288,7 @@ impl Pair<'_> {
                     let undone = start.undone(start.set_aside.keys());
                     aside.retain(|path, _| !undone.contains(path));
                     let lost = caught(|| Ok(sides[1].lost(&aside)))?;
-                    // Also what was not to go there. What is missing in it is
-                    // in `lost`.
-                    let set_aside = caught(|| Ok(sides[1].set_aside()))?;
-                    report.set_aside.extend(set_aside);
+                    may_be_aside.extend(start.set_aside.keys().cloned());
                     Ok((left, start, served, ignored, lost))
                 });
                 match outcome {
@@ -295,6 +312,33 @@ impl Pair<'_> {
                     }
                     Err(error) => {
                         let key = (Aspect::Failure, "edits".to_owned());
+                        baseline.insert(key, error.to_string());
+                    }
+                }
+            }
+            if let Some(unreported) = unreported {
+                let found = unreported.and_then(|unreported| {
+                    let mut missing = caught(|| Ok(sides[1].lost(&unreported)))?;
+                    missing.retain(|path| !sides[1].shows(path, &unreported[path]));
+                    may_be_aside.extend(unreported.into_keys());
+                    Ok((caught(|| Ok(sides[1].set_aside()))?, missing))
+                });
+                match found {
+                    Ok((found, missing)) => {
+                        if !missing.is_empty() {
+                            let why = format!("ignored, and in no lost-*: {missing:?}");
+                            baseline.insert((Aspect::Failure, "ignored".to_owned()), why);
+                        }
+                        // What else is missing there is in `lost` above.
+                        let strays: Vec<_> = found.difference(&may_be_aside).collect();
+                        if !strays.is_empty() {
+                            let why = format!("new in lost-* without a reason: {strays:?}");
+                            baseline.insert((Aspect::Failure, "strays".to_owned()), why);
+                        }
+                        report.set_aside.push(found);
+                    }
+                    Err(error) => {
+                        let key = (Aspect::Failure, "lost-*".to_owned());
                         baseline.insert(key, error.to_string());
                     }
                 }

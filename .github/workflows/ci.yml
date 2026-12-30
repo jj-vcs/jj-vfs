@@ -247,15 +247,20 @@ jobs:
           fi
           expected=$(names scenarios:: | wc -l)
           # One that is gone, or never compares, must not pass unseen. A new one
-          # comes to this list.
-          comparisons=$(printf 'differential/%s\n' \
+          # comes to this list. Those in `restarts` also have to say that they
+          # looked at lost-* after their restarts.
+          restarts=$(printf 'differential/%s\n' \
+            full-{dir-became-file,set-aside,file-for-directory}/{every-step,sparse} \
+            | jq -R . | jq -s .)
+          comparisons=$({ printf 'differential/%s\n' \
             {editor-save,cargo-build,restart}/{every-step,sparse} \
             read-only-{1,2}/{every-step,sparse} \
-            full-{8,19,205,207,310,dir-became-file,set-aside,file-for-directory}/{every-step,sparse} \
-            stress-{1,2} replay/editor-save | jq -R . | jq -s 'sort')
+            full-{8,19,205,207,310}/{every-step,sparse} \
+            stress-{1,2} replay/editor-save | jq -R .; jq '.[]' <<< "$restarts"; } | jq -s 'sort')
           echo "$expected scenarios and the comparisons, and what became of them:"
           jq -r .outcome "$JJFSD_ACCEPTANCE_MANIFEST" | sort | uniq -c
-          jq -s -e --argjson expected "$expected" --argjson comparisons "$comparisons" '
+          jq -s -e --argjson expected "$expected" --argjson comparisons "$comparisons" \
+            --argjson restarts "$restarts" '
             map(select(.name | startswith("differential/"))) as $compared
             | (. - $compared) as $scenarios
             | ($scenarios | map(.name) | unique | length) == $expected
@@ -263,8 +268,9 @@ jobs:
             and any($scenarios[]; .outcome == "green")
             and ($compared | map(.name) | unique) == $comparisons
             and all($compared[]; .outcome == "agree")
-            and ([$compared[].set_aside // empty]
-              | length > 0 and all(startswith("checked: ")))
+            and all($compared[] | select(.name | IN($restarts[]));
+              .set_aside // "" | startswith("checked: "))
+            and all($compared[].set_aside // empty; startswith("checked: "))
           ' "$JJFSD_ACCEPTANCE_MANIFEST"
 
       - name: Check that the tests left no FUSE mount behind

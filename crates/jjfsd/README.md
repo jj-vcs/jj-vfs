@@ -418,7 +418,7 @@ above.
 | `generated_restarts` | The same with seeds that agree with a jjfsd on core_vfs. `full_profile` does not yet: some seeds find differences that [jjfsd-differences.md](../../docs/jjfsd-differences.md) does not name |
 | `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that refuses changes there but takes snapshots and checkouts |
 | `workflows` | The sequences in `tests/acceptance/differential/traces`: an editor's saves, a cargo build, restarts |
-| `recorded_restarts` | More of those, around restarts. Each names the paths whose content has to be in `lost-*` afterwards, and nothing else may be there. That is checked only with `legacy` as the baseline and `core_vfs` as the candidate: `set_aside` in the manifest says whether it was |
+| `recorded_restarts` | More of those, around restarts. Each names, for each of its restarts, the paths whose content that restart has to put in `lost-*`, and nothing else may be new there. That is checked only with `legacy` as the baseline and `core_vfs` as the candidate: `set_aside` in the manifest says whether it was |
 | `stress_profile` | Threads that race on each mount while snapshots run, with checks that hold in every order |
 | `self_test::*` | The harness itself: a fault put into what it sees is found, shrunk, saved and replayed |
 | `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
@@ -431,6 +431,13 @@ Such a candidate runs
   link count, times and inode identity, `.` and `..` included. Every sequence
   then runs again on new mounts and compares only the results until the last
   step, because looking at everything warms every cache.
+* **`lost-*`:** with `legacy` as the baseline and `core_vfs` as the candidate,
+  after each restart in a sequence of the full profiles, the workflows, the
+  recorded restarts or a replay, only what had to be set aside may be new in the
+  candidate's `lost-*`. Anything else there, a second copy included, fails.
+  No snapshot reports the ignored files in a directory that took the place of a
+  file or a symlink of the committed tree. What the baseline showed there before
+  the restart has to be in `lost-*`, or still be at its path.
 * **What is normalised:** inode numbers, times from the clock, generation
   numbers and listing order. The header of
   [side.rs](tests/acceptance/differential/side.rs) lists each rule and what is
@@ -459,6 +466,15 @@ jq -s -e 'all(.outcome == "green" or .outcome == "known red" or .outcome == "agr
 jq -s -e 'map(.name | select(startswith("differential/") | not)) | unique | length == 47' <file>
 jq -s -e 'map(.name | select(startswith("differential/"))) | unique | length == 37' <file>
 ```
+
+These are the sequences of the profiles, each in both modes (`full_profile`
+among them, which CI leaves out, so its list is shorter), of the workflows and
+of the recorded restarts, the two rounds of the stress profile and one replay.
+A test compares the number above with the profiles' seeds, the lists of the
+workflows and of the recorded restarts, the stress rounds and the one replay. A
+run added outside of these has to be added to that test by hand. `full_profile`
+stops at the first seed that differs, so the commands above do not hold while it
+does.
 
 A run about two binaries has compared them only if this holds too. It is false
 when jjfsd agreed with itself:

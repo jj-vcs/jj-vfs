@@ -563,22 +563,22 @@ fn workflows() {
 }
 
 /// Sequences around restarts that generated ones have not found, and the paths
-/// whose content the restarts have to put in `lost-*`.
-const RESTARTS: [(&str, &str, &[&str]); 3] = [
+/// whose content each restart has to put in `lost-*`, one list for each.
+const RESTARTS: [(&str, &str, &[&[&str]]); 3] = [
     (
         "full-dir-became-file",
         include_str!("traces/dir_became_file.trace"),
-        &[],
+        &[&[], &[]],
     ),
     (
         "full-set-aside",
         include_str!("traces/set_aside.trace"),
-        &["src/lib.rs/f", "src/main.rs"],
+        &[&["src/lib.rs/f"], &["src/lib.rs/f"], &["src/main.rs"]],
     ),
     (
         "full-file-for-directory",
         include_str!("traces/file_for_directory.trace"),
-        &["src/deep"],
+        &[&["src/deep"]],
     ),
 ];
 
@@ -601,7 +601,9 @@ fn recorded_restarts() {
                 let said = if pair.meant.is_empty() {
                     NOT_CHECKED.to_owned()
                 } else {
-                    let found: Vec<_> = report.set_aside.iter().map(String::as_str).collect();
+                    let found: Vec<Vec<_>> = (report.set_aside.iter())
+                        .map(|paths| paths.iter().map(String::as_str).collect())
+                        .collect();
                     assert_eq!(found, set_aside, "{name}: what went to lost-*");
                     format!("checked: {set_aside:?}")
                 };
@@ -612,9 +614,30 @@ fn recorded_restarts() {
     }
 }
 
+/// The rounds of the stress profile without `JJFSD_DIFF_ROUNDS`.
+const STRESS_ROUNDS: u32 = 2;
+
+/// The README says how many sequences a whole run has with the default seeds.
+/// CI runs only some of them, so it cannot tell. The count comes from the
+/// constants, not from what runs: a run added elsewhere has to be added here.
+#[test]
+fn the_readme_counts_the_comparisons_of_a_whole_run() {
+    let seeds: usize = [&FULL, &AGREEING, &READ_ONLY]
+        .iter()
+        .map(|profile| profile.seeds.len())
+        .sum();
+    // Each of these runs in both modes.
+    let in_both_modes = seeds + WORKFLOWS.len() + RESTARTS.len();
+    // And the one replay.
+    let count = 2 * in_both_modes + STRESS_ROUNDS as usize + 1;
+    let readme = include_str!("../../../README.md");
+    let said = format!("startswith(\"differential/\"))) | unique | length == {count}'");
+    assert!(readme.contains(&said), "README.md does not say: {said}");
+}
+
 #[test]
 fn stress_profile() {
-    let rounds = number("JJFSD_DIFF_ROUNDS").unwrap_or(2);
+    let rounds = number("JJFSD_DIFF_ROUNDS").unwrap_or(STRESS_ROUNDS);
     assert!(rounds > 0, "the stress profile has no rounds");
     for round in 1..=rounds {
         run(&format!("stress-{round}"), &[], |pair| {

@@ -528,9 +528,16 @@ fn checkout_tree(number: &str) -> Tree {
     }
 }
 
+/// Whether `path`, one in `lost-*` relative to the state directory, is the
+/// file `name` that describes the others, at the top of its `lost-*`. Further
+/// down, a file with that name is content like any other.
+fn describes(path: &Path, name: &str) -> bool {
+    path.components().count() == 2 && path.file_name().is_some_and(|it| it == name)
+}
+
 /// Those of `changes` that are not among `files`, the files in `lost-*`, apart
-/// from those that were there `before`. An `origins` file there has to name the
-/// path of each, and for a file the one that has its bytes.
+/// from those that were there `before`. An `origins` file at the top of one has
+/// to name the path of each, and for a file the one that has its bytes.
 fn not_set_aside(
     files: &BTreeMap<PathBuf, Vec<u8>>,
     before: &BTreeSet<PathBuf>,
@@ -539,7 +546,7 @@ fn not_set_aside(
     let new = |path: &Path| files.get(path).filter(|_| !before.contains(path));
     let lines: Vec<(&Path, String)> = files
         .keys()
-        .filter(|path| path.file_name().is_some_and(|name| name == "origins"))
+        .filter(|path| describes(path, "origins"))
         .filter_map(|path| Some((path.parent()?, new(path)?)))
         .flat_map(|(dir, text)| {
             let text = String::from_utf8_lossy(text).into_owned();
@@ -572,18 +579,18 @@ fn not_set_aside(
 /// The paths whose content is new among `files`, the files in `lost-*`, since
 /// those `before`, as an `origins` file there names them. A file that belongs
 /// to none, or a second one for a path, is there with its own path, so that it
-/// is never taken for one that was expected.
+/// is never taken for one that was expected. So two copies of one path within a
+/// restart show as that path and a stray `lost-N/...` entry.
 fn newly_set_aside(
     files: &BTreeMap<PathBuf, Vec<u8>>,
     before: &BTreeSet<PathBuf>,
 ) -> BTreeSet<String> {
     let new = files.iter().filter(|(path, _)| !before.contains(*path));
-    let is_named = |path: &Path, name: &str| path.file_name().is_some_and(|it| it == name);
     let mut found = BTreeSet::new();
     let mut paths_of = BTreeMap::<PathBuf, Vec<String>>::new();
     // Each symlink has a line, and a file with its target.
     let mut targets = Vec::new();
-    for (path, text) in new.clone().filter(|(path, _)| is_named(path, "origins")) {
+    for (path, text) in new.clone().filter(|(path, _)| describes(path, "origins")) {
         for line in String::from_utf8_lossy(text).lines() {
             match line.split('\t').collect::<Vec<_>>()[..] {
                 ["symlink", at, target, _] => {
@@ -602,7 +609,7 @@ fn newly_set_aside(
     }
     for (path, bytes) in new {
         // These only describe the others.
-        if is_named(path, "origins") || is_named(path, "manifest") {
+        if describes(path, "origins") || describes(path, "manifest") {
             continue;
         }
         if let Some(paths) = paths_of.get(path)
@@ -690,6 +697,42 @@ impl Side {
             .map_err(|refused| CouldNotAct::Failed(format!("snapshot: {refused:?}")))?;
         let tree = self.subject.applied(&snapshot);
         Ok((snapshot.changes, tree))
+    }
+
+    /// The files and symlinks below each name of a file or symlink of the
+    /// committed tree at which a directory is now, by the changes `left`. It
+    /// looks at no other name: a look at a file fixes the times it shows.
+    pub fn below_replaced_names(
+        &self,
+        left: &BTreeMap<String, Change>,
+    ) -> Result<BTreeMap<String, Change>, CouldNotAct> {
+        let is_replaced = |name: &str| {
+            let below = format!("{name}/");
+            matches!(left.get(name), Some(Change::Deleted | Change::Tree { .. }))
+                || left.keys().any(|path| path.starts_with(&below))
+        };
+        let mut below = BTreeMap::new();
+        for name in self.served.entries().keys() {
+            if !is_replaced(name) {
+                continue;
+            }
+            let at = self.subject.join(name);
+            let Some(Node::Dir { .. }) = present(observe::node(&at))? else {
+                continue;
+            };
+            for (path, node) in observe::walk(&at)? {
+                let change = match node {
+                    Node::File { perm, bytes } => Change::File {
+                        bytes,
+                        executable: perm & 0o111 != 0,
+                    },
+                    Node::Symlink { target } => Change::Symlink { target },
+                    Node::Dir { .. } => continue,
+                };
+                below.insert(format!("{name}/{path}"), change);
+            }
+        }
+        Ok(below)
     }
 
     /// The tree that was committed or checked out last.
@@ -1026,6 +1069,13 @@ mod tests {
         let old: BTreeSet<_> = new.keys().cloned().collect();
         assert!(missing([("a/f", Change::file("bytes"))], &old));
         assert!(missing([("b/l", Change::symlink("target"))], &old));
+        // Only the `origins` at the top of a `lost-*` names paths.
+        let nested = BTreeMap::from([
+            (PathBuf::from("lost-2/overlay/origins"), origins.into()),
+            (PathBuf::from("lost-2/overlay/overlay/1"), b"bytes".to_vec()),
+        ]);
+        let changes = BTreeMap::from([("a/f".to_owned(), Change::file("bytes"))]);
+        assert_eq!(not_set_aside(&nested, &none, &changes), ["a/f"]);
     }
 
     #[test]
@@ -1042,6 +1092,9 @@ mod tests {
             file("lost-2/overlay/3", "a second one"),
             file("lost-2/overlay/4", "target"),
             file("lost-2/overlay/5", "target"),
+            // Below the top, these names are those of content like any other.
+            file("lost-2/overlay/manifest", "payload"),
+            file("lost-2/overlay/origins", "overlay/1\tat\telsewhere\n"),
         ]);
         let before = files.keys().filter(|path| path.starts_with("lost-1"));
         let found = newly_set_aside(&files, &before.cloned().collect());
@@ -1051,6 +1104,8 @@ mod tests {
             "lost-2/overlay/2",
             "lost-2/overlay/3",
             "lost-2/overlay/5",
+            "lost-2/overlay/manifest",
+            "lost-2/overlay/origins",
         ];
         assert_eq!(found, expected.map(str::to_owned).into());
     }

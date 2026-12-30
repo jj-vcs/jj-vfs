@@ -22,6 +22,8 @@
 //! * Nothing of the machine is in them: no user, no inode number, no path of
 //!   the test.
 
+pub mod state_directory;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;

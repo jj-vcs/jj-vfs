@@ -58,9 +58,9 @@ fn committed(cas: &FakeCas, content: &[u8]) -> TreeId {
     ])
 }
 
-/// While no jjfsd ran, the workspace went on to a commit that has the file. So
-/// what the default jjfsd left there shows as an edit of it.
-fn lent_over_a_tracked_name() -> Lent {
+/// The state directory with the ignored file `a.o` that was lent, and the
+/// mapping of its bytes. Not a copy: the mapping is of this very file.
+fn left_by_legacy() -> (Arc<FakeCas>, TempDir, fs::File) {
     let (cas, root) = fixture_with_rules("*.o\n");
     let legacy = Mount::new(cas.clone(), root);
     legacy.write("a.o", b"v1");
@@ -72,21 +72,46 @@ fn lent_over_a_tracked_name() -> Lent {
     legacy.fs.release(owner(), ino, fh).unwrap();
     let Mount { env, fs } = legacy;
     drop(fs);
-    // Not a copy: the mapping is of this very file.
     let state = env.state_dir;
     drop((env.overlay, env.extensions));
-    let target = Target::start(&cas, &committed(&cas, b"of the tree"), state.path());
-    assert_eq!(target.read("a.o").unwrap(), b"v1");
-    let (workspace, overlay) = (target.workspace.clone(), target.overlay.clone());
-    let control = WorkspaceControl::new(workspace, overlay, Box::new(NoKernel));
-    control.apply_settings(&Settings::default()).unwrap();
-    Lent {
-        target,
-        control,
-        mapping,
-        cas,
-        state,
-    }
+    (cas, state, mapping)
+}
+
+/// What the default jjfsd leaves there, for its recording.
+pub(super) fn state_left_by_legacy() -> Left {
+    let (cas, state, _) = left_by_legacy();
+    (cas, committed(&FakeCas::new(), b""), state)
+}
+
+/// The same from the recording. No program had the file open, so whoever opens
+/// the bytes file now stands for the mapping.
+fn left_as_recorded() -> (Arc<FakeCas>, TempDir, fs::File) {
+    let (cas, _, state) = left::unpack("lent", "*.o\n");
+    let mut data = fs::read_dir(state.path().join("overlay/data")).unwrap();
+    let bytes = data.next().unwrap().unwrap().path();
+    assert!(data.next().is_none());
+    let mapping = fs::File::options().read(true).write(true).open(bytes);
+    (cas, state, mapping.unwrap())
+}
+
+/// While no jjfsd ran, the workspace went on to a commit that has the file. So
+/// what the default jjfsd left there shows as an edit of it.
+fn lent_over_a_tracked_name() -> impl Iterator<Item = Lent> {
+    [left_by_legacy, left_as_recorded].into_iter().map(|leave| {
+        let (cas, state, mapping) = leave();
+        let target = Target::start(&cas, &committed(&cas, b"of the tree"), state.path());
+        assert_eq!(target.read("a.o").unwrap(), b"v1");
+        let (workspace, overlay) = (target.workspace.clone(), target.overlay.clone());
+        let control = WorkspaceControl::new(workspace, overlay, Box::new(NoKernel));
+        control.apply_settings(&Settings::default()).unwrap();
+        Lent {
+            target,
+            control,
+            mapping,
+            cas,
+            state,
+        }
+    })
 }
 
 impl Lent {
@@ -100,47 +125,50 @@ impl Lent {
 
 #[test]
 fn a_store_after_the_snapshot_is_kept_by_its_checkout() {
-    let lent = lent_over_a_tracked_name();
-    let generation = lent.control.snapshot().unwrap().snapshot_gen;
-    lent.mapping.write_all_at(b"v2", 0).unwrap();
-    lent.check_out(b"v1", generation);
-    assert_eq!(lent.target.read("a.o").unwrap(), b"v2");
-    // No snapshot has it yet, and the next one does.
-    let generation = lent.control.snapshot().unwrap().snapshot_gen;
-    lent.check_out(b"v2", generation);
-    assert_eq!(lent.target.read("a.o").unwrap(), b"v2");
+    for lent in lent_over_a_tracked_name() {
+        let generation = lent.control.snapshot().unwrap().snapshot_gen;
+        lent.mapping.write_all_at(b"v2", 0).unwrap();
+        lent.check_out(b"v1", generation);
+        assert_eq!(lent.target.read("a.o").unwrap(), b"v2");
+        // No snapshot has it yet, and the next one does.
+        let generation = lent.control.snapshot().unwrap().snapshot_gen;
+        lent.check_out(b"v2", generation);
+        assert_eq!(lent.target.read("a.o").unwrap(), b"v2");
+    }
 }
 
 #[test]
 fn a_store_after_the_checkout_can_be_found_in_lost() {
-    let lent = lent_over_a_tracked_name();
-    let generation = lent.control.snapshot().unwrap().snapshot_gen;
-    lent.check_out(b"v1", generation);
-    assert_eq!(lent.target.read("a.o").unwrap(), b"v1");
-    lent.mapping.write_all_at(b"v2", 0).unwrap();
-    let lost = lost(lent.state.path());
-    assert!(lost.contains(&b"v2".to_vec()), "{lost:?}");
+    for lent in lent_over_a_tracked_name() {
+        let generation = lent.control.snapshot().unwrap().snapshot_gen;
+        lent.check_out(b"v1", generation);
+        assert_eq!(lent.target.read("a.o").unwrap(), b"v1");
+        lent.mapping.write_all_at(b"v2", 0).unwrap();
+        let lost = lost(lent.state.path());
+        assert!(lost.contains(&b"v2".to_vec()), "{lost:?}");
+    }
 }
 
 /// What a snapshot uploads is what it has seen, whatever is stored meanwhile.
 #[test]
 fn a_store_during_the_upload_is_not_in_the_snapshot() {
-    let lent = lent_over_a_tracked_name();
-    let mapping = lent.mapping.try_clone().unwrap();
-    lent.target
-        .overlay
-        .set_test_hook(Some(Arc::new(move |point| {
-            if point == "snapshot:walked" {
-                mapping.write_all_at(b"v2", 0).unwrap();
-            }
-        })));
-    let snapshot = lent.control.snapshot().unwrap();
-    lent.target.overlay.set_test_hook(None);
-    let [entry] = &snapshot.entries[..] else {
-        panic!("{snapshot:?}");
-    };
-    let kind = format!("{:?}", entry.kind);
-    let uploaded = format!("{:?}", lent.cas.insert_file(b"v1"));
-    assert!(kind.contains(&uploaded), "{kind}, not {uploaded}");
-    assert_eq!(lent.target.read("a.o").unwrap(), b"v2");
+    for lent in lent_over_a_tracked_name() {
+        let mapping = lent.mapping.try_clone().unwrap();
+        lent.target
+            .overlay
+            .set_test_hook(Some(Arc::new(move |point| {
+                if point == "snapshot:walked" {
+                    mapping.write_all_at(b"v2", 0).unwrap();
+                }
+            })));
+        let snapshot = lent.control.snapshot().unwrap();
+        lent.target.overlay.set_test_hook(None);
+        let [entry] = &snapshot.entries[..] else {
+            panic!("{snapshot:?}");
+        };
+        let kind = format!("{:?}", entry.kind);
+        let uploaded = format!("{:?}", lent.cas.insert_file(b"v1"));
+        assert!(kind.contains(&uploaded), "{kind}, not {uploaded}");
+        assert_eq!(lent.target.read("a.o").unwrap(), b"v2");
+    }
 }

@@ -1,0 +1,54 @@
+# Ignored files of every kind, one with three names. Copied while it ran.
+# Made by tests/core_state_directory/left.rs.
+== state
+f 644 1 - clean-times
+|\t747265653a740000000000000002\tf\t1700000000\t0
+|\t747265653a740000000000000002\tf\t1700000002\t0
+|target\t-\t/
+|src\t747265653a740000000000000001\tf\t1700000001\t0
+|src\t747265653a740000000000000001\tf\t1700000004\t0
+|src/local.env\t-\t/
+|src/deep\t747265653a740000000000000000\tf\t1700000003\t0
+|src/deep\t747265653a740000000000000000\tf\t1700000005\t0
+f 644 1 - lock
+d 755 1 - overlay
+d 755 1 - overlay/data
+f 644 1 - overlay/data/1700000000000000001-1
++object code
+f 644 1 - overlay/data/1700000000000000001-2
++deep
+f 644 1 - overlay/data/1700000000000000001-3
++top
+f 644 1 - overlay/data/1700000000000000001-4
+f 644 1 - overlay/data/1700000000000000001-5
++odd name
+f 644 1 - overlay/data/1700000000000000001-6
++for me
+f 644 1 - overlay/data/1700000000000000001-7
++#!/bin/sh
+f 644 1 - overlay/data/1700000000000000001-8
++SECRET=1
+f 644 1 - overlay/index
+|version\t2
+|set\tsrc/local.env\tf\t1700000000000000001-8\t644
+|set\ttarget\td\t\t755
+|set\ttarget/dangling\tl\tno/such
+|set\ttarget/debug\td\t\t755
+|set\ttarget/debug/app.o\tf\t1700000000000000001-1\t644
+|set\ttarget/debug/deep\td\t\t755
+|set\ttarget/debug/deep/x.o\tf\t1700000000000000001-2\t644
+|set\ttarget/empty\tf\t1700000000000000001-4\t644
+|set\ttarget/latest\tl\tdebug
+|set\ttarget/none\td\t\t700
+|set\ttarget/run\tx\t1700000000000000001-7\t755
+|set\ttarget/secret\tf\t1700000000000000001-6\t600
+|set\ttarget/tab\\there\\nand\\\\there\tf\t1700000000000000001-5\t644
+|set\ttarget/top.o\tf\t1700000000000000001-3\t644
+|link\ttarget/debug/top-again.o\tf\t1700000000000000001-3\t644
+|link\tsrc/deep/top.env\tf\t1700000000000000001-3\t644
+f 644 1 - overlay/index.reserve
+*00 65536
+d 755 1 - pins
+d 755 1 - staging
+== shown
+== set aside

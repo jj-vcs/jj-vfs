@@ -28,7 +28,6 @@ use std::sync::LazyLock;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
 
 use jjfsd_proto::v1alpha::WorkspaceInfo;
 use jjfsd_proto::v1alpha::WorkspaceRef;
@@ -40,6 +39,7 @@ use tempfile::TempDir;
 use crate::fixture::Tree;
 use crate::grpc_common::Daemon;
 use crate::jjfsd_guard::Jjfsd;
+pub use crate::recorded::state_directory::contents;
 use crate::writable::command;
 
 /// Whether tests can mount. A machine that must be able to and cannot fails.
@@ -336,29 +336,6 @@ impl Place {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-}
-
-/// Every path below `dir`, with its bytes and its modification time.
-pub fn contents(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_owned()];
-    while let Some(next) = todo.pop() {
-        for entry in fs::read_dir(next).unwrap() {
-            let path = entry.unwrap().path();
-            let metadata = fs::symlink_metadata(&path).unwrap();
-            let bytes = if metadata.is_dir() {
-                todo.push(path.clone());
-                Vec::new()
-            } else if metadata.is_symlink() {
-                let target = fs::read_link(&path).unwrap();
-                target.into_os_string().into_encoded_bytes()
-            } else {
-                fs::read(&path).unwrap()
-            };
-            found.insert(path, (bytes, metadata.modified().unwrap()));
-        }
-    }
-    found
 }
 
 /// Runs `work` on another thread and returns what it gave and how long it took.

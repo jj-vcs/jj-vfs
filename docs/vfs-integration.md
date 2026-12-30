@@ -248,6 +248,10 @@ visited. A crawler over a large tree would never give anything back.
   open what it has just looked up. The bytes go only after the index has the
   removal and is synced, so a crash never finds a record without its bytes. If
   the disk refuses that, a later turn tries again.
+* **Many removals share a sync.** One that comes alone goes at once. While a
+  program goes on removing files, jjfsd leaves 10 ms between a sync and its next
+  turn, or less if many wait. A kill in between leaves the bytes of what was
+  removed meanwhile, and the next start puts them in `lost-*`.
 * **At a stop** the kernel gives no references back. Once the mount is gone for
   certain, jjfsd deletes the bytes of everything that was removed. If the stop
   is cut short, it deletes nothing, and the next start puts those bytes in

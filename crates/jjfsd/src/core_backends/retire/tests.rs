@@ -28,6 +28,7 @@ use core_vfs::core_vfs::types::OpenFlags;
 use core_vfs::core_vfs::types::TimeOrNow;
 use core_vfs::core_vfs::vfs_core::EntryResult;
 
+use super::super::snapshot::tests::Files;
 use super::super::test_support::*;
 use super::super::*;
 use super::*;
@@ -990,6 +991,224 @@ fn bytes_that_could_not_be_deleted_go_at_the_next_snapshot() {
     allow(0o700);
     f.workspace.snapshot().unwrap();
     assert_eq!(files(), 0);
+}
+
+/// A removed file with bytes that nobody uses any more, but that is not queued.
+fn removed_file(f: &Fixture, name: &str) -> InodeId {
+    let ino = create(f, ROOT, name);
+    let flags = OpenFlags::new(libc::O_WRONLY);
+    let fh = f.workspace.open(&f.op, ino, flags).unwrap().fh;
+    wait(f.workspace.write(&f.op, ino, fh, 0, b"text", flags)).unwrap();
+    f.workspace.release(&f.op, ino, fh).unwrap();
+    settle(f);
+    wait(f.workspace.unlink(&f.op, ROOT, name.as_ref())).unwrap();
+    ino
+}
+
+/// As if the last sync ended a minute from now: only something else than the
+/// time ends a pause that begins now.
+fn pause_for_a_minute(f: &Fixture) {
+    let mut table = f.workspace.uses.table();
+    table.synced = Some(Instant::now() + Duration::from_secs(60));
+}
+
+fn bytes_files(f: &Fixture) -> usize {
+    let data = f.states.overlay().unwrap().state_dir().join("overlay/data");
+    std::fs::read_dir(data).unwrap().count()
+}
+
+/// Removes `count` files that the job then holds in one pause.
+fn removed_in_a_pause(f: &Fixture, count: usize) {
+    let gone: Vec<_> = (0..count)
+        .map(|n| removed_file(f, &n.to_string()))
+        .collect();
+    pause_for_a_minute(f);
+    for ino in gone {
+        f.workspace.forgotten(ino, 1);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(bytes_files(f), count, "there is no pause");
+}
+
+#[test]
+fn the_removals_of_one_turn_share_one_sync() {
+    let f = changeable(|_| Vec::new());
+    let classifier = f.states.overlay().unwrap().classifier();
+    removed_in_a_pause(&f, 10);
+    let before = classifier.index_syncs_made();
+    let start = Instant::now();
+    // The turn that the job waits to make, on this thread.
+    f.workspace.retire_some();
+    assert_eq!(bytes_files(&f), 0);
+    assert_eq!(classifier.index_syncs_made(), before + 1);
+    // The next turn waits from this sync on.
+    let synced = f.workspace.uses.table().synced.unwrap();
+    assert!((start..=Instant::now()).contains(&synced));
+    f.workspace.mount_gone();
+    settle(&f);
+}
+
+#[test]
+fn a_failed_sync_keeps_the_bytes_of_every_removal_that_shares_it() {
+    let f = changeable(|_| Vec::new());
+    let classifier = f.states.overlay().unwrap().classifier();
+    removed_in_a_pause(&f, 10);
+    classifier.before_index_sync(Box::new(|| Err(std::io::ErrorKind::Other.into())));
+    let before = classifier.index_syncs_made();
+    f.workspace.retire_some();
+    assert_eq!(classifier.index_syncs_made(), before + 1);
+    assert_eq!(bytes_files(&f), 10);
+    // The next attempt, whose sync works, deletes them all.
+    f.workspace.delete_bytes();
+    assert_eq!(bytes_files(&f), 0);
+    f.workspace.mount_gone();
+    settle(&f);
+}
+
+/// Until the directory of the index is synced, a crash of the machine can
+/// bring the index before a rewrite back, with the record of a removed file.
+/// Its bytes must still be there then.
+#[test]
+fn bytes_stay_while_a_rewritten_index_may_not_keep_its_name() {
+    for by_compaction in [true, false] {
+        let f = changeable(|_| Vec::new());
+        let ino = removed_file(&f, "a");
+        assert_eq!(bytes_files(&f), 1);
+        let overlay = f.states.overlay().unwrap();
+        let classifier = overlay.classifier();
+        let index = overlay.state_dir().join("overlay/index");
+        let failed = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&failed);
+        // All on this thread: the rewrite, and what `mount_gone` does.
+        crate::overlay_index::at_directory_sync(Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        })));
+        let lines = || std::fs::read_to_string(&index).unwrap();
+        if by_compaction {
+            let before = lines();
+            classifier.set_compaction_slack(0);
+            overlay.compact_index();
+            assert_ne!(lines(), before, "not rewritten");
+        } else {
+            // A failed sync: the next use rewrites the index, in the job.
+            classifier.before_index_sync(Box::new(|| Err(std::io::ErrorKind::Other.into())));
+            assert!(classifier.sync_index_apart().is_err());
+        }
+        f.workspace.mount_gone();
+        crate::overlay_index::at_directory_sync(None);
+        assert!(failed.load(Ordering::SeqCst) > 0, "nothing was rewritten");
+        assert!(!stays(&f, ino), "not retired");
+        assert_eq!(bytes_files(&f), 1, "by compaction: {by_compaction}");
+
+        // Once the directory can be synced, they go. That is done once.
+        let synced = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&synced);
+        crate::overlay_index::at_directory_sync(Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })));
+        f.workspace.mount_gone();
+        assert_eq!(bytes_files(&f), 0, "by compaction: {by_compaction}");
+        removed_file(&f, "b");
+        f.workspace.mount_gone();
+        crate::overlay_index::at_directory_sync(None);
+        assert_eq!(bytes_files(&f), 0, "by compaction: {by_compaction}");
+        assert_eq!(synced.load(Ordering::SeqCst), 1, "{by_compaction}");
+    }
+}
+
+/// The same if the start has rewritten the index: here, as an earlier jjfsd was
+/// killed in the middle of a line.
+#[test]
+fn bytes_stay_while_the_index_of_the_start_may_not_keep_its_name() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(Files::start(dir.path()));
+    let index = dir.path().join("overlay/index");
+    let mut index = std::fs::File::options().append(true).open(index).unwrap();
+    index.write_all(b"set\thalf").unwrap();
+    let fail = |fail: bool| {
+        crate::overlay_index::at_directory_sync(fail.then(|| {
+            let fails = || Err(std::io::Error::from_raw_os_error(libc::EIO));
+            Box::new(fails) as Box<dyn FnMut() -> std::io::Result<()>>
+        }));
+    };
+    fail(true);
+    let files = Files::start(dir.path());
+    removed_file(&files.f, "new");
+    files.f.workspace.mount_gone();
+    fail(false);
+    assert_eq!(files.bytes_files(), 1);
+    files.f.workspace.mount_gone();
+    assert_eq!(files.bytes_files(), 0);
+}
+
+#[test]
+fn a_turn_waits_only_for_a_sync_just_before_it() {
+    let synced = Instant::now();
+    let mut table = Table {
+        queue: (0..TURN as u64 - 1).map(|n| InodeId::from(n + 2)).collect(),
+        ..Table::default()
+    };
+    assert_eq!(table.pause_ends(), None, "nothing was synced yet");
+    table.synced = Some(synced);
+    assert_eq!(table.pause_ends(), Some(synced + PAUSE));
+    table.queue.push_back(InodeId::from(1000));
+    assert_eq!(table.pause_ends(), None, "enough for a turn");
+    table.queue.pop_back();
+    table.ending = true;
+    assert_eq!(table.pause_ends(), None, "the end");
+}
+
+/// The queue must not grow for as long as a pause lasts.
+#[test]
+fn enough_for_a_turn_ends_a_pause() {
+    let f = changeable(|_| Vec::new());
+    let gone: Vec<_> = (0..TURN)
+        .map(|n| removed_file(&f, &n.to_string()))
+        .collect();
+    let (last, others) = gone.split_last().unwrap();
+    pause_for_a_minute(&f);
+    for ino in others {
+        f.workspace.forgotten(*ino, 1);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(bytes_files(&f), TURN, "there is no pause");
+    f.workspace.forgotten(*last, 1);
+    settle(&f);
+    assert_eq!(bytes_files(&f), 0);
+}
+
+/// A stop of jjfsd waits for the end, and then for its threads.
+#[test]
+fn the_end_waits_for_no_pause() {
+    let f = changeable(|_| Vec::new());
+    let ino = removed_file(&f, "a");
+    pause_for_a_minute(&f);
+    f.workspace.forgotten(ino, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(bytes_files(&f), 1, "there is no pause");
+    f.workspace.mount_gone();
+    assert_eq!(bytes_files(&f), 0);
+    // The job, too, which waits for less than a minute.
+    settle(&f);
+}
+
+/// Else the state directory stays locked for the next jjfsd.
+#[test]
+fn a_pause_does_not_keep_the_workspace() {
+    let f = changeable(|_| Vec::new());
+    let ino = removed_file(&f, "a");
+    let before = Arc::strong_count(&f.workspace);
+    pause_for_a_minute(&f);
+    f.workspace.forgotten(ino, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!f.workspace.uses.is_quiet(), "there is no pause");
+    assert_eq!(Arc::strong_count(&f.workspace), before);
+    f.workspace.mount_gone();
+    settle(&f);
 }
 
 /// The table of paths would grow with every directory ever visited.

@@ -40,6 +40,11 @@
 //!   runtime's blocking threads takes them out, and checks everything under the
 //!   exclusive guard, where nothing can change. Whatever ended the last use
 //!   queues the number, so one that had to stay is looked at again.
+//! * **Removals in a row share a sync.** The next request of a program can wait
+//!   while the file system syncs, so the job makes a [`PAUSE`] between a sync
+//!   and its next turn. A removal that comes alone starts a turn at once. A
+//!   kill during the pause leaves the bytes of what was removed meanwhile, for
+//!   `lost-*`. The end does not wait for it.
 //! * **Every request waits for the guard,** so a turn ends after [`TURN`]
 //!   inodes or entries of listings. What a listing holds is freed after it.
 //! * **Locks:** the table here is taken for one access and calls nothing. The
@@ -52,10 +57,13 @@ use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::Weak;
+use std::time::Duration;
+use std::time::Instant;
 
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::inode::InodeKind;
@@ -74,6 +82,10 @@ mod tests;
 /// How much one turn looks at under the exclusive guard: each inode counts one,
 /// and each entry of a directory's listing. Only one listing can exceed it.
 const TURN: usize = 256;
+
+/// From one sync for removed files to the next turn, at least. Short, as a kill
+/// meanwhile leaves the bytes of what was removed since.
+const PAUSE: Duration = Duration::from_millis(10);
 
 /// Who uses an inode, besides open files, which the core counts.
 #[derive(Default)]
@@ -94,16 +106,32 @@ struct Table {
     /// inodes that exist or have just gone.
     queue: VecDeque<InodeId>,
     queued: HashSet<InodeId>,
+    /// When the bytes of removed files were last deleted, after a sync.
+    synced: Option<Instant>,
+    /// The mount is gone, so there are no more pauses.
+    ending: bool,
     /// A job takes numbers out of the queue.
     running: bool,
     /// Removed files that are out of the store, and whose bytes are to go.
     removed: Vec<(InodeId, Arc<FileState>)>,
 }
 
+impl Table {
+    /// Until when the next turn has to wait. That can be over.
+    fn pause_ends(&self) -> Option<Instant> {
+        if self.ending || self.queue.len() >= TURN {
+            return None;
+        }
+        self.synced.map(|synced| synced + PAUSE)
+    }
+}
+
 /// Which inodes are used, and which may not be needed any more.
 #[derive(Default)]
 pub(super) struct Uses {
     table: Mutex<Table>,
+    /// Told when a pause is over before its time.
+    go_on_now: Condvar,
     /// Held by who deletes bytes, so that the end waits for the job.
     deleting: Mutex<()>,
 }
@@ -151,7 +179,29 @@ impl Uses {
         let mut table = self.table();
         if table.queued.insert(ino) {
             table.queue.push_back(ino);
+            if table.queue.len() == TURN {
+                self.go_on_now.notify_all();
+            }
         }
+    }
+
+    /// Waits as long as the next turn has to, at most [`PAUSE`].
+    fn pause(&self) {
+        let mut table = self.table();
+        while let Some(end) = table.pause_ends() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let waited = self.go_on_now.wait_timeout(table, left);
+            table = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// No turn waits from here on.
+    fn end_pauses(&self) {
+        self.table().ending = true;
+        self.go_on_now.notify_all();
     }
 
     fn next(&self) -> Option<InodeId> {
@@ -263,7 +313,9 @@ impl Drop for Search {
 
 /// Empties the queue.
 struct Job {
-    /// Weak, so that the job does not keep a workspace whose session is over.
+    uses: Arc<Uses>,
+    /// Weak, so that the job does not keep a workspace whose session is over,
+    /// nor its state directory during a pause.
     workspace: Weak<Workspace>,
     ended: bool,
 }
@@ -271,15 +323,16 @@ struct Job {
 impl Job {
     fn run(mut self) {
         let mut count = 0;
-        while let Some(workspace) = self.workspace.upgrade() {
-            if !workspace.uses.go_on() {
-                self.ended = true;
-                if count > 0 {
-                    tracing::debug!(count, "inodes left memory");
-                }
+        while self.uses.go_on() {
+            self.uses.pause();
+            let Some(workspace) = self.workspace.upgrade() else {
                 return;
-            }
+            };
             count += workspace.retire_some().gone;
+        }
+        self.ended = true;
+        if count > 0 {
+            tracing::debug!(count, "inodes left memory");
         }
     }
 }
@@ -288,10 +341,8 @@ impl Drop for Job {
     /// After a panic, or if the runtime did not run it, the next number starts
     /// another one.
     fn drop(&mut self) {
-        if !self.ended
-            && let Some(workspace) = self.workspace.upgrade()
-        {
-            workspace.uses.table().running = false;
+        if !self.ended {
+            self.uses.table().running = false;
         }
     }
 }
@@ -351,6 +402,7 @@ impl Workspace {
         self.uses.queue(ino);
         if self.uses.start() {
             let job = Job {
+                uses: Arc::clone(&self.uses),
                 workspace: Arc::downgrade(self),
                 ended: false,
             };
@@ -415,14 +467,16 @@ impl Workspace {
     /// kernel can write back.
     ///
     /// Waits for a turn of the job, which is short and in memory, and for the
-    /// disk that the index and the deletions need. Nothing here asks jj-daemon.
-    /// There is no deadline, and nobody listens to signals any more, so on a
-    /// disk that stands still only `SIGKILL` ends the process. The next start
-    /// then moves the bytes that are left to `lost-*`.
+    /// disk that the index and the deletions need, but not for a pause of the
+    /// job. Nothing here asks jj-daemon. There is no deadline, and nobody
+    /// listens to signals any more, so on a disk that stands still only
+    /// `SIGKILL` ends the process. The next start then moves the bytes that are
+    /// left to `lost-*`.
     pub fn mount_gone(&self) {
         let Some(overlay) = self.states.overlay() else {
             return;
         };
+        self.uses.end_pauses();
         self.uses.table().used.clear();
         for ino in overlay.orphans() {
             self.uses.queue(ino.into());
@@ -494,6 +548,7 @@ impl Workspace {
                 tracing::warn!(%ino, %error, "the bytes of a removed file stay");
             }
         }
+        self.uses.table().synced = Some(Instant::now());
     }
 
     /// Takes `ino` out of the store if it can go. The caller has the exclusive

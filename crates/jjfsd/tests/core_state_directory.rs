@@ -2211,6 +2211,40 @@ fn requests_go_on_while_the_disk_deletes_the_bytes() {
     until_bytes_files(state.path(), 1);
 }
 
+/// A program that removes many files can wait for the disk with each sync. In
+/// each round the first file goes alone, and the others while it is synced.
+#[test]
+fn removals_in_a_row_share_a_sync() {
+    let (cas, root) = fixture_with_rules("*.o\n");
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let classifier = target.overlay.classifier();
+    let before = classifier.index_syncs_made();
+    for round in 0..5 {
+        let (arrived, arrives) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        classifier.before_index_sync(Box::new(move || {
+            arrived.send(()).unwrap();
+            let _ = goes_on.recv_timeout(SOON);
+            Ok(())
+        }));
+        target.make_and_remove(&format!("first{round}.o"), b"bytes");
+        arrives.recv_timeout(SOON).expect("nothing is synced");
+        for n in 0..20 {
+            target.make_and_remove(&format!("f{n}.o"), b"bytes");
+        }
+        let start = Instant::now();
+        go_on.send(()).unwrap();
+        until_bytes_files(state.path(), 0);
+        // Another turn that starts at once needs far less.
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(10), "only {waited:?}");
+        // The next round is no longer in this row.
+        a_while();
+    }
+    assert_eq!(classifier.index_syncs_made(), before + 10);
+}
+
 /// The bytes never had a name: jjfsd saw it go before the first of them.
 #[test]
 fn bytes_written_after_the_name_went_go_with_the_file() {

@@ -311,6 +311,9 @@ pub struct Journal {
     /// them durable. What an earlier jjfsd left counts as one line.
     written: u64,
     synced: u64,
+    /// The last rewrite could not sync the directory: a crash of the machine
+    /// can bring the index before it back, whatever is synced since.
+    name_unsynced: bool,
     /// Which file `file` is; see [`next_file`]. The lines count on when a
     /// rewrite replaces it.
     which: u64,
@@ -361,11 +364,20 @@ pub struct Unsynced {
     /// [`Journal::sync_ended`].
     line: u64,
     which: u64,
+    /// The directory of the index, if it has to be synced for the file to keep
+    /// its name; see [`Journal::name_unsynced`].
+    directory: Option<std::path::PathBuf>,
     #[cfg(feature = "test-hooks")]
     before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
 impl Unsynced {
+    /// Syncs the directory of the index if a rewrite could not. Not needed by
+    /// who syncs it in any case.
+    pub fn sync_name(&self) -> io::Result<()> {
+        self.directory.as_deref().map_or(Ok(()), sync_directory)
+    }
+
     /// Waits for the disk. The journal has to hear of the result, see
     /// [`Journal::sync_ended`].
     pub fn sync(&mut self) -> io::Result<()> {
@@ -409,6 +421,7 @@ impl Journal {
             broken: false,
             written: 1,
             synced: 0,
+            name_unsynced: false,
             which: next_file(),
             #[cfg(feature = "test-hooks")]
             fail_appends: (0, false),
@@ -480,7 +493,14 @@ impl Journal {
         self.has_unwritten() || self.synced < self.written
     }
 
-    /// Notes how the [`Unsynced::sync`] of `unsynced` ended. If it `failed`,
+    /// Takes over whether the [`rewrite`] that this file comes from has synced
+    /// the directory, too: a new journal does not know.
+    pub fn set_name_synced(&mut self, synced: bool) {
+        self.name_unsynced = !synced;
+    }
+
+    /// Notes how the [`Unsynced::sync`] of `unsynced` ended, before which the
+    /// directory of the index was synced if it had to be. If it `failed`,
     /// the next use rewrites the index: the kernel reports a failed write-back
     /// once and takes the pages for clean, so another sync of this file would
     /// succeed without them.
@@ -491,7 +511,10 @@ impl Journal {
         }
         if unsynced.which != self.which {
             // That says nothing of the file that is the index now.
-        } else if failed {
+            return;
+        }
+        self.name_unsynced = false;
+        if failed {
             self.broken = true;
         } else {
             self.synced = self.synced.max(unsynced.line);
@@ -508,6 +531,10 @@ impl Journal {
             file: self.file.try_clone()?,
             line: self.written,
             which: self.which,
+            directory: match self.name_unsynced {
+                true => self.path.parent().map(Path::to_owned),
+                false => None,
+            },
             #[cfg(feature = "test-hooks")]
             before: self.before_sync.take(),
         })
@@ -628,7 +655,8 @@ impl Journal {
     /// Replaces the index with what memory holds, the queued lines included,
     /// and appends to the new file from now on.
     fn rewrite_from_memory(&mut self) -> io::Result<()> {
-        rewrite(&self.path, &self.entries)?;
+        let name_synced = rewrite(&self.path, &self.entries)?;
+        self.set_name_synced(name_synced);
         self.which = next_file();
         // The handle names the replaced file now: nothing may be appended to
         // it, should the new one not open.
@@ -637,8 +665,7 @@ impl Journal {
         self.queued.clear();
         self.broken = false;
         self.versioned = true;
-        // Its bytes are on the disk, but its name may not be: `rewrite` only
-        // logs that.
+        // Its bytes are on the disk, but its name may not be.
         self.written += 1;
         Ok(())
     }
@@ -1348,7 +1375,7 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
 
 /// The error of [`rewrite`]: the index was not replaced, and is still the
 /// file it was. Everything that can fail comes before the rename, and a rename
-/// is atomic; a failure to sync the directory after it is only logged.
+/// is atomic; a failure to sync the directory after it is no error.
 #[derive(Debug)]
 pub struct NotReplaced(pub io::Error);
 
@@ -1418,8 +1445,9 @@ pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
 
 /// Replaces the index at `path` with exactly `entries`, through a temporary
 /// file that is synced and a rename. On error a leftover temporary file is
-/// removed.
-pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<(), NotReplaced> {
+/// removed. Returns whether the directory is synced, too. If not, a crash of
+/// the machine can bring the old index back; see [`Journal::set_name_synced`].
+pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<bool, NotReplaced> {
     #[cfg(feature = "test-hooks")]
     if FULL_FOR_REWRITES.with(std::cell::Cell::get) {
         return Err(NotReplaced(io::Error::from_raw_os_error(libc::ENOSPC)));
@@ -1451,8 +1479,9 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<(), N
         return Err(NotReplaced(error));
     }
     // The new index is in place: a failure to sync its directory costs only
-    // the rename on a power loss, until the next `fsync` of an ignored file,
-    // which syncs the directory again (`Overlay::sync_overlay_files`).
+    // the rename on a power loss. The next `fsync` of an ignored file syncs the
+    // directory again (`Overlay::sync_overlay_files`), and so does the job that
+    // deletes the bytes of removed files, before it does.
     if let Some(directory) = path.parent()
         && let Err(error) = sync_directory(directory)
     {
@@ -1460,8 +1489,9 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<(), N
             "cannot sync {} after replacing the overlay index: {error}",
             directory.display()
         );
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

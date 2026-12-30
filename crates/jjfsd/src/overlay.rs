@@ -1099,7 +1099,11 @@ fn load_overlay(
     // Recovered entries are not where the lines of the file put them: no
     // line may be appended to it until it is rewritten from memory.
     let mut stale = false;
-    if needed && let Err(error) = overlay_index::rewrite(index_path, &entries) {
+    let mut name_synced = true;
+    let rewritten = needed.then(|| overlay_index::rewrite(index_path, &entries));
+    if let Some(Ok(synced)) = rewritten {
+        name_synced = synced;
+    } else if let Some(Err(error)) = rewritten {
         stale = recovered;
         tracing::warn!(
             "cannot rewrite the overlay index, which stays as it is: {error}; free some disk space"
@@ -1122,7 +1126,11 @@ fn load_overlay(
             )
         })?;
     }
-    Ok(Restored { entries, stale })
+    Ok(Restored {
+        entries,
+        stale,
+        name_synced,
+    })
 }
 
 /// Makes the records of a replayed index what a start shows. Returns how many
@@ -1225,6 +1233,8 @@ struct Restored {
     entries: std::collections::BTreeMap<String, Persist>,
     /// The index on disk does not hold `entries`, and could not be rewritten.
     stale: bool,
+    /// See [`Journal::set_name_synced`].
+    name_synced: bool,
 }
 
 /// How many lines more than twice its entries the index may hold at a start
@@ -2350,10 +2360,14 @@ impl Overlay {
         }
         let mut lost = None;
         let index_path = ignored_dir.join("index");
-        let Restored { entries, stale } =
-            load_overlay(state_dir, &data_dir, &index_path, &mut lost)?;
+        let Restored {
+            entries,
+            stale,
+            name_synced,
+        } = load_overlay(state_dir, &data_dir, &index_path, &mut lost)?;
         let classifier = Arc::new(Classifier::new());
         let mut journal = Journal::open(&index_path, entries.clone())?;
+        journal.set_name_synced(name_synced);
         if stale {
             journal.mark_broken();
         }

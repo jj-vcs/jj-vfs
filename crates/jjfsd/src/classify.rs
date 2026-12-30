@@ -1493,21 +1493,25 @@ impl Classifier {
         };
         #[cfg(not(feature = "test-hooks"))]
         let rewritten = crate::overlay_index::rewrite(&path, &entries);
-        if let Err(error) = rewritten {
-            // The index is still the file the journal appends to, whole: the
-            // journal goes on. The dead lines are counted afresh, so the next
-            // attempt waits until they have doubled again.
-            state.index_lines = entries.len();
-            tracing::warn!("cannot compact the overlay index: {error}");
-            return;
-        }
+        let name_synced = match rewritten {
+            Ok(name_synced) => name_synced,
+            Err(error) => {
+                // The index is still the file the journal appends to, whole:
+                // the journal goes on. The dead lines are counted afresh, so
+                // the next attempt waits until they have doubled again.
+                state.index_lines = entries.len();
+                tracing::warn!("cannot compact the overlay index: {error}");
+                return;
+            }
+        };
         let reopened = if reopen_fails {
             Err(io::Error::from_raw_os_error(libc::EMFILE))
         } else {
             Journal::open(&path, entries.clone())
         };
         match reopened {
-            Ok(journal) => {
+            Ok(mut journal) => {
+                journal.set_name_synced(name_synced);
                 state.journal = Some(journal);
                 state.index_lines = entries.len();
                 // The index on disk records every removal now, though the
@@ -1572,10 +1576,15 @@ impl Classifier {
         }
     }
 
-    /// Writes the queued lines of the index and syncs it. Nobody else waits for
-    /// the disk meanwhile.
+    /// Writes the queued lines of the index and syncs it, with its directory if
+    /// a rewrite could not do that. Nobody else waits for the disk meanwhile.
     pub fn sync_index_apart(&self) -> io::Result<()> {
-        self.sync_index_with(|| Ok(()))
+        let unsynced = match &mut self.state().journal {
+            Some(journal) => journal.sync_later()?,
+            None => return Ok(()),
+        };
+        unsynced.sync_name()?;
+        self.wait_for_index(unsynced)
     }
 
     /// The same. `names` runs before the wait: it syncs the directories of the
@@ -1600,6 +1609,7 @@ impl Classifier {
         self.wait_for_index(unsynced)
     }
 
+    /// The caller has synced the directory of the index, if that was due.
     fn wait_for_index(&self, mut unsynced: Unsynced) -> io::Result<()> {
         let synced = unsynced.sync();
         if let Some(journal) = &mut self.state().journal {

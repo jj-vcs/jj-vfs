@@ -44,6 +44,7 @@ mod lockstep;
 mod meant;
 mod shrink;
 mod side;
+mod standing;
 mod stress;
 mod trace;
 
@@ -94,7 +95,39 @@ const FULL: Profile = Profile {
     weights: generate::FULL,
     seeds: &[1, 2, 3, 4],
     steps: 80,
-    meant: &[Meant::TimesOfRenamed],
+    meant: &[
+        Meant::TimesOfRenamed,
+        Meant::AccessTimes,
+        Meant::IgnoredDirectories,
+        Meant::TimeOfRoot,
+        Meant::ExchangeRefused,
+        Meant::ChangesKept,
+        Meant::SymlinksKept,
+        Meant::ChangesIgnoredAgain,
+        Meant::TimesOfBroughtDirectories,
+        Meant::RootTimeOfFirstLook,
+        Meant::NewDirectoriesKept,
+        Meant::TimesOfLinkDirectories,
+        Meant::TimesOfUnwritten,
+        Meant::TimesOfSplitLinks,
+        Meant::LinksOfRemoved,
+        Meant::NumbersOfForgotten,
+        Meant::TimesAfterRefusal,
+        Meant::TimesOfUnseenDirectories,
+        Meant::TimesOfUnseenFiles,
+    ],
+};
+
+/// [`FULL`] with seeds that agree with a jjfsd on core_vfs, and that need every
+/// one of its differences. About a third of all seeds find one that
+/// `docs/jjfsd-differences.md` does not name, or not fully, among them seed 3
+/// of [`FULL`]: `full_profile` stays red there until the document says of each
+/// whether it is meant. Some of the others agree only where the state directory
+/// is on a file system with `relatime`: the new jjfsd shows the access time of
+/// its copy of an ignored file. These agree on a tmpfs, too.
+const AGREEING: Profile = Profile {
+    seeds: &[8, 19, 205, 207, 310],
+    ..FULL
 };
 
 /// Changes nothing through the mount, for a candidate that only reads. The
@@ -422,6 +455,12 @@ fn investigate(pair: &Pair, trace: &Trace, report: &Report, mismatch: &Mismatch)
 #[test]
 fn full_profile() {
     run_profile(&FULL);
+}
+
+/// Its name must not contain that of `full_profile`, which CI leaves out.
+#[test]
+fn generated_restarts() {
+    run_profile(&AGREEING);
 }
 
 #[test]

@@ -24,7 +24,9 @@
 //!   guard and before the state of a node, by ascending number. The core takes
 //!   them itself. Nor what is taken for one map access and calls nothing: the
 //!   shard locks of the store, the tables here, and the queue of the workspace
-//!   guard.
+//!   guard. Nor the turn to store the time of a node
+//!   ([`NodeState::turn_to_store`]): it comes in the place of [`Rank::Kept`],
+//!   never with that, and only the state of the same node is locked under it.
 //! * **Shared with the default `jjfsd`:** the overlay, the classifier, the
 //!   index of the overlay and the rule cell of a `.gitignore`, in this order
 //!   and after everything here. That code nests them: the classifier writes the
@@ -37,6 +39,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
@@ -93,6 +96,18 @@ impl Held {
         }
     }
 
+    /// To call before a lock without a rank that comes in the place of `rank`.
+    #[cfg_attr(not(debug_assertions), expect(unused_variables))]
+    fn check_before(rank: Rank) {
+        #[cfg(debug_assertions)]
+        HELD.with_borrow(|held| {
+            assert!(
+                held.iter().all(|other| *other < rank),
+                "takes a turn at {rank:?} while it holds {held:?}"
+            );
+        });
+    }
+
     /// To call before a wait for jj-daemon, which no lock may be held over.
     pub(super) fn check_none() {
         #[cfg(debug_assertions)]
@@ -112,6 +127,8 @@ impl Drop for Held {
 /// The state of one node, under its lock.
 pub(super) struct NodeState<T> {
     inner: Mutex<T>,
+    /// See [`Self::turn_to_store`]. It guards nothing in memory.
+    storing: Mutex<()>,
     /// What it is of, for the error.
     of: &'static str,
 }
@@ -125,8 +142,18 @@ impl<T> NodeState<T> {
     pub(super) fn new(of: &'static str, inner: T) -> Self {
         Self {
             inner: Mutex::new(inner),
+            storing: Mutex::default(),
             of,
         }
+    }
+
+    /// The right to store the time of this node. Who has it reads the time and
+    /// stores it before anybody else does, so no older time comes after a newer
+    /// one. It is held over an append to one file.
+    pub(super) fn turn_to_store(&self) -> MutexGuard<'_, ()> {
+        Held::check_before(Rank::Kept);
+        // After a panic the time counts as not stored.
+        self.storing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A panic under the lock may have left half a change, so the node fails

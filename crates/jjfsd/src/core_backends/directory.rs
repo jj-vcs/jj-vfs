@@ -50,6 +50,7 @@ use std::mem::ManuallyDrop;
 use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -962,18 +963,27 @@ impl DirectoryState {
         Ok(())
     }
 
+    /// See [`NodeState::turn_to_store`].
+    pub(super) fn turn_to_store(&self) -> MutexGuard<'_, ()> {
+        self.inner.turn_to_store()
+    }
+
     /// The time that is not stored yet, if any, and the entry it is for. Call
     /// [`Self::time_recorded`] once it is. None is stored once names have
     /// changed: a restart may bring the listing of the tree back. Nor is one
-    /// while a name changes.
+    /// while a name changes. Until [`Self::time_recorded`] none counts as
+    /// stored, as for a file.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeDirectory, SystemTime)>> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let time = inner.times.map(|times| times.mtime);
         let Some(time) = time.filter(|time| inner.recorded != Some(*time)) else {
             return Ok(None);
         };
         let tree = inner.tree.clone();
         let tree = tree.filter(|_| inner.may_store_time());
+        if tree.is_some() {
+            inner.recorded = None;
+        }
         Ok(tree.map(|tree| (tree, time)))
     }
 
@@ -1012,10 +1022,14 @@ impl DirectoryState {
     /// As [`Self::time_to_record`], for a directory that no tree has. All its
     /// entries come back after a restart but empty directories.
     pub(super) fn new_to_record(&self) -> VfsResult<Option<NewDirectory>> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let is_stored =
             |kept: &NewDirectory| kept.time.is_some_and(|it| inner.recorded == Some(it.1));
-        Ok(inner.new_to_keep().filter(|kept| !is_stored(kept)))
+        let new = inner.new_to_keep().filter(|kept| !is_stored(kept));
+        if new.is_some() {
+            inner.recorded = None;
+        }
+        Ok(new)
     }
 
     /// `kept` is stored now. Returns whether it still may be.

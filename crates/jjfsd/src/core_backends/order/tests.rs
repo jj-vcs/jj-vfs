@@ -71,3 +71,34 @@ fn a_panic_under_the_lock_fails_the_node_and_holds_nothing() {
     assert!(error.to_string().contains("state of a symlink"), "{error}");
     Held::check_none();
 }
+
+#[test]
+fn the_state_of_a_node_can_be_locked_in_its_turn_to_store() {
+    let state = NodeState::new("file", 1);
+    let workspace = Held::take(Rank::Workspace);
+    let turn = state.turn_to_store();
+    *state.lock().unwrap() += 1;
+    drop((turn, workspace));
+    assert_eq!(*state.lock().unwrap(), 2);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_turn_to_store_out_of_order_panics_before_it_is_waited_for() {
+    let state = NodeState::new("file", ());
+    let _turn = state.turn_to_store();
+    let kept = Held::take(Rank::Kept);
+    let expected = "takes a turn at Kept while it holds [Kept]";
+    assert_eq!(
+        panic_of(|| drop(state.turn_to_store())).as_deref(),
+        Some(expected)
+    );
+    drop(kept);
+    let locked = state.lock().unwrap();
+    let expected = "takes a turn at Kept while it holds [Node]";
+    assert_eq!(
+        panic_of(|| drop(state.turn_to_store())).as_deref(),
+        Some(expected)
+    );
+    drop(locked);
+}

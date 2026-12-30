@@ -982,10 +982,16 @@ impl FileState {
         Ok(inner.tree().filter(|_| same))
     }
 
+    /// See [`NodeState::turn_to_store`].
+    pub(super) fn turn_to_store(&self) -> MutexGuard<'_, ()> {
+        self.inner.turn_to_store()
+    }
+
     /// The time that is not stored yet, if any, and the entry it is for. Call
-    /// [`Self::time_recorded`] once it is.
+    /// [`Self::time_recorded`] once it is. Until that none counts as stored: if
+    /// the last one is set again meanwhile, it is stored again, too.
     pub(super) fn time_to_record(&self) -> VfsResult<Option<(TreeFile, SystemTime)>> {
-        let inner = self.lock()?;
+        let mut inner = self.lock()?;
         let time = inner.file.time_to_store();
         let Some(time) = time.filter(|_| !inner.unlinked) else {
             return Ok(None);

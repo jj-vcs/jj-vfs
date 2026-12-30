@@ -370,13 +370,15 @@ impl LocalFile {
 
     /// The modification time that this clean file has shown and that is not
     /// stored yet, for who stores it without the lock of the file. Call
-    /// [`Self::time_stored`] then.
-    pub fn time_to_store(&self) -> Option<SystemTime> {
+    /// [`Self::time_stored`] then. Until that none counts as stored.
+    pub fn time_to_store(&mut self) -> Option<SystemTime> {
         if self.is_dirty() {
             return None;
         }
         let shown = self.local.mtime.or(self.time);
-        shown.filter(|time| self.recorded != Some(*time))
+        let time = shown.filter(|time| self.recorded != Some(*time))?;
+        self.recorded = None;
+        Some(time)
     }
 
     /// `time` is stored for this file now, if it is still clean.

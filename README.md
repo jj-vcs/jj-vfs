@@ -188,6 +188,7 @@ Detailed architectural principles are guided by high-level goals:
 
 * **[Design](docs/design.md):** Target architecture, terminology, key design decisions.
 * **[Core VFS](crates/core_vfs/src/core_vfs/mod.rs):** The transport-agnostic core that jjfsd mounts with.
+* **[One Workspace on Two Machines](docs/two-machines.md):** Build, start jj-server, and mount the same workspace on two Linux machines; an edit on one shows on the other.
 
 The proposed jjfsd migration covers [filesystem contracts](docs/vfs-contracts.md),
 [transport and workspace integration](docs/vfs-integration.md) and

@@ -25,6 +25,8 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use jjfsd_proto::v1alpha::ChangedEntry;
+use jjfsd_proto::v1alpha::changed_entry::Kind;
 use rustix::fs::AtFlags;
 use rustix::fs::CWD;
 use rustix::fs::FileType;
@@ -33,6 +35,7 @@ use rustix::fs::StatxFlags;
 
 use crate::checkouts::checkout;
 use crate::checkouts::start_which;
+use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::lent::is_lent;
 use crate::lent::lending;
@@ -141,6 +144,52 @@ fn only_the_default_jjfsd_shows_the_marker_as_from_1970() {
         }
         let below = fs::metadata(marker.join("repo")).unwrap();
         assert!(below.modified().unwrap() > before, "{which:?}");
+        kill(jjfsd);
+    }
+}
+
+/// Row S7. An editor saves by a rename. A kill comes before any snapshot has
+/// taken that, and again after one has. The default has the committed file at
+/// the old name by then, so it is asked once.
+#[test]
+fn a_save_by_rename_below_a_directory_moved_to_an_ignored_name_is_a_change_only_with_ours() {
+    if !can_mount() {
+        return;
+    }
+    let tree = Tree::new()
+        .file(".gitignore", "*.env\n")
+        .file("src/lib.rs", "lib");
+    for which in BOTH {
+        let mut server = Server::new(&tree);
+        let place = Place::new();
+        let at = |name: &str| place.mount().join(name);
+        let mut jjfsd = start_which(which, &place, &server);
+        let mut session = attached(&mut server);
+        fs::rename(at("src"), at("g.env")).unwrap();
+        snapshot(&server, &mut session).unwrap();
+        fs::write(at("g.env/tmp"), "saved").unwrap();
+        fs::rename(at("g.env/tmp"), at("g.env/lib.rs")).unwrap();
+        if which == Which::Legacy {
+            let entries = snapshot(&server, &mut session).unwrap().entries;
+            let is_deleted = |entry: &ChangedEntry| {
+                entry.repo_path == "g.env/lib.rs" && matches!(entry.kind, Some(Kind::Deleted(_)))
+            };
+            assert!(entries.iter().any(is_deleted), "{entries:?}");
+            assert_eq!(fs::read(at("g.env/lib.rs")).unwrap(), b"saved");
+            kill(jjfsd);
+            continue;
+        }
+        for _ in 0..2 {
+            kill(jjfsd);
+            jjfsd = start_which(which, &place, &server);
+            session = attached(&mut server);
+            assert_eq!(fs::read(at("g.env/lib.rs")).unwrap(), b"saved");
+            let entries = snapshot(&server, &mut session).unwrap().entries;
+            let is_file = |entry: &ChangedEntry| {
+                entry.repo_path == "g.env/lib.rs" && matches!(entry.kind, Some(Kind::File(_)))
+            };
+            assert!(entries.len() == 1 && is_file(&entries[0]), "{entries:?}");
+        }
         kill(jjfsd);
     }
 }

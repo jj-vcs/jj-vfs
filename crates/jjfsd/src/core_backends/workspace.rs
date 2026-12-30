@@ -437,7 +437,7 @@ enum Fetch {
         InodeId,
         Arc<DirectoryState>,
         OsString,
-        (bool, Option<INodeNo>),
+        (bool, Option<INodeNo>, Option<INodeNo>),
     ),
 }
 
@@ -1310,10 +1310,10 @@ impl Workspace {
                 Fetch::Content(state, plan) => {
                     held = Held::pieces(state.fetch_content(plan, &source, wanted)?);
                 }
-                Fetch::Answers(ino, state, name, (is_dir, moved)) => {
+                Fetch::Answers(ino, state, name, entries) => {
                     let overlay = self.states.overlay().ok_or_else(super::read_only)?;
                     let known = held.answers.as_deref().cloned().unwrap_or_default();
-                    let new = (ino, name.as_os_str(), is_dir, moved);
+                    let new = (ino, name.as_os_str(), entries);
                     let answers = state.fetch_answers(new, known, overlay, &source)?;
                     held = Held::answers(self.states.offer(answers));
                 }
@@ -1364,9 +1364,13 @@ impl Workspace {
                         name,
                         is_dir,
                         moved,
+                        replaced,
                     },
                     Some(Node::Directory(state)),
-                ) => Step::Fetch(Fetch::Answers(ino, state, name, (is_dir, moved))),
+                ) => {
+                    let entries = (is_dir, moved, replaced);
+                    Step::Fetch(Fetch::Answers(ino, state, name, entries))
+                }
                 (Missing::Content { offset, len }, Some(Node::File(state))) => {
                     match state.plan_read(offset, len) {
                         Ok(ReadPlan::Local(pieces)) => {

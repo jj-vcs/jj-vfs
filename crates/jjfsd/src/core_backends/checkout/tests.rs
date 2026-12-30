@@ -239,7 +239,7 @@ impl Files {
             .wait()
     }
 
-    fn content(&self, path: &str) -> String {
+    pub(in super::super) fn content(&self, path: &str) -> String {
         let open = self.open(path);
         let content = self.read_open(open).unwrap();
         self.f

@@ -45,6 +45,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::binary::BUILT;
 use crate::binary::Binary;
 use crate::manifest;
 use crate::observe::HELPER_LIMIT;
@@ -69,8 +70,7 @@ pub enum Implementation {
     /// That of `jjfsd-legacy`, on `core_vfs_reimpl`.
     /// The scenarios' expectations were recorded from it.
     Legacy,
-    /// That of `jjfsd`, on `core_vfs`. Its binary is not built here:
-    /// `JJFSD_ACCEPTANCE_BIN` has to name it.
+    /// That of `jjfsd`, on `core_vfs`.
     CoreVfs,
     /// The one on `core_vfs` that serves the committed tree. It refuses every
     /// change and every checkout to another tree, and a snapshot finds no
@@ -83,17 +83,18 @@ pub enum Implementation {
 impl Implementation {
     const ALL: [Self; 3] = [Self::Legacy, Self::CoreVfs, Self::CoreVfsReadOnly];
 
-    /// The implementation `JJFSD_ACCEPTANCE_IMPL` names, or legacy.
+    /// The implementation `JJFSD_ACCEPTANCE_IMPL` names, or the built one.
     pub fn from_env() -> Self {
         Self::from_var(IMPL_VAR)
     }
 
-    /// The implementation the variable `name` names; legacy when it is unset.
+    /// The implementation the variable `name` names; that of the binary
+    /// built with the tests when it is unset.
     /// Any other value is a harness error: a run never falls back to another
     /// implementation than the one asked for.
     pub fn from_var(name: &str) -> Self {
         match std::env::var(name) {
-            Err(std::env::VarError::NotPresent) => Self::Legacy,
+            Err(std::env::VarError::NotPresent) => BUILT.1,
             Ok(value) => Self::ALL
                 .into_iter()
                 .find(|implementation| implementation.name() == value)

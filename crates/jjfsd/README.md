@@ -303,7 +303,8 @@ back to it. [The differences](../../docs/jjfsd-differences.md) are listed.
 
 * **The mount tests** need it: `cargo build -p jjfsd-legacy`, then `cargo test -p
   jjfsd --test mount`. `JJFSD_LEGACY_BIN` can name another build of it.
-* **The acceptance tests** belong to its package, as they were recorded with it.
+* **The acceptance tests** were recorded with it: `cargo test -p jjfsd-legacy
+  --test acceptance_as_jjfsd` runs them with it.
 * **Tests that `jjfsd` passes, too:** `cargo test -p jjfsd-legacy`.
 
 ## Acceptance Scenarios
@@ -313,17 +314,17 @@ a FUSE mount and, over the control protocol, a fake jj-daemon. They use no
 implementation types.
 
 ```sh
-JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd-legacy --test acceptance
+JJ_VFS_REQUIRE_E2E=1 cargo test -p jjfsd --test acceptance
 ```
 
 * **`JJ_VFS_REQUIRE_E2E=1`:** a missing FUSE prerequisite fails the scenario.
   Without it, the scenario prints SKIPPED on stderr. The prerequisite is a real
   mount, tried once per test process.
-* **`JJFSD_ACCEPTANCE_IMPL`:** `legacy` (the default), `core_vfs` or
-  `core_vfs_read_only`, the implementation the run is about. Any other value
+* **`JJFSD_ACCEPTANCE_IMPL`:** `core_vfs` (the default), `core_vfs_read_only` or
+  `legacy`, the implementation the run is about. Any other value
   fails the run. See below for the one that only reads.
 * **`JJFSD_ACCEPTANCE_BIN`:** the jjfsd binary to run, by default the one cargo
-  built with the tests, `jjfsd-legacy`. `jjfsd --version` names the crate of the dispatcher the
+  built with the tests. `jjfsd --version` names the crate of the dispatcher the
   binary serves with, and the jj-lib it links. A binary that is missing, names
   no dispatcher or names another one than the implementation's fails every
   scenario, with or without `JJ_VFS_REQUIRE_E2E`. The fake jj-daemon takes the
@@ -375,7 +376,7 @@ JJ_VFS_REQUIRE_E2E=1 \
     JJFSD_ACCEPTANCE_IMPL=core_vfs_read_only \
     JJFSD_ACCEPTANCE_BIN=<jjfsd> \
     JJFSD_ACCEPTANCE_MANIFEST=<new file> \
-    cargo test -p jjfsd-legacy --test acceptance
+    cargo test -p jjfsd --test acceptance
 ```
 
 A scenario runs up to its first change, or only the
@@ -394,19 +395,19 @@ jq -r 'select(.left_out) | "\(.name): \(.left_out)"' <file>
 
 The tests under `differential::` carry out the same operations on two jjfsd
 binaries, one step at a time, and compare the two mounts. Without variables both
-sides are the built `jjfsd-legacy`, which checks that it agrees with itself. A run with
+sides are the built `jjfsd`, which checks that it agrees with itself. A run with
 `JJFSD_ACCEPTANCE_BIN` compares that binary with the built one. A run that names
 a binary fails if both sides are the same one. To compare two binaries:
 
 ```sh
 JJ_VFS_REQUIRE_E2E=1 \
-    JJFSD_DIFF_BASELINE_BIN=<jjfsd-legacy> \
+    JJFSD_DIFF_BASELINE_BIN=<jjfsd-legacy> JJFSD_DIFF_BASELINE_IMPL=legacy \
     JJFSD_DIFF_CANDIDATE_BIN=<jjfsd> JJFSD_DIFF_CANDIDATE_IMPL=core_vfs \
     JJFSD_ACCEPTANCE_MANIFEST=<new file> \
-    cargo test -p jjfsd-legacy --test acceptance -- differential::
+    cargo test -p jjfsd --test acceptance -- differential::
 ```
 
-`JJFSD_DIFF_BASELINE_IMPL` and `JJFSD_DIFF_CANDIDATE_IMPL` default to `legacy`
+`JJFSD_DIFF_BASELINE_IMPL` and `JJFSD_DIFF_CANDIDATE_IMPL` default to `core_vfs`
 (without `JJFSD_DIFF_CANDIDATE_BIN`, the candidate's to
 `JJFSD_ACCEPTANCE_IMPL`), and each binary has to prove its implementation as
 above.
@@ -421,7 +422,7 @@ above.
 | `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
 
 Such a candidate runs
-`cargo test -p jjfsd-legacy --test acceptance -- differential::read_only_profile`.
+`cargo test -p jjfsd --test acceptance -- differential::read_only_profile`.
 
 * **What is compared:** after each step its result or errno, a snapshot with its
   tree, the dirty notice, and for every path its kind, mode, owner, size, bytes,

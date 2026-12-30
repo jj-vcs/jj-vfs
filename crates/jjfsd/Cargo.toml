@@ -11,6 +11,12 @@ build = "build.rs"
 name = "jjfsd"
 path = "src/bin/jjfsd/main.rs"
 
+# None of its files is a `main.rs`, so cargo does not find it by itself. The
+# crate of jjfsd-legacy runs it, too, with the binary there.
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/acceptance.rs"
+
 [features]
 # Interleaving hooks for deterministic race tests; never enabled in a build of
 # the daemon (tests enable it through the dev-dependency below).

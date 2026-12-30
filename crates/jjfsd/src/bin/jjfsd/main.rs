@@ -102,7 +102,7 @@ use jjfsd::settling::Settle;
 use jjfsd::settling::Stopped;
 use jjfsd::settling::close_for_good;
 use jjfsd::settling::is_settled;
-use jjfsd::settling::refuse_changes;
+use jjfsd::settling::refuse_then_close_for_good;
 use jjfsd::settling::settle_before_unmount;
 use jjfsd::settling::stop_before_the_mount;
 use jjfsd::settling::stopped;
@@ -523,6 +523,7 @@ impl WritableStop<'_> {
         signals: &mut Signals,
     ) -> VfsResult<Stopped> {
         let counter: Arc<dyn CountsChanges> = self.workspace.clone();
+        signals.begin_stop();
         let (ended, why, settled) = match exit {
             Exit::Signal | Exit::Unmounted => {
                 let detach = if matches!(exit, Exit::Signal) {
@@ -532,18 +533,18 @@ impl WritableStop<'_> {
                     tracing::info!("the mount is gone");
                     Detach::Done { gone }
                 };
-                let received = signals.received();
                 let settled = self.settle(&counter, NOT_ATTACHED, signals).await;
-                let limit = if signals.received() == received {
-                    Limit::None
-                } else {
+                let limit = if signals.cut_short() {
                     Limit::Signalled
+                } else {
+                    Limit::None
                 };
                 let ended = finish(session, detach, limit, self.mount, signals).await;
                 // Not after a signal that cut the wait short: nobody waits
                 // again then. Nor after a first settle that gave up, which
                 // has said so. Below is counted and told what came later.
                 let again = settled
+                    && !signals.cut_short()
                     && matches!(ended, Ok(Ended::MountGone))
                     && !is_settled(self.overlay, self.attach_state);
                 let settled = if again {
@@ -563,21 +564,29 @@ impl WritableStop<'_> {
             }
         };
         let settled = if matches!(ended, Ok(Ended::MountGone)) {
-            settled
+            close_for_good(
+                &counter,
+                self.overlay,
+                self.attach_state,
+                self.state_dir,
+                settled,
+                signals,
+            )
+            .await
         } else {
             // Programs can still write, and nobody looks after the count below.
             let workspace = Arc::clone(&self.workspace);
-            refuse_changes(move || workspace.refuse_changes_for_good()).await && settled
+            refuse_then_close_for_good(
+                move || workspace.refuse_changes_for_good(),
+                &counter,
+                self.overlay,
+                self.attach_state,
+                self.state_dir,
+                settled,
+                signals,
+            )
+            .await
         };
-        let settled = close_for_good(
-            &counter,
-            self.overlay,
-            self.attach_state,
-            self.state_dir,
-            settled,
-            signals,
-        )
-        .await;
         control.abort();
         // What the end of the overlay would do, which never comes: see `serve`.
         if let Ok(Ended::MountGone) = ended {
@@ -772,6 +781,7 @@ async fn finish(
         Ok(Ok(())) => Ok(Ended::MountGone),
         Err(_) => Err(VfsError::internal("the unmount thread died")),
     };
+    let insisted = signals.insisted();
     let out_of_time = async {
         match limit {
             Limit::None => {}
@@ -780,8 +790,11 @@ async fn finish(
                 return "--shutdown-wait is over";
             }
             // The end of a session that nobody uses takes a moment, too.
+            // None after a further signal.
             Limit::Signalled => {
-                tokio::time::sleep(LETTING_GO).await;
+                if !insisted {
+                    tokio::time::sleep(LETTING_GO).await;
+                }
                 return "signalled";
             }
         }

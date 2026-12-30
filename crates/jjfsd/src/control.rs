@@ -299,9 +299,14 @@ impl DirtySignal {
     /// Whether the transport took the answer to the last `CheckoutRequest`
     /// received; `true` before any. `false` from the request on, and still
     /// `false` on later streams if its stream broke first, until the next
-    /// `CheckoutRequest`: jj-daemon publishes a checkout's operation only on
-    /// that answer, and drops it on the next attach. It turns `true` before
-    /// [`Self::unanswered_requests`] counts the answer as taken.
+    /// `CheckoutRequest`: jj-daemon publishes a checkout's operation on that
+    /// answer. Without it, the current jj-daemon keeps the checkout pending:
+    /// it publishes it once a jjfsd serves the checkout's tree, and merges a
+    /// snapshot's unpublished operation after a jjfsd restart. A reconnect of
+    /// the same jjfsd leaves that to the next snapshot, and a command's
+    /// checkout that jjfsd did not apply is dropped. An older jj-daemon drops
+    /// it. It turns `true` before [`Self::unanswered_requests`] counts the
+    /// answer as taken.
     pub fn checkout_answer_sent(&self) -> bool {
         self.stream.owed_checkout().is_none()
     }

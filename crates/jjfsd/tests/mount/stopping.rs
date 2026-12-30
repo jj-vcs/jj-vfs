@@ -651,8 +651,9 @@ fn a_stop_that_is_cut_short_ends_while_the_kernel_waits_to_forget() {
             let threads = threads.to_string();
             let mut command = place.writable_command_with_threads(&server, &threads);
             // With passthrough, the kernel is offered the pipe for a file,
-            // refuses it, and no read waits.
-            command.args(["--shutdown-wait", "1", "--no-passthrough"]);
+            // refuses it, and no read waits. The wait for jj-daemon is long, so
+            // that the second signal below ends it however slow the machine.
+            command.args(["--shutdown-wait", "60", "--no-passthrough"]);
             command
         };
         let commands = [command(), command(), command()];
@@ -703,9 +704,15 @@ fn a_stop_that_is_cut_short_ends_while_the_kernel_waits_to_forget() {
         }
         until_waiting(2 + threads);
 
-        // One ends the wait for jj-daemon, and one that for the programs.
-        until("it does not stop", || {
-            jjfsd.sigterm();
+        // One starts the stop, and one ends its wait for jj-daemon. None comes
+        // after them: the stop starts no wait then that only one more ends.
+        jjfsd.sigterm();
+        until("it does not stop", || place.log().contains("shutting down"));
+        jjfsd.sigterm();
+        until("the wait goes on", || {
+            place.log().contains("a second signal cut the wait short")
+        });
+        until("the programs are waited for", || {
             place.log().contains("lose their files")
         });
         let begun = Instant::now();

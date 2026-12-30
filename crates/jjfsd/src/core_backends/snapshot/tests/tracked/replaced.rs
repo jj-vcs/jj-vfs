@@ -333,3 +333,149 @@ fn a_rename_that_cannot_be_recorded_changes_nothing() {
         assert_eq!(changes(&files), map([("g.env/deep/x.rs", "NEW x")]));
     }
 }
+
+/// jj has forgotten the name with the snapshot that reported it as deleted. So
+/// it is free, also while a file that is not ignored is there.
+#[test]
+fn a_name_whose_deletion_was_reported_is_free() {
+    let mut wrong = Vec::new();
+    for case in [
+        "moved",
+        "moved edit",
+        "new",
+        "edited before",
+        "directory",
+        "other directory",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = moved(dir.path(), "g.env");
+        files.create("", "new.txt", b"new");
+        files.create("", "s.env", b"secret");
+        let mut path = "g.env/lib.rs";
+        let mut from = "new.txt";
+        match case {
+            "moved" => from = "g.env/deep/x.rs",
+            "moved edit" => {
+                from = "g.env/deep/x.rs";
+                files.write(from, 0, b"NEW");
+            }
+            "edited before" => {
+                files.write(path, 0, b"NEW");
+                files.snapshot().unwrap();
+            }
+            "directory" | "other directory" => {
+                path = "g.env/deep/x.rs";
+                files.rename("g.env/deep", "g.env/old");
+            }
+            _ => {}
+        }
+        match case {
+            "directory" => {
+                files.snapshot().unwrap();
+                let (ws, op) = (&files.f.workspace, &files.f.op);
+                let made = ws.mkdir(op, files.find("g.env"), OsStr::new("deep"), 0o755);
+                made.wait().unwrap();
+            }
+            // Its tree has no `x.rs`.
+            "other directory" => files.rename("dir", "g.env/deep"),
+            _ => files.unlink("g.env", "lib.rs").unwrap(),
+        }
+        files.snapshot().unwrap();
+        files.rename(from, path);
+        assert!(!is_ignored(&files, path), "{case}");
+        files.rename("s.env", path);
+        let is_uploaded = |files: &Files| changes(files).values().any(|it| it == "secret");
+        let mut is_wrong = !is_ignored(&files, path) || is_uploaded(&files);
+        let files = restarted(files, dir.path());
+        is_wrong |= is_uploaded(&files);
+        assert_eq!(files.content(path), "secret");
+        if is_wrong {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "in the commit: {wrong:?}");
+}
+
+/// The deletion of one name says nothing of the others, nor of the same name
+/// once a snapshot has reported a file there again.
+#[test]
+fn a_reported_deletion_frees_no_other_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = moved(dir.path(), "g.env");
+    files.unlink("g.env", "lib.rs").unwrap();
+    files.rename("dir", "g.env/dir");
+    files.snapshot().unwrap();
+    for (n, path) in ["g.env/deep/x.rs", "g.env/link", "g.env/dir/b"]
+        .iter()
+        .enumerate()
+    {
+        files.create("g.env", "tmp", b"saved");
+        files.rename("g.env/tmp", path);
+        assert!(!is_ignored(&files, path), "{n}: {path}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = moved(dir.path(), "lib");
+    files.unlink("lib", "lib.rs").unwrap();
+    files.snapshot().unwrap();
+    files.create("lib", "lib.rs", b"again");
+    files.snapshot().unwrap();
+    files.write(".gitignore", 0, b"/lib/\n#");
+    files.create("lib", "tmp", b"saved");
+    assert!(is_ignored(&files, "lib/tmp"));
+    files.rename("lib/tmp", "lib/lib.rs");
+    assert_eq!(change(&files, "lib/lib.rs").as_deref(), Some("saved"));
+}
+
+/// Only the listing of `g.env` is missing, so nothing else puts the name in
+/// doubt.
+#[test]
+fn a_doubt_about_the_reported_tree_alone_hides_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = moved(dir.path(), "g.env");
+    files.create("", "s.env", b"saved");
+    files.find("g.env/lib.rs");
+    forget_listings(&files);
+    // Reads the listing of the root again.
+    files.create("build", "made", b"made");
+    let daemon = &files.f.daemon.fake;
+    let error = VfsError::unavailable("no jj-daemon");
+    daemon.inject_error_at(Rpc::ReadTree, "g.env", error);
+    files.rename("s.env", "g.env/lib.rs");
+    assert!(!is_ignored(&files, "g.env/lib.rs"));
+    daemon.clear_error(Rpc::ReadTree);
+    stays_a_change(files, dir.path(), "g.env/lib.rs", "saved");
+}
+
+/// What gives way is the empty directory, not a file that was in it. So the
+/// names of a file with several may come there: they stay ignored.
+#[test]
+fn a_directory_with_links_replaces_an_emptied_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = moved(dir.path(), "lib");
+    files.write(".gitignore", 0, b"*.rs\n#");
+    mkdir(&files, "s");
+    files.create("s", "x.rs", b"secret");
+    files.link("s/x.rs", "s/y.rs");
+    files.unlink("lib/deep", "x.rs").unwrap();
+    files.rename("s", "lib/deep");
+    for name in ["lib/deep/x.rs", "lib/deep/y.rs"] {
+        assert!(is_ignored(&files, name), "{name}");
+        assert_eq!(files.content(name), "secret");
+    }
+    assert!(!changes(&files).values().any(|it| it == "secret"));
+}
+
+/// Not lost for the deletion that a snapshot has reported in between.
+#[test]
+fn an_edit_in_a_directory_that_is_moved_away_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = moved(dir.path(), "g.env");
+    files.rename("g.env/deep", "g.env/old");
+    files.snapshot().unwrap();
+    files.rename("g.env/old", "g.env/deep");
+    files.write("g.env/deep/x.rs", 0, b"NEW");
+    let files = restarted(files, dir.path());
+    let reported = change(&files, "g.env/deep/x.rs");
+    assert_eq!(reported.as_deref(), Some("NEW x"));
+}

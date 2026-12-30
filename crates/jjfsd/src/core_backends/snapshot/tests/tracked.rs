@@ -366,7 +366,7 @@ fn symlink_in(files: &Files, dir: &str, name: &str, target: &str) {
 /// Only what takes the name from the tracked file itself is a change of that,
 /// as many editors save.
 #[test]
-fn an_ignored_file_that_takes_the_path_stays_ignored() {
+fn only_what_replaces_the_tracked_file_itself_is_a_change() {
     for how in ["create", "rename", "rename over", "link", "exchange"] {
         for (restart_first, snapshot) in
             [(false, false), (false, true), (true, false), (true, true)]

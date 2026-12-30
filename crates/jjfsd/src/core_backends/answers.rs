@@ -181,7 +181,9 @@ impl NewName<'_> {
         listing: &dyn Fn(&str, &TreeId) -> Option<Arc<TreeListing>>,
     ) -> T {
         let tracks = |path: &str, is_dir: bool| {
-            let replaces = if is_dir {
+            // Below a directory that moves other names are asked for, and
+            // there only that directory takes the name of something.
+            let replaces = if self.is_dir {
                 Some(false)
             } else {
                 self.replaces_tracked(overlay, path, listing)
@@ -202,11 +204,13 @@ impl NewName<'_> {
         question(&names)
     }
 
-    /// Whether the entry that gives way at `path` is one that jj tracks since a
-    /// snapshot reported its directory at a new place. The tree of the commit
-    /// does not have that yet, but what takes the name is a change of the file,
-    /// as an edit of it is. A name whose file is gone is free, and says
-    /// nothing. `None` in doubt, if a listing is missing.
+    /// Whether the entry that gives way at `path`, where the new name is, is
+    /// one that jj tracks since a snapshot reported its directory at a new
+    /// place. The tree of the commit does not have that yet, but what takes the
+    /// name is a change of the file, as an edit of it is. A name whose file is
+    /// gone is free, and says nothing. So is one whose deletion a snapshot has
+    /// reported, whatever came there since. `None` in doubt, if a listing is
+    /// missing.
     fn replaces_tracked(
         &self,
         overlay: &Overlay,
@@ -214,16 +218,11 @@ impl NewName<'_> {
         listing: Listings<'_>,
     ) -> Option<bool> {
         let classifier = overlay.classifier();
-        let is_here = || {
-            let dir = classifier.dir_path(INodeNo::from(self.dir));
-            let own = dir.zip(self.name.to_str());
-            own.is_some_and(|(dir, name)| join_path(&dir, name) == path)
-        };
         let gives_way = |replaced: INodeNo| !classifier.is_ignored_node(replaced);
-        if !self.replaced.is_some_and(gives_way) || !is_here() {
+        if !self.replaced.is_some_and(gives_way) {
             return Some(false);
         }
-        classifier.came_with_a_reported_tree(path, listing)
+        classifier.is_in_a_reported_tree(path, listing)
     }
 
     fn links_may_move(&self, overlay: &Overlay, names: &Names<'_>) -> VfsResult<()> {

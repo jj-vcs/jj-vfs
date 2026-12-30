@@ -847,43 +847,61 @@ print("DONE")
 /// program has closed the file by then, and only the mapping is left. Python's
 /// own `mmap` would keep a descriptor.
 const WRITE_AND_STORE_IN_A_PAGE: &str = r#"
-import ctypes, errno, os, sys, time
+import ctypes, errno, glob, mmap, os, sys, time
 state, path = sys.argv[1:]
 LENGTH = 100 << 10
-f = os.open(path, os.O_RDWR | os.O_CREAT)
-os.ftruncate(f, LENGTH)
 libc = ctypes.CDLL(None, use_errno=True)
 word, size, number = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
 libc.mmap.restype = word
 libc.mmap.argtypes = [word, size, number, number, number, ctypes.c_long]
 libc.msync.argtypes = [word, size, number]
+libc.munmap.argtypes = [word, size]
 PROT_READ_WRITE, MAP_SHARED, MS_SYNC = 3, 1, 4
-m = libc.mmap(None, LENGTH, PROT_READ_WRITE, MAP_SHARED, f, 0)
-stored = lambda: ctypes.string_at(m + 2000, 4)
-assert stored() == bytes(4)
-if CLOSES:
-    os.close(f)
-writer = os.open(path, os.O_WRONLY)
-ctypes.memmove(m + 2000, b"KEPT", 4)
-fill = os.open(state + "/fill", os.O_WRONLY | os.O_CREAT)
-def refused(write):
-    try:
-        write()
-    except OSError as error:
-        return error.errno == errno.ENOSPC
+# The case is a store that is only in the kernel while the disk is full. The
+# kernel may write it back on its own at any time, so such a try counts for
+# nothing: then jjfsd has room for the page, or `msync` tells of the refusal.
+def attempt():
+    f = os.open(path, os.O_RDWR | os.O_CREAT)
+    os.ftruncate(f, LENGTH)
+    m = libc.mmap(None, LENGTH, PROT_READ_WRITE, MAP_SHARED, f, 0)
+    stored = lambda: ctypes.string_at(m + 2000, 4)
+    assert stored() == bytes(4)
+    if CLOSES:
+        os.close(f)
+    writer = os.open(path, os.O_WRONLY)
+    ctypes.memmove(m + 2000, b"KEPT", 4)
+    fill = os.open(state + "/fill", os.O_WRONLY | os.O_CREAT)
+    def refused(write):
+        try:
+            write()
+        except OSError as error:
+            return error.errno == errno.ENOSPC
+        return False
+    while not refused(lambda: os.write(fill, bytes(4096))):
+        pass
+    # A block: the page was written back while there was room.
+    early = any(os.stat(n).st_blocks for n in glob.glob(state + "/overlay/data/*"))
+    if not early:
+        assert refused(lambda: os.pwrite(writer, b"LOST", 0)), "it was written"
+        time.sleep(1)
+        assert stored() == b"KEPT", ("the program sees", stored())
+    os.ftruncate(fill, 0)
+    if not early:
+        if libc.msync(m, LENGTH, MS_SYNC) == 0:
+            direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
+            room = mmap.mmap(-1, 4096)
+            os.readv(direct, [room])
+            assert room[2000:2004] == b"KEPT", ("jjfsd has", room[2000:2004])
+            return True
+        # The page was written back while the disk was full.
+        assert ctypes.get_errno() == errno.ENOSPC, ctypes.get_errno()
+    os.ftruncate(writer, 0)
+    assert libc.munmap(m, LENGTH) == 0, ctypes.get_errno()
+    for handle in [writer, fill] + ([] if CLOSES else [f]):
+        os.close(handle)
     return False
-while not refused(lambda: os.write(fill, bytes(4096))):
-    pass
-assert refused(lambda: os.pwrite(writer, b"LOST", 0)), "it was written"
-time.sleep(1)
-assert stored() == b"KEPT", ("the program sees", stored())
-os.ftruncate(fill, 0)
-assert libc.msync(m, LENGTH, MS_SYNC) == 0, ctypes.get_errno()
-direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
-import mmap
-room = mmap.mmap(-1, 4096)
-os.readv(direct, [room])
-assert room[2000:2004] == b"KEPT", ("jjfsd has", room[2000:2004])
+if not any(attempt() for _ in range(50)):
+    sys.exit("the kernel wrote every store back before the checks were done")
 print("DONE")
 "#;
 

@@ -1062,16 +1062,26 @@ fn renaming_a_linked_name_over_a_tracked_file_is_refused_and_the_file_survives_e
 
 #[test]
 fn a_split_that_fails_keeps_the_name_hidden_and_is_retried() {
-    use std::os::unix::fs::PermissionsExt as _;
     let (m, _) = mount();
     m.write("a.o", b"object");
     m.link("a.o", "b.o").unwrap();
     m.write(".gitignore", b"a.o\ntarget/\n");
-    // No staging file can be made: the split's copy fails.
-    let staging = m.env.state_dir.path().join("staging");
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // The split's copy fails, also as root: a directory is where the bytes
+    // were.
+    let data = m.env.state_dir.path().join("overlay/data");
+    let bytes: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [bytes] = bytes.as_slice() else {
+        panic!("one file has bytes: {bytes:?}");
+    };
+    let aside = m.env.state_dir.path().join("aside");
+    std::fs::rename(bytes, &aside).unwrap();
+    std::fs::create_dir(bytes).unwrap();
     let (entries, _) = snap(&m);
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir(bytes).unwrap();
+    std::fs::rename(&aside, bytes).unwrap();
     assert!(!paths(&entries).contains(&"b.o".to_owned()), "{entries:?}");
     assert_eq!(m.read("b.o"), b"object");
     assert_eq!(m.attr("a.o").ino, m.attr("b.o").ino);

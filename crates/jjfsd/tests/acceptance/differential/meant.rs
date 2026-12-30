@@ -164,6 +164,20 @@ fn as_entry(change: &Change) -> Option<Entry> {
     }
 }
 
+/// What a start serves for `change`, in words.
+fn described(change: Option<&Change>) -> String {
+    match change {
+        None => "nothing".to_owned(),
+        Some(Change::File { bytes, executable }) => {
+            let not = if *executable { "" } else { "not " };
+            format!("a file (size {}, {not}executable)", bytes.len())
+        }
+        Some(Change::Symlink { target }) => format!("a symlink to {target:?}"),
+        Some(Change::Tree { .. }) => "a directory of the tree".to_owned(),
+        Some(Change::Deleted) => "a deletion".to_owned(),
+    }
+}
+
 /// The directories above `path`, the nearest last.
 fn above(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(end, _)| &path[..end])
@@ -1394,17 +1408,16 @@ impl Expected {
         });
         if *served != wanted {
             let paths: BTreeSet<_> = wanted.keys().chain(served.keys()).collect();
-            let of = |edits: &BTreeMap<String, Change>, path: &String| {
-                edits.get(path).map_or("nothing", |change| match change {
-                    Change::Symlink { .. } => "a symlink",
-                    _ => "a file",
-                })
-            };
             let why: Vec<_> = (paths.into_iter())
                 .filter(|path| wanted.get(*path) != served.get(*path))
                 .map(|path| {
-                    let [has_to, does] = [of(&wanted, path), of(served, path)];
-                    format!("{path:?}: has to serve {has_to}, serves {does}")
+                    let [has_to, does] = [&wanted, served].map(|it| described(it.get(path)));
+                    let other = if has_to == does {
+                        " with other content"
+                    } else {
+                        ""
+                    };
+                    format!("{path:?}: has to serve {has_to}, serves {does}{other}")
                 })
                 .collect();
             wrong("edits", format!("after the start, {}", why.join("; ")));
@@ -2075,6 +2088,43 @@ mod tests {
         assert!(!fails(&["b"]));
         assert!(!fails(&["c"]));
         assert!(fails(&[]));
+    }
+
+    #[test]
+    fn the_message_says_how_a_served_file_differs() {
+        let file = |bytes: &str, executable| Change::File {
+            bytes: bytes.into(),
+            executable,
+        };
+        let left = BTreeMap::from([("f".to_owned(), file("new", true))]);
+        let start = Start::after(&left, &Tree::new(), &Tree::new());
+        for (served, expected) in [
+            (file("new", false), "a file (size 3, not executable)"),
+            (file("longer", true), "a file (size 6, executable)"),
+            (
+                file("old", true),
+                "a file (size 3, executable) with other content",
+            ),
+            (Change::symlink("a"), "a symlink to \"a\""),
+        ] {
+            let served = BTreeMap::from([("f".to_owned(), served)]);
+            let mut theirs = of_result("ok Code(3)");
+            let ours = theirs.clone();
+            Expected::new(FULL_ONES, Mode::Sparse).restarted(
+                &left,
+                &start,
+                [&served, &BTreeMap::new()],
+                &[],
+                &mut theirs,
+                &ours,
+            );
+            let said = &theirs[&(Aspect::Failure, "edits".to_owned())];
+            let expected = format!(
+                "after the start, \"f\": has to serve a file (size 3, executable), serves \
+                 {expected}"
+            );
+            assert_eq!(*said, expected);
+        }
     }
 
     const FULL_ONES: &[Meant] = &[Meant::ChangesKept, Meant::SymlinksKept];

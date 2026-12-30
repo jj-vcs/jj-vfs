@@ -123,6 +123,8 @@ pub struct Report {
     pub could_not_act: Option<String>,
     /// The meant differences that the run came across.
     pub applied: BTreeSet<Meant>,
+    /// The paths whose content a restart of the candidate has put in `lost-*`.
+    pub set_aside: BTreeSet<String>,
 }
 
 impl Pair<'_> {
@@ -264,6 +266,8 @@ impl Pair<'_> {
                     let undone = start.undone(start.set_aside.keys());
                     aside.retain(|path, _| !undone.contains(path));
                     let lost = caught(|| Ok(sides[1].lost(&aside)))?;
+                    let is_kept = |path: &&String| !lost.contains(path);
+                    (report.set_aside).extend(aside.keys().filter(is_kept).cloned());
                     Ok((left, start, served, ignored, lost))
                 });
                 match outcome {

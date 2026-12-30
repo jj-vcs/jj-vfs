@@ -418,6 +418,7 @@ above.
 | `generated_restarts` | The same with seeds that agree with a jjfsd on core_vfs. `full_profile` does not yet: some seeds find differences that [jjfsd-differences.md](../../docs/jjfsd-differences.md) does not name |
 | `read_only_profile` | Generated sequences that change nothing through the mount, for a candidate that refuses changes there but takes snapshots and checkouts |
 | `workflows` | The sequences in `tests/acceptance/differential/traces`: an editor's saves, a cargo build, restarts |
+| `recorded_restarts` | More of those, around restarts. Each names the paths whose content has to be in `lost-*` afterwards |
 | `stress_profile` | Threads that race on each mount while snapshots run, with checks that hold in every order |
 | `self_test::*` | The harness itself: a fault put into what it sees is found, shrunk, saved and replayed |
 | `replay_a_trace` | The trace file `JJFSD_DIFF_REPLAY` names; without it, a workflow written to a file |
@@ -440,7 +441,8 @@ Such a candidate runs
   default.
 * **A mismatch** fails the test with the step and the differences. The sequence
   and a shrunk one go to `JJFSD_DIFF_OUT`, by default `tmp/jjfsd-differential`
-  in the target directory, with the command that replays them. A mismatch that
+  in the target directory. The message has the command that replays the shrunk
+  one with the same two binaries. A mismatch that
   does not come back on the same steps still fails, and says so.
 * **Nothing passes by not running:** an empty sequence, a step on a file slot
   that nothing was opened in, a workflow with a step that returns an error, and

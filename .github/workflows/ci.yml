@@ -251,7 +251,7 @@ jobs:
           comparisons=$(printf 'differential/%s\n' \
             {editor-save,cargo-build,restart}/{every-step,sparse} \
             read-only-{1,2}/{every-step,sparse} \
-            full-{8,19,205,207,310,dir-became-file,set-aside}/{every-step,sparse} \
+            full-{8,19,205,207,310,dir-became-file,set-aside,file-for-directory}/{every-step,sparse} \
             stress-{1,2} replay/editor-save | jq -R . | jq -s 'sort')
           echo "$expected scenarios and the comparisons, and what became of them:"
           jq -r .outcome "$JJFSD_ACCEPTANCE_MANIFEST" | sort | uniq -c

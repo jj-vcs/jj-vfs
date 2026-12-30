@@ -383,6 +383,95 @@ fn what_a_request_records_is_sent_once_it_is_answered() {
     f.finish(Ok(()));
 }
 
+/// A request on a thread of its own that has recorded something. Its answer
+/// goes out with [`Self::answer`].
+struct Request {
+    answer: mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Request {
+    fn recording(f: &Fixture, record: impl FnOnce(&Invalidator) + Send + 'static) -> Self {
+        let invalidator = f.invalidator.clone();
+        let (answer, answered) = mpsc::channel();
+        let (recorded_tx, recorded) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let serving = Serving::start();
+            record(&invalidator);
+            recorded_tx.send(()).unwrap();
+            // An error: the test has failed.
+            let _ = answered.recv_timeout(PATIENCE);
+            serving.answered();
+        });
+        recorded.recv_timeout(PATIENCE).unwrap();
+        Self { answer, thread }
+    }
+
+    fn answer(self) {
+        self.answer.send(()).unwrap();
+        self.thread.join().unwrap();
+    }
+}
+
+/// The kernel would wait for the second one with it.
+#[test]
+fn what_two_requests_record_is_sent_once_both_are_answered() {
+    let f = Fixture::new();
+    // In the way, so that the sender has not come to the rest.
+    f.invalidator.inode(B);
+    assert_eq!(f.next(), "inode 11");
+    let first = Request::recording(&f, |it| it.entry(A, OsStr::new("name")));
+    let second = Request::recording(&f, |it| it.entry(A, OsStr::new("name")));
+    f.finish(Ok(()));
+    first.answer();
+    assert!(f.asked.recv_timeout(SHORT).is_err(), "one has no answer");
+    second.answer();
+    assert_eq!(f.drain(), ["entry 10 name"]);
+}
+
+/// Whoever is not a request has recorded it before.
+#[test]
+fn what_is_pending_waits_for_a_request_that_records_it_too() {
+    let f = Fixture::new();
+    f.invalidator.inode(B);
+    assert_eq!(f.next(), "inode 11");
+    f.invalidator.attributes(A);
+    let request = Request::recording(&f, |it| {
+        it.attributes(A);
+        it.attributes(A);
+    });
+    f.finish(Ok(()));
+    assert!(f.asked.recv_timeout(SHORT).is_err(), "it has no answer");
+    request.answer();
+    assert_eq!(f.drain(), ["attributes 10"]);
+}
+
+/// With a program that writes on several threads there may always be a request
+/// without an answer. Each records the same, and a checkout waits for the
+/// first.
+#[test]
+fn later_requests_do_not_hold_up_what_the_sender_has_come_to() {
+    let f = Fixture::new();
+    let mut last = Request::recording(&f, |it| it.attributes(A));
+    for _ in 0..3 {
+        // The sender waits for the answer to that one.
+        let begun = Instant::now();
+        while !f.invalidator.queue().known.is_empty() {
+            assert!(begun.elapsed() < PATIENCE / 2, "a later request can join");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let next = Request::recording(&f, |it| it.attributes(A));
+        last.answer();
+        assert_eq!(f.next(), "attributes 10");
+        f.finish(Ok(()));
+        // What the next one has recorded is another one.
+        assert!(f.asked.recv_timeout(SHORT).is_err(), "it has no answer");
+        last = next;
+    }
+    last.answer();
+    assert_eq!(f.drain(), ["attributes 10"]);
+}
+
 #[test]
 fn after_the_end_nothing_is_sent_and_the_last_one_is_waited_for() {
     let f = Fixture::new();

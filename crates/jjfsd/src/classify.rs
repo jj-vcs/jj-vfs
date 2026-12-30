@@ -458,6 +458,29 @@ struct BaseRules {
 /// jj-daemon refuses a snapshot with one of them in a path.
 const RESERVED_NAMES: [&str; 2] = [".git", ".jj"];
 
+/// Of a path that a snapshot of an earlier jjfsd reported: later than any
+/// checkout, so it counts until a snapshot of this one has looked.
+const BEFORE_START: u64 = u64::MAX;
+
+/// What a snapshot reported at a path.
+struct Reported {
+    generation: u64,
+    /// The tree of a whole subtree (a `Tree` entry): what moved there. `None`
+    /// for a file or symlink.
+    subtree: Option<crate::cas::TreeId>,
+    /// The path came with a directory that was reported before it, as the index
+    /// says. Nobody may be left who knows that tree.
+    came_along: bool,
+}
+
+/// A path at which a changed file or symlink arrives by a rename.
+pub(crate) struct Arrival {
+    pub(crate) path: String,
+    /// Its new directory and name, if it moves itself. In a directory that
+    /// moves, the rules of the new place cannot be asked yet.
+    pub(crate) place: Option<(INodeNo, OsString)>,
+}
+
 struct State {
     /// See [`Classifier::ignore_reserved_names`].
     ignores_reserved: bool,
@@ -480,8 +503,11 @@ struct State {
     /// Paths a snapshot reported since the checkout that applied it, with
     /// that snapshot's generation: tracked as stock jj's working-copy commit
     /// tracks them, so a dirty entry there never moves into the overlay.
-    /// The tree id for a whole subtree (a `Tree` entry): what moved there.
-    reported: BTreeMap<String, (u64, Option<crate::cas::TreeId>)>,
+    ///
+    /// The index marks the records that a restart must know of (see
+    /// [`Classifier::keep_tracked`]). Their paths come back with the generation
+    /// [`BEFORE_START`].
+    reported: BTreeMap<String, Reported>,
     /// Bytes files of overlay files gone for good, waiting for the index on
     /// disk to drop their records (lines queued after a failed append).
     discards: Vec<PathBuf>,
@@ -1112,10 +1138,18 @@ impl Classifier {
     /// Writes the record of a change to the tracked file at `path`, whose bytes
     /// are in the file that `entry` names. To be called before the change is
     /// answered: from then on a restart finds it. On an error the index has no
-    /// such record. It is kept as [`Self::retain_record`] says.
-    pub fn record_change(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
+    /// such record. It is kept as [`Self::retain_record`] says. `tracked`: a
+    /// restart has to know that jj tracks the path (see
+    /// [`Self::keep_tracked`]).
+    pub(crate) fn record_change_as(
+        &self,
+        path: &str,
+        entry: &Persist,
+        ino: INodeNo,
+        tracked: bool,
+    ) -> io::Result<()> {
         let mut state = self.state();
-        Self::journal_change(&mut state, path, entry)?;
+        Self::journal_change(&mut state, path, entry, tracked)?;
         let kept = (path.to_owned(), entry.clone());
         state.retained.insert(&entry.data, ino, kept);
         Self::settle_discards(&mut state);
@@ -1125,9 +1159,15 @@ impl Classifier {
     /// The same for a symlink at `path` that is no overlay entry: `entry` has
     /// its target. The record goes as that of a promoted one does (see
     /// `retained_links`).
-    pub fn record_changed_link(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
+    pub(crate) fn record_changed_link_as(
+        &self,
+        path: &str,
+        entry: &Persist,
+        ino: INodeNo,
+        tracked: bool,
+    ) -> io::Result<()> {
         let mut state = self.state();
-        Self::journal_change(&mut state, path, entry)?;
+        Self::journal_change(&mut state, path, entry, tracked)?;
         state
             .retained_links
             .insert(path, ino, (entry.clone(), None));
@@ -1151,15 +1191,21 @@ impl Classifier {
             ..entry.clone()
         };
         let path = Self::retained_path(&state, data, stored);
-        Self::journal_change(&mut state, &path, &entry)?;
+        let tracked = Self::is_marked(&state, &path);
+        Self::journal_change(&mut state, &path, &entry, tracked)?;
         state.retained.insert(data, ino, (path, entry));
         Ok(())
     }
 
-    fn journal_change(state: &mut State, path: &str, entry: &Persist) -> io::Result<()> {
+    fn journal_change(
+        state: &mut State,
+        path: &str,
+        entry: &Persist,
+        tracked: bool,
+    ) -> io::Result<()> {
         let journal = state.journal.as_mut();
         let journal = journal.ok_or_else(|| io::Error::other("there is no index"))?;
-        journal.set_ahead(path, entry)?;
+        journal.set_ahead_as(path, entry, tracked)?;
         state.index_lines += 1;
         Ok(())
     }
@@ -1283,13 +1329,19 @@ impl Classifier {
     ) {
         let mut state = self.state();
         let below = format!("{path}/");
+        let came_along = subtree.is_none()
+            && (Self::is_marked(&state, path)
+                || state.reported.get(path).is_some_and(|it| it.came_along));
         state
             .reported
             .retain(|reported, _| reported != path && !reported.starts_with(&below));
         if !deleted {
-            state
-                .reported
-                .insert(path.to_owned(), (generation, subtree));
+            let reported = Reported {
+                generation,
+                subtree,
+                came_along,
+            };
+            state.reported.insert(path.to_owned(), reported);
         }
     }
 
@@ -1299,7 +1351,7 @@ impl Classifier {
         let mut state = self.state();
         state
             .reported
-            .retain(|_, (reported_at, _)| *reported_at > generation);
+            .retain(|_, reported| reported.generation > generation);
         // The links this checkout covers are the tree's now, or it removed
         // them: either way their kept records have done their job. A link
         // whose snapshot has not named it yet (no generation) stays.
@@ -1323,6 +1375,171 @@ impl Classifier {
                 Self::journal_rm(&mut state, Some(path));
             }
         }
+        // What was reported is the tree's now, so its marks say nothing more.
+        let tracked = state.journal.as_ref().map(Journal::tracked);
+        let over = tracked.into_iter().flatten();
+        let over = over.filter(|path| !Self::is_reported(&state, path));
+        let over: Vec<String> = over.cloned().collect();
+        for path in over {
+            state.index_lines += 1;
+            if let Some(journal) = &mut state.journal
+                && let Err(error) = journal.untrack(&path)
+            {
+                tracing::warn!(
+                    "cannot record in the overlay index that {path} is settled: {error}"
+                );
+            }
+        }
+    }
+
+    /// Has the index say of the record at `path`, a change, that jj tracks it
+    /// there, whatever the rules say: a start knows of no snapshot, and would
+    /// take the change for an ignored file if the rules ignore the path. On an
+    /// error there is no such mark.
+    ///
+    /// The mark is part of the record's line, so it goes with that. Another
+    /// file at the path never has it, unless it is a change there, too, and is
+    /// recorded as one.
+    pub fn keep_tracked(&self, path: &str) -> io::Result<()> {
+        let mut state = self.state();
+        let journal = state.journal.as_mut();
+        if let Some(journal) = journal
+            && let Some(entry) = journal.get(path).cloned()
+        {
+            journal.set_ahead_as(path, &entry, true)?;
+            state.index_lines += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether the index has a record at `path` without such a mark.
+    pub fn lacks_mark(&self, path: &str) -> bool {
+        let state = self.state();
+        Self::holds_record(&state, path) && !Self::is_marked(&state, path)
+    }
+
+    fn is_marked(state: &State, path: &str) -> bool {
+        let journal = state.journal.as_ref();
+        journal.is_some_and(|journal| journal.tracked().contains(path))
+    }
+
+    /// Whether [`Self::came_with_a_reported_tree`] can say yes at all. It asks
+    /// for listings only then.
+    pub fn may_have_come_along(&self, path: &str) -> bool {
+        let known = self.state().reported.get(path).map(|it| it.came_along);
+        known == Some(true) || !self.reported_trees_above(path).is_empty()
+    }
+
+    /// Whether `path` came with a directory that a snapshot reported: tracked
+    /// content that moved with it, which stock jj keeps tracked (an edit of it
+    /// is a modification) whatever the rules say now. A name that is new in the
+    /// directory did not. `None` in doubt, if a listing is missing.
+    pub fn came_with_a_reported_tree(&self, path: &str, listing: Listings<'_>) -> Option<bool> {
+        let known = self.state().reported.get(path).map(|it| it.came_along);
+        if known == Some(true) {
+            return known;
+        }
+        let mut came = Some(false);
+        for (prefix, tree_id) in self.reported_trees_above(path) {
+            let below = &path[prefix.len() + 1..];
+            match tree_tracks(listing, &tree_id, &prefix, below, false) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => came = None,
+            }
+        }
+        came
+    }
+
+    /// A snapshot has noted all that it reports with [`Self::note_reported`],
+    /// at `generation`. What only came along and is not reported again is not
+    /// there any more, so what comes to its path is new. One that is still
+    /// marked is there: the snapshot could not look at it yet.
+    pub fn all_reported(&self, generation: u64) {
+        let mut state = self.state();
+        let State {
+            reported, journal, ..
+        } = &mut *state;
+        reported.retain(|path, it| {
+            !it.came_along
+                || it.generation == generation
+                || journal
+                    .as_ref()
+                    .is_some_and(|it| it.tracked().contains(path))
+        });
+    }
+
+    /// Where changes arrive if `moves` are made.
+    pub(crate) fn arrivals(&self, moves: &[&RenamedEntry]) -> Vec<Arrival> {
+        let state = self.state();
+        let mut arrivals = Vec::new();
+        let Some(journal) = &state.journal else {
+            return arrivals;
+        };
+        // As for most renames.
+        if state.reported.is_empty() {
+            return arrivals;
+        }
+        for entry in moves {
+            let old = Self::child_path(&state, entry.from.0, &entry.from.1);
+            let new = Self::child_path(&state, entry.to.0, &entry.to.1);
+            let (Some(old), Some(new)) = (old, new) else {
+                continue;
+            };
+            if !entry.is_dir {
+                if !entry.stays && journal.holds(&old) {
+                    arrivals.push(Arrival {
+                        path: new,
+                        place: Some(entry.to.clone()),
+                    });
+                }
+                continue;
+            }
+            let rest = |path: &str, dir: &str| {
+                let rest = path.strip_prefix(dir)?;
+                rest.starts_with('/').then(|| rest.to_owned())
+            };
+            let files = state.retained.iter().map(|(_, (path, _))| path.as_str());
+            let links = state.retained_links.iter().map(|(path, _)| path);
+            let changes = files.chain(links).filter_map(|path| rest(path, &old));
+            // What an earlier jjfsd left counts as ignored until a snapshot has
+            // looked, and is a change then.
+            let came_along = state.reported.iter().filter(|(_, it)| it.came_along);
+            let left = came_along.filter_map(|(path, _)| rest(path, &new));
+            let rests: std::collections::BTreeSet<String> = changes.chain(left).collect();
+            let rests = rests.into_iter();
+            let rests = rests.filter(|rest| journal.holds(&format!("{old}{rest}")));
+            arrivals.extend(rests.map(|rest| Arrival {
+                path: format!("{new}{rest}"),
+                place: None,
+            }));
+        }
+        arrivals
+    }
+
+    /// The lines that mark the records at the paths `tracked`, which `moves`
+    /// bring there from the first path of a pair to the second.
+    fn marks_after(journal: &Journal, moves: &[(&str, &str)], tracked: &[String]) -> Vec<Change> {
+        let record = |path: &String| {
+            moves.iter().find_map(|(old, new)| {
+                let rest = path.strip_prefix(new)?;
+                let is_below = rest.is_empty() || rest.starts_with('/');
+                let entry = is_below.then(|| journal.get(&format!("{old}{rest}")))??;
+                Some(Change::Track(path.clone(), entry.clone()))
+            })
+        };
+        tracked.iter().filter_map(record).collect()
+    }
+
+    /// The files and symlinks that jj tracks at a path of the index because a
+    /// snapshot reported them.
+    pub fn reported_records(&self) -> Vec<String> {
+        let state = self.state();
+        let files = state.reported.iter();
+        let files = files.filter(|(_, reported)| reported.subtree.is_none());
+        let journal = state.journal.as_ref();
+        let holds = |path: &String| journal.is_some_and(|journal| journal.holds(path));
+        files.map(|(path, _)| path.clone()).filter(holds).collect()
     }
 
     /// The snapshot that is running took `generation` for the symlink `name`
@@ -1342,7 +1559,10 @@ impl Classifier {
     /// Whether a snapshot reported `path` since the checkout that applied it
     /// (as a file, or within a subtree it reported).
     pub fn was_reported(&self, path: &str) -> bool {
-        let state = self.state();
+        Self::is_reported(&self.state(), path)
+    }
+
+    fn is_reported(state: &State, path: &str) -> bool {
         if state.reported.contains_key(path) {
             return true;
         }
@@ -1351,7 +1571,7 @@ impl Classifier {
             if state
                 .reported
                 .get(parent)
-                .is_some_and(|(_, subtree)| subtree.is_some())
+                .is_some_and(|reported| reported.subtree.is_some())
             {
                 return true;
             }
@@ -1368,7 +1588,7 @@ impl Classifier {
         self.state()
             .reported
             .get(path)
-            .is_some_and(|(_, subtree)| subtree.is_none())
+            .is_some_and(|reported| reported.subtree.is_none())
     }
 
     /// The subtrees a snapshot reported above `path` since the checkout that
@@ -1380,8 +1600,9 @@ impl Classifier {
         let mut found = Vec::new();
         let mut at = path;
         while let Some((parent, _)) = at.rsplit_once('/') {
-            if let Some((_, Some(tree_id))) = state.reported.get(parent) {
-                found.push((parent.to_owned(), tree_id.clone()));
+            let reported = state.reported.get(parent);
+            if let Some(tree_id) = reported.and_then(|it| it.subtree.clone()) {
+                found.push((parent.to_owned(), tree_id));
             }
             at = parent;
         }
@@ -1417,6 +1638,11 @@ impl Classifier {
     }
 
     fn mostly_dead(state: &State, pending: usize) -> bool {
+        // Until it is rewritten, an older jjfsd refuses it.
+        let is_newer = |journal: &Journal| journal.is_newer_than_needed();
+        if state.journal.as_ref().is_some_and(is_newer) {
+            return true;
+        }
         let too_many = |live: usize| state.index_lines >= 2 * live + state.compact_slack;
         // A file has at least one name, so that mostly nothing is to count.
         too_many(state.ignored.len() + pending) && {
@@ -1475,6 +1701,16 @@ impl Classifier {
                 }
             }
         }
+        // A mark is of the record in the index, not of what else memory has at
+        // the path.
+        let mut tracked = std::collections::BTreeSet::new();
+        if let Some(journal) = &state.journal {
+            let is_same = |path: &&String| match (entries.get(*path), journal.get(path)) {
+                (Some(entry), Some(old)) => entry.data == old.data,
+                _ => false,
+            };
+            tracked.extend(journal.tracked().iter().filter(is_same).cloned());
+        }
         #[cfg(feature = "test-hooks")]
         let reopen_fails = std::mem::take(&mut state.fail_compaction_reopen);
         #[cfg(not(feature = "test-hooks"))]
@@ -1489,17 +1725,18 @@ impl Classifier {
                 io::Error::from_raw_os_error(libc::ENOSPC),
             ))
         } else {
-            crate::overlay_index::rewrite(&path, &entries)
+            crate::overlay_index::rewrite_with(&path, &entries, &tracked)
         };
         #[cfg(not(feature = "test-hooks"))]
-        let rewritten = crate::overlay_index::rewrite(&path, &entries);
+        let rewritten = crate::overlay_index::rewrite_with(&path, &entries, &tracked);
+        let live = entries.len();
         let name_synced = match rewritten {
             Ok(name_synced) => name_synced,
             Err(error) => {
                 // The index is still the file the journal appends to, whole:
                 // the journal goes on. The dead lines are counted afresh, so
                 // the next attempt waits until they have doubled again.
-                state.index_lines = entries.len();
+                state.index_lines = live;
                 tracing::warn!("cannot compact the overlay index: {error}");
                 return;
             }
@@ -1507,13 +1744,13 @@ impl Classifier {
         let reopened = if reopen_fails {
             Err(io::Error::from_raw_os_error(libc::EMFILE))
         } else {
-            Journal::open(&path, entries.clone())
+            Journal::open_with(&path, entries, tracked)
         };
         match reopened {
             Ok(mut journal) => {
                 journal.set_name_synced(name_synced);
                 state.journal = Some(journal);
-                state.index_lines = entries.len();
+                state.index_lines = live;
                 // The index on disk records every removal now, though the
                 // lines that would have said so never fit (a full disk): the
                 // bytes that waited for them go, which is what frees the
@@ -1703,9 +1940,19 @@ impl Classifier {
         }
     }
 
-    /// Starts recording overlay entries in `journal`.
+    /// Starts recording overlay entries in `journal`. What it marks as tracked
+    /// is so.
     pub fn set_journal(&self, journal: Journal) {
-        self.state().journal = Some(journal);
+        let mut state = self.state();
+        for path in journal.tracked() {
+            let reported = Reported {
+                generation: BEFORE_START,
+                subtree: None,
+                came_along: true,
+            };
+            state.reported.insert(path.clone(), reported);
+        }
+        state.journal = Some(journal);
     }
 
     /// The mount path of the entry `name` of the directory `dir`.
@@ -1989,7 +2236,7 @@ impl Classifier {
             return Ok(());
         };
         if let Some(journal) = &mut state.journal {
-            journal.set_ahead(&path, &entry)?;
+            journal.set_ahead_as(&path, &entry, false)?;
             state.index_lines += 1;
         }
         Self::settle_discards(&mut state);
@@ -2803,7 +3050,7 @@ impl Classifier {
             return Ok(());
         };
         if let Some(journal) = &mut state.journal {
-            journal.set_ahead(&path, entry)?;
+            journal.set_ahead_as(&path, entry, false)?;
             state.index_lines += 1;
         }
         Self::settle_discards(&mut state);
@@ -3167,11 +3414,16 @@ impl Classifier {
     /// Makes the rename `entry`, checked by the caller, in one append to the
     /// index before anything here changes. On an error everything is as before.
     /// If only records go, nothing is refused: a full disk has room for that.
-    /// Returns the old path and the new one.
+    /// Returns the old path and the new one. A restart has to know that jj
+    /// tracks what is at the paths `tracked` then (see [`Self::keep_tracked`]).
     ///
     /// The default jjfsd makes a rename in halves instead ([`Self::removed`],
     /// [`Self::record_move`], [`Self::move_ignored`]).
-    pub(crate) fn rename(&self, entry: &RenamedEntry) -> io::Result<(String, String)> {
+    pub(crate) fn rename_as(
+        &self,
+        entry: &RenamedEntry,
+        tracked: &[String],
+    ) -> io::Result<(String, String)> {
         let RenamedEntry {
             ino,
             is_dir,
@@ -3192,8 +3444,10 @@ impl Classifier {
         // only for what is in it.
         let ends = is_ignored && *is_dir && !*stays && !journal.holds_below(&old);
         if !ends && journal.holds_at_or_below(&old) {
-            journal.mv_ahead(&old, &new)?;
-            state.index_lines += 1;
+            let mut lines = vec![Change::Mv(old.clone(), new.clone())];
+            lines.extend(Self::marks_after(journal, &[(&old, &new)], tracked));
+            journal.changes_ahead(&lines)?;
+            state.index_lines += lines.len();
         } else {
             let gone = [(ends, &old), (journal.holds(&new), &new)];
             for (_, path) in gone.into_iter().filter(|(goes, _)| *goes) {
@@ -3226,13 +3480,15 @@ impl Classifier {
     /// rename: `other` comes from where `one` goes, and the other way round.
     /// Returns the path that `one` had, and the one that it has now.
     ///
-    /// The append has up to three lines. One of the two is set aside in
-    /// between, under a path that names both places. So a start that finds only
-    /// the first line or two puts everything back, or finishes the exchange.
-    pub(crate) fn exchange(
+    /// The append has up to three lines, and one for each of `tracked`. One of
+    /// the two is set aside in between, under a path that names both places. So
+    /// a start that finds only the first line or two puts everything back, or
+    /// finishes the exchange.
+    pub(crate) fn exchange_as(
         &self,
         one: &RenamedEntry,
         other: &RenamedEntry,
+        tracked: &[String],
     ) -> io::Result<(String, String)> {
         let mut guard = self.state();
         let state = &mut *guard;
@@ -3247,7 +3503,7 @@ impl Classifier {
             (ends && !journal.holds_below(from)).then(|| to.clone())
         });
         let mv = |from: &str, to: &str| Change::Mv(from.to_owned(), to.to_owned());
-        let lines = match [&old, &new].map(|path| journal.holds_at_or_below(path)) {
+        let mut lines = match [&old, &new].map(|path| journal.holds_at_or_below(path)) {
             [true, true] => {
                 let aside = aside_path(one.ino.as_u64(), &old, Some(&new));
                 vec![mv(&old, &aside), mv(&new, &old), mv(&aside, &new)]
@@ -3257,6 +3513,8 @@ impl Classifier {
             [false, false] => Vec::new(),
         };
         if !lines.is_empty() {
+            let moves = [(&*old, &*new), (&*new, &*old)];
+            lines.extend(Self::marks_after(journal, &moves, tracked));
             journal.changes_ahead(&lines)?;
             state.index_lines += lines.len();
         }
@@ -3893,6 +4151,9 @@ impl Classifier {
         let tracked = &|path: &str| {
             if self.is_reserved(path) {
                 Some(false)
+            } else if self.was_reported_as_file(path) {
+                // Not the tree's yet, but jj has it.
+                Some(true)
             } else {
                 tracked(path)
             }
@@ -4135,6 +4396,29 @@ pub fn tree_tracks(
 mod tests {
     use super::*;
 
+    /// Where no snapshot has reported anything.
+    impl Classifier {
+        fn record_change(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
+            self.record_change_as(path, entry, ino, false)
+        }
+
+        fn record_changed_link(&self, path: &str, entry: &Persist, ino: INodeNo) -> io::Result<()> {
+            self.record_changed_link_as(path, entry, ino, false)
+        }
+
+        fn rename(&self, entry: &RenamedEntry) -> io::Result<(String, String)> {
+            self.rename_as(entry, &[])
+        }
+
+        fn exchange(
+            &self,
+            one: &RenamedEntry,
+            other: &RenamedEntry,
+        ) -> io::Result<(String, String)> {
+            self.exchange_as(one, other, &[])
+        }
+    }
+
     fn file(data: &str) -> Persist {
         Persist {
             kind: PersistKind::File { executable: false },
@@ -4155,6 +4439,28 @@ mod tests {
     }
 
     /// Without a change nothing may be matched again: that costs every create.
+    #[test]
+    fn a_compaction_marks_only_the_file_that_had_the_mark() {
+        for (written, marked) in [("1", true), ("2", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("index");
+            let entries = BTreeMap::from([("a".to_owned(), file("1"))]);
+            let tracked = ["a".to_owned()].into();
+            crate::overlay_index::rewrite_with(&path, &entries, &tracked).unwrap();
+            let classifier = Classifier::new();
+            classifier.set_index_path(path.clone());
+            classifier.set_compaction_slack(0);
+            classifier.set_journal(Journal::open_with(&path, entries, tracked).unwrap());
+            classifier.keep_tracked("a").unwrap();
+            classifier.keep_tracked("a").unwrap();
+            let pending = BTreeMap::from([("a".to_owned(), file(written))]);
+            classifier.compact_index(pending, false);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.contains("tracked\ta\t"), marked, "{text}");
+            assert!(text.lines().count() == 2, "{text}");
+        }
+    }
+
     #[test]
     fn a_lent_rule_file_has_a_new_version_for_each_change_only() {
         let dir = tempfile::tempdir().unwrap();

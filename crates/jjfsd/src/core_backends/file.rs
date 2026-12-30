@@ -82,6 +82,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Missing;
 use super::NotLocal;
+use super::answers::settle_doubt;
 use super::change::ChangeFetch;
 use super::change::Kept;
 use super::change::Prepared;
@@ -1065,6 +1066,23 @@ impl FileBinding {
         keep: Option<u64>,
         perm: Option<u16>,
     ) -> VfsResult<()> {
+        let classifier = overlay.classifier();
+        let (dir, name) = inner.place.clone();
+        // Where it is now. The tree may have it somewhere else.
+        let path = if inner.unlinked {
+            None
+        } else {
+            let gone = || VfsError::internal("the directory of a file has no place");
+            let above = classifier.dir_path(dir.into()).ok_or_else(gone)?;
+            Some(join_path(&above, &name))
+        };
+        if let Some(path) = &path
+            && let Some(states) = self.registration.states()
+        {
+            // Before the content, which is not held while something else is
+            // fetched.
+            settle_doubt(&states, overlay, path, (dir, &name))?;
+        }
         let kept = Kept::of(keep, inner.file.size);
         let prepared = inner.prepared.upgrade();
         let prepared = match prepared.filter(|it| it.serves(inner.version, kept)) {
@@ -1080,13 +1098,9 @@ impl FileBinding {
             };
         }
         overlay.test_point("change:kept");
-        if !inner.unlinked {
-            let (classifier, ino) = (overlay.classifier(), INodeNo::from(self.registration.ino()));
-            // Where it is now. The tree may have it somewhere else.
-            let (dir, name) = &inner.place;
-            let gone = || VfsError::internal("the directory of a file has no place");
-            let dir = classifier.dir_path(INodeNo::from(*dir)).ok_or_else(gone)?;
-            let recorded = classifier.record_change(&join_path(&dir, name), &entry, ino);
+        if let Some(path) = path {
+            let ino = INodeNo::from(self.registration.ino());
+            let recorded = overlay.record_change((&path, dir.into(), &name), &entry, ino);
             recorded.map_err(|error| index_error(&error))?;
         }
         overlay.test_point("change:recorded");

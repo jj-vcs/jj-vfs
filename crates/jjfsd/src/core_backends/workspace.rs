@@ -457,9 +457,11 @@ impl Held {
         }
     }
 
-    fn prepared(prepared: Option<Arc<Prepared>>) -> Self {
+    /// The answers stay: the first change of a file can need both.
+    fn prepared(self, prepared: Option<Arc<Prepared>>) -> Self {
         Self {
             _prepared: prepared,
+            answers: self.answers,
             ..Default::default()
         }
     }
@@ -1318,7 +1320,8 @@ impl Workspace {
                 Fetch::Change(state, plan) => {
                     // The backend asks for it only if there is one.
                     let overlay = self.states.overlay().ok_or_else(super::read_only)?;
-                    held = Held::prepared(state.fetch_change(plan, &source, overlay, wanted)?);
+                    let prepared = state.fetch_change(plan, &source, overlay, wanted)?;
+                    held = held.prepared(prepared);
                 }
             }
             match self.step(call, &mut held, &mut came) {
@@ -1386,7 +1389,7 @@ impl Workspace {
                     });
                     match plan {
                         Ok(ChangePlan::Ready(prepared)) => {
-                            *held = Held::prepared(prepared);
+                            *held = std::mem::take(held).prepared(prepared);
                             continue;
                         }
                         Ok(ChangePlan::Size) => Step::Fetch(Fetch::Size(state)),

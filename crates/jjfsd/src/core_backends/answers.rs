@@ -27,6 +27,10 @@
 //!   if there is no answer. So with a jj-daemon that stands still a change
 //!   waits for one deadline, not for one per rule file. The default jjfsd
 //!   decides the same, but tries each.
+//! * **Whether a path came with a directory** that a snapshot has reported is
+//!   asked the same way before a change at an ignored path is recorded
+//!   ([`settle_doubt`]), as the record says so (see
+//!   `Classifier::keep_tracked`).
 //! * **Kept for later** by the classifier, for rule files, and by the overlay,
 //!   for trees. Only failures live no longer than the request.
 
@@ -45,6 +49,10 @@ use core_vfs::core_vfs::types::FileType;
 use core_vfs::core_vfs::types::InodeId;
 use core_vfs_reimpl::types::INodeNo;
 
+use super::Missing;
+use super::NotLocal;
+use super::inode_states::InodeStates;
+use super::inode_states::Node;
 use super::workspace::RequestSource;
 use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
@@ -54,6 +62,7 @@ use crate::name_rules::Names;
 use crate::name_rules::moves_links;
 use crate::overlay::Overlay;
 use crate::overlay::TreeListing;
+use crate::snapshot::join_path;
 use crate::tree_pages::read_whole_tree;
 
 /// A new entry of a directory.
@@ -124,6 +133,39 @@ fn read_names(
         _ => (entry.name, None),
     });
     Ok(overlay.keep_listing(id, names.collect()))
+}
+
+/// Before the change of the file or symlink `name` in the directory `dir`,
+/// which is at `path`, is recorded: fails if a tree has to be fetched to tell
+/// whether the record needs a mark (see [`Overlay::needs_mark`]). Once that was
+/// tried, the change goes on, with a doubt or without.
+pub(super) fn settle_doubt(
+    states: &InodeStates,
+    overlay: &Overlay,
+    path: &str,
+    (dir, name): (InodeId, &str),
+) -> VfsResult<()> {
+    let answers = states.answers();
+    let missed = Cell::new(false);
+    let _ = overlay.needs_mark(path, Some((dir.into(), name)), &|_path, id| {
+        let kept = overlay.kept_listing(id);
+        if kept.is_some() {
+            return kept;
+        }
+        let found = answers.iter().find_map(|it| it.trees.get(id));
+        missed.set(missed.get() || found.is_none());
+        found.cloned().flatten()
+    });
+    // It is the directory that fetches.
+    if !missed.get() || !matches!(states.node(dir), Some(Node::Directory(_))) {
+        return Ok(());
+    }
+    let missing = Missing::Answers {
+        name: name.into(),
+        is_dir: false,
+        moved: None,
+    };
+    Err(NotLocal::error(dir, missing, path))
 }
 
 impl NewName<'_> {
@@ -319,12 +361,38 @@ impl Answers {
             tracing::warn!("cannot tell yet whether a new name is ignored: {what}: {error}");
             *failed.borrow_mut() = Some(error);
         };
+        let listing = |path: &str, id: &TreeId| {
+            let kept = overlay.kept_listing(id);
+            if kept.is_some() {
+                return kept;
+            }
+            if let Some(known) = answers.borrow().trees.get(id) {
+                return known.clone();
+            }
+            let mut read = None;
+            if try_next() {
+                match read_names(source, overlay, path, id) {
+                    Ok(names) => read = Some(names),
+                    Err(error) => keep(path, error),
+                }
+            }
+            answers.borrow_mut().trees.insert(id.clone(), read.clone());
+            read
+        };
         name.ask(
             overlay,
             &|names| {
                 // Each fetches what it lacks, and what it says counts later.
                 let _ = name.links_may_move(overlay, names);
                 let _ = names.is_ignored(name.name, name.is_dir, name.base_kind);
+                let dir = INodeNo::from(name.dir);
+                if !name.is_dir
+                    && let Some(text) = name.name.to_str()
+                    && let Some(path) = overlay.classifier().dir_path(dir)
+                {
+                    let path = join_path(&path, text);
+                    let _ = overlay.needs_mark(&path, Some((dir, text)), &listing);
+                }
             },
             &|id, path| {
                 if let Some(known) = answers.borrow().rules.get(id) {
@@ -340,24 +408,7 @@ impl Answers {
                 answers.borrow_mut().rules.insert(id.clone(), read.clone());
                 read
             },
-            &|path, id| {
-                let kept = overlay.kept_listing(id);
-                if kept.is_some() {
-                    return kept;
-                }
-                if let Some(known) = answers.borrow().trees.get(id) {
-                    return known.clone();
-                }
-                let mut read = None;
-                if try_next() {
-                    match read_names(source, overlay, path, id) {
-                        Ok(names) => read = Some(names),
-                        Err(error) => keep(path, error),
-                    }
-                }
-                answers.borrow_mut().trees.insert(id.clone(), read.clone());
-                read
-            },
+            &listing,
         );
         match failed.into_inner() {
             Some(error) if error.kind() == VfsErrorKind::Cancelled => Err(error),

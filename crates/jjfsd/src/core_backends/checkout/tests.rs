@@ -47,6 +47,7 @@ mod read_only;
 mod reserved;
 mod start;
 mod symlinks;
+mod tracked;
 mod walks;
 
 /// The kernel, as far as a checkout sees it.

@@ -16,7 +16,8 @@
 //! [`core_backends`](jjfsd::core_backends).
 //!
 //! * **The files are the same.** `shared/` links to them and to their helpers,
-//!   and nothing in them knows of this run.
+//!   and nothing in them knows of this run, but for one difference that the
+//!   model of `write_model` has to know.
 //! * **The names are not.** `core_vfs_reimpl` and `jjfsd` are this crate here
 //!   (`extern crate self`). It has all that they have, but for the types that a
 //!   test makes a mount of: [`vfs_core::VfsCore`], [`backends::jj_directory`],

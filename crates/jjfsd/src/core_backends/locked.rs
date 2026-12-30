@@ -376,7 +376,9 @@ impl Nodes for LockedNodes<'_> {
         let (old, dir) = (InodeId::from(ino), InodeId::from(parent));
         let path = classifier.dir_path(parent);
         let path = path.ok_or_else(|| VfsError::internal("a directory without a path"))?;
-        let path = join_path(&path, &name.to_string_lossy());
+        let text = name.to_string_lossy();
+        let path = join_path(&path, &text);
+        let place = (&*path, parent, &*text);
         let registration = self.states.reserve(dir)?;
         let new = registration.ino().into();
         let node = match copy {
@@ -386,7 +388,7 @@ impl Nodes for LockedNodes<'_> {
                 let bytes = overlay.new_ignored_path();
                 file.move_bytes_to(bytes.clone(), (link.atime, link.mtime))?;
                 overlay.test_point("split:kept");
-                let recorded = classifier.record_change(&path, &file.overlay_entry(&bytes), new);
+                let recorded = overlay.record_change(place, &file.overlay_entry(&bytes), new);
                 if let Err(error) = recorded {
                     // Nothing names them, and the link has its own.
                     if let Err(error) = std::fs::remove_file(&bytes) {
@@ -408,7 +410,7 @@ impl Nodes for LockedNodes<'_> {
                     data: target,
                     perm: None,
                 };
-                let recorded = classifier.record_changed_link(&path, &entry, new);
+                let recorded = overlay.record_changed_link(place, &entry, new);
                 recorded.map_err(|error| index_error(&error))?;
                 let place = (dir, name.to_string_lossy().into_owned());
                 Node::Symlink(Arc::new(SymlinkState::new_at(place, symlink, None)))

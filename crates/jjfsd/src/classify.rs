@@ -509,7 +509,8 @@ struct State {
     /// [`BEFORE_START`].
     reported: BTreeMap<String, Reported>,
     /// Bytes files of overlay files gone for good, waiting for the index on
-    /// disk to drop their records (lines queued after a failed append).
+    /// disk to drop their records (lines queued after a failed append, or a
+    /// rewritten index whose directory is not synced).
     discards: Vec<PathBuf>,
     /// The same, but the file system has refused to delete them: see
     /// [`Classifier::delete_again`].
@@ -1233,6 +1234,17 @@ impl Classifier {
         self.state().keep.insert(path);
     }
 
+    /// Syncs the directory of the index for the bytes files that wait for that,
+    /// if a rewrite could not. If it fails again they go on waiting.
+    fn sync_name_for_discards(state: &mut State) {
+        if !state.discards.is_empty()
+            && let Some(journal) = &mut state.journal
+            && let Err(error) = journal.sync_name()
+        {
+            tracing::warn!("cannot sync the directory of the overlay index: {error}");
+        }
+    }
+
     /// Deletes the waiting bytes files, if the index on disk is up to date.
     fn settle_discards(state: &mut State) {
         let refused = Self::delete(Self::take_discards(state));
@@ -1240,9 +1252,12 @@ impl Classifier {
     }
 
     /// Takes out the waiting bytes files to delete now: none while the index
-    /// on disk is not up to date, and none that is claimed.
+    /// on disk is not up to date, or a crash of the machine can bring an older
+    /// one back that still has their records, and none that is claimed.
     fn take_discards(state: &mut State) -> Vec<PathBuf> {
-        if state.discards.is_empty() || state.journal.as_ref().is_some_and(Journal::has_unwritten) {
+        let may_have_record =
+            |journal: &Journal| journal.has_unwritten() || journal.is_name_unsynced();
+        if state.discards.is_empty() || state.journal.as_ref().is_some_and(may_have_record) {
             return Vec::new();
         }
         let is_claimed = |path: &PathBuf| {
@@ -1664,6 +1679,7 @@ impl Classifier {
         {
             tracing::warn!("cannot write the overlay index yet: {error}");
         }
+        Self::sync_name_for_discards(&mut state);
         Self::settle_discards(&mut state);
         // Bytes wait for lines that still do not fit (a full disk): the
         // rewrite is the way out, whatever the dead lines count.
@@ -1754,7 +1770,9 @@ impl Classifier {
                 // The index on disk records every removal now, though the
                 // lines that would have said so never fit (a full disk): the
                 // bytes that waited for them go, which is what frees the
-                // space.
+                // space. If the directory could not be synced, a crash of the
+                // machine can bring the old index back, so they stay until the
+                // next snapshot has synced it.
                 Self::settle_discards(&mut state);
                 crate::overlay_index::fill_reserve(&path);
             }
@@ -4323,6 +4341,7 @@ impl Drop for Classifier {
         }
         // Bytes whose records stay on disk stay too: a record never comes
         // back without its bytes.
+        Self::sync_name_for_discards(&mut state);
         Self::settle_discards(&mut state);
     }
 }
@@ -4458,6 +4477,52 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text.contains("tracked\ta\t"), marked, "{text}");
             assert!(text.lines().count() == 2, "{text}");
+        }
+    }
+
+    /// Until the directory of a rewritten index is synced, a crash of the
+    /// machine can bring the old index back, which has a record of the file
+    /// whose bytes wait to be deleted.
+    #[test]
+    fn bytes_that_wait_stay_until_a_rewritten_index_keeps_its_name() {
+        let directory_syncs = |work: bool| {
+            crate::overlay_index::at_directory_sync(Some(Box::new(move || match work {
+                true => Ok(()),
+                false => Err(io::Error::from_raw_os_error(libc::EIO)),
+            })));
+        };
+        for by_end in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let classifier = classifier(dir.path());
+            let index = || fs::read_to_string(dir.path().join("index")).unwrap();
+            let bytes = dir.path().join("1");
+            fs::write(&bytes, "bytes").unwrap();
+            let ino = INodeNo::new(5);
+            classifier.record_change("d/a", &file("1"), ino).unwrap();
+            // A full disk: no line says that the file is gone.
+            classifier.fail_index_appends(1000, false);
+            classifier.discard_bytes(bytes.clone());
+            assert!(bytes.exists());
+
+            directory_syncs(false);
+            classifier.compact_index(BTreeMap::new(), false);
+            assert!(!index().contains("d/a"), "not rewritten: {}", index());
+            assert!(bytes.exists(), "deleted by the rewrite");
+            // Neither the next change nor the next snapshot may do it.
+            let other = INodeNo::new(6);
+            classifier.record_change("d/b", &file("2"), other).unwrap();
+            assert!(bytes.exists(), "deleted by a change");
+            classifier.compact_index(BTreeMap::new(), false);
+            assert!(bytes.exists(), "deleted by a snapshot");
+
+            directory_syncs(true);
+            if by_end {
+                drop(classifier);
+            } else {
+                classifier.compact_index(BTreeMap::new(), false);
+            }
+            crate::overlay_index::at_directory_sync(None);
+            assert!(!bytes.exists(), "still there, by the end: {by_end}");
         }
     }
 

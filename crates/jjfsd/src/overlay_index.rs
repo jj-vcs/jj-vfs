@@ -564,6 +564,23 @@ impl Journal {
         self.name_unsynced = !synced;
     }
 
+    /// Whether a crash of the machine can bring an older index back, with
+    /// records that this one no longer has.
+    pub fn is_name_unsynced(&self) -> bool {
+        self.name_unsynced
+    }
+
+    /// Syncs the directory of the index if a rewrite could not.
+    pub fn sync_name(&mut self) -> io::Result<()> {
+        if self.name_unsynced
+            && let Some(directory) = self.path.parent()
+        {
+            sync_directory(directory)?;
+        }
+        self.name_unsynced = false;
+        Ok(())
+    }
+
     /// Notes how the [`Unsynced::sync`] of `unsynced` ended, before which the
     /// directory of the index was synced if it had to be. If it `failed`,
     /// the next use rewrites the index: the kernel reports a failed write-back
@@ -1635,8 +1652,8 @@ fn write_index(
     }
     // The new index is in place: a failure to sync its directory costs only
     // the rename on a power loss. The next `fsync` of an ignored file syncs the
-    // directory again (`Overlay::sync_overlay_files`), and so does the job that
-    // deletes the bytes of removed files, before it does.
+    // directory again (`Overlay::sync_overlay_files`), and so does whoever
+    // deletes the bytes of removed files, before that.
     if let Some(directory) = path.parent()
         && let Err(error) = sync_directory(directory)
     {

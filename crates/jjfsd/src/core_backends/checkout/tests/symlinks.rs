@@ -112,6 +112,62 @@ fn one_whose_target_the_checkout_changed_is_reported_with_the_new_one() {
     assert_eq!(files.reported(&outcome), expected);
 }
 
+/// Has the tree of [`with_links`] with `s` checked out, and returns a tree
+/// without `s` and the generation to keep. `s` is renamed to `t` after the
+/// first round of the next checkout.
+fn renamed_before_a_checkout_keeps_it(files: &Arc<Files>) -> (TreeId, u64) {
+    files
+        .checkout(&with_links(files, &["s"], "built"), None)
+        .unwrap();
+    let generation = files.overlay.current_generation();
+    let next = with_links(files, &[], "built");
+    let renamer = Arc::downgrade(files);
+    let renamed = AtomicBool::new(false);
+    files.overlay.set_test_hook(Some(Arc::new(move |point| {
+        if point == "checkout:lacks" && !renamed.swap(true, Ordering::SeqCst) {
+            renamer.upgrade().unwrap().rename("s", "t");
+        }
+    })));
+    (next, generation)
+}
+
+/// The checkout keeps it, for which it needs the target at once.
+#[test]
+fn a_checkout_fetches_the_target_of_a_symlink_renamed_into_a_keep_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(Files::start(dir.path()));
+    let (next, generation) = renamed_before_a_checkout_keeps_it(&files);
+
+    let asked = files.cas().calls().read_symlink;
+    files
+        .checkout_with(&next, Some(generation), &["t"], &Kernel::default())
+        .unwrap();
+    assert_eq!(files.cas().calls().read_symlink, asked + 1);
+    let ino = files.find("t");
+    assert_eq!(
+        files.f.workspace.readlink(&files.f.op, ino).wait().unwrap(),
+        "built"
+    );
+}
+
+#[test]
+fn a_checkout_that_cannot_fetch_that_target_fails_until_it_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(Files::start(dir.path()));
+    let (next, generation) = renamed_before_a_checkout_keeps_it(&files);
+    let error = VfsError::unavailable("no jj-daemon");
+    files.cas().inject_error(Rpc::ReadSymlink, error);
+
+    let checkout = || files.checkout_with(&next, Some(generation), &["t"], &Kernel::default());
+    let failed = checkout().unwrap_err();
+    assert!(
+        matches!(&failed, ControlFailure::Internal(text) if text.contains("no jj-daemon")),
+        "{failed:?}"
+    );
+    files.cas().clear_error(Rpc::ReadSymlink);
+    checkout().unwrap();
+}
+
 /// Left out, the commit of the snapshot would delete it. The failure does not
 /// outlive its cause.
 #[test]

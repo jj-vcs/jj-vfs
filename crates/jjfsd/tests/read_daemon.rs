@@ -885,7 +885,10 @@ fn a_second_signal_cuts_the_wait_short() {
     // not exited yet, and how to stop it at once.
     send_signal(&child, libc::SIGTERM);
     assert!(
-        stderr.wait_for("signal again to unmount at once", Duration::from_secs(10)),
+        stderr.wait_for(
+            "signal again to unmount without waiting for jj-daemon",
+            Duration::from_secs(10)
+        ),
         "jjfsd did not announce the wait"
     );
     assert_still_running(&mut child, "before the wait was over");
@@ -2471,7 +2474,9 @@ fn jj_daemon_killed_during_a_snapshot_is_not_nothing() {
 }
 
 /// The bound of a stop with `--shutdown-wait 1` whose first wait gives up (see
-/// `run` in `main.rs`): 3 times 1 s, and 24.2 s.
+/// `run` in jjfsd-legacy's `main.rs`): 3 times 1 s, and 24.2 s if each report
+/// takes 1 s. The 5 s more a report may take when only the disk holds its count
+/// up do not count: these counts write to a quiet disk.
 const STOP_BOUND: Duration = Duration::from_millis(27_200);
 
 /// jj-daemon hangs in the `ReadFile` of the new rules, which each of 6 ignored

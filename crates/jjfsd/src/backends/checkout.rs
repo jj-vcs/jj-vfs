@@ -260,6 +260,7 @@ pub fn checkout_keeping(
     let mut unfinished = Unfinished::new(overlay);
     let invalidations = {
         let mut locked = lock_all(fs.store()).map_err(internal)?;
+        let held = overlay.hold_store_for_checkout();
         let keep = match keep_entries_after_gen {
             Some(keep) => keep,
             None => {
@@ -304,6 +305,7 @@ pub fn checkout_keeping(
         drop(merge);
         if let Err(error) = applied {
             // What changed before the failure must reach the kernel too.
+            drop(held);
             drop(locked);
             invalidations.send(fs);
             return Err(internal(error));

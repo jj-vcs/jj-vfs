@@ -70,6 +70,8 @@ use std::ffi::OsString;
 
 pub use checkout::KernelCaches;
 pub use checkout::READS_MAY_TAKE;
+#[cfg(test)]
+pub(crate) use checkout::Waits;
 pub use committed_tree::CommittedTree;
 pub use control::WorkspaceControl;
 use core_vfs::core_vfs::error::VfsError;

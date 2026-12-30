@@ -969,6 +969,19 @@ mod tests {
         }
     }
 
+    /// Held while a test runs a child process ([`output_of`]), and by
+    /// [`Lending::mount`]. A child holds a copy of every descriptor of this
+    /// process from its fork to its `exec`, the lock of the state directory
+    /// too: a mount after the one before is dropped would then find it taken.
+    static CHILDREN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    /// Runs `command` to its end, holding [`CHILDREN`]. Every test that runs a
+    /// child does it through this.
+    fn output_of(command: &mut std::process::Command) -> std::process::Output {
+        let _child = CHILDREN.write().unwrap_or_else(PoisonError::into_inner);
+        command.output().unwrap()
+    }
+
     /// What a mount of a workspace with the rules `*.o` needs.
     struct Lending {
         runtime: tokio::runtime::Runtime,
@@ -998,6 +1011,7 @@ mod tests {
 
         /// A mount on what the one before has left.
         fn mount(&self, lends: bool) -> (MountedWorkspace, Arc<Told>) {
+            let _no_child = CHILDREN.read().unwrap_or_else(PoisonError::into_inner);
             let tree = CommittedTree {
                 root: self.root.clone(),
                 cas: self.cas.clone(),
@@ -1056,11 +1070,11 @@ mod tests {
         const CHILD: &str = "JJFSD_TEST_WITHOUT_DESCRIPTORS";
         if std::env::var_os(CHILD).is_none() {
             let name = std::thread::current().name().unwrap().to_owned();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
+            let output = output_of(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--nocapture"])
+                    .env(CHILD, "1"),
+            );
             let said = String::from_utf8_lossy(&output.stdout).into_owned()
                 + &String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{said}");

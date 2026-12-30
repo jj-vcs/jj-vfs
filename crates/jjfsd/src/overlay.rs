@@ -196,6 +196,18 @@ struct WalkReads {
     began: Option<Instant>,
     /// See [`Overlay::limit_snapshot_reads`].
     limit: Option<Duration>,
+    /// See [`Overlay::checkout_has_store`].
+    checkout_has_store: bool,
+}
+
+/// See [`Overlay::hold_store_for_checkout`].
+#[must_use]
+pub struct CheckoutHold<'a>(&'a Overlay);
+
+impl Drop for CheckoutHold<'_> {
+    fn drop(&mut self) {
+        self.0.walk_reads().checkout_has_store = false;
+    }
 }
 
 /// See [`Overlay::begin_walk`].
@@ -2795,6 +2807,20 @@ impl Overlay {
         reads.refused = false;
         drop(reads);
         WalkGuard(self)
+    }
+
+    /// Called by a checkout once it has the store lock; it drops what this
+    /// returns before the lock. Meanwhile [`Self::checkout_has_store`] is true.
+    pub fn hold_store_for_checkout(&self) -> CheckoutHold<'_> {
+        self.walk_reads().checkout_has_store = true;
+        CheckoutHold(self)
+    }
+
+    /// Whether a checkout has the store lock
+    /// ([`Self::hold_store_for_checkout`]): one that reads trees under it asks
+    /// jj-daemon meanwhile.
+    pub fn checkout_has_store(&self) -> bool {
+        self.walk_reads().checkout_has_store
     }
 
     /// A stop said what it leaves behind: every change up to `generation`.

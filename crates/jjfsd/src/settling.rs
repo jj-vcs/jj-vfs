@@ -316,14 +316,16 @@ async fn say_what_is_left(
 /// * Otherwise the count may go on until [`DISK_COUNT_WAIT`] later. Then a
 ///   count has the lock (this one or an earlier one, in its walk or marking the
 ///   overlay clean), which asks nobody and waits only for the disk, or nobody
-///   has it, and the count takes it next. A checkout that reads trees outside
-///   the lock (`core_vfs`, between its rounds) does not end the wait either. A
-///   snapshot whose reads the stop has not closed yet could also hold the lock;
-///   this deadline bounds that, and a checkout that takes the lock after the
-///   first deadline. So does it a checkout seen between taking the lock and
-///   marking it: both checkouts mark it right after they take it, and clear the
-///   mark right before they let go, so the report may then wait until the
-///   second deadline though the checkout has the lock.
+///   has it, and the count takes it next. On `core_vfs` a file operation holds
+///   the workspace guard (shared) too, so one that stands still at the disk
+///   keeps the count waiting until this deadline as well. A checkout that reads
+///   trees outside the lock (`core_vfs`, between its rounds) does not end the
+///   wait either. A snapshot whose reads the stop has not closed yet could also
+///   hold the lock; this deadline bounds that, and a checkout that takes the
+///   lock after the first deadline. So does it a checkout seen between taking
+///   the lock and marking it: both checkouts mark it right after they take it,
+///   and clear the mark right before they let go, so the report may then wait
+///   until the second deadline though the checkout has the lock.
 ///
 /// So a report waits at most 6 s. A stop that gives up reports at most twice
 /// (when it gives up, and after the unmount if something was written since),

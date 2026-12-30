@@ -1801,9 +1801,18 @@ fn the_times_of_a_symlink_change_and_one_of_the_tree_keeps_its_own() {
         assert_eq!(now.perm, 0o777);
     }
     assert_eq!(target.generation(), generation);
+    let leads_to = |target: &Target, path: &str| {
+        wait(target.workspace.readlink(&target.op, target.ino(path))).unwrap()
+    };
+    for path in ["soft", "link"] {
+        assert_eq!(leads_to(&target, path), "a.txt", "{path}");
+    }
     let left = copy(state.path());
     let next = Target::start(&cas, &root, left.path());
     assert_eq!(attr(&next, "link").mtime, old);
+    for path in ["soft", "link"] {
+        assert_eq!(leads_to(&next, path), "a.txt", "{path}");
+    }
 }
 
 /// As with git, which follows none there.

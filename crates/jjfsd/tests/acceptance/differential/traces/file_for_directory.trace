@@ -1,0 +1,10 @@
+jjfsd differential trace 1
+# A restart that has to set aside a new file where the tree has a directory.
+name full-file-for-directory
+mode every-step
+steps
+unlink src/deep/x
+rmdir src/deep
+write src/deep 10 3
+restart
+read src/deep/x

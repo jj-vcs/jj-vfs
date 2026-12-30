@@ -1109,6 +1109,11 @@ fn load_overlay(
             note_symlink,
         );
     }
+    // The index may not have its name on the disk yet, if the run before could
+    // not sync the directory. A loss of power can then still bring an older one
+    // back, whose records of removed files find no bytes: these are in `lost-`
+    // from here on, not gone. The next start drops such a record, so the file
+    // stays removed. That is why nothing is synced first.
     for stray in strays(&entries, data_dir)? {
         // Left where it is if it cannot move: nothing deletes it.
         move_to_lost(state_dir, lost, &stray, "no record of this ignored file");

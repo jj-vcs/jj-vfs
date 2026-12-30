@@ -449,6 +449,38 @@ fn a_path_whose_edit_is_deleted_after_a_restart_is_forgotten() {
     }
 }
 
+/// Until a snapshot has looked, the start's mark says that jj has the path, so
+/// what takes it is a change. Without the restart it is ignored, see
+/// [`an_ignored_file_that_takes_the_path_stays_ignored`].
+///
+/// So a file that a rule ignores can get into a commit here. That is an
+/// accepted exception: jj tracks the path since a snapshot has reported the
+/// directory, and it takes changes of tracked files whatever the rules say. A
+/// start can't tell a program that saves the file by a rename from another file
+/// that takes the path, and the other choice would leave the edit out without
+/// a word.
+#[test]
+fn a_file_that_takes_the_path_right_after_a_restart_is_a_change() {
+    for how in ["rename over", "delete and rename", "delete and create"] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = with_an_edit(dir.path());
+        let files = restarted(files, dir.path());
+        if how != "rename over" {
+            files.unlink("g.env", "lib.rs").unwrap();
+        }
+        if how == "delete and create" {
+            files.create("g.env", "lib.rs", b"saved");
+        } else {
+            files.create("", "s.env", b"saved");
+            files.rename("s.env", "g.env/lib.rs");
+        }
+        let expected = map([("g.env/lib.rs", "saved")]);
+        assert_eq!(changes(&files), expected, "{how}");
+        let files = restarted(files, dir.path());
+        assert_eq!(changes(&files), expected, "{how}");
+    }
+}
+
 /// jj has the path from the last snapshot, so what is made there again is the
 /// next edit, whatever the rules say.
 #[test]

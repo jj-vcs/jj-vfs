@@ -154,7 +154,7 @@ fn a_checkout_that_tracks_the_name_leaves_the_other_name_alone() {
 }
 
 /// The last name of the file. A checkout that follows a snapshot takes its
-/// path: the bytes are a change there or in `lost-*`, never gone.
+/// path, and the bytes are a change there, not something in `lost-*`.
 #[test]
 fn a_checkout_that_tracks_the_last_name_keeps_the_bytes() {
     let (m, _) = restart_with_a_waiting_name();
@@ -163,14 +163,9 @@ fn a_checkout_that_tracks_the_last_name_keeps_the_bytes() {
     let generation = m.env.overlay.current_generation();
     m.handler().checkout(&tree, Some(generation)).unwrap();
     let kept = |m: &Mount| {
-        let shown = m.read("src/x.o");
-        if shown == b"object" {
-            assert_eq!(reported(m), ["src/x.o"]);
-        } else {
-            assert_eq!(shown, b"tracked");
-            assert_eq!(reported(m), [""; 0]);
-            assert!(set_aside(m).contains(&b"object".to_vec()));
-        }
+        assert_eq!(m.read("src/x.o"), b"object");
+        assert_eq!(reported(m), ["src/x.o"]);
+        assert!(!set_aside(m).contains(&b"object".to_vec()));
     };
     kept(&m);
     kept(&m.crash(tree));
@@ -198,15 +193,16 @@ fn a_checkout_that_removes_the_directory_of_the_last_name_keeps_the_bytes() {
     let generation = m.env.overlay.current_generation();
     m.handler().checkout(&tree, Some(generation)).unwrap();
     let kept = |m: &Mount| {
-        let shown = m.list("").contains(&"src".to_owned()) && m.read("src/x.o") == b"object";
-        assert!(shown || set_aside(m).contains(&b"object".to_vec()));
+        assert_eq!(m.read("src/x.o"), b"object");
         assert_eq!(reported(m), [""; 0]);
+        assert!(!set_aside(m).contains(&b"object".to_vec()));
     };
     kept(&m);
     kept(&m.crash(tree));
 }
 
-/// What cannot be looked at cannot be moved to `lost-*` either.
+/// What cannot be looked at cannot be moved to `lost-*` either: it stays where
+/// it is, and the name has it again after a restart.
 #[test]
 fn bytes_that_cannot_be_looked_at_during_a_checkout_are_not_lost() {
     // Root reads through the mode.
@@ -226,12 +222,11 @@ fn bytes_that_cannot_be_looked_at_during_a_checkout_are_not_lost() {
     set_mode(0o700);
     checkout.expect("the checkout goes through");
     assert_eq!(m.handler().current_root(), tree);
-    let there = |m: &Mount| data_files(m).into_iter().chain(set_aside(m));
-    assert!(there(&m).any(|bytes| bytes == b"object"));
+    assert_eq!(data_files(&m), [b"object".to_vec()]);
+    assert!(!set_aside(&m).contains(&b"object".to_vec()));
     let m = m.crash(tree);
-    let shown = m.read("src/x.o");
-    let kept = shown == b"object" || set_aside(&m).contains(&b"object".to_vec());
-    assert!(kept, "{shown:?}, {:?}", data_files(&m));
+    assert_eq!(m.read("src/x.o"), b"object");
+    assert!(!set_aside(&m).contains(&b"object".to_vec()));
 }
 
 #[test]

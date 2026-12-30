@@ -91,7 +91,7 @@ pub const FUSE_THREADS: u16 = 8;
 /// Picks what every jjfsd is told about FUSE passthrough: `on` (the default)
 /// or `off`. jjfsd's own `JJFSD_PASSTHROUGH` in the environment of the tests
 /// changes nothing.
-const PASSTHROUGH_VAR: &str = "JJFSD_ACCEPTANCE_PASSTHROUGH";
+pub const PASSTHROUGH_VAR: &str = "JJFSD_ACCEPTANCE_PASSTHROUGH";
 
 /// What every jjfsd of this run is told about FUSE passthrough. Whether the
 /// kernel then does it is another matter: see [`crate::passthrough`].

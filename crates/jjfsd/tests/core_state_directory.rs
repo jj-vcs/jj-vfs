@@ -758,6 +758,27 @@ fn an_edit_is_there_after_a_crash_in_both() {
     assert_eq!(same_in_both(&cas, &root, compacted.path()), shown);
 }
 
+/// Ours serves such a file, but ignores it: see `on_core`,
+/// `edits::a_new_file_is_ignored_again_when_the_rules_are_back_after_a_restart`.
+#[test]
+fn the_default_jjfsd_sets_a_new_file_aside_when_the_rules_are_back() {
+    for is_renamed in [false, true] {
+        let (cas, root) = write_support_dirs::fixture_with_rules("*.o\n");
+        let m = Mount::new(cas, root.clone());
+        if is_renamed {
+            m.rename(".gitignore", "rules");
+        } else {
+            m.unlink(".gitignore");
+        }
+        m.write("y.o", b"new");
+        let m = m.crash(root);
+        assert_eq!(m.read(".gitignore"), b"*.o\n");
+        assert!(m.try_ino("y.o").is_err(), "renamed: {is_renamed}");
+        let set_aside = lost(m.env.state_dir.path());
+        assert!(set_aside.contains(&b"new".to_vec()), "{set_aside:?}");
+    }
+}
+
 /// Killed at each step of the first change of a file, which has not been
 /// answered yet: the file has all its old bytes, or all that the change keeps.
 #[test]

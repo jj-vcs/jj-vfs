@@ -49,6 +49,11 @@ mod stress;
 mod trace;
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -69,6 +74,7 @@ use crate::harness;
 use crate::harness::Implementation;
 use crate::manifest;
 use crate::subject::FUSE_THREADS;
+use crate::subject::PASSTHROUGH_VAR;
 use crate::watch;
 
 /// How long one step may take, on both sides together, before the watchdog
@@ -160,8 +166,10 @@ const MEANT_IN_WORKFLOWS: &[Meant] = &[
 ];
 
 const BASELINE_BIN: &str = "JJFSD_DIFF_BASELINE_BIN";
+const BASELINE_IMPL: &str = "JJFSD_DIFF_BASELINE_IMPL";
 const CANDIDATE_BIN: &str = "JJFSD_DIFF_CANDIDATE_BIN";
 const CANDIDATE_IMPL: &str = "JJFSD_DIFF_CANDIDATE_IMPL";
+const FUSE_THREADS_VAR: &str = "JJFSD_DIFF_FUSE_THREADS";
 
 /// The variables that name the candidate and its implementation, when
 /// `is_set` says which variables are there.
@@ -197,7 +205,7 @@ fn binaries() -> &'static (Binary, Binary) {
                 Binary::identify(&path_from(bin), Implementation::from_var(implementation))
             };
             let is_set = |name: &str| std::env::var_os(name).is_some();
-            let baseline = identify(BASELINE_BIN, "JJFSD_DIFF_BASELINE_IMPL")?;
+            let baseline = identify(BASELINE_BIN, BASELINE_IMPL)?;
             let (bin, implementation) = candidate_vars(is_set);
             let candidate = identify(bin, implementation)?;
             let is_named = [BASELINE_BIN, CANDIDATE_BIN, BIN_VAR]
@@ -219,7 +227,7 @@ fn pair(meant: &'static [Meant]) -> Pair<'static> {
         meant: if is_meant { meant } else { &[] },
         baseline,
         candidate,
-        fuse_threads: number("JJFSD_DIFF_FUSE_THREADS").unwrap_or(FUSE_THREADS),
+        fuse_threads: number(FUSE_THREADS_VAR).unwrap_or(FUSE_THREADS),
         tamper: None,
     }
 }
@@ -439,17 +447,75 @@ fn investigate(pair: &Pair, trace: &Trace, report: &Report, mismatch: &Mismatch)
     };
     let path = shrunk.save(".min", &least);
     message += &format!(
-        "\n  shrunk to {} steps: {least}\n    {}\n  trace: {}\n  replay: JJFSD_DIFF_REPLAY={} \
-         cargo test -p jjfsd --test acceptance differential::replay_a_trace",
+        "\n  shrunk to {} steps: {least}\n    {}\n  trace: {}\n  replay: {}",
         shrunk.steps.len(),
         shrunk.steps.join("\n    "),
         path.display(),
-        path.display()
+        replay_command(&path, |name| std::env::var_os(name))
     );
     Finding {
         message,
         shrunk: Some(path),
     }
+}
+
+/// The shell command that replays the file `trace` with the binaries of this
+/// run. `var` says how a variable is set here: without those that name the
+/// binaries, the replay would compare the built one with itself.
+fn replay_command(trace: &Path, var: impl Fn(&str) -> Option<OsString>) -> String {
+    let mut command = String::new();
+    for name in [
+        BASELINE_BIN,
+        BASELINE_IMPL,
+        CANDIDATE_BIN,
+        CANDIDATE_IMPL,
+        BIN_VAR,
+        harness::IMPL_VAR,
+        FUSE_THREADS_VAR,
+        PASSTHROUGH_VAR,
+    ] {
+        let Some(mut value) = var(name) else {
+            continue;
+        };
+        // The tests run in the directory of their package, the shell elsewhere.
+        if [BASELINE_BIN, CANDIDATE_BIN, BIN_VAR].contains(&name)
+            && let Ok(path) = std::path::absolute(&value)
+        {
+            value = path.into();
+        }
+        command += &format!("{name}={} ", quoted(&value));
+    }
+    // The tests of `jjfsd-legacy` have another package and target, and with
+    // them another built binary.
+    command
+        + &format!(
+            "JJFSD_DIFF_REPLAY={} cargo test -p {} --test {} differential::replay_a_trace",
+            quoted(trace.as_os_str()),
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_CRATE_NAME")
+        )
+}
+
+/// `value` as one word of a shell. A path need not be UTF-8, and the message
+/// has to be: the shell makes any other byte with `printf`.
+fn quoted(value: &OsStr) -> String {
+    let is_plain = |letter: char| letter.is_ascii_alphanumeric() || "/._-+:,=@".contains(letter);
+    let mut word = String::new();
+    for chunk in value.as_bytes().utf8_chunks() {
+        let text = chunk.valid();
+        if text.chars().all(is_plain) {
+            word += text;
+        } else {
+            word += &format!("'{}'", text.replace('\'', r"'\''"));
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(word, r#""$(printf '\{byte:03o}')""#);
+        }
+    }
+    if word.is_empty() {
+        return "''".to_owned();
+    }
+    word
 }
 
 #[test]
@@ -496,26 +562,50 @@ fn workflows() {
     }
 }
 
-/// Sequences around restarts that generated ones have not found.
-const RESTARTS: [(&str, &str); 2] = [
+/// Sequences around restarts that generated ones have not found, and the paths
+/// whose content the restarts have to put in `lost-*`.
+const RESTARTS: [(&str, &str, &[&str]); 3] = [
     (
         "full-dir-became-file",
         include_str!("traces/dir_became_file.trace"),
+        &[],
     ),
-    ("full-set-aside", include_str!("traces/set_aside.trace")),
+    (
+        "full-set-aside",
+        include_str!("traces/set_aside.trace"),
+        &["src/lib.rs/f", "src/main.rs"],
+    ),
+    (
+        "full-file-for-directory",
+        include_str!("traces/file_for_directory.trace"),
+        &["src/deep"],
+    ),
 ];
+
+/// What the manifest says of a restart, in `set_aside`, if nobody has looked at
+/// `lost-*`. CI fails then.
+const NOT_CHECKED: &str = "not checked: only for legacy as the baseline and core_vfs";
 
 #[test]
 fn recorded_restarts() {
-    for (name, text) in RESTARTS {
+    for (name, text, set_aside) in RESTARTS {
         let mut trace = Trace::parse(text).unwrap();
         assert_eq!(trace.name, name);
         for mode in [Mode::EveryStep, Mode::Sparse] {
             trace.mode = mode;
             run(&format!("{name}/{}", mode.name()), FULL.meant, |pair| {
                 let report = pair.run_steps(trace.mode, &trace.steps);
-                let details = settle(pair, &trace, &report);
+                let mut details = settle(pair, &trace, &report);
                 assert!(report.refused.is_empty(), "{name}: {:?}", report.refused);
+                // Only the two that differ so are asked what is in `lost-*`.
+                let said = if pair.meant.is_empty() {
+                    NOT_CHECKED.to_owned()
+                } else {
+                    let found: Vec<_> = report.set_aside.iter().map(String::as_str).collect();
+                    assert_eq!(found, set_aside, "{name}: what went to lost-*");
+                    format!("checked: {set_aside:?}")
+                };
+                details.push(("set_aside", said));
                 details
             });
         }
@@ -612,7 +702,7 @@ mod self_test {
             // It is no part of the run that the manifest tells of.
             .env_remove(manifest::MANIFEST_VAR)
             .env_remove(BASELINE_BIN)
-            .env_remove("JJFSD_DIFF_BASELINE_IMPL")
+            .env_remove(BASELINE_IMPL)
             .env_remove(CANDIDATE_BIN)
             .env_remove(CANDIDATE_IMPL)
             .output()
@@ -656,7 +746,7 @@ mod self_test {
             .env(manifest::MANIFEST_VAR, &manifest);
         for name in [
             BASELINE_BIN,
-            "JJFSD_DIFF_BASELINE_IMPL",
+            BASELINE_IMPL,
             CANDIDATE_BIN,
             CANDIDATE_IMPL,
             "JJFSD_DIFF_SEEDS",
@@ -727,6 +817,83 @@ mod self_test {
         assert!(error.contains("are the same binary"), "{error}");
         other.sha256.push('0');
         assert_eq!(check_two(true, one, &other), Ok(()));
+    }
+
+    /// Runs the printed command in a shell, with a `cargo` that says what it
+    /// was given.
+    #[test]
+    fn the_replay_command_names_the_binaries_of_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = "cargo() { printf '%s\\n' \"$@\"; env | grep ^JJFSD_ | sort; }";
+        let said = |set: &[(&str, &str)]| {
+            let var = |name: &str| {
+                let found = set.iter().find(|(known, _)| *known == name);
+                found.map(|(_, value)| OsString::from(*value))
+            };
+            let command = replay_command(Path::new("/out/it's a.trace"), var);
+            let output = Command::new("sh")
+                .args(["-c", &format!("{cargo}\n{command}")])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{command}: {output:?}");
+            let said = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<String> = said.lines().map(str::to_owned).collect();
+            lines
+        };
+        let target = env!("CARGO_CRATE_NAME");
+        let package = env!("CARGO_PKG_NAME");
+        let test = "differential::replay_a_trace";
+        let mut expected = vec!["test", "-p", package, "--test", target, test];
+        expected.push("JJFSD_DIFF_REPLAY=/out/it's a.trace");
+        assert_eq!(said(&[]), expected);
+
+        let here = std::env::current_dir().unwrap();
+        let relative = format!("{BIN_VAR}={}", here.join("built/jjfsd").display());
+        let all = [
+            (BIN_VAR, "built/jjfsd"),
+            (harness::IMPL_VAR, "core_vfs"),
+            (BASELINE_BIN, "/a dir/jjfsd-legacy"),
+            (BASELINE_IMPL, "legacy"),
+            (CANDIDATE_BIN, "/b/jjfsd"),
+            (CANDIDATE_IMPL, "core_vfs"),
+            (FUSE_THREADS_VAR, "1"),
+            (PASSTHROUGH_VAR, "off"),
+        ];
+        let mut variables: Vec<String> = all[1..]
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        variables.extend([relative, "JJFSD_DIFF_REPLAY=/out/it's a.trace".to_owned()]);
+        variables.sort();
+        let mut found = said(&all);
+        let arguments: Vec<String> = found.drain(..6).collect();
+        assert_eq!(arguments, expected[..6]);
+        found.sort();
+        assert_eq!(found, variables);
+    }
+
+    #[test]
+    fn a_quoted_value_is_the_same_bytes_to_a_shell() {
+        let values: [&[u8]; 6] = [
+            b"",
+            b"/plain/jjfsd",
+            b"it's $HOME \\ \"a\"\n",
+            "/\u{e9}/\u{fffd}".as_bytes(),
+            b"/a\xff\xfe b/jjfsd\xc3",
+            b"\x80%s\\n\n",
+        ];
+        for value in values {
+            let word = quoted(OsStr::from_bytes(value));
+            let output = Command::new("sh")
+                .args(["-c", &format!("printf %s {word}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{word}: {output:?}");
+            assert_eq!(output.stdout, value, "{word}");
+        }
     }
 
     fn steps(steps: &[&str]) -> Vec<String> {

@@ -37,6 +37,7 @@ use crate::write_support_dirs::Mount;
 use crate::write_support_dirs::file;
 use crate::write_support_dirs::fixture;
 use crate::write_support_dirs::fixture_with_rules;
+use crate::write_support_dirs::symlink;
 use crate::write_support_dirs::tree;
 
 fn with_rules(rules: &str) -> (Mount, TreeId) {
@@ -415,4 +416,66 @@ fn the_manifest_lists_every_kind_of_change_and_goes_with_the_last() {
     m.handler().checkout(&next, Some(generation)).unwrap();
     assert_eq!(reported(&m), [""; 0]);
     assert!(!manifest.exists());
+}
+
+/// A checkout lets go of the bytes of an edit that is in its tree. On a full
+/// disk they wait for the next snapshot, which rewrites the index. Until the
+/// directory of the index is synced, a loss of power can bring the old one
+/// back, and its record must find them.
+#[test]
+fn the_bytes_of_a_committed_edit_stay_while_the_old_index_can_come_back() {
+    let (m, _) = with_rules("*.o\n");
+    m.write("a.txt", b"edited");
+    let edited = m.handler().snapshot().unwrap();
+    // No record has a deletion, so that the disk can be full.
+    m.unlink("link");
+    let cas = &m.env.cas;
+    let tree = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(b"*.o\n")),
+        file("a.txt", cas.insert_file(b"edited")),
+        symlink("link", cas.insert_symlink("a.txt")),
+    ]);
+    m.env.overlay.fail_index_appends(1000);
+    let generation = Some(edited.snapshot_gen);
+    m.handler().checkout(&tree, generation).unwrap();
+    assert_eq!(data_files(&m), 1, "deleted by the checkout");
+    let index = m.env.state_dir.path().join("overlay/index");
+    let recorded = || std::fs::read_to_string(&index).unwrap().contains("a.txt");
+    assert!(recorded());
+
+    crate::overlay_index::at_directory_sync(Some(Box::new(|| {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    })));
+    assert_eq!(reported(&m), ["link"]);
+    crate::overlay_index::at_directory_sync(None);
+    assert!(!recorded(), "not rewritten");
+    assert_eq!(data_files(&m), 1, "deleted by the snapshot");
+    // The next one can sync the directory.
+    assert_eq!(reported(&m), ["link"]);
+    assert_eq!(data_files(&m), 0);
+}
+
+/// The committed rules are back after a restart, as no record says that they
+/// are gone. What they ignore is still there, but not in the next commit, also
+/// if jj had it from a snapshot.
+#[test]
+fn a_new_file_is_ignored_again_when_the_rules_are_back_after_a_restart() {
+    for (is_renamed, is_reported) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("renamed: {is_renamed}, reported: {is_reported}");
+        let (m, root) = with_rules("*.o\n");
+        if is_renamed {
+            rename(&m, ".gitignore", "rules").unwrap();
+        } else {
+            m.unlink(".gitignore");
+        }
+        m.write("y.o", b"new");
+        if is_reported {
+            assert!(reported(&m).contains(&"y.o".to_owned()), "{what}");
+        }
+        let m = m.crash(root);
+        assert_eq!(m.read(".gitignore"), b"*.o\n", "{what}");
+        assert_eq!(m.read("y.o"), b"new", "{what}");
+        assert_eq!(reported(&m), [""; 0], "{what}");
+        assert_eq!(m.read("y.o"), b"new", "{what}");
+    }
 }

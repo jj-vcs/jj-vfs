@@ -18,27 +18,34 @@
 //!   entries change. [`rewrite`] starts it with `version <n>`; an index without
 //!   that line is version 1, and [`load`] refuses an index of a newer version
 //!   than [`VERSION`], instead of dropping lines it does not know (version 2
-//!   added `link`). `set <path> <kind> <data>` records an overlay entry (`kind`
-//!   is `f`, `x` for an executable file, `d` or `l`; `data` is the name of the
-//!   bytes file under `overlay/data`, or the target of a symlink; a file's line
-//!   may end with its permission bits in octal), `link` records one in the same
-//!   fields, for a further name (hard link) of a file another record already
-//!   names the bytes file of, `rm <path>` removes the path alone, `mv <old>
-//!   <new>` moves it and what is below it, and `del <path>` removes the path
-//!   and everything below it. Files whose records name one bytes file are one
-//!   inode. Fields escape `\`, tab, newline and carriage return, and lines end
-//!   at a newline only. `rm` with the empty path changes nothing, and is what a
-//!   rename writes to find out that the disk has room, before it removes
-//!   anything. A line is written before the create that it records returns to
-//!   the kernel, but is not fsynced, except when an application fsyncs an
-//!   ignored file (that syncs the index and the `overlay/data` directory, so
-//!   the file keeps its name and its record): a crash of jjfsd loses nothing,
-//!   and a power loss can cost the tail, whose bytes files then lack a record
-//!   and are moved to a `lost-` directory at the next start, never deleted. One
-//!   case does lose bytes: a rename over an ignored file deletes the replaced
-//!   bytes file right after its line, without a sync in between. If the disk
-//!   keeps the deletion but not the line, the old record names a file that is
-//!   gone and is dropped at the next start.
+//!   added `link`, version 3 `tracked`). `set <path> <kind> <data>` records an
+//!   overlay entry (`kind` is `f`, `x` for an executable file, `d` or `l`;
+//!   `data` is the name of the bytes file under `overlay/data`, or the target
+//!   of a symlink; a file's line may end with its permission bits in octal),
+//!   `link` records one in the same fields, for a further name (hard link) of a
+//!   file another record already names the bytes file of, `rm <path>` removes
+//!   the path alone, `mv <old> <new>` moves it and what is below it, and `del
+//!   <path>` removes the path and everything below it. `tracked` records a file
+//!   or symlink in the same fields, and says that jj tracks it there, whatever
+//!   the rules say: its path came with a directory that a snapshot has
+//!   reported, and the tree of the commit may not have it yet. Without that a
+//!   start would take a change at an ignored path for an ignored file. It is
+//!   about this record at this path: any other line that removes, moves or
+//!   replaces the record ends it, so no other file at the path can have it.
+//!   Files whose records name one bytes file are one inode. Fields escape `\`,
+//!   tab, newline and carriage return, and lines end at a newline only. `rm`
+//!   with the empty path changes nothing, and is what a rename writes to find
+//!   out that the disk has room, before it removes anything. A line is written
+//!   before the create that it records returns to the kernel, but is not
+//!   fsynced, except when an application fsyncs an ignored file (that syncs the
+//!   index and the `overlay/data` directory, so the file keeps its name and its
+//!   record): a crash of jjfsd loses nothing, and a power loss can cost the
+//!   tail, whose bytes files then lack a record and are moved to a `lost-`
+//!   directory at the next start, never deleted. One case does lose bytes: a
+//!   rename over an ignored file deletes the replaced bytes file right after
+//!   its line, without a sync in between. If the disk keeps the deletion but
+//!   not the line, the old record names a file that is gone and is dropped at
+//!   the next start.
 //! * [`load`] replays the lines in order. A line that does not parse is
 //!   dropped, so is a last line without its newline (a short write). A `set`
 //!   whose bytes file is missing is kept by [`load`], and dropped by the
@@ -55,6 +62,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -69,10 +77,29 @@ use crate::classify::is_aside;
 
 /// The format version of the index, written as its first line by [`rewrite`].
 /// An index without the line is version 1 (the first lines had none); version
-/// 2 added the `link` line. A line type added later raises the version, and an
-/// older jjfsd refuses an index of a newer one instead of dropping the lines
-/// it does not know.
-const VERSION: u32 = 2;
+/// 2 added the `link` line, version 3 `tracked`. A line type
+/// added later raises the version, and an older jjfsd refuses an index of a
+/// newer one instead of dropping the lines it does not know.
+const VERSION: u32 = 3;
+
+/// The version of an index that marks no path as tracked, so that a jjfsd from
+/// before version 3 can still read it.
+const VERSION_WITHOUT_TRACKED: u32 = 2;
+
+/// Which version the jjfsd that reads the lines of `text` must know.
+fn version_for(text: &str) -> u32 {
+    let has = |verb: &str| {
+        text.split_inclusive('\n')
+            .any(|line| line.starts_with(verb))
+    };
+    if has("tracked\t") {
+        VERSION
+    } else if has("link\t") {
+        VERSION_WITHOUT_TRACKED
+    } else {
+        1
+    }
+}
 
 /// How much disk the index keeps for itself (see [`fill_reserve`]).
 const RESERVE_BYTES: u64 = 64 * 1024;
@@ -234,13 +261,28 @@ fn below(entries: &BTreeMap<String, Persist>, path: &str) -> Vec<String> {
         .collect()
 }
 
-/// What a `rm` line does to the entries; returns what it removed.
-fn apply_rm(entries: &mut BTreeMap<String, Persist>, path: &str) -> Vec<Persist> {
+/// What a `rm` line does to the entries, and to those of them that are
+/// `tracked`; returns what it removed.
+fn apply_rm(
+    entries: &mut BTreeMap<String, Persist>,
+    tracked: &mut BTreeSet<String>,
+    path: &str,
+) -> Vec<Persist> {
+    tracked.remove(path);
     entries.remove(path).into_iter().collect()
 }
 
-/// What a `del` line does to the entries; returns what it removed.
-fn apply_del(entries: &mut BTreeMap<String, Persist>, path: &str) -> Vec<Persist> {
+/// What a `del` line does to them; returns what it removed.
+fn apply_del(
+    entries: &mut BTreeMap<String, Persist>,
+    tracked: &mut BTreeSet<String>,
+    path: &str,
+) -> Vec<Persist> {
+    let is_below = |name: &str| {
+        name.strip_prefix(path)
+            .is_some_and(|it| it.starts_with('/'))
+    };
+    tracked.retain(|name| name != path && !is_below(name));
     let mut removed: Vec<Persist> = entries.remove(path).into_iter().collect();
     for name in below(entries, path) {
         removed.extend(entries.remove(&name));
@@ -248,8 +290,14 @@ fn apply_del(entries: &mut BTreeMap<String, Persist>, path: &str) -> Vec<Persist
     removed
 }
 
-/// What a `mv` line does to the entries; returns what it replaced.
-fn apply_mv(entries: &mut BTreeMap<String, Persist>, old: &str, new: &str) -> Vec<Persist> {
+/// What a `mv` line does to them; returns what it replaced. Nothing that moves
+/// is tracked at its new path.
+fn apply_mv(
+    entries: &mut BTreeMap<String, Persist>,
+    tracked: &mut BTreeSet<String>,
+    old: &str,
+    new: &str,
+) -> Vec<Persist> {
     let mut moved: Vec<String> = below(entries, old);
     if entries.contains_key(old) {
         moved.push(old.to_owned());
@@ -261,8 +309,9 @@ fn apply_mv(entries: &mut BTreeMap<String, Persist>, old: &str, new: &str) -> Ve
         .into_iter()
         .filter_map(|name| entries.remove(&name).map(|entry| (name, entry)))
         .collect();
+    apply_del(entries, tracked, old);
     // A rename over an existing path replaces it.
-    let replaced = apply_del(entries, new);
+    let replaced = apply_del(entries, tracked, new);
     for (name, entry) in moved {
         entries.insert(format!("{new}{}", &name[old.len()..]), entry);
     }
@@ -304,9 +353,13 @@ pub struct Journal {
     queued: std::collections::VecDeque<String>,
     /// The file may not hold a prefix of the lines; see above.
     broken: bool,
-    /// The file starts with the `version` line, which every `link` line needs
-    /// before it (an older jjfsd drops a line it does not know).
-    versioned: bool,
+    /// Those of `entries` that a `tracked` line records (see the module
+    /// documentation).
+    tracked: BTreeSet<String>,
+    /// The version in the `version` line that the file starts with, 1 without
+    /// one. Every line needs that of its kind before it (an older jjfsd drops a
+    /// line it does not know).
+    version: u32,
     /// How many lines the file got, and up to which of them a sync has made
     /// them durable. What an earlier jjfsd left counts as one line.
     written: u64,
@@ -390,8 +443,20 @@ impl Unsynced {
 }
 
 impl Journal {
-    /// Appends to the index at `path`, which holds `entries`.
+    /// Appends to the index at `path`, which holds `entries`, none of them
+    /// tracked.
     pub fn open(path: &Path, entries: BTreeMap<String, Persist>) -> io::Result<Self> {
+        Self::open_with(path, entries, BTreeSet::new())
+    }
+
+    /// The same for an index in which those at the paths `tracked` are. A path
+    /// without a record is not.
+    pub fn open_with(
+        path: &Path,
+        entries: BTreeMap<String, Persist>,
+        mut tracked: BTreeSet<String>,
+    ) -> io::Result<Self> {
+        tracked.retain(|path| entries.contains_key(path));
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -400,7 +465,7 @@ impl Journal {
         // Only a header of version 2 or more lets `link` lines follow: a
         // `version\t1` header, which the jjfsd before hard links writes, is
         // read by it as an index that drops them.
-        let versioned = fs::read(path).is_ok_and(|bytes| {
+        let version = fs::read(path).ok().and_then(|bytes| {
             let first = bytes
                 .split(|byte| *byte == b'\n')
                 .next()
@@ -408,12 +473,12 @@ impl Journal {
             String::from_utf8_lossy(first)
                 .strip_prefix("version\t")
                 .and_then(|version| version.trim().parse::<u32>().ok())
-                .is_some_and(|version| version >= 2)
         });
         Ok(Self {
             length: file.metadata()?.len(),
             file,
-            versioned,
+            tracked,
+            version: version.unwrap_or(1),
             path: path.to_owned(),
             refs: count_refs(&entries),
             entries,
@@ -655,8 +720,13 @@ impl Journal {
     /// Replaces the index with what memory holds, the queued lines included,
     /// and appends to the new file from now on.
     fn rewrite_from_memory(&mut self) -> io::Result<()> {
-        let name_synced = rewrite(&self.path, &self.entries)?;
-        self.set_name_synced(name_synced);
+        self.rewrite_as(VERSION_WITHOUT_TRACKED)
+    }
+
+    /// The same, with a header of `version` at least.
+    fn rewrite_as(&mut self, version: u32) -> io::Result<()> {
+        let written = write_index(&self.path, &self.entries, &self.tracked, version)?;
+        self.set_name_synced(written.name_synced);
         self.which = next_file();
         // The handle names the replaced file now: nothing may be appended to
         // it, should the new one not open.
@@ -664,7 +734,7 @@ impl Journal {
         self.reopen()?;
         self.queued.clear();
         self.broken = false;
-        self.versioned = true;
+        self.version = written.version;
         // Its bytes are on the disk, but its name may not be.
         self.written += 1;
         Ok(())
@@ -682,17 +752,63 @@ impl Journal {
         Ok(())
     }
 
-    /// Before a `link` line is written (`line` holds it): puts the `version`
-    /// header at the start of the index, by one rewrite of what the index
-    /// holds. An older jjfsd reads a `link` line without it as a line it does
-    /// not know, and drops it. Call it before the change the line records is
-    /// made, so that the rewrite does not hold it.
+    /// Before a line is written that needs a `version` header (`line` holds
+    /// it): puts that at the start of the index, by one rewrite of what the
+    /// index holds. An older jjfsd reads such a line without it as a line it
+    /// does not know, and drops it. Call it before the change the line records
+    /// is made, so that the rewrite does not hold it.
     fn ensure_version_for(&mut self, line: &str) -> io::Result<()> {
-        if self.versioned || !line.split_inclusive('\n').any(|l| l.starts_with("link\t")) {
+        let version = version_for(line);
+        if self.version >= version {
             return Ok(());
         }
         // Lines queued earlier are in memory too: the rewrite holds them.
-        self.rewrite_from_memory()
+        self.rewrite_as(version)
+    }
+
+    /// Whether a rewrite would make the index one that a jjfsd from before
+    /// version 3 can read again.
+    pub fn is_newer_than_needed(&self) -> bool {
+        self.version > VERSION_WITHOUT_TRACKED && self.tracked.is_empty()
+    }
+
+    /// The paths of the records that jj tracks whatever the rules say.
+    pub fn tracked(&self) -> &BTreeSet<String> {
+        &self.tracked
+    }
+
+    /// The record at `path` stays, but nothing says any more that jj tracks it.
+    pub fn untrack(&mut self, path: &str) -> io::Result<()> {
+        if !self.tracked.remove(path) {
+            return Ok(());
+        }
+        let Some(entry) = self.entries.get(path).cloned() else {
+            return Ok(());
+        };
+        let line = record_line(self.verb_for(path, &entry), path, &entry);
+        self.append(&line)
+    }
+
+    /// How a record of `entry` at `path` begins that is not tracked: a name of
+    /// a file that some other record names already is written as a `link`.
+    fn verb_for(&self, path: &str, entry: &Persist) -> &'static str {
+        let linked = bytes_file(entry).is_some_and(|file| {
+            let own = self
+                .entries
+                .get(path)
+                .is_some_and(|old| bytes_file(old) == Some(file));
+            self.bytes_file_refs(file) > usize::from(own)
+        });
+        if linked { "link" } else { "set" }
+    }
+
+    /// Whether a new record of `entry` at `path` is still of the file that is
+    /// tracked there, with another mode, say.
+    fn stays_tracked(&self, path: &str, entry: &Persist) -> bool {
+        let old = self.entries.get(path);
+        self.tracked.contains(path)
+            && bytes_file(entry).is_some()
+            && old.and_then(bytes_file) == bytes_file(entry)
     }
 
     /// Whether some change is not on disk yet: lines queued, or a rewrite
@@ -817,35 +933,27 @@ impl Journal {
     }
 
     /// Records `entry` at `path` before the entry exists; see
-    /// [`Self::append_ahead`].
+    /// [`Self::append_ahead`]. It is tracked if it is of the file that was
+    /// tracked there.
     pub fn set_ahead(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
-        // A name of a file some record names already is written as a `link`.
-        let verb = if bytes_file(entry).is_some_and(|file| {
-            let own = self
-                .entries
-                .get(path)
-                .is_some_and(|old| bytes_file(old) == Some(file));
-            self.bytes_file_refs(file) > usize::from(own)
-        }) {
-            "link"
-        } else {
-            "set"
+        self.set_ahead_as(path, entry, self.stays_tracked(path, entry))
+    }
+
+    /// The same, for a record that is `tracked`, or not, whatever was there.
+    pub fn set_ahead_as(&mut self, path: &str, entry: &Persist, tracked: bool) -> io::Result<()> {
+        let verb = match tracked {
+            true => "tracked",
+            false => self.verb_for(path, entry),
         };
         self.append_ahead(&record_line(verb, path, entry), |journal| {
-            journal.insert(path, entry);
+            journal.insert(path, entry, tracked);
         })
     }
 
     /// Records the move of `old` (and what is below it) to `new` before the
     /// move is made; see [`Self::append_ahead`].
     pub fn mv_ahead(&mut self, old: &str, new: &str) -> io::Result<()> {
-        self.append_ahead(
-            &format!("mv\t{}\t{}\n", escape(old), escape(new)),
-            |journal| {
-                let replaced = apply_mv(&mut journal.entries, old, new);
-                journal.unref(replaced);
-            },
-        )
+        self.changes_ahead(&[Change::Mv(old.to_owned(), new.to_owned())])
     }
 
     /// Records `changes` before they are made, as one append: a refusal
@@ -887,16 +995,8 @@ impl Journal {
         changes
             .iter()
             .map(|change| match change {
-                Change::Set(path, entry) => {
-                    let linked = bytes_file(entry).is_some_and(|file| {
-                        let own = self
-                            .entries
-                            .get(path)
-                            .is_some_and(|old| bytes_file(old) == Some(file));
-                        self.bytes_file_refs(file) > usize::from(own)
-                    });
-                    record_line(if linked { "link" } else { "set" }, path, entry)
-                }
+                Change::Set(path, entry) => record_line(self.verb_for(path, entry), path, entry),
+                Change::Track(path, entry) => record_line("tracked", path, entry),
                 Change::Mv(old, new) => format!("mv\t{}\t{}\n", escape(old), escape(new)),
             })
             .collect()
@@ -904,9 +1004,10 @@ impl Journal {
 
     fn apply_change(&mut self, change: &Change) {
         match change {
-            Change::Set(path, entry) => self.insert(path, entry),
+            Change::Set(path, entry) => self.insert(path, entry, false),
+            Change::Track(path, entry) => self.insert(path, entry, true),
             Change::Mv(old, new) => {
-                let replaced = apply_mv(&mut self.entries, old, new);
+                let replaced = apply_mv(&mut self.entries, &mut self.tracked, old, new);
                 self.unref(replaced);
             }
         }
@@ -960,33 +1061,37 @@ impl Journal {
     }
 
     pub fn set(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
-        self.insert(path, entry);
-        self.append(&record_line("set", path, entry))
+        let tracked = self.stays_tracked(path, entry);
+        self.insert(path, entry, tracked);
+        let verb = if tracked { "tracked" } else { "set" };
+        self.append(&record_line(verb, path, entry))
     }
 
     /// Records `entry` at `path`, as [`Self::set`] does, with a `link` line
     /// when another record names its bytes file already (a further name of
     /// one file; see the module documentation).
     pub fn record(&mut self, path: &str, entry: &Persist) -> io::Result<()> {
-        let linked = bytes_file(entry).is_some_and(|file| {
-            let own = self
-                .entries
-                .get(path)
-                .is_some_and(|old| bytes_file(old) == Some(file));
-            self.bytes_file_refs(file) > usize::from(own)
-        });
-        let verb = if linked { "link" } else { "set" };
+        let tracked = self.stays_tracked(path, entry);
+        let verb = match tracked {
+            true => "tracked",
+            false => self.verb_for(path, entry),
+        };
         let line = record_line(verb, path, entry);
         if self.ensure_version_for(&line).is_err() {
             // The next change rewrites the index from memory, which holds
             // this one and the header.
             self.broken = true;
         }
-        self.insert(path, entry);
+        self.insert(path, entry, tracked);
         self.append(&line)
     }
 
-    fn insert(&mut self, path: &str, entry: &Persist) {
+    fn insert(&mut self, path: &str, entry: &Persist, tracked: bool) {
+        if tracked {
+            self.tracked.insert(path.to_owned());
+        } else {
+            self.tracked.remove(path);
+        }
         let old = self.entries.insert(path.to_owned(), entry.clone());
         self.unref(old.into_iter().collect());
         if let Some(file) = bytes_file(entry) {
@@ -995,7 +1100,7 @@ impl Journal {
     }
 
     pub fn mv(&mut self, old: &str, new: &str) -> io::Result<()> {
-        let replaced = apply_mv(&mut self.entries, old, new);
+        let replaced = apply_mv(&mut self.entries, &mut self.tracked, old, new);
         self.unref(replaced);
         self.append(&format!("mv\t{}\t{}\n", escape(old), escape(new)))
     }
@@ -1010,13 +1115,13 @@ impl Journal {
 
     /// Removes the path alone, not what is below it.
     pub fn rm(&mut self, path: &str) -> io::Result<()> {
-        let removed = apply_rm(&mut self.entries, path);
+        let removed = apply_rm(&mut self.entries, &mut self.tracked, path);
         self.unref(removed);
         self.append(&format!("rm\t{}\n", escape(path)))
     }
 
     pub fn del(&mut self, path: &str) -> io::Result<()> {
-        let removed = apply_del(&mut self.entries, path);
+        let removed = apply_del(&mut self.entries, &mut self.tracked, path);
         self.unref(removed);
         self.append(&format!("del\t{}\n", escape(path)))
     }
@@ -1025,6 +1130,8 @@ impl Journal {
 /// A change of the index that is written with others as one append.
 pub enum Change {
     Set(String, Persist),
+    /// The same for a record that is tracked.
+    Track(String, Persist),
     Mv(String, String),
 }
 
@@ -1131,6 +1238,8 @@ pub struct Homeless {
 /// outside the mount. Once the caller has stored that key, no later start
 /// gives the entry a path either.
 pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
+    // One that is set aside has moved, so it is not tracked.
+    let mut tracked = BTreeSet::new();
     let tops: std::collections::BTreeSet<String> = entries
         .keys()
         .filter(|path| is_aside(path))
@@ -1153,7 +1262,7 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
                 "an unfinished rename, or a move to lost-* that failed, left an ignored entry \
                  without a path: it is at {target}"
             );
-            apply_mv(entries, top, target);
+            apply_mv(entries, &mut tracked, top, target);
             continue;
         }
         let mut keys = below(entries, top);
@@ -1173,7 +1282,7 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
                 .find(|key| is_free(entries, key))
         };
         if let Some(marked) = &marked {
-            apply_mv(entries, top, marked);
+            apply_mv(entries, &mut tracked, top, marked);
             result.marks.push((top.clone(), marked.clone()));
         }
         result.homeless.extend(keys.into_iter().map(|key| {
@@ -1198,6 +1307,8 @@ pub fn recover_set_aside(entries: &mut BTreeMap<String, Persist>) -> SetAside {
 /// What replaying the index gave.
 pub struct Loaded {
     pub entries: BTreeMap<String, Persist>,
+    /// The paths of those that jj tracks whatever the rules say.
+    pub tracked: BTreeSet<String>,
     /// How many lines were applied.
     pub lines: usize,
     /// Whether the file holds nothing but whole lines that were applied: no
@@ -1284,6 +1395,7 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Loaded {
                 entries: BTreeMap::new(),
+                tracked: BTreeSet::new(),
                 lines: 0,
                 intact: true,
             });
@@ -1293,6 +1405,7 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
     let mut intact = text.is_empty() || text.ends_with('\n');
     let mut lines = 0;
     let mut entries = BTreeMap::new();
+    let mut tracked = BTreeSet::new();
     // Only whole lines count: a last line without its newline is what a short
     // write on a full disk leaves, and read as it stands it could name
     // another path (`del d` of `del d/z.o`). Such a fragment is never
@@ -1308,7 +1421,8 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
         }
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
-            ["set" | "link", path, kind, data] | ["set" | "link", path, kind, data, _] => {
+            [verb @ ("set" | "link" | "tracked"), path, kind, data]
+            | [verb @ ("set" | "link" | "tracked"), path, kind, data, _] => {
                 let perm = match fields.get(4) {
                     Some(perm) => match u16::from_str_radix(perm, 8) {
                         Ok(perm) if perm <= 0o7777 => Some(perm),
@@ -1329,8 +1443,14 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
                         continue;
                     }
                 };
+                let path = unescape(path);
+                if *verb == "tracked" {
+                    tracked.insert(path.clone());
+                } else {
+                    tracked.remove(&path);
+                }
                 entries.insert(
-                    unescape(path),
+                    path,
                     Persist {
                         kind,
                         data: unescape(data),
@@ -1351,13 +1471,13 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
                 }
             },
             ["rm", path] => {
-                apply_rm(&mut entries, &unescape(path));
+                apply_rm(&mut entries, &mut tracked, &unescape(path));
             }
             ["del", path] => {
-                apply_del(&mut entries, &unescape(path));
+                apply_del(&mut entries, &mut tracked, &unescape(path));
             }
             ["mv", old, new] => {
-                apply_mv(&mut entries, &unescape(old), &unescape(new));
+                apply_mv(&mut entries, &mut tracked, &unescape(old), &unescape(new));
             }
             _ => {
                 intact = false;
@@ -1368,6 +1488,7 @@ pub fn load_checked(path: &Path) -> io::Result<Loaded> {
     }
     Ok(Loaded {
         entries,
+        tracked,
         lines,
         intact,
     })
@@ -1448,12 +1569,41 @@ pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
 /// removed. Returns whether the directory is synced, too. If not, a crash of
 /// the machine can bring the old index back; see [`Journal::set_name_synced`].
 pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<bool, NotReplaced> {
+    rewrite_with(path, entries, &BTreeSet::new())
+}
+
+/// The same for an index in which the entries at the paths `tracked` are that.
+pub fn rewrite_with(
+    path: &Path,
+    entries: &BTreeMap<String, Persist>,
+    tracked: &BTreeSet<String>,
+) -> Result<bool, NotReplaced> {
+    write_index(path, entries, tracked, VERSION_WITHOUT_TRACKED).map(|written| written.name_synced)
+}
+
+/// What [`write_index`] has put in place.
+struct Written {
+    /// The version in its header.
+    version: u32,
+    /// See [`rewrite`].
+    name_synced: bool,
+}
+
+/// The same, with a header of `version` at least.
+fn write_index(
+    path: &Path,
+    entries: &BTreeMap<String, Persist>,
+    tracked: &BTreeSet<String>,
+    version: u32,
+) -> Result<Written, NotReplaced> {
     #[cfg(feature = "test-hooks")]
     if FULL_FOR_REWRITES.with(std::cell::Cell::get) {
         return Err(NotReplaced(io::Error::from_raw_os_error(libc::ENOSPC)));
     }
     let temporary = path.with_extension("tmp");
-    let mut text = format!("version\t{VERSION}\n");
+    let has_tracked = tracked.iter().any(|name| entries.contains_key(name));
+    let version = if has_tracked { VERSION } else { version };
+    let mut text = format!("version\t{version}\n");
     let mut seen = std::collections::HashSet::new();
     for (name, entry) in entries {
         // The first record of a bytes file is a `set`, the further names
@@ -1461,6 +1611,11 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<bool,
         let verb = match bytes_file(entry) {
             Some(file) if !seen.insert(file) => "link",
             _ => "set",
+        };
+        let verb = if tracked.contains(name) {
+            "tracked"
+        } else {
+            verb
         };
         text.push_str(&record_line(verb, name, entry));
     }
@@ -1489,9 +1644,15 @@ pub fn rewrite(path: &Path, entries: &BTreeMap<String, Persist>) -> Result<bool,
             "cannot sync {} after replacing the overlay index: {error}",
             directory.display()
         );
-        return Ok(false);
+        return Ok(Written {
+            version,
+            name_synced: false,
+        });
     }
-    Ok(true)
+    Ok(Written {
+        version,
+        name_synced: true,
+    })
 }
 
 #[cfg(test)]
@@ -2020,5 +2181,146 @@ mod tests {
         let path = dir.path().join("index");
         fs::write(&path, "nonsense\nset\tonly\ttwo\nset\ta\tf\t1\n").unwrap();
         assert_eq!(load(&path).unwrap().len(), 1);
+    }
+
+    /// An index from before version 3 marks nothing, and stays one that an
+    /// older jjfsd can read until something is to be marked.
+    #[test]
+    fn the_first_mark_raises_the_version_and_the_last_one_lowers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        for before in ["", "version\t1\n", "version\t2\n"] {
+            let text = format!("{before}set\ta\tf\t1\n");
+            fs::write(&path, &text).unwrap();
+            let loaded = load_checked(&path).unwrap();
+            assert!(loaded.intact && loaded.tracked.is_empty(), "{text:?}");
+            let mut journal = Journal::open_with(&path, loaded.entries, loaded.tracked).unwrap();
+            journal.set("b\tb", &file("2")).unwrap();
+            assert!(fs::read_to_string(&path).unwrap().starts_with(&text));
+
+            journal.set_ahead_as("b\tb", &file("2"), true).unwrap();
+            let marked = fs::read_to_string(&path).unwrap();
+            assert!(marked.starts_with("version\t3\n"), "{marked:?}");
+            let loaded = load_checked(&path).unwrap();
+            assert!(loaded.intact);
+            assert_eq!(loaded.entries, journal.entries);
+            let expected = BTreeSet::from(["b\tb".to_owned()]);
+            assert_eq!(loaded.tracked, expected);
+            // A rewrite keeps it.
+            rewrite_with(&path, &loaded.entries, &loaded.tracked).unwrap();
+            let rewritten = load_checked(&path).unwrap();
+            assert_eq!(rewritten.tracked, expected);
+            assert_eq!(rewritten.entries, journal.entries);
+
+            let mut journal =
+                Journal::open_with(&path, rewritten.entries, rewritten.tracked).unwrap();
+            assert!(!journal.is_newer_than_needed());
+            // Only a record can be tracked.
+            let lone = BTreeSet::from(["none".to_owned()]);
+            let without = Journal::open_with(&path, journal.entries.clone(), lone).unwrap();
+            assert!(without.tracked().is_empty());
+            journal.untrack("b\tb").unwrap();
+            assert!(journal.is_newer_than_needed());
+            assert!(load_checked(&path).unwrap().tracked.is_empty());
+            journal.mark_broken();
+            journal.repair().unwrap();
+            let last = fs::read_to_string(&path).unwrap();
+            assert!(last.starts_with("version\t2\n"), "{last:?}");
+            assert!(!last.contains("tracked"), "{last:?}");
+        }
+    }
+
+    /// Without the header, an older jjfsd would drop the mark and hide the
+    /// change.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_mark_that_cannot_be_written_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+        journal.set("a", &file("1")).unwrap();
+        fill_disk_for_rewrites(true);
+        let error = journal.set_ahead_as("a", &file("1"), true).unwrap_err();
+        fill_disk_for_rewrites(false);
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC), "{error}");
+        assert!(journal.tracked().is_empty());
+        assert!(!fs::read_to_string(&path).unwrap().contains("tracked"));
+        journal.set_ahead_as("a", &file("1"), true).unwrap();
+        assert_eq!(load_checked(&path).unwrap().tracked.len(), 1);
+    }
+
+    /// Whatever takes the record from its path, or gives the path to another
+    /// file, ends the mark, in memory as in a replay. Only a line about the
+    /// same file, for its mode, keeps it.
+    #[test]
+    fn a_mark_ends_with_its_record() {
+        type Step = fn(&mut Journal) -> io::Result<()>;
+        let with_mode = || Persist {
+            perm: Some(0o600),
+            ..file("1")
+        };
+        let mode: [Step; 3] = [
+            |journal| journal.set_ahead("d/a", &file("1")),
+            |journal| journal.set("d/a", &file("1")),
+            |journal| journal.record("d/a", &file("1")),
+        ];
+        let moved = |from: &str, to: &str| Change::Mv(from.to_owned(), to.to_owned());
+        let over = [moved("s", "d/a")];
+        let other: [Step; 14] = [
+            |journal| journal.rm("d/a"),
+            |journal| journal.del("d/a"),
+            |journal| journal.del("d"),
+            |journal| journal.mv("s", "d/a"),
+            |journal| journal.mv("d/a", "x"),
+            |journal| journal.mv("d", "x"),
+            |journal| journal.mv("t", "d"),
+            |journal| {
+                journal
+                    .mv("d/a", "d/b")
+                    .and_then(|()| journal.mv("d/b", "d/a"))
+            },
+            |journal| journal.mv("d", "e").and_then(|()| journal.mv("e", "d")),
+            |journal| journal.set_ahead("d/a", &file("2")),
+            |journal| journal.set("d/a", &file("2")),
+            |journal| journal.record("d/a", &file("2")),
+            |journal| journal.set_ahead_as("d/a", &file("1"), false),
+            |journal| journal.untrack("d/a"),
+        ];
+        let start = || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("index");
+            let mut journal = Journal::open(&path, BTreeMap::new()).unwrap();
+            for (name, data) in [("s", "2"), ("t/a", "3"), ("d/ab", "4")] {
+                journal.set(name, &file(data)).unwrap();
+            }
+            journal.set_ahead_as("d/a", &with_mode(), true).unwrap();
+            assert_eq!(journal.tracked().len(), 1);
+            (dir, path, journal)
+        };
+        let check = |path: &Path, journal: &Journal, stays: bool, what: String| {
+            let loaded = load_checked(path).unwrap();
+            assert!(loaded.intact, "{what}");
+            assert_eq!(loaded.entries, journal.entries, "{what}");
+            assert_eq!(&loaded.tracked, journal.tracked(), "{what}");
+            assert_eq!(loaded.tracked.contains("d/a"), stays, "{what}");
+        };
+        for (number, step) in mode.into_iter().enumerate() {
+            let (_dir, path, mut journal) = start();
+            step(&mut journal).unwrap();
+            check(&path, &journal, true, format!("mode {number}"));
+        }
+        for (number, step) in other.into_iter().enumerate() {
+            let (_dir, path, mut journal) = start();
+            step(&mut journal).unwrap();
+            check(&path, &journal, false, format!("other {number}"));
+        }
+        for queued in [false, true] {
+            let (_dir, path, mut journal) = start();
+            match queued {
+                true => journal.changes_queued(&over).unwrap(),
+                false => journal.changes_ahead(&over).unwrap(),
+            }
+            check(&path, &journal, false, format!("queued {queued}"));
+        }
     }
 }

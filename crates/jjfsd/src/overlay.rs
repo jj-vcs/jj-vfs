@@ -108,10 +108,13 @@ use crate::cas::FileId;
 use crate::cas::PageTokens;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
+use crate::classify::Arrival;
 use crate::classify::ClaimedBytes;
 use crate::classify::Classifier;
+use crate::classify::Listings;
 use crate::classify::RenamedEntry;
 use crate::classify::Taken;
+use crate::classify::Verdict;
 use crate::content::HoldSlots;
 use crate::control::DirtySignal;
 use crate::manifest;
@@ -1078,6 +1081,9 @@ fn load_overlay(
     let loaded = overlay_index::load_checked(index_path)?;
     let (lines, intact) = (loaded.lines, loaded.intact);
     let mut entries = loaded.entries;
+    let tracked = loaded.tracked.into_iter();
+    let tracked = tracked.filter_map(|path| Some((entries.get(&path)?.clone(), path)));
+    let tracked: Vec<(Persist, String)> = tracked.collect();
     let (dropped, set_aside) = settle(&mut entries, data_dir)?;
     let recovered = set_aside.any;
     for homeless in &set_aside.homeless {
@@ -1100,7 +1106,11 @@ fn load_overlay(
     // line may be appended to it until it is rewritten from memory.
     let mut stale = false;
     let mut name_synced = true;
-    let rewritten = needed.then(|| overlay_index::rewrite(index_path, &entries));
+    // Not at a path that has another record by now, or none.
+    let tracked = tracked.into_iter();
+    let tracked = tracked.filter(|(entry, path)| entries.get(path) == Some(entry));
+    let tracked: BTreeSet<String> = tracked.map(|(_, path)| path).collect();
+    let rewritten = needed.then(|| overlay_index::rewrite_with(index_path, &entries, &tracked));
     if let Some(Ok(synced)) = rewritten {
         name_synced = synced;
     } else if let Some(Err(error)) = rewritten {
@@ -1128,6 +1138,7 @@ fn load_overlay(
     }
     Ok(Restored {
         entries,
+        tracked,
         stale,
         name_synced,
     })
@@ -1231,6 +1242,8 @@ pub(crate) fn forecast_overlay(data_dir: &Path, index_path: &Path) -> io::Result
 /// What [`load_overlay`] found.
 struct Restored {
     entries: std::collections::BTreeMap<String, Persist>,
+    /// The paths of those that jj tracks whatever the rules say.
+    tracked: BTreeSet<String>,
     /// The index on disk does not hold `entries`, and could not be rewritten.
     stale: bool,
     /// See [`Journal::set_name_synced`].
@@ -1421,12 +1434,13 @@ impl Overlay {
     }
 
     /// Makes the rename `entry` in the index and the classifier (see
-    /// [`crate::classify::Classifier::rename`]), and for what comes back only
-    /// when its directory is listed.
+    /// [`crate::classify::Classifier::rename_as`]), and for what comes back
+    /// only when its directory is listed.
     pub(crate) fn note_renamed(&self, entry: &RenamedEntry) -> std::io::Result<()> {
         let _busy = self.index_busy();
         self.clear_paths();
-        let (old, new) = self.classifier.rename(entry)?;
+        let tracked = self.tracked_after(&[entry]);
+        let (old, new) = self.classifier.rename_as(entry, &tracked)?;
         if entry.is_dir {
             self.rekey_restored(&old, &new);
         }
@@ -1434,7 +1448,7 @@ impl Overlay {
     }
 
     /// The same for an exchange (see
-    /// [`crate::classify::Classifier::exchange`]).
+    /// [`crate::classify::Classifier::exchange_as`]).
     pub(crate) fn note_exchanged(
         &self,
         one: &RenamedEntry,
@@ -1443,7 +1457,8 @@ impl Overlay {
         /// No path in the mount.
         const ASIDE: &str = "\0";
         let _busy = self.index_busy();
-        let (old, new) = self.classifier.exchange(one, other)?;
+        let tracked = self.tracked_after(&[one, other]);
+        let (old, new) = self.classifier.exchange_as(one, other, &tracked)?;
         if one.is_dir || other.is_dir {
             self.rekey_restored(&old, ASIDE);
             self.rekey_restored(&new, &old);
@@ -2182,6 +2197,73 @@ impl Overlay {
         listings.get(tree_id).cloned()
     }
 
+    /// Records the change of the tracked file at `path`, the entry `name` of
+    /// `dir`; see [`Classifier::record_change_as`]. Waits for nothing.
+    pub(crate) fn record_change(
+        &self,
+        (path, dir, name): (&str, INodeNo, &str),
+        entry: &Persist,
+        ino: INodeNo,
+    ) -> io::Result<()> {
+        let tracked = self.is_marked_with(path, Some((dir, name)));
+        self.classifier.record_change_as(path, entry, ino, tracked)
+    }
+
+    /// The same for a symlink.
+    pub(crate) fn record_changed_link(
+        &self,
+        (path, dir, name): (&str, INodeNo, &str),
+        entry: &Persist,
+        ino: INodeNo,
+    ) -> io::Result<()> {
+        let tracked = self.is_marked_with(path, Some((dir, name)));
+        self.classifier
+            .record_changed_link_as(path, entry, ino, tracked)
+    }
+
+    /// Whether the record of a change at `path` must say that jj tracks it (see
+    /// [`Classifier::keep_tracked`]), by the trees that `listing` knows; `None`
+    /// if that is not enough to tell. Only a path that the rules at `place`,
+    /// its directory and name, ignore or may ignore needs that: the walk after
+    /// a change of the rules sees to the others.
+    pub(crate) fn needs_mark(
+        &self,
+        path: &str,
+        place: Option<(INodeNo, &str)>,
+        listing: Listings<'_>,
+    ) -> Option<bool> {
+        let is_free = |(dir, name): (INodeNo, &str)| {
+            let verdict = self.classifier.verdict(dir, name, false, &|_, _| None);
+            verdict == Verdict::NotIgnored
+        };
+        if !self.classifier.may_have_come_along(path) || place.is_some_and(is_free) {
+            return Some(false);
+        }
+        self.classifier.came_with_a_reported_tree(path, listing)
+    }
+
+    /// The same, by what is here. In doubt there is no mark: it would outlive
+    /// the doubt, and could turn an ignored file into a change. The next walk
+    /// knows. A kill before that leaves the file in place, but it counts as
+    /// ignored.
+    fn is_marked_with(&self, path: &str, place: Option<(INodeNo, &str)>) -> bool {
+        let listing = |_: &str, tree_id: &TreeId| self.kept_listing(tree_id);
+        self.needs_mark(path, place, &listing) == Some(true)
+    }
+
+    /// The paths of changes that need such a mark once `moves` are made. The
+    /// marks there are now end with them.
+    fn tracked_after(&self, moves: &[&RenamedEntry]) -> Vec<String> {
+        let arrivals = self.classifier.arrivals(moves).into_iter();
+        let needs_mark = |arrival: &Arrival| {
+            let place = arrival.place.as_ref();
+            let place = place.and_then(|(dir, name)| Some((*dir, name.to_str()?)));
+            self.is_marked_with(&arrival.path, place)
+        };
+        let arrivals = arrivals.filter(needs_mark);
+        arrivals.map(|arrival| arrival.path).collect()
+    }
+
     /// Keeps the whole `listing` of the tree `tree_id`.
     pub fn keep_listing(&self, tree_id: &TreeId, listing: TreeListing) -> Arc<TreeListing> {
         let listing = Arc::new(listing);
@@ -2362,11 +2444,12 @@ impl Overlay {
         let index_path = ignored_dir.join("index");
         let Restored {
             entries,
+            tracked,
             stale,
             name_synced,
         } = load_overlay(state_dir, &data_dir, &index_path, &mut lost)?;
         let classifier = Arc::new(Classifier::new());
-        let mut journal = Journal::open(&index_path, entries.clone())?;
+        let mut journal = Journal::open_with(&index_path, entries.clone(), tracked)?;
         journal.set_name_synced(name_synced);
         if stale {
             journal.mark_broken();

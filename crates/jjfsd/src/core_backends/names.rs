@@ -329,7 +329,9 @@ impl DirectoryBinding {
         let recorded = if new.ignored {
             classifier.record_new(self.ino().into(), &name.to_owned(), &entry)
         } else {
-            classifier.record_change(&new.before.path(), &entry, ino)
+            let path = new.before.path();
+            let place = (&*path, self.ino().into(), new.before.text);
+            overlay.record_change(place, &entry, ino)
         };
         recorded.map_err(|error| index_error(&error))?;
         overlay.test_point("create:recorded");
@@ -372,7 +374,9 @@ impl DirectoryBinding {
         let recorded = if new.ignored {
             classifier.record_new(self.ino().into(), &name.to_owned(), &entry)
         } else {
-            classifier.record_changed_link(&new.before.path(), &entry, new.ino())
+            let path = new.before.path();
+            let place = (&*path, self.ino().into(), new.before.text);
+            new.overlay.record_changed_link(place, &entry, new.ino())
         };
         recorded.map_err(|error| index_error(&error))?;
         new.overlay.test_point("symlink:recorded");

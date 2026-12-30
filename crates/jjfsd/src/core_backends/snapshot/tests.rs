@@ -49,6 +49,7 @@ use crate::nodes::Nodes as _;
 use crate::settings::Settings;
 
 mod renamed;
+mod tracked;
 
 /// A workspace with the files `a` and `dir/b`, and its state directory.
 pub(in super::super) struct Files {

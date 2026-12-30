@@ -756,3 +756,11 @@ The switch has two gates:
 There is no waiting period between the two changes. To go back, deploy an older
 commit or revert both. That is safe only because of the first gate. Benchmarks
 compare the two implementations by commit.
+
+One state does not go back. If a file is edited at an ignored path to which it
+came with a renamed directory, the overlay index gets format version 3, because
+it has to say that jj tracks the file there. A jjfsd from before version 3 then
+does not start: it says that the overlay index is of a newer format version, and
+changes nothing. Otherwise it would hide the edit. Let jj-daemon snapshot and
+check out with the newer jjfsd first. The index is back at version 2 after the
+next snapshot, and an older jjfsd starts on it.

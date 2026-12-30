@@ -59,6 +59,11 @@ const EXCLUDES: [&str; 5] = ["", "*.o\n", "t/\n", "*.env\n", "*.o\n*.env\n"];
 /// Hard links the link steps made, so a run shows it tested some.
 static LINKS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether this is the run on core_vfs, as a module of `on_core`. After a
+/// restart it still knows which edits at ignored paths jj tracks. The other
+/// jjfsd serves such an edit, where it does, as an ignored file.
+const KEEPS_TRACKED: bool = matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"on_core");
+
 const RULES: [&str; 4] = ["", "*.o\n", "t/\n", "*.env\n*.o\n"];
 const DIRS: [&str; 4] = ["src", "src2", "t", "u"];
 const NAMES: [&str; 3] = ["lib.rs", "y.o", "z.txt"];
@@ -121,6 +126,10 @@ struct Model {
     /// Paths a snapshot reported since the last checkout, which stay tracked:
     /// `None` for a file, the files of the tree for a whole subtree.
     reported: BTreeMap<String, Option<Vec<String>>>,
+    /// Paths of edits that a restart must know as tracked: the file came there
+    /// with a directory that a snapshot reported, and the rules ignore the
+    /// path. Always empty without [`KEEPS_TRACKED`].
+    tracked: BTreeSet<String>,
     version: u32,
     log: Vec<String>,
     /// The excludes in force, and the generator that changes them; none in
@@ -499,7 +508,10 @@ impl Model {
                     .push(format!("write {path} {}", String::from_utf8_lossy(&bytes)));
                 self.mount().write(&path, &bytes);
                 let class = match self.files[&path].1 {
-                    Class::Clean | Class::Kept => Class::Dirty,
+                    Class::Clean | Class::Kept => {
+                        self.note_tracked_edit(&path);
+                        Class::Dirty
+                    }
                     other => other,
                 };
                 for other in self.linked_with(&path) {
@@ -612,6 +624,17 @@ impl Model {
             dir = parent_of(dir);
         }
         false
+    }
+
+    /// The file at `path` is a change. A restart must know that jj tracks it,
+    /// if the rules alone would say that it is ignored.
+    fn note_tracked_edit(&mut self, path: &str) {
+        if KEEPS_TRACKED
+            && self.came_with_reported_tree(path)
+            && self.ignored(path, false) != Some(false)
+        {
+            self.tracked.insert(path.to_owned());
+        }
     }
 
     fn rename_dir(&mut self) {
@@ -740,6 +763,18 @@ impl Model {
                 *class = Class::Overlay;
             }
         }
+        // The walk also sees the edits that a later rule ignores.
+        let edited: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(path, (_, class))| {
+                *class == Class::Dirty && matches_rules(&rules, path, false)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in edited {
+            self.note_tracked_edit(&path);
+        }
         // A directory that no rule ignores any more keeps its record while
         // ignored files are below it.
         let files = &self.files;
@@ -794,6 +829,9 @@ impl Model {
                 ChangedEntryKind::Symlink { .. } => self.fail("unexpected symlink entry"),
             }
         }
+        let files = &self.files;
+        self.tracked
+            .retain(|path| matches!(files.get(path), Some((_, Class::Dirty))));
         for (path, (bytes, class)) in &self.files {
             let got = flat.get(path);
             match class {
@@ -923,6 +961,7 @@ impl Model {
         self.base_id = id;
         self.doubt = true;
         self.reported.clear();
+        self.tracked.clear();
     }
 
     fn restart(&mut self) {
@@ -999,7 +1038,9 @@ impl Model {
                 // record until a checkout retires it, so a restart before
                 // that brings it back in place: as an overlay entry, or as a
                 // change to the file the tree tracks now.
-                let class = if tracked {
+                // Or, if it only counts as a change because jj tracks the path,
+                // as that change.
+                let class = if tracked || self.tracked.contains(&path) {
                     Class::Dirty
                 } else {
                     Class::Overlay
@@ -1052,6 +1093,12 @@ impl Model {
             }
         }
         self.reported.clear();
+        let files = &self.files;
+        self.tracked
+            .retain(|path| matches!(files.get(path), Some((_, Class::Dirty))));
+        for path in &self.tracked {
+            self.reported.insert(path.clone(), None);
+        }
         let odirs = std::mem::take(&mut self.odirs);
         self.odirs = odirs.into_iter().filter(|(d, _)| self.exists(d)).collect();
         self.doubt = false;
@@ -1189,6 +1236,7 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
         doubt: false,
         trees: BTreeMap::new(),
         reported: BTreeMap::new(),
+        tracked: BTreeSet::new(),
         version: 0,
         log: Vec::new(),
         excludes: String::new(),
@@ -1330,7 +1378,8 @@ fixed_seeds! {
 
 /// Seeds of the run with hard links that once failed: a refused rename (or
 /// exchange, or a directory rename) of a linked name lost the target, or
-/// carried a linked name onto a visible path.
+/// carried a linked name onto a visible path. The last one makes no link: after
+/// a restart, an edit in a moved directory that the rules ignore was no change.
 macro_rules! fixed_link_seeds {
     ($($name:ident: $seed:expr,)*) => {
         $(
@@ -1347,4 +1396,5 @@ fixed_link_seeds! {
     seed_17025443_refused_rename_kept_the_target: 17025443,
     seed_17036586_refused_rename_kept_the_target: 17036586,
     seed_17038837_refused_rename_kept_the_target: 17038837,
+    seed_4066_edit_in_a_moved_directory_is_still_a_change: 4066,
 }

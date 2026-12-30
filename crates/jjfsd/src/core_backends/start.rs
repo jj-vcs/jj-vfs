@@ -28,6 +28,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
@@ -134,6 +135,9 @@ struct Judge<'a> {
     /// How many names each file of bytes still has. The last one keeps it, also
     /// if the tree has something there.
     names: RefCell<HashMap<String, usize>>,
+    /// The paths among them that jj tracks although the tree may lack them,
+    /// and all directories above those.
+    tracked: HashSet<String>,
     /// Whether the excludes could be parsed.
     excludes_are_known: bool,
     /// Whether nothing has changed yet in this run.
@@ -179,8 +183,17 @@ impl Workspace {
                 for entry in records.values().filter(|entry| is_file(entry)) {
                     *names.entry(entry.data.clone()).or_default() += 1;
                 }
+                let mut tracked = HashSet::new();
+                for path in classifier.reported_records() {
+                    let above = path
+                        .match_indices('/')
+                        .map(|(end, _)| path[..end].to_owned());
+                    tracked.extend(above);
+                    tracked.insert(path);
+                }
                 let judge = Judge {
                     overlay,
+                    tracked,
                     source: &source,
                     deadline,
                     records,
@@ -301,7 +314,7 @@ impl Judge<'_> {
                     // What is below it, if anything, goes to `lost-*`.
                     continue;
                 }
-                None if rules.is_none() => continue,
+                None if rules.is_none() && !self.tracked.contains(&path) => continue,
                 None if !is_dir => match own.and_then(|entry| self.found(entry)) {
                     Some(found) => return Ok(Some(found)),
                     None => continue,

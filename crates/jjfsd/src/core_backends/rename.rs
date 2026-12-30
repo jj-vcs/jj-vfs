@@ -52,6 +52,7 @@ use core_vfs::core_vfs::types::InodeId;
 use core_vfs::core_vfs::types::RenameFlags;
 use core_vfs_reimpl::types::INodeNo;
 
+use super::answers::settle_doubt;
 use super::directory::DirectoryBinding;
 use super::directory::DirectoryState;
 use super::inode_states::InodeStates;
@@ -269,6 +270,9 @@ impl DirectoryBinding {
             let _target = WithoutRules::of(&overlay, to.0, &to.1);
             target_dir.is_ignored(to.0, &states, &overlay, &new, is_dir)?
         };
+        if !is_dir && !stays {
+            settle_doubt(&states, &overlay, &new.path(), (to.0, new.text))?;
+        }
         let node = states.node(moved).ok_or_else(|| errno(libc::ENOENT))?;
         if to.1 == GITIGNORE_NAME
             && let Node::File(file) = &node
@@ -388,6 +392,9 @@ impl DirectoryBinding {
                     .map(|(dir, name)| WithoutRules::of(overlay, *dir, name));
                 dirs[there].is_ignored(dir, states, overlay, before, is_dir)?
             };
+            if !is_dir && !stay[at] {
+                settle_doubt(states, overlay, &paths[there], (dir, before.text))?;
+            }
         }
         // Without a record for one of them, a crash would show the other one
         // twice or not at all.

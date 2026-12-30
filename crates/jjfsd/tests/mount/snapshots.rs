@@ -337,6 +337,39 @@ fn what_is_not_ignored_any_more_is_still_there_after_a_kill() {
     stop_with(Left::Unchecked, &place, &mut command(&place, &server), ours);
 }
 
+/// A directory of the tree gets an ignored name, and jj hears of it. It tracks
+/// the files in it from then on, so an edit of one is a change. The kill comes
+/// before any snapshot has taken that, and again after one has.
+#[test]
+fn an_edit_of_a_tracked_file_at_an_ignored_path_is_still_a_change_after_a_kill() {
+    if !can_mount() {
+        return;
+    }
+    let tree = Tree::new()
+        .file(".gitignore", "*.env\n")
+        .file("src/deep/lib.rs", "lib");
+    let mut server = Server::new(&tree);
+    let place = Place::new();
+    let at = |name: &str| place.mount().join(name);
+    let mut ours = start(&place, &server);
+    let mut session = attached(&mut server);
+    fs::rename(at("src"), at("g.env")).unwrap();
+    snapshot(&server, &mut session).unwrap();
+    fs::write(at("g.env/deep/lib.rs"), "edited").unwrap();
+    fs::write(at("g.env/new"), "new").unwrap();
+    for _ in 0..2 {
+        kill(ours);
+        ours = start(&place, &server);
+        session = attached(&mut server);
+        assert_eq!(fs::read(at("g.env/deep/lib.rs")).unwrap(), b"edited");
+        assert_eq!(fs::read(at("g.env/new")).unwrap(), b"new");
+        let entries = snapshot(&server, &mut session).unwrap().entries;
+        let paths: Vec<&str> = entries.iter().map(|entry| &*entry.repo_path).collect();
+        assert_eq!(paths, ["g.env/deep/lib.rs"]);
+    }
+    stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
+}
+
 /// After a restart a name of the tree is a file again that was a directory,
 /// with an ignored file in it. That file goes to `lost-*`, and nothing fails:
 /// not the first snapshot, not one after it, and not a checkout.

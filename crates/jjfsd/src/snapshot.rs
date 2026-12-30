@@ -363,25 +363,12 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
         }
     }
 
-    /// Whether a subtree a snapshot reported above `path` holds a file there:
-    /// tracked content that moved with its directory, which stock jj keeps
-    /// tracked (an edit of it is a modification) whatever the rules say now.
-    /// A name that is new in the directory is not in that tree.
-    fn came_with_a_reported_tree(&self, overlay: &Overlay, path: &str) -> bool {
+    /// See [`Classifier::came_with_a_reported_tree`].
+    fn came_with_a_reported_tree(&self, overlay: &Overlay, path: &str) -> Option<bool> {
         let listing = |at: &str, tree: &TreeId| self.nodes.listing(at, tree);
         overlay
             .classifier()
-            .reported_trees_above(path)
-            .iter()
-            .any(|(prefix, tree_id)| {
-                crate::classify::tree_tracks(
-                    &listing,
-                    tree_id,
-                    prefix,
-                    &path[prefix.len() + 1..],
-                    false,
-                ) != Some(false)
-            })
+            .came_with_a_reported_tree(path, &listing)
     }
 
     /// Moves the file or symlink `child`, the entry `name` of `parent` at
@@ -438,12 +425,25 @@ impl<'o, N: Nodes> Walk<'_, 'o, N> {
             || classifier.is_ignored_node(child)
             // A held file's class changes only at its last release.
             || classifier.is_held(child)
-            || classifier.was_reported_as_file(path)
-            || self.came_with_a_reported_tree(overlay, path)
+        {
+            return Ok(false);
+        }
+        let came_along = self.came_with_a_reported_tree(overlay, path);
+        // In doubt it stays a change, but a mark would outlive the doubt.
+        let needs_mark = came_along == Some(true) && dirty && classifier.lacks_mark(path);
+        // Asked for no more than it takes: each can have to fetch something.
+        if !needs_mark && (came_along != Some(false) || classifier.was_reported_as_file(path))
             || classifier.verdict(parent, utf8, false, &|id, at| self.nodes.rule_file(id, at))
                 != crate::classify::Verdict::Ignored
             || tracks(&*self.nodes, overlay, path) != Some(false)
         {
+            return Ok(false);
+        }
+        if needs_mark {
+            // Only that keeps it a change, which a restart has to know.
+            if let Err(error) = classifier.keep_tracked(path) {
+                tracing::warn!("{path} may count as ignored after a restart: {error}");
+            }
             return Ok(false);
         }
         // Without its committed content, which a walk may not be allowed to
@@ -888,6 +888,7 @@ fn note_reported(overlay: &Overlay, entries: &[ChangedEntry], generation: u64) {
             .classifier()
             .note_reported(&entry.repo_path, generation, subtree, deleted);
     }
+    overlay.classifier().all_reported(generation);
 }
 
 /// The changes a stop finds in the store.

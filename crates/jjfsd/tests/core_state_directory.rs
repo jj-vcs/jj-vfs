@@ -30,6 +30,8 @@ mod recorded;
 mod rename;
 #[path = "core_state_directory/rules.rs"]
 mod rules;
+#[path = "core_state_directory/set_aside.rs"]
+mod set_aside;
 mod write_support;
 mod write_support_dirs;
 
@@ -67,6 +69,7 @@ use jjfsd::overlay::Overlay;
 use jjfsd::settings::Settings;
 use rename::Side;
 use rename::as_recorded;
+use rename::both_as_recorded;
 use rename::shown_and_lost;
 use tempfile::TempDir;
 use write_support::owner;
@@ -305,6 +308,34 @@ fn lost(state: &Path) -> Vec<Vec<u8>> {
     found
 }
 
+/// The files that were set aside, with their paths, in which `lost-N` stands
+/// for the `lost-*` directory, as that has a time in its name.
+fn lost_named(state: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, name: &str, found: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{name}/{}", entry.file_name().to_str().unwrap());
+            if entry.path().is_dir() {
+                walk(&entry.path(), &name, found);
+            } else {
+                found.push((name, fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let mut dirs: Vec<_> = fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("lost-"))
+        .collect();
+    dirs.sort();
+    let mut found = Vec::new();
+    for (number, dir) in dirs.iter().enumerate() {
+        walk(&state.join(dir), &format!("lost-{number}"), &mut found);
+    }
+    found.sort();
+    found
+}
+
 /// The store, the tree that was shown, and the state directory.
 type Left = (Arc<FakeCas>, TreeId, TempDir);
 type Leave = fn() -> Left;
@@ -365,7 +396,8 @@ fn make_ignored_files(side: &dyn Side) {
 }
 
 /// Shows the same as the default jjfsd on a copy of the state directory, and
-/// leaves it so that the default one still does.
+/// leaves it so that the default one still does. What is set aside has to be
+/// in the [`set_aside::recording`] of the test, if there is one.
 fn same_in_both(cas: &Arc<FakeCas>, root: &TreeId, state: &Path) -> Shown {
     same_in_both_but(cas, root, state, |_| ())
 }
@@ -383,12 +415,14 @@ fn same_in_both_but(
     let dir = copy(state);
     let untouched = copy(dir.path());
     let (shown, set_aside) = shown_by_ours(cas, root, dir.path());
+    let named = lost_named(dir.path());
 
     let legacy = Mount::over(cas.clone(), root.clone(), untouched);
     let mut expected = shown.clone();
     differ(&mut expected);
     assert_eq!(expected, show_legacy(&legacy));
     assert_eq!(set_aside, lost(legacy.env.state_dir.path()));
+    set_aside::note(&named, &lost_named(legacy.env.state_dir.path()));
     let after = Mount::over(cas.clone(), root.clone(), dir);
     assert_eq!(show_legacy(&after), expected);
     shown
@@ -430,6 +464,8 @@ fn what_the_default_jjfsd_left_is_served() {
 /// The tree has some of the names now, and lacks directories that it had.
 #[test]
 fn what_was_left_on_another_tree_is_served_or_set_aside_as_before() {
+    let _recording =
+        set_aside::recording("what_was_left_on_another_tree_is_served_or_set_aside_as_before");
     for (cas, _, state) in left() {
         let bytes = |content: &[u8]| cas.insert_file(content);
         let debug = cas.insert_tree(vec![file("app.o", bytes(b"committed"))]);
@@ -452,16 +488,21 @@ fn what_was_left_on_another_tree_is_served_or_set_aside_as_before() {
         assert_eq!(shown["target/top.o"].3, b"was one of three");
         assert_eq!(shown["target/debug/top-again.o"].2, 2);
 
-        let state = copy(state.path());
-        drop(Target::start(&cas, &root, state.path()).show());
-        let set_aside = lost(state.path());
+        let ours = copy(state.path());
+        drop(Target::start(&cas, &root, ours.path()).show());
+        let set_aside = lost(ours.path());
         assert!(set_aside.contains(&b"#!/bin/sh".to_vec()), "{set_aside:?}");
+        let legacy = Mount::over(cas.clone(), root.clone(), copy(state.path()));
+        show_legacy(&legacy);
         // Of a symlink the origins are kept, which name the run.
-        let bytes: Vec<_> = set_aside
-            .into_iter()
-            .filter(|bytes| !bytes.contains(&b'\t'))
-            .collect();
-        as_recorded("left-on-another-tree", &shown_and_lost(&shown, &bytes));
+        let [default, ours] = [lost(legacy.env.state_dir.path()), set_aside].map(|found| {
+            let bytes: Vec<_> = found
+                .into_iter()
+                .filter(|bytes| !bytes.contains(&b'\t'))
+                .collect();
+            shown_and_lost(&shown, &bytes)
+        });
+        both_as_recorded("left-on-another-tree", &[default, ours]);
     }
 }
 
@@ -497,6 +538,7 @@ fn what_was_left_is_announced_and_an_edit_takes_a_generation() {
 /// What the index does not say any more goes to `lost-*`, in both.
 #[test]
 fn a_cut_index_shows_the_same_in_both() {
+    let _recording = set_aside::recording("a_cut_index_shows_the_same_in_both");
     for (cas, root, state) in left() {
         let index = state.path().join("overlay/index");
         let whole = fs::read(&index).unwrap();
@@ -720,6 +762,8 @@ fn an_edit_is_there_after_a_crash_in_both() {
 /// answered yet: the file has all its old bytes, or all that the change keeps.
 #[test]
 fn a_crash_in_the_middle_of_a_first_change_leaves_a_whole_file() {
+    let _recording =
+        set_aside::recording("a_crash_in_the_middle_of_a_first_change_leaves_a_whole_file");
     type Change = fn(&Target);
     let changes: [(Change, &[u8]); 4] = [
         (|target| target.write("a.txt", 0, b"X"), b"alpha"),
@@ -762,6 +806,7 @@ fn a_crash_in_the_middle_of_a_first_change_leaves_a_whole_file() {
 /// file of the panic whole.
 #[test]
 fn a_panic_in_a_change_loses_nothing_after_a_restart() {
+    let _recording = set_aside::recording("a_panic_in_a_change_loses_nothing_after_a_restart");
     type Change = fn(&Target);
     let changes: [(Change, &[u8]); 3] = [
         (|target| target.write("a.txt", 0, b"X"), b"alpha"),
@@ -898,6 +943,8 @@ fn a_new_file_is_there_after_a_crash_in_both() {
 /// with an edit that went with it. Everything else stays gone.
 #[test]
 fn a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it() {
+    let _recording =
+        set_aside::recording("a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it");
     for (cas, root, state) in left() {
         let target = Target::start(&cas, &root, state.path());
         target.create("new.txt", b"new");
@@ -931,6 +978,7 @@ fn a_deleted_file_stays_gone_after_a_crash_unless_the_tree_has_it() {
 /// Its path may be another file's by now, whose record it must not replace.
 #[test]
 fn a_file_without_a_name_changes_no_record() {
+    let _recording = set_aside::recording("a_file_without_a_name_changes_no_record");
     let (cas, root) = fixture_with_rules("*.o\n");
     for path in ["a.txt", "new.txt", "new.o"] {
         let state = tempfile::tempdir().unwrap();
@@ -1085,6 +1133,7 @@ fn a_name_that_cannot_be_recorded_does_not_change() {
 /// change or as after it.
 #[test]
 fn a_change_of_a_name_that_ends_early_happens_or_not() {
+    let _recording = set_aside::recording("a_change_of_a_name_that_ends_early_happens_or_not");
     // With the step from which on the name has changed here, and after a
     // restart.
     const CREATE: [&str; 4] = [
@@ -1364,6 +1413,8 @@ fn the_times_of_a_directory_tell_of_its_names() {
 /// refuses it. By then the path may be another file's.
 #[test]
 fn a_deletion_that_was_not_recorded_does_not_take_a_later_file() {
+    let _recording =
+        set_aside::recording("a_deletion_that_was_not_recorded_does_not_take_a_later_file");
     let (cas, root) = fixture_with_rules("*.o\n");
     for path in ["new.o", "new.txt", "a.txt"] {
         let state = tempfile::tempdir().unwrap();
@@ -1672,6 +1723,8 @@ fn a_new_symlink_is_there_after_a_crash_in_both() {
 /// After a crash the tree has the name, and only the target is kept.
 #[test]
 fn a_symlink_in_place_of_a_tracked_name_is_set_aside_after_a_crash() {
+    let _recording =
+        set_aside::recording("a_symlink_in_place_of_a_tracked_name_is_set_aside_after_a_crash");
     let (cas, root) = fixture_with_rules("*.o\n");
     let state = tempfile::tempdir().unwrap();
     let target = Target::start(&cas, &root, state.path());
@@ -1997,6 +2050,7 @@ fn the_bytes_stay_as_long_as_the_removal_cannot_be_recorded() {
 
 #[test]
 fn a_kill_while_bytes_are_deleted_loses_nothing() {
+    let _recording = set_aside::recording("a_kill_while_bytes_are_deleted_loses_nothing");
     let (cas, root) = fixture_with_rules("*.o\n");
     for path in REMOVED {
         for step in ["bytes:left", "bytes:recorded"] {
@@ -2194,6 +2248,7 @@ fn bytes_that_nobody_knows_are_set_aside() {
 /// What the kernel sends late, as for a file that was mapped.
 #[test]
 fn a_change_after_the_last_close_brings_no_name_back() {
+    let _recording = set_aside::recording("a_change_after_the_last_close_brings_no_name_back");
     let (cas, root) = fixture_with_rules("*.o\n");
     for path in REMOVED {
         let state = tempfile::tempdir().unwrap();

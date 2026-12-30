@@ -1,0 +1,4 @@
+[lost-0/overlay/<run>-3="one.o"]
+[lost-0/overlay/<run>-3="one.o"]
+[lost-0/overlay/<run>-3="one.o", lost-0/overlay/<run>-5="new.txt"]
+[lost-0/overlay/<run>-3="one.o", lost-0/overlay/<run>-5="new.txt"]

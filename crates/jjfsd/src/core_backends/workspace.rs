@@ -382,7 +382,7 @@ pub struct Workspace {
     pub(super) guard: WorkspaceGuard,
     core: GuardedCore,
     pub(super) states: Arc<InodeStates>,
-    pub(super) uses: Uses,
+    pub(super) uses: Arc<Uses>,
     pub(super) source: ObjectSource,
     /// Whether programs may change nothing: see [`Self::set_read_only`]. Read
     /// with the guard, and written with it held alone.
@@ -486,7 +486,7 @@ impl Workspace {
             states,
             is_read_only: AtomicBool::new(false),
             is_stopped: AtomicBool::new(false),
-            uses: Uses::default(),
+            uses: Arc::default(),
             source,
             handles: Mutex::default(),
             mappable: Mutex::default(),

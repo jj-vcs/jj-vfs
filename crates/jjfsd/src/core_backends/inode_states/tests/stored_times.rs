@@ -96,7 +96,7 @@ fn set_both(path: &str, [before, slow, other]: [SystemTime; 3]) -> [Option<Syste
     let ino = files.find(path);
     let (ws, op) = (files.f.workspace.clone(), files.f.op);
     let node = files.f.states.node(ino).unwrap();
-    let tree = node.made_again_from().unwrap();
+    let tree = node.made_again_from(Some(files.overlay.modes())).unwrap();
     assert_eq!(tree.is_none(), path.starts_with("new-"));
     touch(&ws, &op, ino, before);
     assert_eq!(after_a_kill(dir.path(), path, tree.as_ref()), Some(before));

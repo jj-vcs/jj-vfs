@@ -1310,13 +1310,13 @@ impl JjDirectory {
             let made = (self.table.changes().get(&name)).is_some_and(|change| change.is_made());
             let gives_way = *base_kind != kind && !made;
             if gives_way || classifier.name_count(ino) > 1 || shared {
-                clashes.push((name, ino, gives_way));
+                clashes.push((name, ino, gives_way, *base_kind == FileType::Directory));
             } else {
                 classifier.unmark(ino);
             }
         }
         let mut gave_way = Vec::new();
-        for (name, ino, gives_way) in clashes {
+        for (name, ino, gives_way, by_directory) in clashes {
             // Names taken earlier in this loop may have left this one the
             // last name of its file: it is then a file of one name, which
             // keeps its bytes (they may be open) like the one-name case above.
@@ -1328,10 +1328,11 @@ impl JjDirectory {
                 continue;
             }
             gave_way.push((name.clone(), ino));
-            let taken = match self.own_ino() {
+            let mut taken = match self.own_ino() {
                 Some(parent) => classifier.take_name_first(ino, parent, &name),
                 None => classifier.take_subtree_first(ino),
             };
+            taken.by_directory = by_directory;
             overlay.lose_taken(taken);
             overlay.add_orphan(ino);
             if let Some(hydrated) = self.hydrated_mut() {
@@ -2480,6 +2481,7 @@ impl JjDirectory {
         // the file's last name) rather than count it as a name of the moved
         // file. A rename that fails after all gives it back.
         let claimed = self.claim_waiting(&overlay, name);
+        overlay.clear_paths();
         self.with_names(context, |names| names.judge_partner(name, ino));
         let mut prepared = false;
         if let (Some(parent), Some(classifier)) = (self.own_ino(), self.classifier.clone()) {

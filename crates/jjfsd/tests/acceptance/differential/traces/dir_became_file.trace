@@ -1,0 +1,21 @@
+jjfsd differential trace 1
+# A checkout puts a file where a directory with an ignored one was. Restarts
+# follow a change of that file, and a rename of it.
+name full-dir-became-file
+mode every-step
+steps
+mkdir src/deep/g.env 0700
+commit
+checkout 2
+write src/deep 0 5
+restart
+read src/deep
+commit
+checkout 0
+mkdir src/deep/g.env 0700
+commit
+checkout 2
+rename src/deep other plain
+restart
+read src/deep
+readdir .

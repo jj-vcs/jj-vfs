@@ -645,6 +645,8 @@ pub struct Taken {
     /// The names that files with others have lost: their bytes file and the
     /// path.
     pub left: Vec<(String, String)>,
+    /// The tree has a directory at `gone`, whatever was there.
+    pub by_directory: bool,
 }
 
 /// While this lives, nothing deletes the bytes file: an operation has taken the
@@ -2067,6 +2069,21 @@ impl Classifier {
         }
     }
 
+    /// Removes the record of the directory `ino`, which a checkout has emptied
+    /// and takes away, ignored or not. Without that a restart would take the
+    /// file that is there by then for a directory.
+    pub fn forget_directory_record(&self, ino: INodeNo) {
+        let mut state = self.state();
+        let Some(path) = Self::path_to(&state, ino, "").filter(|path| !path.is_empty()) else {
+            return;
+        };
+        let journal = state.journal.as_ref();
+        let own = journal.and_then(|journal| journal.get(&path));
+        if own.is_some_and(|own| own.kind == PersistKind::Dir) {
+            Self::journal_rm(&mut state, Some(path));
+        }
+    }
+
     /// Writes the record `entry` at `path` again: the waiting name it was of
     /// gets its place back (see `Overlay::restore_waiting`).
     pub fn restore_record(&self, path: &str, entry: &Persist) {
@@ -2075,20 +2092,46 @@ impl Classifier {
     }
 
     /// Moves the record `entry` at `path`, which gives the path away, to a path
-    /// that is none in the mount, and returns that. The next start keeps the
-    /// entry in `lost-`. `None` if the record is not there.
+    /// that is none in the mount, and returns that. What is below it goes
+    /// along. The next start keeps the entry in `lost-`. `None` if the record
+    /// is not there.
     pub fn set_record_aside(&self, path: &str, entry: &Persist) -> Option<String> {
+        self.move_record_aside(path, entry, Some(path))
+    }
+
+    /// The same, but the next start gives the entry its path back if that is
+    /// free, and decides anew what becomes of it. Of a file or symlink only its
+    /// own record goes: what is below its path is in what took its place.
+    pub fn put_record_aside(&self, path: &str, entry: &Persist) {
+        self.move_record_aside(path, entry, None);
+    }
+
+    /// See [`aside_path`] for `partner`.
+    fn move_record_aside(
+        &self,
+        path: &str,
+        entry: &Persist,
+        partner: Option<&str>,
+    ) -> Option<String> {
         let mut state = self.state();
-        let aside = {
-            let journal = state.journal.as_ref()?;
-            if journal.record_at(path) != Some(entry) {
-                return None;
-            }
-            (0..)
-                .map(|number| crate::overlay_index::aside_path(number, path, Some(path)))
-                .find(|aside| !journal.holds_at_or_below(aside))?
-        };
-        Self::journal_mv(&mut state, path, &aside);
+        let journal = state.journal.as_mut()?;
+        if journal.record_at(path) != Some(entry) {
+            return None;
+        }
+        let aside = (0..)
+            .map(|number| aside_path(number, path, partner))
+            .find(|aside| !journal.holds_at_or_below(aside))?;
+        if entry.kind == PersistKind::Dir || !journal.holds_below(path) {
+            Self::journal_mv(&mut state, path, &aside);
+            return Some(aside);
+        }
+        // The new record first, so that one of them always names the bytes.
+        let set = Change::Set(aside.clone(), entry.clone());
+        if let Err(error) = journal.changes_queued(&[set]) {
+            tracing::warn!("cannot record in the overlay index that {path} gave way: {error}");
+        }
+        state.index_lines += 1;
+        Self::journal_rm(&mut state, Some(path.to_owned()));
         Some(aside)
     }
 
@@ -2643,6 +2686,7 @@ impl Classifier {
             entries: taken,
             gone,
             left,
+            by_directory: false,
         }
     }
 

@@ -719,6 +719,8 @@ impl LockedNodes<'_> {
         match self.node(ino)? {
             Some(Node::Directory(state)) => {
                 state.unlink()?;
+                // Nothing finds its record once it is forgotten.
+                classifier.forget_directory_record(ino);
                 // It has no path now, so nothing can be made in it.
                 classifier.forget(ino);
             }

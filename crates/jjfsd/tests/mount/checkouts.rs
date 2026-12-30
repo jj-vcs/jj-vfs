@@ -1283,3 +1283,56 @@ fn a_committed_file_takes_the_place_of_a_directory_with_nothing_new_in_it() {
         }
     }
 }
+
+/// The directory had an ignored one in it. What is left of that in the index
+/// must not come between a restart and the file.
+#[test]
+fn a_file_where_an_ignored_directory_was_is_back_after_a_restart() {
+    if !can_mount() {
+        return;
+    }
+    let base = Tree::new().file(".gitignore", "*.log\n");
+    for (is_edited, is_renamed) in [(true, false), (false, true), (true, true)] {
+        let what = format!("edited: {is_edited}, renamed: {is_renamed}");
+        let mut server = Server::new(&base.clone().file("deep/x", "x"));
+        let place = Place::new();
+        let mount = place.mount();
+        let jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let mut session = attached(&mut server);
+        fs::create_dir(mount.join("deep/ignored.log")).unwrap();
+        let taken = snapshot(&server, &mut session).unwrap();
+        let root = base.clone().file("deep", "now a file");
+        let root = root.load(&server.daemon.fake);
+        checkout(&server, &mut session, &root, Some(taken.snapshot_gen), &[]).unwrap();
+        let (deep, other) = (mount.join("deep"), mount.join("other"));
+        if is_edited {
+            fs::write(&deep, "precious").unwrap();
+        }
+        if is_renamed {
+            fs::rename(&deep, &other).unwrap();
+        }
+        drop(session);
+        kill(jjfsd);
+
+        let jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let mut session = attached(&mut server);
+        let taken = snapshot(&server, &mut session);
+        let taken = taken.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert_eq!(taken.entries.len(), usize::from(is_edited), "{what}");
+        let read = |path: &Path| fs::read_to_string(path).map_err(|error| error.kind());
+        let gone = Err(std::io::ErrorKind::NotFound);
+        let expected = match (is_edited, is_renamed) {
+            (true, false) => ["precious", ""],
+            // As the tree has it, it is back at its old name.
+            (false, _) => ["now a file", ""],
+            (true, true) => ["now a file", "precious"],
+        };
+        let expected = expected.map(|bytes| match bytes {
+            "" => gone.clone(),
+            bytes => Ok(bytes.to_owned()),
+        });
+        assert_eq!([read(&deep), read(&other)], expected, "{what}");
+        drop(session);
+        kill(jjfsd);
+    }
+}

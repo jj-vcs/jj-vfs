@@ -661,6 +661,38 @@ fn a_file_that_gives_way_keeps_its_record_if_its_bytes_cannot_be_looked_at() {
     assert!(found.contains("record \"x.o\""), "{found}");
 }
 
+/// Such a record is no part of the directory that is there now. A rename takes
+/// what is in the directory along, but not that: under a name that is not
+/// ignored, the next snapshot would upload the bytes.
+#[test]
+fn a_rename_takes_no_file_along_that_gave_way_to_a_directory() {
+    for (old, new, kept) in [("d/x.o", "d/new", "d/new/k.o"), ("d", "e", "e/x.o/k.o")] {
+        let (m, _root, cas) = mount("*.o\n");
+        m.mkdir("d");
+        m.write("d/x.o", b"SECRET");
+        let generation = m.handler().snapshot().unwrap().snapshot_gen;
+        let inside = cas.insert_tree(vec![file("f", cas.insert_file(b"committed"))]);
+        let inside = cas.insert_tree(vec![write_support_dirs::tree("x.o", inside)]);
+        let taken = tree_of(&cas, "*.o\n", vec![write_support_dirs::tree("d", inside)]);
+        jjfsd::overlay::fail_lost_dirs(true);
+        let checkout = m.handler().checkout(&taken, Some(generation));
+        jjfsd::overlay::fail_lost_dirs(false);
+        checkout.unwrap();
+        m.write("d/x.o/k.o", b"kept");
+        m.rename(old, new);
+        let m = m.restart(taken);
+        assert_eq!(reported(&m), Vec::<String>::new(), "{new}: {}", index(&m));
+        assert_eq!(m.read(kept), b"kept", "{new}");
+        let dir = m.env.state_dir.path();
+        let lost = write_support_crash::lost(dir);
+        let lost: String = lost
+            .iter()
+            .map(|name| everything(&dir.join(name)))
+            .collect();
+        assert!(lost.contains("SECRET"), "{new}: {}", findable(&m));
+    }
+}
+
 /// The record of such a file goes when the user makes another one at its name.
 /// Then nothing but the checkout knows that the bytes are not to be deleted
 /// with the last handle.

@@ -115,13 +115,14 @@ impl Place<'_> {
             }
         }
         // Directories without a record that hold entries with one: the tree
-        // had them before, and lacks them now.
+        // had them before, and lacks them now, or has a file there.
         for name in self.overlay.pending_subdirs(&self.path) {
             let path = join_path(&self.path, &name);
-            match children.tree_kind(&name) {
+            match children.kind(&name) {
                 Some(FileType::Directory) => {}
+                // Of the tree, or one that has just come back. Nobody can list
+                // it, so this would wait for ever and fail every snapshot.
                 Some(_) => self.overlay.lose_below(&path),
-                None if children.contains(&name) => {}
                 None => {
                     let registration = self.states.reserve(self.ino)?;
                     let ino = INodeNo::from(registration.ino());

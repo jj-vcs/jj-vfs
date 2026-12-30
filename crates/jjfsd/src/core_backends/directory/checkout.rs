@@ -399,7 +399,9 @@ impl Rebased<'_> {
                 continue;
             };
             let registration = self.states.reserve(self.dir)?;
-            overlay.lose_taken(classifier.take_name_first(ino, dir, &name));
+            let mut taken = classifier.take_name_first(ino, dir, &name);
+            taken.by_directory = matches!(entry, TreeEntryKind::Tree { .. });
+            overlay.lose_taken(taken);
             overlay.add_orphan(ino);
             overlay.queue_detach(ino, dir);
             drop(children.take(&name));

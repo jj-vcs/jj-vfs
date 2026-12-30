@@ -282,8 +282,9 @@ pub struct Overlay {
     /// Overlay entries the index holds that no hydration has made yet, by
     /// the path of their parent directory.
     restored: Mutex<HashMap<String, Vec<(String, Persist)>>>,
-    /// Entries without a place in the mount that could not be moved to `lost-`:
-    /// their records stay for the next start.
+    /// Files that could not be moved to `lost-`, and where the tree has a
+    /// directory now: their records stay at their paths for the next start, or
+    /// until a rename (see [`Overlay::clear_paths`]).
     unplaced: Mutex<Vec<(String, Persist)>>,
     /// The paths that a file with hard links had where the tree has something
     /// else now, by its bytes file, while another name of it is left.
@@ -767,13 +768,15 @@ struct Aside<'a> {
 /// the run's `lost-` directory, where no snapshot sees it: a file's bytes, a
 /// symlink as a symlink, a directory as an empty one, each with its mode. The
 /// record then leaves `entries`; when it cannot be kept, it stays, for a later
-/// start.
+/// start. `origins` gets the path of a file, and of a symlink for
+/// `note_symlink`.
 fn keep_in_lost(
     state_dir: &Path,
     data_dir: &Path,
     lost: &mut Option<PathBuf>,
     entries: &mut std::collections::BTreeMap<String, Persist>,
     homeless: &overlay_index::Homeless,
+    note_symlink: bool,
 ) {
     let Some(entry) = entries.get(&homeless.key) else {
         return;
@@ -820,6 +823,10 @@ fn keep_in_lost(
         {
             // The record goes, and nothing else has the path.
             let line = manifest::aside_line(name, &homeless.origin);
+            note_in_lost(state_dir, lost, &line)?;
+        }
+        if entry.kind == PersistKind::Symlink && note_symlink {
+            let line = manifest::symlink_line(&homeless.origin, true, &entry.data, 0);
             note_in_lost(state_dir, lost, &line)?;
         }
         let mut linked = false;
@@ -1074,7 +1081,15 @@ fn load_overlay(
     let (dropped, set_aside) = settle(&mut entries, data_dir)?;
     let recovered = set_aside.any;
     for homeless in &set_aside.homeless {
-        keep_in_lost(state_dir, data_dir, lost, &mut entries, homeless);
+        let note_symlink = set_aside.without_partner.contains(&homeless.key);
+        keep_in_lost(
+            state_dir,
+            data_dir,
+            lost,
+            &mut entries,
+            homeless,
+            note_symlink,
+        );
     }
     for stray in strays(&entries, data_dir)? {
         // Left where it is if it cannot move: nothing deletes it.
@@ -1400,6 +1415,7 @@ impl Overlay {
     /// when its directory is listed.
     pub(crate) fn note_renamed(&self, entry: &RenamedEntry) -> std::io::Result<()> {
         let _busy = self.index_busy();
+        self.clear_paths();
         let (old, new) = self.classifier.rename(entry)?;
         if entry.is_dir {
             self.rekey_restored(&old, &new);
@@ -1730,13 +1746,13 @@ impl Overlay {
     /// An entry the index holds cannot be restored (the tree has an entry
     /// there now): its bytes are moved to `lost-` and then its record is
     /// removed, with everything below a directory. If that fails, as on a full
-    /// disk, the record stays for the next start.
+    /// disk, the record stays for the next start (see [`Self::forget_but`]).
     pub fn lose_restored(&self, path: &str, entry: &Persist) {
         let mut entries = Vec::new();
         self.take_restored_below(path.to_owned(), entry.clone(), &mut entries);
         let _alone = self.giving_up();
         let unplaced = self.set_aside(&entries);
-        self.forget_but(&entries, unplaced);
+        self.forget_but(&entries, unplaced, &[]);
     }
 
     /// Adds the entry at `path` to `taken`, and all that waits below it.
@@ -1756,7 +1772,7 @@ impl Overlay {
 
     /// Moves what a checkout has taken out of the overlay to `lost-`, and then
     /// removes the records. If that fails, as on a full disk, they stay for the
-    /// next start.
+    /// next start (see [`Self::forget_but`]).
     pub fn lose_taken(&self, taken: Taken) {
         let _alone = self.giving_up();
         for (data, path) in taken.left {
@@ -1785,18 +1801,40 @@ impl Overlay {
             self.test_point("lose:forgotten");
         } else {
             let records: Vec<_> = records.into_iter().collect();
-            self.forget_but(&records, unplaced);
+            let stay: &[String] = match taken.by_directory {
+                true => &taken.gone,
+                false => &[],
+            };
+            self.forget_but(&records, unplaced, stay);
         }
     }
 
-    /// Removes the records `entries` from the index, but not the `unplaced`.
-    fn forget_but(&self, entries: &[(String, Persist)], mut unplaced: Vec<(String, Persist)>) {
+    /// Removes the records `entries` from the index, but not the `unplaced`,
+    /// which stay for the next start. Until then those have a path outside the
+    /// mount: something else is at theirs now, or above it, and a rename of
+    /// that would take them along. Only a file at one of the paths `stay_at`
+    /// keeps its path, until [`Self::clear_paths`].
+    fn forget_but(
+        &self,
+        entries: &[(String, Persist)],
+        mut unplaced: Vec<(String, Persist)>,
+        stay_at: &[String],
+    ) {
         let stay: BTreeSet<&str> = unplaced.iter().map(|(path, _)| path.as_str()).collect();
         for (path, entry) in entries {
             if !stay.contains(path.as_str()) {
                 self.classifier.forget_record(path, entry);
             }
         }
+        // A directory takes what is below it along, so it goes first.
+        unplaced.sort_unstable_by(|(one, _), (other, _)| one.cmp(other));
+        unplaced.retain(|(path, entry)| {
+            let stays = matches!(entry.kind, PersistKind::File { .. }) && stay_at.contains(path);
+            if !stays {
+                self.classifier.put_record_aside(path, entry);
+            }
+            stays
+        });
         self.unplaced
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2033,7 +2071,23 @@ impl Overlay {
         }
         let _alone = self.giving_up();
         let unplaced = self.set_aside(&taken);
-        self.forget_but(&taken, unplaced);
+        self.forget_but(&taken, unplaced, &[]);
+    }
+
+    /// Before a rename: puts the records aside that [`Self::forget_but`] has
+    /// left at their paths. A rename of the directory there, or of one above
+    /// it, would take them along, and show the old bytes under the new name. An
+    /// exchange that would do that is refused.
+    pub fn clear_paths(&self) {
+        let unplaced = std::mem::take(
+            &mut *self
+                .unplaced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (path, entry) in unplaced {
+            self.classifier.put_record_aside(&path, &entry);
+        }
     }
 
     /// The directory at `old` moved: entries the index holds below it, that no

@@ -1,0 +1,23 @@
+jjfsd differential trace 1
+# Restarts that have to set aside what took the place of a tracked file: the
+# same file twice, so that the second one is not excused by the first, and a
+# symlink.
+name full-set-aside
+mode every-step
+steps
+unlink src/lib.rs
+mkdir src/lib.rs 0755
+create src/lib.rs/f 0644
+write src/lib.rs/f 0 9
+restart
+read src/lib.rs
+unlink src/lib.rs
+mkdir src/lib.rs 0755
+create src/lib.rs/f 0644
+write src/lib.rs/f 0 9
+restart
+read src/lib.rs
+unlink src/main.rs
+symlink ../a.txt src/main.rs
+restart
+read src/main.rs

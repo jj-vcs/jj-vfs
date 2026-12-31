@@ -31,6 +31,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
+use rustix::process::Pid;
+use rustix::process::Signal;
+use rustix::process::kill_process;
+
 use crate::checkouts;
 use crate::checkouts::checkout;
 use crate::fixture::Tree;
@@ -454,15 +458,39 @@ fn the_start_names_lost_files_only_if_there_are_any() {
 }
 
 /// Nobody looks for changes after the end of the wait, so a write that comes
-/// then is refused, or counted. The writes come at different times after it.
-#[test]
-fn no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short() {
+/// then is refused, or counted. The writes come at different times after it,
+/// 250 µs apart. Each stop takes 1 s, so five times in each test.
+mod no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short {
+    #[test]
+    fn delays_0_to_4() {
+        super::late_writes(0..5);
+    }
+
+    #[test]
+    fn delays_5_to_9() {
+        super::late_writes(5..10);
+    }
+
+    #[test]
+    fn delays_10_to_14() {
+        super::late_writes(10..15);
+    }
+
+    #[test]
+    fn delays_15_to_19() {
+        super::late_writes(15..20);
+    }
+}
+
+/// `delays` in quarters of a millisecond.
+fn late_writes(delays: std::ops::Range<u64>) {
     if !can_mount() {
         return;
     }
     let server = Server::new(&Tree::new().file("a.txt", "alpha"));
     let (mut answered, mut refused) = (0, 0);
-    for delay in 0..20 {
+    let count = delays.end - delays.start;
+    for delay in delays {
         let place = Place::new();
         let mut jjfsd = start(&place, &server, "1");
         let dir = fs::File::open(place.mount()).unwrap();
@@ -487,7 +515,7 @@ fn no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short() {
         assert_eq!(read(&place, "late.txt"), "late");
         kill(jjfsd);
     }
-    eprintln!("MEASURED of 20 late writes, {answered} were answered and {refused} refused");
+    eprintln!("MEASURED of {count} late writes, {answered} were answered and {refused} refused");
 }
 
 /// Whether the thread that tells the kernel what to forget waits in it, where
@@ -618,6 +646,45 @@ impl Drop for Deadline {
     }
 }
 
+/// Stops `jjfsd` and cuts each wait of its stop short, one signal for each.
+/// jjfsd takes signals of one kind one at a time, so each kind is sent once
+/// for each stage, and each stage waits for the log line that ends the one
+/// before:
+///
+/// 1. SIGTERM starts the stop: "shutting down".
+/// 2. SIGINT ends the wait for jj-daemon, SIGHUP the one for the answer of a
+///    checkout (`APPLY_WAIT` in `settling`, 5 s), and the wait for the programs
+///    ends: "lose their files". Within [`STAGE`], or one of the signals did not
+///    end its wait.
+/// 3. SIGTERM ends the last wait for that answer.
+fn cut_short(jjfsd: &Jjfsd, place: &Place) {
+    let pid = Pid::from_child(jjfsd);
+    let count = |line: &str| place.log().matches(line).count();
+    let (started, cut) = (count("shutting down"), count("lose their files"));
+    kill_process(pid, Signal::TERM).unwrap();
+    until("it does not stop", || count("shutting down") > started);
+    let begun = Instant::now();
+    kill_process(pid, Signal::INT).unwrap();
+    kill_process(pid, Signal::HUP).unwrap();
+    until("the stop is not cut short", || {
+        count("lose their files") > cut
+    });
+    let took = begun.elapsed();
+    assert!(took < STAGE, "a wait did not end at its signal: {took:?}");
+    kill_process(pid, Signal::TERM).unwrap();
+}
+
+/// How long the second stage of [`cut_short`] may take: 1 s for the programs
+/// to let go (`LETTING_GO` in `jjfsd`), with 2 s to spare. Less than the 5 s of
+/// a wait for the answer of a checkout that no signal ended.
+const STAGE: Duration = Duration::from_secs(3);
+
+/// How long the end after [`cut_short`] may take: 1 s for the mount to refuse
+/// changes, 1 s for the kernel to forget and as long again after the abort
+/// (`FORGETTING` in `jjfsd`), and 2 s for the runtime, with 3 s to spare for a
+/// busy machine.
+const END_AFTER_A_CUT: Duration = Duration::from_secs(8);
+
 /// The kernel holds the lock of a directory for a lookup in it, and has to wait
 /// for that to forget a name there. If jjfsd just ended then, nobody would
 /// answer the lookup, and the two would hold each other up for good, and with
@@ -628,104 +695,120 @@ impl Drop for Deadline {
 /// wait for a disk that stands still.
 ///
 /// The same goes for the content of a file: a read holds the lock of its page.
-#[test]
-fn a_stop_that_is_cut_short_ends_while_the_kernel_waits_to_forget() {
+/// One test for each case: each end takes 4 s.
+mod a_stop_that_is_cut_short_ends_while_the_kernel_waits_to_forget {
+    #[test]
+    fn for_a_lookup_on_1_thread() {
+        super::cut_short_while_the_kernel_waits_to_forget(1, false);
+    }
+
+    #[test]
+    fn for_a_lookup_on_8_threads() {
+        super::cut_short_while_the_kernel_waits_to_forget(8, false);
+    }
+
+    #[test]
+    fn for_a_page_on_1_thread() {
+        super::cut_short_while_the_kernel_waits_to_forget(1, true);
+    }
+
+    #[test]
+    fn for_a_page_on_8_threads() {
+        super::cut_short_while_the_kernel_waits_to_forget(8, true);
+    }
+}
+
+fn cut_short_while_the_kernel_waits_to_forget(threads: usize, for_a_page: bool) {
     if !can_mount() {
         return;
     }
-    for (threads, for_a_page) in [(1, false), (8, false), (1, true), (8, true)] {
-        let case = format!("{threads} threads, for a page: {for_a_page}");
-        // A checkout is refused while there is a change that no commit has.
-        let base = Tree::new().file(".gitignore", "new-*\n");
-        let base = base.symlink("one/link", "old").file("two/a", "alpha");
-        let next = Tree::new().file(".gitignore", "new-*\n");
-        let next = next
-            .symlink("one/link", "new")
-            .file("two/a", "other")
-            .file("two/b", "beta");
-        let mut server = Server::new(&base);
-        let root = next.load(&server.daemon.fake);
-        let place = Place::new();
-        let at = |name: &str| place.mount().join(name);
-        let command = || {
-            let threads = threads.to_string();
-            let mut command = place.writable_command_with_threads(&server, &threads);
-            // With passthrough, the kernel is offered the pipe for a file,
-            // refuses it, and no read waits.
-            command.args(["--shutdown-wait", "1", "--no-passthrough"]);
-            command
-        };
-        let commands = [command(), command(), command()];
-        let [mut first, mut second, mut third] = commands;
-        let jjfsd = place.start_command(Which::CoreVfs, &mut first);
-        for n in 0..threads {
-            fs::write(at(&format!("new-{n}")), "text").unwrap();
-        }
-        kill(jjfsd);
-        server.runtime.block_on(server.daemon.next_session());
-
-        let mut jjfsd = place.start_command(Which::CoreVfs, &mut second);
-        let session = attached(&mut server);
-        let mut asker = Asker::new(&at("two/a"));
-        let _deadline = Deadline::new(&place.mount());
-        assert_eq!(fs::read_dir(at("one")).unwrap().count(), 1);
-        for n in 0..threads {
-            fs::metadata(at(&format!("new-{n}"))).unwrap();
-        }
-        // An open of a pipe waits for whoever writes to it.
-        let data = place.state().join("overlay/data");
-        let kept = place.state().join("kept");
-        fs::rename(&data, &kept).unwrap();
-        fs::create_dir(&data).unwrap();
-        for file in fs::read_dir(&kept).unwrap() {
-            let pipe = data.join(file.unwrap().file_name());
-            assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
-        }
-        let waiting = connection_file(&place.mount(), "waiting");
-        let until_waiting = |count: usize| {
-            until("the requests do not wait", || {
-                fs::read_to_string(&waiting).unwrap().trim() == count.to_string()
-            });
-        };
-        *server.daemon.fake.hang_read_symlink.lock().unwrap() = true;
-        asker.look(&at("one/link"));
-        until_waiting(1);
-        checkouts::ask(&session, &root, None, &[]);
-        until("the kernel forgets at once", || waits_to_forget(&jjfsd));
-        for n in 0..threads {
-            asker.read(&at(&format!("new-{n}")));
-        }
-        until_waiting(1 + threads);
-        if for_a_page {
-            asker.read_held();
-        } else {
-            asker.look(&at("two/none"));
-        }
-        until_waiting(2 + threads);
-
-        // One ends the wait for jj-daemon, and one that for the programs.
-        until("it does not stop", || {
-            jjfsd.sigterm();
-            place.log().contains("lose their files")
-        });
-        let begun = Instant::now();
-        let status = exit_within(&mut jjfsd, SOON);
-        let took = begun.elapsed();
-        eprintln!("MEASURED {case}: the end took {took:?}");
-        assert!(took < Duration::from_secs(8), "{case}: {took:?}");
-        assert_eq!(status.code(), CHANGES_LEFT, "{case}: {}", place.log());
-        for _ in 0..threads + 2 {
-            assert_eq!(asker.heard(), "error", "{case}");
-        }
-        fs::remove_dir_all(&data).unwrap();
-        fs::rename(&kept, &data).unwrap();
-        *server.daemon.fake.hang_read_symlink.lock().unwrap() = false;
-        let jjfsd = place.start_command(Which::CoreVfs, &mut third);
-        for n in 0..threads {
-            assert_eq!(read(&place, &format!("new-{n}")), "text");
-        }
-        kill(jjfsd);
+    let case = format!("{threads} threads, for a page: {for_a_page}");
+    // A checkout is refused while there is a change that no commit has.
+    let base = Tree::new().file(".gitignore", "new-*\n");
+    let base = base.symlink("one/link", "old").file("two/a", "alpha");
+    let next = Tree::new().file(".gitignore", "new-*\n");
+    let next = next
+        .symlink("one/link", "new")
+        .file("two/a", "other")
+        .file("two/b", "beta");
+    let mut server = Server::new(&base);
+    let root = next.load(&server.daemon.fake);
+    let place = Place::new();
+    let at = |name: &str| place.mount().join(name);
+    let command = || {
+        let threads = threads.to_string();
+        let mut command = place.writable_command_with_threads(&server, &threads);
+        // With passthrough, the kernel is offered the pipe for a file,
+        // refuses it, and no read waits.
+        command.args(["--shutdown-wait", "1", "--no-passthrough"]);
+        command
+    };
+    let commands = [command(), command(), command()];
+    let [mut first, mut second, mut third] = commands;
+    let jjfsd = place.start_command(Which::CoreVfs, &mut first);
+    for n in 0..threads {
+        fs::write(at(&format!("new-{n}")), "text").unwrap();
     }
+    kill(jjfsd);
+    server.runtime.block_on(server.daemon.next_session());
+
+    let mut jjfsd = place.start_command(Which::CoreVfs, &mut second);
+    let session = attached(&mut server);
+    let mut asker = Asker::new(&at("two/a"));
+    let _deadline = Deadline::new(&place.mount());
+    assert_eq!(fs::read_dir(at("one")).unwrap().count(), 1);
+    for n in 0..threads {
+        fs::metadata(at(&format!("new-{n}"))).unwrap();
+    }
+    // An open of a pipe waits for whoever writes to it.
+    let data = place.state().join("overlay/data");
+    let kept = place.state().join("kept");
+    fs::rename(&data, &kept).unwrap();
+    fs::create_dir(&data).unwrap();
+    for file in fs::read_dir(&kept).unwrap() {
+        let pipe = data.join(file.unwrap().file_name());
+        assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    }
+    let waiting = connection_file(&place.mount(), "waiting");
+    let until_waiting = |count: usize| {
+        until("the requests do not wait", || {
+            fs::read_to_string(&waiting).unwrap().trim() == count.to_string()
+        });
+    };
+    *server.daemon.fake.hang_read_symlink.lock().unwrap() = true;
+    asker.look(&at("one/link"));
+    until_waiting(1);
+    checkouts::ask(&session, &root, None, &[]);
+    until("the kernel forgets at once", || waits_to_forget(&jjfsd));
+    for n in 0..threads {
+        asker.read(&at(&format!("new-{n}")));
+    }
+    until_waiting(1 + threads);
+    if for_a_page {
+        asker.read_held();
+    } else {
+        asker.look(&at("two/none"));
+    }
+    until_waiting(2 + threads);
+
+    cut_short(&jjfsd, &place);
+    let begun = Instant::now();
+    let status = exit_within(&mut jjfsd, SOON);
+    let took = begun.elapsed();
+    eprintln!("MEASURED {case}: the end took {took:?}");
+    assert!(took < END_AFTER_A_CUT, "{case}: {took:?}");
+    assert_eq!(status.code(), CHANGES_LEFT, "{case}: {}", place.log());
+    for _ in 0..threads + 2 {
+        assert_eq!(asker.heard(), "error", "{case}");
+    }
+    fs::remove_dir_all(&data).unwrap();
+    fs::rename(&kept, &data).unwrap();
+    *server.daemon.fake.hang_read_symlink.lock().unwrap() = false;
+    let jjfsd = place.start_command(Which::CoreVfs, &mut third);
+    for n in 0..threads {
+        assert_eq!(read(&place, &format!("new-{n}")), "text");
+    }
+    kill(jjfsd);
 }
 
 /// The same with a lookup that waits for a frozen jj-daemon alone. A read-only
@@ -774,15 +857,12 @@ fn a_stop_that_is_cut_short_ends_while_jj_daemon_is_frozen() {
             until("the kernel forgets at once", || waits_to_forget(&jjfsd));
             fs::write(place.mount().join("late.txt"), "late").unwrap();
         }
-        until("it does not stop", || {
-            jjfsd.sigterm();
-            place.log().contains("lose their files")
-        });
+        cut_short(&jjfsd, &place);
         let begun = Instant::now();
         let status = exit_within(&mut jjfsd, SOON);
         let took = begun.elapsed();
         eprintln!("MEASURED {case}: the end took {took:?}");
-        assert!(took < Duration::from_secs(8), "{case}: {took:?}");
+        assert!(took < END_AFTER_A_CUT, "{case}: {took:?}");
         let expected = if writable { CHANGES_LEFT } else { Some(0) };
         assert_eq!(status.code(), expected, "{case}: {}", place.log());
         looked_up.recv_timeout(SOON).unwrap().unwrap_err();

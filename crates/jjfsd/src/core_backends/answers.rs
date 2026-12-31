@@ -57,7 +57,7 @@ use super::workspace::RequestSource;
 use crate::cas::FileId;
 use crate::cas::TreeEntryKind;
 use crate::cas::TreeId;
-use crate::classify::Listings;
+use crate::classify::DirOnTheWay;
 use crate::classify::tree_tracks;
 use crate::name_rules::Names;
 use crate::name_rules::moves_links;
@@ -78,8 +78,6 @@ pub(super) struct NewName<'a> {
     /// The entry that a rename brings here. Then [`Self::check_links`] is asked
     /// for it, too.
     pub(super) moved: Option<INodeNo>,
-    /// The entry that gives way to that one, if any.
-    pub(super) replaced: Option<INodeNo>,
 }
 
 /// What [`NewName`] asks.
@@ -150,7 +148,8 @@ pub(super) fn settle_doubt(
 ) -> VfsResult<()> {
     let answers = states.answers();
     let missed = Cell::new(false);
-    let _ = overlay.needs_mark(path, Some((dir.into(), name)), &|_path, id| {
+    let on = DirOnTheWay::of(dir.into(), path);
+    let _ = overlay.needs_mark(path, Some((dir.into(), name)), on, &|_path, id| {
         let kept = overlay.kept_listing(id);
         if kept.is_some() {
             return kept;
@@ -167,7 +166,6 @@ pub(super) fn settle_doubt(
         name: name.into(),
         is_dir: false,
         moved: None,
-        replaced: None,
     };
     Err(NotLocal::error(dir, missing, path))
 }
@@ -181,17 +179,22 @@ impl NewName<'_> {
         listing: &dyn Fn(&str, &TreeId) -> Option<Arc<TreeListing>>,
     ) -> T {
         let tracks = |path: &str, is_dir: bool| {
-            // Below a directory that moves other names are asked for, and
-            // there only that directory takes the name of something.
-            let replaces = if self.is_dir {
+            // jj tracks a name as long as the last snapshot has it, also if its
+            // file is gone since: many editors move the old file to a backup
+            // and create a new one. The tree of the commit does not have a name
+            // yet that came with a directory. What comes with a directory that
+            // moves here now is judged without that.
+            let reported = if self.is_dir {
                 Some(false)
             } else {
-                self.replaces_tracked(overlay, path, listing)
+                let classifier = overlay.classifier();
+                let dir = DirOnTheWay::of(self.dir.into(), path);
+                classifier.came_with_a_reported_tree(path, dir, listing)
             };
-            if replaces == Some(false) {
+            if reported == Some(false) {
                 tree_tracks(listing, &overlay.root_tree_id(), "", path, is_dir)
             } else {
-                replaces
+                reported
             }
         };
         let names = Names {
@@ -202,27 +205,6 @@ impl NewName<'_> {
             reader: rules,
         };
         question(&names)
-    }
-
-    /// Whether the entry that gives way at `path`, where the new name is, is
-    /// one that jj tracks since a snapshot reported its directory at a new
-    /// place. The tree of the commit does not have that yet, but what takes the
-    /// name is a change of the file, as an edit of it is. A name whose file is
-    /// gone is free, and says nothing. So is one whose deletion a snapshot has
-    /// reported, whatever came there since. `None` in doubt, if a listing is
-    /// missing.
-    fn replaces_tracked(
-        &self,
-        overlay: &Overlay,
-        path: &str,
-        listing: Listings<'_>,
-    ) -> Option<bool> {
-        let classifier = overlay.classifier();
-        let gives_way = |replaced: INodeNo| !classifier.is_ignored_node(replaced);
-        if !self.replaced.is_some_and(gives_way) {
-            return Some(false);
-        }
-        classifier.is_in_a_reported_tree(path, listing)
     }
 
     fn links_may_move(&self, overlay: &Overlay, names: &Names<'_>) -> VfsResult<()> {
@@ -430,7 +412,8 @@ impl Answers {
                     && let Some(path) = overlay.classifier().dir_path(dir)
                 {
                     let path = join_path(&path, text);
-                    let _ = overlay.needs_mark(&path, Some((dir, text)), &listing);
+                    let on = DirOnTheWay::of(dir, &path);
+                    let _ = overlay.needs_mark(&path, Some((dir, text)), on, &listing);
                 }
             },
             &|id, path| {

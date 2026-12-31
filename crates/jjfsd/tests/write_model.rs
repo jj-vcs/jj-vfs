@@ -130,6 +130,10 @@ struct Model {
     /// with a directory that a snapshot reported, and the rules ignore the
     /// path. Always empty without [`KEEPS_TRACKED`].
     tracked: BTreeSet<String>,
+    /// The files that the last snapshot has, since the last checkout or
+    /// restart: jj tracks their names, also those whose file has left since.
+    /// Always empty without [`KEEPS_TRACKED`].
+    in_snapshot: BTreeSet<String>,
     version: u32,
     log: Vec<String>,
     /// The excludes in force, and the generator that changes them; none in
@@ -399,6 +403,14 @@ impl Model {
 
     /// Whether the new entry `path` would be ignored, `None` in doubt.
     fn ignored(&self, path: &str, is_dir: bool) -> Option<bool> {
+        if !is_dir && self.in_snapshot.contains(path) {
+            return Some(false);
+        }
+        self.ignored_by_rules(path, is_dir)
+    }
+
+    /// The same for a start, which knows of no snapshot.
+    fn ignored_by_rules(&self, path: &str, is_dir: bool) -> Option<bool> {
         if self.base.contains_key(path) {
             return Some(false);
         }
@@ -493,13 +505,7 @@ impl Model {
                 if self.files.contains_key(&path) {
                     return;
                 }
-                let bytes = self.fresh("new");
-                self.ensure_dir(parent_of(&path).to_owned().as_str());
-                self.log
-                    .push(format!("create {path} {}", String::from_utf8_lossy(&bytes)));
-                self.mount().write(&path, &bytes);
-                let class = self.class_for_new(&path);
-                self.files.insert(path, (bytes, class));
+                self.create_file(path);
             }
             25..=34 => {
                 let Some(path) = self.some_file() else { return };
@@ -545,12 +551,26 @@ impl Model {
         }
     }
 
+    fn create_file(&mut self, path: String) {
+        let bytes = self.fresh("new");
+        self.ensure_dir(parent_of(&path).to_owned().as_str());
+        self.log
+            .push(format!("create {path} {}", String::from_utf8_lossy(&bytes)));
+        self.mount().write(&path, &bytes);
+        let class = self.class_for_new(&path);
+        self.files.insert(path, (bytes, class));
+    }
+
     fn rename_file(&mut self) {
         let Some(from) = self.some_file() else { return };
         let to = self.random_path();
         if to == from {
             return;
         }
+        self.rename_file_to(from, to);
+    }
+
+    fn rename_file_to(&mut self, from: String, to: String) {
         // Two names of one file: POSIX says the rename does nothing.
         if self.linked_with(&from).contains(&to) {
             return;
@@ -631,7 +651,7 @@ impl Model {
     fn note_tracked_edit(&mut self, path: &str) {
         if KEEPS_TRACKED
             && self.came_with_reported_tree(path)
-            && self.ignored(path, false) != Some(false)
+            && self.ignored_by_rules(path, false) != Some(false)
         {
             self.tracked.insert(path.to_owned());
         }
@@ -643,6 +663,10 @@ impl Model {
         if from == to || !self.exists(&from) || self.exists(&to) {
             return;
         }
+        self.rename_dir_to(from, to);
+    }
+
+    fn rename_dir_to(&mut self, from: String, to: String) {
         self.log.push(format!("rename-dir {from} {to}"));
         let prefix = format!("{from}/");
         let holds_links = self
@@ -753,7 +777,11 @@ impl Model {
                     && path.as_str() != ".gitignore"
                     && !self.base.contains_key(path.as_str())
                     && !self.reported_as_file(path)
-                    && !self.came_with_reported_tree(path)
+                    && !(if KEEPS_TRACKED {
+                        self.in_snapshot.contains(path.as_str())
+                    } else {
+                        self.came_with_reported_tree(path)
+                    })
                     && matches_rules(&rules, path, false)
             })
             .map(|(path, _)| path.clone())
@@ -852,6 +880,9 @@ impl Model {
                     "the snapshot keeps {path}, which the model removed"
                 ));
             }
+        }
+        if KEEPS_TRACKED {
+            self.in_snapshot = flat.keys().cloned().collect();
         }
         (flat, outcome.snapshot_gen)
     }
@@ -961,6 +992,7 @@ impl Model {
         self.base_id = id;
         self.doubt = true;
         self.reported.clear();
+        self.in_snapshot.clear();
         self.tracked.clear();
     }
 
@@ -1093,6 +1125,7 @@ impl Model {
             }
         }
         self.reported.clear();
+        self.in_snapshot.clear();
         let files = &self.files;
         self.tracked
             .retain(|path| matches!(files.get(path), Some((_, Class::Dirty))));
@@ -1223,6 +1256,17 @@ fn run(seed: u64, steps: usize) {
 }
 
 fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
+    let mut model = start(seed, None, change_excludes, links);
+    for _ in 0..steps {
+        model.step();
+        model.check_visible();
+    }
+    model.snapshot_and_check();
+    model.check_visible();
+}
+
+/// A mounted model. Its root `.gitignore` has `rules`, or what the seed picks.
+fn start(seed: u64, rules: Option<&str>, change_excludes: bool, links: bool) -> Model {
     let cas = Arc::new(FakeCas::new());
     let mut model = Model {
         seed,
@@ -1237,6 +1281,7 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
         trees: BTreeMap::new(),
         reported: BTreeMap::new(),
         tracked: BTreeSet::new(),
+        in_snapshot: BTreeSet::new(),
         version: 0,
         log: Vec::new(),
         excludes: String::new(),
@@ -1246,7 +1291,8 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
         groups: BTreeMap::new(),
         next_group: 0,
     };
-    let rules = RULES[model.rng.below(RULES.len())];
+    let picked = RULES[model.rng.below(RULES.len())];
+    let rules = rules.unwrap_or(picked);
     let mut base = BTreeMap::new();
     base.insert(".gitignore".to_owned(), rules.as_bytes().to_vec());
     base.insert("a.txt".to_owned(), b"alpha".to_vec());
@@ -1267,12 +1313,43 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
             .insert(path.clone(), (bytes.clone(), Class::Clean));
     }
     model.base = base;
-    for _ in 0..steps {
-        model.step();
-        model.check_visible();
-    }
+    model
+}
+
+/// An editor saves a file in a directory that a snapshot has reported at an
+/// ignored name: it moves the old one to a backup and creates a new one. With
+/// no snapshot in between the new file is a change on core_vfs, as the model
+/// says by [`Model::in_snapshot`]; a snapshot in between frees the name.
+fn backup_save(snapshot_between: bool) {
+    let mut model = start(1, Some("t/\n"), false, false);
+    model.rename_dir_to("src".to_owned(), "t".to_owned());
     model.snapshot_and_check();
+    model.rename_file_to("t/lib.rs".to_owned(), "t/z.txt".to_owned());
+    if snapshot_between {
+        model.snapshot_and_check();
+    }
+    model.create_file("t/lib.rs".to_owned());
+    let expected = if KEEPS_TRACKED && !snapshot_between {
+        Class::Dirty
+    } else {
+        Class::Overlay
+    };
+    assert_eq!(model.files["t/lib.rs"].1, expected);
     model.check_visible();
+    model.snapshot_and_check();
+    model.restart();
+    model.check_visible();
+    model.snapshot_and_check();
+}
+
+#[test]
+fn a_backup_save_in_a_moved_ignored_directory() {
+    backup_save(false);
+}
+
+#[test]
+fn a_backup_save_with_a_snapshot_in_between() {
+    backup_save(true);
 }
 
 #[test]
@@ -1340,9 +1417,11 @@ fn random_sequences_with_hard_links_never_lose_hide_or_upload_wrongly() {
 /// ignored files under a directory a checkout kept; the upload ones made a
 /// directory over a tracked one upload its ignored files; the unlinked ones
 /// kept the record of an ignored file unlinked at a name its renamed tracked
-/// directory's tree has, so it came back after a restart; the restored one
+/// directory's tree has, so it came back after a restart (seed 160897 also
+/// makes such a file again before the next snapshot, which on core_vfs is a
+/// change of the tracked one); the restored one
 /// took a restored file that had become visible for a tree entry; the moved
-/// ones kept a dirty file that a rename or rule made ignored in the snapshot.
+/// ones kept a dirty file that a rename or rule made ignored in the snapshot;
 macro_rules! fixed_seeds {
     ($($name:ident: $seed:expr,)*) => {
         $(
@@ -1374,6 +1453,16 @@ fixed_seeds! {
     seed_9023788_restored_is_not_a_tree_entry: 9023788,
     seed_6_moved_into_the_overlay: 6,
     seed_11_moved_into_the_overlay: 11,
+}
+
+/// Seed 1981 once expected a file in the commit that was made at a name whose
+/// deletion was reported, and that a rule then ignored. On core_vfs only, whose
+/// model has the files of the last snapshot ([`Model::in_snapshot`]).
+#[test]
+fn seed_1981_made_at_a_freed_name() {
+    if KEEPS_TRACKED {
+        run(1981, 25);
+    }
 }
 
 /// Seeds of the run with hard links that once failed: a refused rename (or

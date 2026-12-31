@@ -144,6 +144,11 @@ pub enum SplitCopy {
 
 /// The nodes of one workspace (see the module documentation).
 pub trait Nodes {
+    /// A walk found the dirty entry at `path`, which the rules ignore, but
+    /// could not tell whether it came with a moved directory, so that jj tracks
+    /// it. It stays a change in that walk.
+    fn note_in_doubt(&mut self, _path: &str) {}
+
     /// The directory `ino`; `None` if it is not one of the workspace's (the
     /// `.jj` marker).
     fn directory(&mut self, ino: INodeNo) -> VfsResult<Option<DirectoryNode>>;

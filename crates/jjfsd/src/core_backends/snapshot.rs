@@ -32,6 +32,11 @@
 //! 3. **The upload** holds no lock. Its deadlines are those of the
 //!    [`CasClient`], one for each file. A cancel ends it where it waits.
 //!
+//! A snapshot also fails, after the walk, if it cannot tell whether a dirty
+//! entry at an ignored path came with a moved directory, as the tree of that
+//! one is not to be had: reporting it could upload an ignored file, and leaving
+//! it out could drop a tracked one.
+//!
 //! A snapshot changes nothing that it reports: until a checkout, every change
 //! is still one. So one that fails, is cancelled or is killed loses nothing,
 //! and the next one finds the same.
@@ -206,8 +211,19 @@ impl Workspace {
         overlay.compact_index_for(self.has_bytes_to_delete());
         let taken = take(&mut nodes, overlay, start, |nodes| {
             reads.check()?;
-            let missed = || VfsError::unavailable("a rule file, a tree or a content is not here");
-            (!nodes.missed()).then_some(()).ok_or_else(missed)
+            if nodes.missed() {
+                let what = "a rule file, a tree or a content is not here";
+                return Err(VfsError::unavailable(what));
+            }
+            // It would be uploaded, or left out although jj tracks it.
+            match nodes.in_doubt() {
+                None => Ok(()),
+                Some(path) => Err(VfsError::unavailable(format!(
+                    "cannot tell whether {path:?} is ignored or tracked, as jj-daemon did not \
+                     give a tree of the commit. Snapshot again once it does, or move the file to \
+                     a name that is not ignored"
+                ))),
+            }
         });
         match taken {
             Ok(taken) => Ok(Walked::Taken(taken)),

@@ -221,9 +221,11 @@ impl ChangeTable {
     }
 }
 
-/// Whether the working-copy commit's tree tracks a new entry at a path, which
-/// is a directory if the second argument says so (see `classify::base_tracks`).
-/// `None` if that is not known.
+/// Whether jj tracks a new entry at a path, which is a directory if the second
+/// argument says so: by the working-copy commit's tree (see
+/// `classify::base_tracks`), and on core_vfs for a file also by what the last
+/// snapshot reported (see `Classifier::came_with_a_reported_tree`). `None` if
+/// that is not known.
 pub type Tracks<'a> = &'a dyn Fn(&str, bool) -> Option<bool>;
 
 /// One directory, for questions about names in it.

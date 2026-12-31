@@ -525,6 +525,12 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         let counts = written.iter();
         counts.map(|count| count.load(Ordering::SeqCst)).collect()
     };
+    // On a busy machine the snapshots can be over before a writer has run.
+    let deadline = Instant::now() + PATIENCE;
+    while so_far().contains(&0) {
+        assert!(Instant::now() < deadline, "no write yet: {:?}", so_far());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let mut slowest = Duration::ZERO;
     for round in 0..40 {
         let before = so_far();

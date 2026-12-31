@@ -38,7 +38,7 @@
 //!   the other one after a crash, with both.
 //! * **What takes the name of a tracked file is a change of it,** also where
 //!   the rules ignore the name and only a snapshot knows that jj tracks it (see
-//!   `NewName::replaces_tracked`).
+//!   `Classifier::is_in_a_reported_tree`).
 //! * **Hard links:** a name moves only to where it is ignored, too. Everything
 //!   else is `EXDEV`, and `mv` copies.
 //! * **Reserved names:** what is not ignored gets none (see

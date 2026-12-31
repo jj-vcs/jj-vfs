@@ -19,12 +19,18 @@ use super::super::super::workspace::AttrChanges;
 use super::*;
 use crate::cas::SymlinkId;
 
+mod backup;
 mod replaced;
 
 const RULES: &str = "*.env\nbuild/\n";
 
 /// With `src/lib.rs`, `src/deep/x.rs` and the symlink `src/link` in the tree.
 fn with_source(state_dir: &Path) -> Files {
+    with_source_at(state_dir, "src")
+}
+
+/// The same with `name` for `src`.
+fn with_source_at(state_dir: &Path, name: &str) -> Files {
     let files = Files::start_with(state_dir, |cas| {
         let deep = cas.insert_tree(vec![file(cas, "x.rs", b"old x")]);
         let link = TreeEntryKind::Symlink {
@@ -40,7 +46,7 @@ fn with_source(state_dir: &Path) -> Files {
             file(cas, "lib.rs", b"old lib"),
             entry("link", link),
         ]);
-        let src = entry("src", TreeEntryKind::Tree { tree_id: src });
+        let src = entry(name, TreeEntryKind::Tree { tree_id: src });
         vec![file(cas, ".gitignore", RULES.as_bytes()), src]
     });
     files.overlay.apply_settings(&Settings::default());
@@ -276,7 +282,8 @@ fn an_edit_whose_record_a_compaction_rewrites() {
 }
 
 /// jj tracks a path, not a file: what moves on is judged where it is then, as
-/// without a restart, and what comes to the path later is new.
+/// without a restart. What comes to the path is the next edit there, until jj
+/// has no such path.
 #[test]
 fn what_leaves_the_path_is_judged_anew() {
     let start = |dir: &Path| {
@@ -294,16 +301,17 @@ fn what_leaves_the_path_is_judged_anew() {
     let moved = files.find("h.env/lib.rs").into();
     assert!(files.overlay.classifier().is_ignored_node(moved));
 
-    // A new file at the path, where the directory is still there.
+    // A new file at the path, which the last snapshot still has.
     let dir = tempfile::tempdir().unwrap();
     let files = start(dir.path());
     files.unlink("g.env", "lib.rs").unwrap();
     files.create("g.env", "lib.rs", b"secret");
     let made = files.find("g.env/lib.rs").into();
-    assert!(files.overlay.classifier().is_ignored_node(made));
+    assert!(!files.overlay.classifier().is_ignored_node(made));
     let files = restarted(files, dir.path());
-    assert_eq!(changes(&files), map([]));
+    assert_eq!(changes(&files), map([("g.env/lib.rs", "secret")]));
 
+    // The start finds a commit without the directory.
     for snapshots in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let files = start(dir.path());
@@ -361,12 +369,14 @@ fn symlink_in(files: &Files, dir: &str, name: &str, target: &str) {
     made.wait().unwrap();
 }
 
-/// What came to the path is another file, which jj has never seen and which a
-/// rule ignores. It may hold secrets, so no start may take it for the edit.
-/// Only what takes the name from the tracked file itself is a change of that,
-/// as many editors save.
+/// jj tracks the path as long as the last snapshot has it. So another file that
+/// takes it is a change, whether it replaces the tracked file or comes after
+/// that was deleted: editors save in both ways. A link is refused there, as at
+/// any name that is not ignored. After a restart with a commit that does not
+/// have the path the file is ignored. It may hold secrets, so no start may take
+/// it for the edit.
 #[test]
-fn only_what_replaces_the_tracked_file_itself_is_a_change() {
+fn what_takes_the_name_of_a_tracked_file_is_a_change() {
     for how in ["create", "rename", "rename over", "link", "exchange"] {
         for (restart_first, snapshot) in
             [(false, false), (false, true), (true, false), (true, true)]
@@ -387,13 +397,27 @@ fn only_what_replaces_the_tracked_file_itself_is_a_change() {
                 continue;
             }
             files.create("", "s.env", b"secret");
+            let is_tracked = !restart_first;
+            if how == "link" && is_tracked {
+                let (ws, op) = (&files.f.workspace, &files.f.op);
+                let (ino, to) = (files.find("s.env"), files.find("g.env"));
+                let linked = ws.link(op, ino, to, OsStr::new("lib.rs")).wait();
+                assert_eq!(linked.unwrap_err().errno(), libc::EPERM, "{what}");
+                for _ in 0..2 {
+                    let told = changes(&files);
+                    assert!(!told.values().any(|it| it == "secret"), "{what}");
+                    assert_eq!(files.content("s.env"), "secret", "{what}");
+                    files = restarted(files, dir.path());
+                }
+                continue;
+            }
             match how {
                 "create" => files.create("g.env", "lib.rs", b"secret"),
                 "link" => files.link("s.env", "g.env/lib.rs"),
                 "exchange" => files.exchange("s.env", "g.env/lib.rs"),
                 _ => files.rename("s.env", "g.env/lib.rs"),
             }
-            if !is_removed {
+            if is_tracked {
                 assert!(!is_ignored(&files, "g.env/lib.rs"), "{what}");
                 if snapshot {
                     assert_eq!(changes(&files)["g.env/lib.rs"], "secret", "{what}");
@@ -592,6 +616,11 @@ fn a_walk_marks_nothing_in_doubt() {
     files.write("lib/lib.rs", 0, b"NEW");
     files.create("lib", "notes.txt", b"secret");
     files.write(".gitignore", 0, b"*.txt\n#");
+    // The new file made jjfsd read it. The new directory makes it read that of
+    // the root again, so only the one of `lib` is missing.
+    forget_listings(&files);
+    mkdir(&files, "made");
+    files.create("made", "new", b"new");
 
     // What a kill at each fetch would leave.
     let killed = Arc::new(Mutex::new(Vec::new()));

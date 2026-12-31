@@ -42,6 +42,8 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -100,6 +102,7 @@ struct Watch {
     /// The same for creates.
     holds_creates: bool,
     waiting: usize,
+    /// Cancels of held changes that came before the change went ahead.
     cancelled: usize,
     /// The operation that fails, and its errno.
     fails: Option<(&'static str, i32)>,
@@ -182,6 +185,11 @@ impl Changing {
             return Answer::Ready(run(&self.fs.tree().core));
         }
         let cancels = self.clone();
+        // Set once the change goes ahead. A cancel after that stops nothing and
+        // may come after the answer (see `Pending::cancelled_by`), so it isn't
+        // counted. Relaxed: both sides hold the watch lock.
+        let started = Arc::new(AtomicBool::new(false));
+        let starts = started.clone();
         let Answer::Pending(pending) = Answer::pending(Wait::SmallContent, move || {
             changing.update(|watch| watch.waiting += 1);
             let (watch, timeout) = changing
@@ -195,13 +203,19 @@ impl Changing {
             if watch.cancelled > 0 {
                 return Err(VfsError::from_errno(libc::ECANCELED));
             }
+            starts.store(true, Ordering::Relaxed);
             drop(watch);
             run(&changing.fs.tree().core)
         }) else {
             unreachable!()
         };
-        let pending: Pending<T> =
-            pending.cancelled_by(move || cancels.update(|watch| watch.cancelled += 1));
+        let pending: Pending<T> = pending.cancelled_by(move || {
+            cancels.update(|watch| {
+                if !started.load(Ordering::Relaxed) {
+                    watch.cancelled += 1;
+                }
+            });
+        });
         Answer::Pending(pending)
     }
 
@@ -953,7 +967,7 @@ fn a_created_file_is_forgotten_with_the_reference_of_its_create() {
 }
 
 /// A change that never started is not made. One that runs is told, and only it:
-/// the file system hears of no other cancel.
+/// the file system hears of no other cancel before a change goes ahead.
 #[test]
 fn an_aborted_connection_cancels_the_write_that_waits_and_drops_the_next() {
     if !can_mount() {
@@ -1078,7 +1092,9 @@ fn a_change_from_elsewhere_needs_an_invalidation_for_an_open_descriptor() {
 }
 
 /// A program that still has a file open after the unmount can write to it, and
-/// the session ends only after it.
+/// the session ends only after it. The write's cancel may still come after it
+/// was answered (see `Pending::cancelled_by`); only a cancel before it went
+/// ahead counts.
 #[test]
 fn a_write_after_the_unmount_is_made() {
     if !can_mount() {

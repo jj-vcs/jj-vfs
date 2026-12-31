@@ -811,9 +811,12 @@ fn a_full_disk_refuses_the_checkout_and_costs_no_store() {
 
 /// With the file `$2` that has nothing in it yet, so each page needs room on
 /// the disk of the state directory `$1`. All through one handle: whoever closes
-/// one has the kernel write back all that is stored in the file.
+/// one has the kernel write back all that is stored in the file. The kernel may
+/// also write the stored page back on its own while the disk is full, and then
+/// tells of the refusal with the next `msync`. If `WRITES_BACK`, the program
+/// has it do so.
 const WRITE_AND_STORE: &str = r#"
-import errno, mmap, os, sys, time
+import ctypes, errno, mmap, os, sys, time
 state, path = sys.argv[1:]
 f = os.open(path, os.O_RDWR | os.O_CREAT)
 os.ftruncate(f, 100 << 10)
@@ -826,20 +829,31 @@ def refused(write):
     try:
         write()
     except OSError as error:
-        return error.errno == errno.ENOSPC
+        if error.errno != errno.ENOSPC:
+            raise
+        return True
     return False
 while not refused(lambda: os.write(fill, bytes(4096))):
     pass
 assert refused(lambda: os.pwrite(f, b"LOST", 10 << 12)), "it was written"
+if WRITES_BACK:
+    # `SYNC_FILE_RANGE_WRITE`: starts the write-back, and leaves its error to
+    # `msync`.
+    assert ctypes.CDLL(None).sync_file_range(f, 0, 4096, 2) == 0
 time.sleep(1)
 assert os.fstat(f).st_size == 100 << 10
 assert page(0) == b"KEPT", page(0)
 os.ftruncate(fill, 0)
-m.flush()
+want = b"KEPT"
+if refused(m.flush):
+    # The page stays, and all of it arrives with the next store.
+    m[4:8] = b"MORE"
+    want = b"KEPTMORE"
+    m.flush()
 direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
 room = mmap.mmap(-1, 4096)
 os.readv(direct, [room])
-assert room[0:4] == b"KEPT", ("jjfsd has", room[0:4])
+assert room[0:len(want)] == want, ("jjfsd has", room[0:8])
 print("DONE")
 "#;
 
@@ -875,7 +889,9 @@ def attempt():
         try:
             write()
         except OSError as error:
-            return error.errno == errno.ENOSPC
+            if error.errno != errno.ENOSPC:
+                raise
+            return True
         return False
     while not refused(lambda: os.write(fill, bytes(4096))):
         pass
@@ -918,7 +934,9 @@ def refused(write):
     try:
         write()
     except OSError as error:
-        return error.errno == errno.ENOSPC
+        if error.errno != errno.ENOSPC:
+            raise
+        return True
     return False
 while not refused(lambda: os.write(fill, bytes(4096))):
     pass
@@ -982,7 +1000,9 @@ fn on_a_small_disk(program: &str) -> Option<Output> {
 /// the store away: there is no room for it either.
 #[test]
 fn a_write_that_a_full_disk_refuses_costs_no_store_elsewhere_in_the_file() {
-    on_a_small_disk(WRITE_AND_STORE);
+    for writes_back in ["False", "True"] {
+        on_a_small_disk(&format!("WRITES_BACK = {writes_back}\n{WRITE_AND_STORE}"));
+    }
 }
 
 #[test]

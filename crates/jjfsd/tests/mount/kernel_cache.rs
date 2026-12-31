@@ -20,6 +20,8 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::sync::mpsc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -57,6 +59,7 @@ fn what_was_read_is_there_while_jjfsd_stands_still() {
     if !can_mount() {
         return;
     }
+    let evicted_before = file_pages_evicted();
     let content = pattern(300_000);
     let tree = Tree::new()
         .file("dir/file", content.clone())
@@ -87,14 +90,50 @@ fn what_was_read_is_there_while_jjfsd_stands_still() {
     freeze(process);
     // Longer than a mount that can change lets the kernel keep an answer.
     std::thread::sleep(Duration::from_millis(1500));
-    let (file, _) = within(SOON, move || {
+    let (done, answer) = mpsc::channel();
+    std::thread::spawn(move || {
         look(&file);
-        file
+        let _ = done.send(file);
     });
+    // Disconnected at once if `look` fails, or a timeout if a request reached
+    // jjfsd.
+    let looked = answer.recv_timeout(SOON);
     kill_process(process, Signal::CONT).unwrap();
+    let evicted = matches!(
+        (evicted_before, file_pages_evicted()),
+        (Some(before), Some(after)) if after > before
+    );
+    let file = match looked {
+        Ok(file) => file,
+        // Clean pages are the kernel's to drop under memory pressure,
+        // `FOPEN_KEEP_CACHE` or not, and then the read waits for jjfsd. What
+        // jjfsd answers now must still be right.
+        Err(RecvTimeoutError::Timeout) if evicted => {
+            let file = answer
+                .recv_timeout(SOON)
+                .expect("jjfsd answers right once it runs again");
+            eprintln!(
+                "SKIPPED: the kernel evicted file pages (pgsteal_file in /proc/vmstat moved)"
+            );
+            drop(file);
+            stop(jjfsd);
+            return;
+        }
+        Err(error) => panic!("the kernel did not answer from its caches: {error}"),
+    };
     // Only now: a close asks jjfsd.
     drop(file);
     stop(jjfsd);
+}
+
+/// File pages the kernel has reclaimed since boot, in any cgroup. Moves only
+/// with memory pressure; an invalidation or a dropped cache does not count.
+/// `None` if unknown, which proves nothing.
+fn file_pages_evicted() -> Option<u64> {
+    let vmstat = fs::read_to_string("/proc/vmstat").ok()?;
+    vmstat
+        .lines()
+        .find_map(|line| line.strip_prefix("pgsteal_file ")?.parse().ok())
 }
 
 /// Asks until it works. Every failure before that has to be `EIO`: `ENOENT`

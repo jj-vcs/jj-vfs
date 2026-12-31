@@ -22,11 +22,13 @@
 //!   (`SO_PEERCRED`) must be ours. Otherwise another local user who listens
 //!   there first, say under `/tmp` without `XDG_RUNTIME_DIR`, would serve the
 //!   mount's trees and receive its writes. The connection fails with
-//!   `PermissionDenied`, which callers treat like any failed connection.
-//! * Every call has a 10 s deadline; for `read_file` it is an idle deadline (10
-//!   s for the response and 10 s for each chunk, empty ones included) within
-//!   the [`fetch_deadline`] of the file's size (2 min plus 1 s per 64 KiB, or 1
-//!   h when the size is unknown). jj-daemon sends an empty chunk only while the
+//!   `PermissionDenied`; at start that is final, while a socket that is missing
+//!   or refuses is waited for (see [`GrpcCasClient::connect_waiting`]).
+//! * Every call has a 10 s deadline (the first `Hello` at start: what is left
+//!   of the start's wait); for `read_file` it is an idle deadline (10 s for the
+//!   response and 10 s for each chunk, empty ones included) within the
+//!   [`fetch_deadline`] of the file's size (2 min plus 1 s per 64 KiB, or 1 h
+//!   when the size is unknown). jj-daemon sends an empty chunk only while the
 //!   download moves, so a download that stops fails within 10 s. The overall
 //!   deadline bounds a jj-daemon that keeps sending them without progress, and
 //!   also ends a real download of the file slower than 64 KiB/s on average
@@ -205,17 +207,38 @@ async fn connect_trusted(socket: &Path) -> std::io::Result<UnixStream> {
 /// to this user and gives group and others no access, so that no other user
 /// can have put a socket there. Returns the resolved path, to connect to.
 fn verify_socket_dir(socket: &Path) -> std::io::Result<PathBuf> {
+    let real = match std::fs::canonicalize(socket) {
+        Ok(real) => real,
+        // Nothing there yet (jj-daemon not started): an untrusted directory
+        // is refused now, not after the start's wait. A dangling link is
+        // left to fail as missing: its target may be trusted.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(socket).is_err()
+                && let Some(parent) = socket.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Ok(dir) = std::fs::canonicalize(parent)
+            {
+                verify_dir(socket, &dir)?;
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    verify_dir(socket, real.parent().unwrap_or(Path::new("/")))?;
+    Ok(real)
+}
+
+/// Checks that `dir`, the resolved directory of `socket`, belongs to this
+/// user and gives group and others no access.
+fn verify_dir(socket: &Path, dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let real = std::fs::canonicalize(socket)?;
-    let dir = real.parent().unwrap_or(Path::new("/"));
     let metadata = std::fs::metadata(dir)?;
     let problem = if metadata.uid() != euid() {
         "is owned by another user"
     } else if metadata.mode() & 0o077 != 0 {
         "is accessible to group or others (expected mode 0700)"
     } else {
-        return Ok(real);
+        return Ok(());
     };
     Err(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
@@ -229,18 +252,34 @@ fn verify_socket_dir(socket: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// `err` and its causes, as "a: b: c": tonic's transport error says only
-/// "transport error", and the cause (say, a socket refused as untrusted)
-/// tells the user what to do.
-fn with_causes(err: &dyn std::error::Error) -> String {
-    let mut text = err.to_string();
-    let mut source = err.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
+/// How long jjfsd waits at start for jj-daemon to listen on its socket, so
+/// that both can be started together.
+pub const SOCKET_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether a failed dial of jj-daemon's socket may work if tried again: an
+/// `std::io::Error` in its causes says the socket is missing, refuses, or
+/// was closed under us (jj-daemon not yet bound, or restarting), or there
+/// is none (the connection ended during the HTTP/2 handshake, or another
+/// failure of tonic's with no `std::io::Error` behind it). Any other
+/// `std::io::Error`, such as an untrusted socket directory, is for good, and
+/// so is a missed deadline.
+fn dial_may_work_again(error: &VfsError) -> bool {
+    if error.kind() == VfsErrorKind::DeadlineExceeded {
+        return false;
     }
-    text
+    let first: &(dyn std::error::Error + 'static) = error;
+    std::iter::successors(Some(first), |cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_none_or(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        })
 }
 
 /// This process's effective UID.
@@ -269,8 +308,90 @@ impl GrpcCasClient {
 
     /// Like [`Self::connect`], with another per-call deadline (for tests).
     pub async fn connect_with_timeout(socket: &Path, timeout: Duration) -> VfsResult<Self> {
-        let socket: PathBuf = socket.to_owned();
-        let connector_socket = socket.clone();
+        let channel = Self::dial(socket, timeout).await?;
+        Self::connect_over(channel, socket.to_owned(), timeout).await
+    }
+
+    /// Like [`Self::connect`], but while jj-daemon is not there yet, dials
+    /// again for up to `wait`, so that both can be started together. A dial
+    /// that may work again (see `dial_may_work_again`) is retried after
+    /// 50 ms, doubling up to 250 ms, and passed to `on_retry` first, as is a
+    /// `Hello` that fails as `Unavailable`. Any other error, and any other
+    /// answer to `Hello`, is final.
+    ///
+    /// `wait` from the call bounds it all: no dial starts after it, and each
+    /// dial with its HTTP/2 handshake and the `Hello` after it must end by
+    /// then (and within [`CALL_TIMEOUT`]). A jj-daemon that accepts but does
+    /// not answer by then fails with `DeadlineExceeded` (EIO); one that never
+    /// listened fails with `Unavailable` (EIO). Both name `socket`; the
+    /// second keeps the last dial's error as the source. A cancel leaves
+    /// nothing behind: a dial that did not finish closes its connection.
+    pub async fn connect_waiting(
+        socket: &Path,
+        wait: Duration,
+        mut on_retry: impl FnMut(&VfsError),
+    ) -> VfsResult<Self> {
+        const FIRST_PAUSE: Duration = Duration::from_millis(50);
+        const MAX_PAUSE: Duration = Duration::from_millis(250);
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut pause = FIRST_PAUSE;
+        let mut last_error = None;
+        while tokio::time::Instant::now() < deadline {
+            let attempt = async {
+                let channel = Self::dial(socket, CALL_TIMEOUT).await?;
+                match Self::connect_over(channel, socket.to_owned(), CALL_TIMEOUT).await {
+                    // The connection closed before `Hello` was answered
+                    // (whether the handshake noticed first is a race), or
+                    // jj-daemon said it is unavailable: may work again.
+                    Err(error) if error.kind() == VfsErrorKind::Unavailable => Err(error),
+                    answered => Ok(answered),
+                }
+            };
+            let attempt_deadline = (tokio::time::Instant::now() + CALL_TIMEOUT).min(deadline);
+            let error = match tokio::time::timeout_at(attempt_deadline, attempt).await {
+                Ok(Ok(answered)) => return answered,
+                Ok(Err(error)) => error,
+                // A retry cut short by the end of the wait: report what the
+                // earlier tries found, not a silent jj-daemon.
+                Err(_elapsed) if last_error.is_some() => break,
+                Err(_elapsed) => {
+                    return Err(VfsError::new(
+                        VfsErrorKind::DeadlineExceeded,
+                        format!(
+                            "jj-daemon on {} did not answer in time (waiting up to {wait:?})",
+                            socket.display()
+                        ),
+                    )
+                    .with_errno(libc::EIO));
+                }
+            };
+            if !dial_may_work_again(&error) {
+                return Err(error);
+            }
+            on_retry(&error);
+            last_error = Some(error);
+            tokio::time::sleep_until((tokio::time::Instant::now() + pause).min(deadline)).await;
+            pause = (pause * 2).min(MAX_PAUSE);
+        }
+        let error = VfsError::new(
+            VfsErrorKind::Unavailable,
+            format!(
+                "no jj-daemon was ready on {} after waiting {wait:?} (the last error is below); \
+                 start jj-daemon, or check --daemon-socket",
+                socket.display()
+            ),
+        )
+        .with_errno(libc::EIO);
+        Err(match last_error {
+            Some(last_error) => error.with_source(last_error),
+            None => error,
+        })
+    }
+
+    /// Opens the channel to jj-daemon's socket, within `timeout`. A failure
+    /// keeps tonic's error, and so the `std::io::Error` behind it, as source.
+    async fn dial(socket: &Path, timeout: Duration) -> VfsResult<Channel> {
+        let connector_socket = socket.to_owned();
         // The URI is ignored: the connector always dials the socket.
         let endpoint = Endpoint::try_from("http://[::]:50051")
             .map_err(|err| VfsError::eio(format!("bad endpoint: {err}")))?;
@@ -278,7 +399,7 @@ impl GrpcCasClient {
             let socket = connector_socket.clone();
             async move { Ok::<_, std::io::Error>(TokioIo::new(connect_trusted(&socket).await?)) }
         }));
-        let channel = tokio::time::timeout(timeout, connecting)
+        tokio::time::timeout(timeout, connecting)
             .await
             .map_err(|_| {
                 VfsError::new(
@@ -289,11 +410,11 @@ impl GrpcCasClient {
             })?
             .map_err(|err| {
                 VfsError::eio(format!(
-                    "cannot connect to jj-daemon: {}",
-                    with_causes(&err)
+                    "cannot connect to jj-daemon on {}",
+                    socket.display()
                 ))
-            })?;
-        Self::connect_over(channel, socket, timeout).await
+                .with_source(err)
+            })
     }
 
     /// Like [`Self::connect_with_timeout`], over a `channel` that the caller
@@ -598,7 +719,10 @@ impl CasClient for GrpcCasClient {
         let response = self.call(self.objects().hello(request)).await?.into_inner();
         let version = response
             .version
-            .ok_or_else(|| VfsError::eio("jj-daemon's Hello carries no version"))?;
+            // An answer that breaks the protocol, not one to ask again for.
+            .ok_or_else(|| {
+                VfsError::internal("jj-daemon's Hello carries no version").with_errno(libc::EIO)
+            })?;
         Ok(HelloInfo {
             major: version.major,
             minor: version.minor,
@@ -1003,5 +1127,37 @@ impl GrpcCasClient {
             }
             Err(_) => Err(deadline_error()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A deadline that has passed already ends the wait without a dial,
+    /// naming the socket.
+    #[tokio::test]
+    async fn no_dial_starts_after_the_deadline() {
+        let socket = Path::new("/nonexistent/jj-daemon.sock");
+        let mut retried = 0;
+        let error = match tokio::time::timeout(
+            Duration::from_secs(5),
+            GrpcCasClient::connect_waiting(socket, Duration::ZERO, |_| retried += 1),
+        )
+        .await
+        .expect("the wait did not end")
+        {
+            Ok(_) => panic!("connected to a socket that does not exist"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), VfsErrorKind::Unavailable);
+        assert!(
+            error
+                .message()
+                .unwrap()
+                .contains("/nonexistent/jj-daemon.sock")
+        );
+        assert_eq!(retried, 0);
+        assert!(error.source_arc().is_none(), "{error}");
     }
 }

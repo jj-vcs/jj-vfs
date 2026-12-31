@@ -223,6 +223,8 @@ pub struct Fake {
     pub hello_calls: AtomicUsize,
     /// Makes `Hello` fail with this status.
     pub hello_status: Mutex<Option<Code>>,
+    /// Makes `Hello` answer with no version.
+    pub hello_no_version: Mutex<bool>,
     pub workspaces: Mutex<Vec<WorkspaceInfo>>,
     pub trees: Mutex<HashMap<Vec<u8>, Vec<TreeEntry>>>,
     pub files: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
@@ -390,8 +392,9 @@ impl VfsObjects for Objects {
         if major != 0 {
             version = ProtocolVersion { major, minor: 3 };
         }
+        let no_version = *self.0.hello_no_version.lock().unwrap();
         Ok(Response::new(HelloResponse {
-            version: Some(version),
+            version: (!no_version).then_some(version),
             features: vec!["fake".to_owned()],
         }))
     }

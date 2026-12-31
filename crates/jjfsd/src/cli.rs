@@ -33,7 +33,7 @@ use crate::settings::JJ_LIB_VERSION;
 #[derive(Debug, clap::Parser)]
 #[command(name = "jjfsd", version)]
 pub struct Args {
-    /// jj-daemon's Unix socket.
+    /// jj-daemon's Unix socket. At start, jjfsd waits up to 5 s for it.
     #[arg(long, value_name = "PATH")]
     pub daemon_socket: PathBuf,
 

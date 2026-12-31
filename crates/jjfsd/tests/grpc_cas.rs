@@ -26,6 +26,7 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+use core_vfs_reimpl::error::VfsError;
 use core_vfs_reimpl::error::VfsErrorKind;
 use grpc_common::CHUNK;
 use grpc_common::Daemon;
@@ -42,6 +43,7 @@ use jjfsd::cas_grpc::GrpcCasClient;
 use jjfsd::cas_grpc::Silent;
 use jjfsd::cas_grpc::fetch_deadline;
 use jjfsd::cas_grpc::status_to_vfs_error;
+use jjfsd::startup::connect_within;
 use jjfsd_proto::v1alpha::FileEntry;
 use jjfsd_proto::v1alpha::SymlinkEntry;
 use jjfsd_proto::v1alpha::TreeEntry;
@@ -1407,4 +1409,371 @@ async fn a_small_upload_answered_too_late_hits_the_deadline() {
     // Cut off at 1 s, well before the answer at 2 s.
     assert!(started.elapsed() < Duration::from_millis(1900));
     assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded);
+}
+
+/// The first `io::Error` among the causes of `error`.
+fn io_cause<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a io::Error> {
+    let mut cause = error.source();
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<io::Error>() {
+            return Some(io);
+        }
+        cause = current.source();
+    }
+    None
+}
+
+/// Starts jjfsd's connect (waiting up to 5 s for the socket) on a task, with
+/// `daemon` serving the workspace. Returns the task, which ends with the root
+/// tree, and a receiver of the kind of every retried probe error.
+fn spawn_wait(
+    daemon: &Daemon,
+) -> (
+    tokio::task::JoinHandle<core_vfs_reimpl::error::VfsResult<TreeId>>,
+    tokio::sync::mpsc::UnboundedReceiver<Option<io::ErrorKind>>,
+) {
+    *daemon.fake.workspaces.lock().unwrap() = vec![WorkspaceInfo {
+        workspace: Some(jjfsd_proto::v1alpha::WorkspaceRef {
+            repository_id: "repo".to_owned(),
+            workspace_name: "default".to_owned(),
+        }),
+        root_tree_id: b"root".to_vec(),
+        operation_id: b"op".to_vec(),
+    }];
+    let (retried, retries) = tokio::sync::mpsc::unbounded_channel();
+    let socket = daemon.socket.clone();
+    let task = tokio::spawn(async move {
+        let connected = connect_within(&socket, &ws(), Duration::from_secs(5), |error| {
+            let _ = retried.send(io_cause(error).map(io::Error::kind));
+        })
+        .await?;
+        Ok(connected.root_tree_id)
+    });
+    (task, retries)
+}
+
+/// A jj-daemon that binds its socket only after jjfsd started is waited
+/// for, and jjfsd then connects and finds its workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_waits_for_a_socket_bound_late() {
+    let mut daemon = Daemon::start();
+    daemon.stop();
+    let (task, mut retries) = spawn_wait(&daemon);
+    let kind = tokio::time::timeout(Duration::from_secs(5), retries.recv())
+        .await
+        .expect("no probe failed within 5 s");
+    assert_eq!(kind, Some(Some(io::ErrorKind::NotFound)));
+    daemon.restart();
+    let root_tree_id = task.await.unwrap().unwrap();
+    assert_eq!(root_tree_id, TreeId::new(b"root".to_vec()));
+}
+
+/// A stale socket file, left by a jj-daemon that died, refuses: that is
+/// waited out too, until a new jj-daemon binds there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_waits_out_a_stale_socket() {
+    let mut daemon = Daemon::start();
+    daemon.stop();
+    // Bound and closed: the file stays, and connecting to it is refused.
+    drop(std::os::unix::net::UnixListener::bind(&daemon.socket).unwrap());
+    let (task, mut retries) = spawn_wait(&daemon);
+    let kind = tokio::time::timeout(Duration::from_secs(5), retries.recv())
+        .await
+        .expect("no probe failed within 5 s");
+    assert_eq!(kind, Some(Some(io::ErrorKind::ConnectionRefused)));
+    std::fs::remove_file(&daemon.socket).unwrap();
+    daemon.restart();
+    task.await.unwrap().unwrap();
+}
+
+/// A socket that never appears fails the start after the wait, with an
+/// error that names the socket and keeps the cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_gives_up_on_a_socket_never_bound() {
+    let mut daemon = Daemon::start();
+    daemon.stop();
+    let started = Instant::now();
+    let workspace = ws();
+    let connecting = connect_within(
+        &daemon.socket,
+        &workspace,
+        Duration::from_millis(300),
+        |_| {},
+    );
+    let error = match tokio::time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .expect("the wait did not end within 5 s")
+    {
+        Ok(_) => panic!("connected to a socket that does not exist"),
+        Err(error) => error,
+    };
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(error.kind(), VfsErrorKind::Unavailable);
+    assert!(
+        error
+            .message()
+            .unwrap()
+            .contains(&daemon.socket.display().to_string()),
+        "{error}"
+    );
+    assert_eq!(
+        io_cause(&error).map(io::Error::kind),
+        Some(io::ErrorKind::NotFound),
+        "{error}"
+    );
+}
+
+/// A socket refused for good (its directory is open to others) fails at
+/// once, without waiting, and keeps the original error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_fails_fast_on_an_untrusted_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let daemon = Daemon::start();
+    let dir = daemon.socket.parent().unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (task, mut retries) = spawn_wait(&daemon);
+    let error = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("did not fail within 1 s")
+        .unwrap()
+        .unwrap_err();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(error.kind(), VfsErrorKind::Unavailable);
+    assert_eq!(
+        io_cause(&error).map(io::Error::kind),
+        Some(io::ErrorKind::PermissionDenied),
+        "{error}"
+    );
+    assert!(retries.try_recv().is_err(), "retried a permanent error");
+}
+
+/// A jj-daemon that accepts the connection and then goes away (it was
+/// stopping) is not the end: the whole connect is tried again while the
+/// wait lasts, and finds the jj-daemon that binds next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_tries_again_after_a_connection_closed_at_once() {
+    let mut daemon = Daemon::start();
+    daemon.stop();
+    let listener = tokio::net::UnixListener::bind(&daemon.socket).unwrap();
+    let (task, mut retries) = spawn_wait(&daemon);
+    // Accepted, then closed before any answer, as by a jj-daemon that exits.
+    let accepted = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+    tokio::time::timeout(Duration::from_secs(5), accepted)
+        .await
+        .expect("no connection within 5 s")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), retries.recv())
+        .await
+        .expect("the closed connection was not retried within 5 s")
+        .unwrap();
+    std::fs::remove_file(&daemon.socket).unwrap();
+    daemon.restart();
+    let root_tree_id = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("did not connect within 10 s")
+        .unwrap()
+        .unwrap();
+    assert_eq!(root_tree_id, TreeId::new(b"root".to_vec()));
+}
+
+/// A peer that accepts the connection and then says nothing (a frozen
+/// jj-daemon) fails the start once the wait is over, not a call deadline
+/// later, and is not reported as a socket nobody listens on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_gives_up_on_a_peer_that_never_answers() {
+    let mut daemon = Daemon::start();
+    daemon.stop();
+    let listener = tokio::net::UnixListener::bind(&daemon.socket).unwrap();
+    // Keeps every connection open, silent, until the test ends.
+    let _silent = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            open.push(stream);
+        }
+    });
+    let started = Instant::now();
+    let workspace = ws();
+    let connecting = connect_within(&daemon.socket, &workspace, Duration::from_secs(1), |_| {});
+    let error = match tokio::time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .expect("the start did not end within 5 s")
+    {
+        Ok(_) => panic!("connected to a peer that never answers"),
+        Err(error) => error,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(error.kind(), VfsErrorKind::DeadlineExceeded, "{error}");
+    assert!(
+        error
+            .message()
+            .unwrap()
+            .contains(&daemon.socket.display().to_string()),
+        "{error}"
+    );
+}
+
+/// A socket not there yet in a directory open to others fails the start at
+/// once as untrusted, as it would once there: waiting for it can't help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_refuses_a_missing_socket_in_an_open_directory_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o755);
+    let socket = dir.path().join("jj-daemon.sock");
+    let workspace = ws();
+    let mut retried = 0;
+    let connecting = connect_within(&socket, &workspace, Duration::from_secs(5), |_| {
+        retried += 1
+    });
+    let error = match tokio::time::timeout(Duration::from_secs(1), connecting)
+        .await
+        .expect("waited for a socket in an untrusted directory")
+    {
+        Ok(_) => panic!("connected to a socket that does not exist"),
+        Err(error) => error,
+    };
+    assert_eq!(retried, 0, "{error}");
+    assert_eq!(
+        io_cause(&error).map(io::Error::kind),
+        Some(io::ErrorKind::PermissionDenied),
+        "{error}"
+    );
+}
+
+/// The error of a failed start adds no copy of its causes to its own
+/// messages: they are shown once each, as causes (tonic's own chain may still
+/// show the `io::Error` twice).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_start_shows_each_cause_once() {
+    let mut daemon = Daemon::start();
+    daemon.stop();
+    let workspace = ws();
+    let connecting = connect_within(
+        &daemon.socket,
+        &workspace,
+        Duration::from_millis(200),
+        |_| {},
+    );
+    let error = match connecting.await {
+        Ok(_) => panic!("connected to a socket that does not exist"),
+        Err(error) => error,
+    };
+    let cause = io_cause(&error).unwrap().to_string();
+    let first: &(dyn std::error::Error + 'static) = &error;
+    for frame in std::iter::successors(Some(first), |frame| frame.source())
+        .filter_map(|frame| frame.downcast_ref::<VfsError>())
+    {
+        let message = frame.message().unwrap_or_default();
+        assert!(!message.contains(&cause), "{message:?} in {error}");
+    }
+}
+
+/// A jj-daemon that answers `Hello` as unavailable for the whole wait is not
+/// reported as one that does not listen: the error keeps its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_gives_up_on_a_daemon_that_stays_unavailable() {
+    let daemon = Daemon::start();
+    *daemon.fake.hello_status.lock().unwrap() = Some(Code::Unavailable);
+    let workspace = ws();
+    let mut retried = 0;
+    let Err(error) = connect_within(
+        &daemon.socket,
+        &workspace,
+        Duration::from_millis(400),
+        |_| retried += 1,
+    )
+    .await
+    else {
+        panic!("connected to a jj-daemon that is unavailable");
+    };
+    assert!(retried > 0, "{error}");
+    assert_eq!(error.kind(), VfsErrorKind::Unavailable, "{error}");
+    assert!(error.to_string().contains("unavailable"), "{error}");
+}
+
+/// The same with a jj-daemon that takes 100 ms to answer: the last try is
+/// still waiting when the wait ends, and the error keeps the earlier answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_keeps_the_answer_of_a_slow_unavailable_daemon() {
+    let daemon = Daemon::start();
+    *daemon.fake.hello_status.lock().unwrap() = Some(Code::Unavailable);
+    *daemon.fake.hello_delay.lock().unwrap() = Duration::from_millis(100);
+    let workspace = ws();
+    let mut retried = 0;
+    let Err(error) = connect_within(
+        &daemon.socket,
+        &workspace,
+        Duration::from_millis(400),
+        |_| retried += 1,
+    )
+    .await
+    else {
+        panic!("connected to a jj-daemon that is unavailable");
+    };
+    assert!(retried > 0, "{error}");
+    assert!(error.to_string().contains("unavailable"), "{error}");
+}
+
+/// A jj-daemon of another major version answered: the start fails at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_fails_at_once_on_another_major_version() {
+    let daemon = Daemon::start();
+    *daemon.fake.hello_major.lock().unwrap() = jjfsd_proto::PROTOCOL_VERSION.major + 1;
+    let workspace = ws();
+    let started = Instant::now();
+    let mut retried = 0;
+    let Err(error) = connect_within(&daemon.socket, &workspace, Duration::from_secs(5), |_| {
+        retried += 1
+    })
+    .await
+    else {
+        panic!("connected to a jj-daemon of another major version");
+    };
+    assert_eq!(retried, 0, "{error}");
+    assert_eq!(error.kind(), VfsErrorKind::FailedPrecondition, "{error}");
+    assert!(started.elapsed() < Duration::from_secs(1), "{error}");
+}
+
+/// A jj-daemon whose `Hello` carries no version gave an answer: the start
+/// fails at once instead of asking again for the whole wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_fails_at_once_on_a_hello_without_a_version() {
+    let daemon = Daemon::start();
+    *daemon.fake.hello_no_version.lock().unwrap() = true;
+    let workspace = ws();
+    let mut retried = 0;
+    let Err(error) = connect_within(&daemon.socket, &workspace, Duration::from_secs(5), |_| {
+        retried += 1
+    })
+    .await
+    else {
+        panic!("connected to a jj-daemon whose Hello has no version");
+    };
+    assert_eq!(retried, 0, "{error}");
+    assert_ne!(error.kind(), VfsErrorKind::Unavailable, "{error}");
+}
+
+/// A dial error that is final at once (here a socket path under a regular
+/// file) names the socket, so the user knows which --daemon-socket to fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_error_under_a_regular_file_names_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"").unwrap();
+    let socket = file.join("jj-daemon.sock");
+    let mut retried = 0;
+    let Err(error) = connect_within(&socket, &ws(), Duration::from_secs(5), |_| retried += 1).await
+    else {
+        panic!("connected under a regular file");
+    };
+    assert_eq!(retried, 0, "{error}");
+    assert!(
+        error.to_string().contains(&socket.display().to_string()),
+        "{error}"
+    );
 }

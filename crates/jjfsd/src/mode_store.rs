@@ -273,7 +273,7 @@ struct Loaded {
 /// The records in `path`, as described in the module documentation. Fails
 /// only if the file cannot be read.
 fn load(path: &Path) -> io::Result<Loaded> {
-    let bytes = match fs::read(path) {
+    let bytes = match crate::overlay_index::read_regular(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Loaded {
@@ -285,12 +285,17 @@ fn load(path: &Path) -> io::Result<Loaded> {
             });
         }
         Err(error) => {
+            // A file of the wrong kind is refused with its path already said.
+            let what = if error.kind() == io::ErrorKind::InvalidInput {
+                error.to_string()
+            } else {
+                format!("{}: {error}", path.display())
+            };
             return Err(io::Error::new(
                 error.kind(),
                 format!(
-                    "{}: {error}. jjfsd does not start without the modes of tracked files; to \
-                     start anyway, move the file aside: every tracked file then shows 644 or 755",
-                    path.display()
+                    "{what}. jjfsd does not start without the modes of tracked files; to start \
+                     anyway, move the file aside: every tracked file then shows 644 or 755"
                 ),
             ));
         }
@@ -420,7 +425,7 @@ fn rewrite(
     stats.rewrites += 1;
     stats.bytes += text.len() as u64;
     let renamed = (|| {
-        let mut file = fs::File::create(&temporary)?;
+        let mut file = crate::overlay_index::create_temporary(&temporary)?;
         if faults.writes > 0 {
             file.write_all(&text.as_bytes()[..text.len() / 2])?;
         }

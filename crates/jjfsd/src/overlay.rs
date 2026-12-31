@@ -422,7 +422,10 @@ pub fn create_state_dir(dir: &Path) -> io::Result<()> {
 fn sync_lost_dirs(state_dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(state_dir)? {
         let entry = entry?;
-        if !entry.file_name().as_bytes().starts_with(b"lost-") {
+        // Only directories (a FIFO there would block the open).
+        if !entry.file_name().as_bytes().starts_with(b"lost-")
+            || !fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir())
+        {
             continue;
         }
         if let Err(error) = sync_dir(&entry.path()) {
@@ -432,13 +435,40 @@ fn sync_lost_dirs(state_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Takes an exclusive, non-blocking `flock` on `<state_dir>/lock`.
+/// Fails if `path` is there and is no file that can be locked. Opening a link
+/// that leads nowhere would make a file outside the state directory, and
+/// opening a pipe would wait.
+fn check_lock_file(path: &Path) -> io::Result<()> {
+    let is = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => return Ok(()),
+        Ok(_) => "is no file",
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(_) if path.is_symlink() => "is a link that leads nowhere",
+        Err(_) => return Ok(()),
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{} {is}, so it cannot be locked; delete it, no jjfsd keeps anything in it",
+            path.display()
+        ),
+    ))
+}
+
+/// Takes an exclusive, non-blocking `flock` on `<state_dir>/lock`. Anything
+/// but a regular file there is refused (see [`check_lock_file`]); a FIFO put
+/// there after that check fails the open (`O_NONBLOCK`) instead of blocking
+/// the start.
 pub(crate) fn lock_state_dir(state_dir: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let path = state_dir.join("lock");
+    check_lock_file(&path)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open(&path)?;
     // SAFETY: flock takes a valid open file descriptor and an int; it has no
     // other preconditions.
@@ -476,7 +506,7 @@ fn owner_line(workspace: &WorkspaceRef) -> String {
 /// whether it says of whom it is.
 fn check_owner(state_dir: &Path, workspace: &WorkspaceRef) -> io::Result<bool> {
     let path = state_dir.join(OWNER);
-    let owner = match fs::read(&path) {
+    let owner = match overlay_index::read_regular(&path) {
         Ok(owner) => owner,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -501,7 +531,7 @@ fn check_owner(state_dir: &Path, workspace: &WorkspaceRef) -> io::Result<bool> {
 /// Notes in `state_dir` that it is of `workspace`.
 fn note_owner(state_dir: &Path, workspace: &WorkspaceRef) -> io::Result<()> {
     let new = state_dir.join(OWNER_IN_PROGRESS);
-    let mut file = fs::File::create(&new)?;
+    let mut file = overlay_index::create_temporary(&new)?;
     file.write_all(owner_line(workspace).as_bytes())?;
     file.sync_all()?;
     fs::rename(&new, state_dir.join(OWNER))?;
@@ -1234,7 +1264,8 @@ pub(crate) struct Forecast {
 }
 
 /// Says what [`load_overlay`] would do, and changes nothing. An index of a
-/// newer jjfsd is [`io::ErrorKind::InvalidData`], as it is there.
+/// newer jjfsd is [`io::ErrorKind::InvalidData`], and one that is not a
+/// regular file [`io::ErrorKind::InvalidInput`], as they are there.
 pub(crate) fn forecast_overlay(data_dir: &Path, index_path: &Path) -> io::Result<Forecast> {
     let loaded = overlay_index::load_checked(index_path)?;
     let mut entries = loaded.entries;
@@ -3295,7 +3326,7 @@ impl Overlay {
     pub fn write_manifest(&self, text: &str) {
         let temporary = self.manifest_path.with_extension("new");
         let result = (|| {
-            let mut file = fs::File::create(&temporary)?;
+            let mut file = overlay_index::create_temporary(&temporary)?;
             io::Write::write_all(&mut file, text.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -3463,5 +3494,182 @@ impl Overlay {
                 file.discard_unreachable_staging();
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod fifo_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    type Step = fn(&Path) -> String;
+
+    fn mkfifo(path: &Path) {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+    }
+
+    /// Runs `step` on a new state directory with a FIFO at `name`; `None` if
+    /// it has not returned after 5 s. A step stuck on the FIFO leaves its
+    /// thread blocked, and the directory leaked for it; the test process ends
+    /// both when it exits.
+    fn run_with_fifo_at(name: &str, step: Step) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        mkfifo(&dir.path().join(name));
+        let state = dir.path().to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(step(&state));
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        if result.is_none() {
+            std::mem::forget(dir);
+        }
+        result
+    }
+
+    /// A FIFO in place of any file the start reads or opens there, the index
+    /// aside, fails or is skipped instead of blocking the start until
+    /// something opens its other end. `lost-*` stands for what
+    /// `sync_lost_dirs`, which every writable start runs, skips.
+    #[test]
+    fn a_fifo_among_the_state_files_does_not_block_the_start() {
+        let steps: [(&str, Step); 6] = [
+            (OWNER, |state| {
+                format!("{:?}", check_owner(state, &WorkspaceRef::new("r", "w")))
+            }),
+            (crate::mode_store::FILE_NAME, |state| {
+                format!("{:?}", crate::mode_store::ModeStore::open(state).map(drop))
+            }),
+            ("lock", |state| {
+                format!("{:?}", lock_state_dir(state).map(drop))
+            }),
+            (crate::clean_times::FILE_NAME, |state| {
+                drop(crate::clean_times::CleanTimes::open(state));
+                String::new()
+            }),
+            ("index.reserve", |state| {
+                let index = state.join("index");
+                format!(
+                    "{:?}",
+                    overlay_index::Journal::open(&index, BTreeMap::new()).map(drop)
+                )
+            }),
+            ("lost-1", |state| format!("{:?}", sync_lost_dirs(state))),
+        ];
+        for (name, step) in steps {
+            let result =
+                run_with_fifo_at(name, step).unwrap_or_else(|| panic!("a FIFO at {name} blocked"));
+            // What the start must read or lock is refused, not taken as
+            // missing.
+            if [OWNER, crate::mode_store::FILE_NAME, "lock"].contains(&name) {
+                assert!(result.contains("InvalidInput"), "{name}: {result}");
+            }
+        }
+    }
+
+    /// The same for the temporary names that a start writes and renames
+    /// into place.
+    #[test]
+    fn a_fifo_at_a_temporary_name_does_not_block_the_start() {
+        let steps: [(&str, Step); 3] = [
+            (OWNER_IN_PROGRESS, |state| {
+                format!("{:?}", note_owner(state, &WorkspaceRef::new("r", "w")))
+            }),
+            (crate::mode_store::TEMPORARY_NAME, |state| {
+                // No header: the start rewrites it.
+                fs::write(state.join(crate::mode_store::FILE_NAME), "x\n").unwrap();
+                format!("{:?}", crate::mode_store::ModeStore::open(state).map(drop))
+            }),
+            ("clean-times.tmp", |state| {
+                // A torn last line: the start compacts it.
+                fs::write(state.join(crate::clean_times::FILE_NAME), "torn").unwrap();
+                drop(crate::clean_times::CleanTimes::open(state));
+                String::new()
+            }),
+        ];
+        let blocked: Vec<_> = steps
+            .into_iter()
+            .filter(|&(name, step)| run_with_fifo_at(name, step).is_none())
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            blocked.is_empty(),
+            "a FIFO blocked the start at {blocked:?}"
+        );
+    }
+
+    /// A writable start refuses a lock that is not a regular file the way a
+    /// read-only start does: naming the path, and without making a file
+    /// where a link that leads nowhere points.
+    #[test]
+    fn a_writable_start_refuses_a_lock_that_is_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("lock");
+        mkfifo(&lock);
+        let error = lock_state_dir(dir.path()).map(drop).unwrap_err();
+        let fifo_message = error.to_string();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("made-by-jjfsd");
+        std::os::unix::fs::symlink(&target, dir2.path().join("lock")).unwrap();
+        let dangling = lock_state_dir(dir2.path()).map(drop);
+        assert!(
+            dangling.is_err() && !target.exists(),
+            "dangling lock link: {dangling:?}, target made: {}",
+            target.exists()
+        );
+        assert!(
+            fifo_message.contains(&*lock.to_string_lossy()),
+            "FIFO lock error names no path: {fifo_message:?}"
+        );
+    }
+
+    /// The modes store's error names its path once.
+    #[test]
+    fn the_modes_error_names_the_path_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::mode_store::FILE_NAME);
+        fs::create_dir(&path).unwrap();
+        let message = crate::mode_store::ModeStore::open(dir.path())
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message.matches(&*path.to_string_lossy()).count(),
+            1,
+            "{message}"
+        );
+    }
+
+    /// A link that leads nowhere at a state file the start opens for writing
+    /// makes no file outside the state directory.
+    #[test]
+    fn a_dangling_link_makes_no_file_outside_the_state_dir() {
+        let outside = tempfile::tempdir().unwrap();
+        let mut made = Vec::new();
+        for name in ["lock", crate::clean_times::FILE_NAME, "index.reserve"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = outside.path().join(name);
+            std::os::unix::fs::symlink(&target, dir.path().join(name)).unwrap();
+            match name {
+                "lock" => drop(lock_state_dir(dir.path())),
+                "index.reserve" => overlay_index::fill_reserve(&dir.path().join("index")),
+                _ => drop(crate::clean_times::CleanTimes::open(dir.path())),
+            }
+            if target.exists() {
+                made.push(name);
+            }
+        }
+        assert!(
+            made.is_empty(),
+            "files made outside the state dir through {made:?}"
+        );
     }
 }

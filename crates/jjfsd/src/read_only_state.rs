@@ -94,7 +94,6 @@ impl ReadOnlyState {
     /// [`io::ErrorKind::DirectoryNotEmpty`] if it holds local changes or may
     /// hold some.
     pub fn open(state_dir: &Path) -> io::Result<Self> {
-        check_lock_file(&state_dir.join("lock"))?;
         let lock = lock_state_dir(state_dir)?;
         let changes = local_changes(state_dir)?;
         if !changes.is_empty() {
@@ -113,26 +112,6 @@ impl ReadOnlyState {
         }
         Ok(Self { _lock: lock })
     }
-}
-
-/// Fails if `path` is there and is no file that can be locked. Opening a link
-/// that leads nowhere would make a file outside the state directory, and
-/// opening a pipe would wait.
-fn check_lock_file(path: &Path) -> io::Result<()> {
-    let is = match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => return Ok(()),
-        Ok(_) => "is no file",
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        Err(_) if path.is_symlink() => "is a link that leads nowhere",
-        Err(_) => return Ok(()),
-    };
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "{} {is}, so it cannot be locked; delete it, no jjfsd keeps anything in it",
-            path.display()
-        ),
-    ))
 }
 
 /// What a start says of the things that earlier runs set aside in `state_dir`.

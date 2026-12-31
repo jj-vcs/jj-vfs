@@ -535,7 +535,7 @@ fn remove_tree(records: &mut BTreeMap<String, Record>, path: &str) -> usize {
 /// Replays `path`; returns the live records, the number of lines read, and
 /// whether the file ends in a torn line. No file is an empty one.
 fn load(path: &Path) -> io::Result<(BTreeMap<String, Record>, usize, bool)> {
-    let bytes = match fs::read(path) {
+    let bytes = match crate::overlay_index::read_regular(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         read => read?,
     };
@@ -632,7 +632,7 @@ fn write_and_rename(
     path: &Path,
     records: &BTreeMap<String, Record>,
 ) -> io::Result<bool> {
-    let mut out = io::BufWriter::new(fs::File::create(temporary)?);
+    let mut out = io::BufWriter::new(crate::overlay_index::create_temporary(temporary)?);
     for (name, record) in records {
         out.write_all(line(name, record).as_bytes())?;
     }
@@ -662,6 +662,8 @@ impl CleanTimes {
     /// compacted. Never fails: what cannot be read or written only means
     /// that times are not remembered.
     pub fn open(state_dir: &Path) -> Self {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
         let path = state_dir.join(FILE_NAME);
         let is_new = matches!(path.try_exists(), Ok(false));
         let loaded = load(&path);
@@ -696,9 +698,17 @@ impl CleanTimes {
                 }
             }
         }
+        // A link that leads nowhere is removed, not followed to make a file
+        // outside the state directory.
+        if crate::overlay_index::is_dangling_link(&path) {
+            discard_file(&path);
+        }
+        // O_NONBLOCK: a FIFO there fails the open instead of blocking the
+        // start.
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&path)
             .map_err(|error| {
                 tracing::warn!("cannot open {}: {error}", path.display());

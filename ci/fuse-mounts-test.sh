@@ -13,7 +13,12 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin"
 cat >"$work/bin/fusermount3" <<'FAKE'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$FUSE_MOUNTS_TEST_UNMOUNTED"
+# The script must pass the mountpoint as one argument, after -u -z.
+if [[ $# != 3 || $1 != -u || $2 != -z ]]; then
+  printf 'bad fusermount3 call (%d args): %s\n' "$#" "$*" >>"$FUSE_MOUNTS_TEST_UNMOUNTED"
+  exit 2
+fi
+printf '%s\n' "$3" >>"$FUSE_MOUNTS_TEST_UNMOUNTED"
 FAKE
 chmod +x "$work/bin/fusermount3"
 export PATH="$work/bin:$PATH"
@@ -28,7 +33,7 @@ check() {
   : >"$FUSE_MOUNTS_TEST_UNMOUNTED"
   FUSE_MOUNTS_TABLE=$work/mounts "$script" "$dir" >"$work/out" 2>&1 || status=$?
   local unmounted
-  unmounted=$(sed 's/^-u -z //' "$FUSE_MOUNTS_TEST_UNMOUNTED")
+  unmounted=$(<"$FUSE_MOUNTS_TEST_UNMOUNTED")
   if [[ $status != "$want_status" || $unmounted != "$want_unmounted" ]]; then
     echo "FAIL: $name: exit $status (want $want_status), unmounted:"
     printf '%s\n' "$unmounted"

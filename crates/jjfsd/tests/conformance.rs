@@ -285,7 +285,7 @@ fn short_tempdir() -> tempfile::TempDir {
         std::env::var("JJ_VFS_REQUIRE_DAEMON").as_deref() != Ok("1"),
         "TMPDIR {} is longer than {MAX_BASE_LEN} bytes, so the test's sockets wouldn't fit in it, \
          and its mounts would go to /tmp, where the check for leftover mounts doesn't look: use a \
-         shorter TMPDIR",
+         shorter TMPDIR, e.g. `TMPDIR=/tmp cargo nextest run -p jjfsd --test conformance`",
         base.display()
     );
     tempfile::tempdir_in("/tmp").unwrap()

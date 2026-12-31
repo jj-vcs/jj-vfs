@@ -40,7 +40,6 @@ use jjfsd::cas_grpc::CALL_TIMEOUT;
 use rustix::process::Pid;
 
 use crate::checkouts::checkout;
-use crate::checkouts::start_which;
 use crate::checkouts::with_changes;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
@@ -52,6 +51,7 @@ use crate::snapshots::reported;
 use crate::snapshots::snapshot;
 use crate::subject::Left;
 use crate::subject::Place;
+use crate::subject::QUICK_STOP;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
@@ -97,6 +97,10 @@ const ANSWER: Duration = Duration::from_secs(120);
 
 /// How long it gets to end.
 const END: Duration = Duration::from_secs(10);
+
+/// How long the jj-daemon of [`Slow`] waits after each 64 KiB that it sends
+/// for a checkout.
+const SLOW: Duration = Duration::from_millis(20);
 
 pub struct Mapping {
     program: Child,
@@ -309,7 +313,7 @@ fn a_store_that_is_written_back_after_a_failed_fetch_is_kept() {
         for syncs in [false, true] {
             let mut server = Server::new(&workspace_tree());
             let place = Place::new();
-            let ours = start_which(which, &place, &server);
+            let ours = place.start_quick(which, &server);
             let mut session = attached(&mut server);
             let path = place.mount().join("a.txt");
             let mut mapping = Mapping::new(&path);
@@ -347,7 +351,7 @@ fn a_store_is_gone_with_both_if_jj_daemon_has_no_content_for_it() {
         for syncs in [false, true] {
             let mut server = Server::new(&workspace_tree());
             let place = Place::new();
-            let ours = start_which(which, &place, &server);
+            let ours = place.start_quick(which, &server);
             let mut session = attached(&mut server);
             let path = place.mount().join("a.txt");
             let mut mapping = Mapping::new(&path);
@@ -378,7 +382,7 @@ fn the_default_jjfsd_puts_what_is_stored_over_the_new_content_or_removes_it() {
     for removed in [false, true] {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
-        let default = start_which(Which::Legacy, &place, &server);
+        let default = place.start_quick(Which::Legacy, &server);
         let mut session = attached(&mut server);
         let path = place.mount().join("a.txt");
         let mut mapping = Mapping::new(&path);
@@ -453,8 +457,9 @@ fn a_mapping_keeps_every_store_during_30_checkouts() {
     stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 }
 
-/// The mount of a jjfsd whose jj-daemon sends 6 MiB in 2 s, with `big-0` and
-/// `big-1` mapped.
+/// The mount of a jjfsd whose jj-daemon sends 6 MiB in 2 s for a checkout
+/// asked for with [`SLOW`], with `big-0` and `big-1` mapped. Otherwise it
+/// sends them at once.
 struct Slow {
     daemon: RemoteDaemon,
     place: Place,
@@ -463,9 +468,8 @@ struct Slow {
 
 impl Slow {
     fn start() -> (Self, [Mapping; 2]) {
-        let daemon = RemoteDaemon::start(Some(Duration::from_millis(20)));
         let mut slow = Self {
-            daemon,
+            daemon: RemoteDaemon::start(Some(Duration::ZERO)),
             place: Place::new(),
             jjfsd: None,
         };
@@ -476,7 +480,9 @@ impl Slow {
 
     fn command(&self) -> Command {
         let (socket, state) = (self.daemon.socket(), self.place.state());
-        self.place.writable_command_to(&socket, &state)
+        let mut command = self.place.writable_command_to(&socket, &state);
+        command.args(QUICK_STOP);
+        command
     }
 
     fn start_jjfsd(&mut self) {
@@ -522,35 +528,44 @@ impl Slow {
 
 /// While it sends what the files have, and while it sends what they get.
 /// Nothing is replaced, and the stores are there.
-#[test]
-fn a_jj_daemon_that_is_killed_before_a_checkout_replaces_files_costs_no_store() {
+mod a_jj_daemon_that_is_killed_before_a_checkout_replaces_files_costs_no_store {
+    #[test]
+    fn while_it_sends_the_old_content() {
+        super::killed_before_a_checkout_replaces_files(false);
+    }
+
+    #[test]
+    fn while_it_sends_the_new_content() {
+        super::killed_before_a_checkout_replaces_files(true);
+    }
+}
+
+fn killed_before_a_checkout_replaces_files(new: bool) {
     if !can_mount() {
         return;
     }
-    for new in [false, true] {
-        let (mut slow, mut mappings) = Slow::start();
-        mappings[0].store("KEPT");
-        slow.daemon.ask_to_replace();
-        slow.daemon.wait_until_it_sends_big_1(new);
-        // After the write-back of `big-1`, if there was one.
-        mappings[1].store("LATE");
-        slow.daemon.kill();
-        slow.daemon.start_again();
-        assert_eq!(slow.a_txt(), "alpha", "{new}");
-        for mapping in &mut mappings {
-            assert_eq!(mapping.ask("sync"), "synced", "{new}");
-        }
-        slow.assert_shows(0, "KEPT", 0);
-        slow.assert_shows(1, "LATE", 1);
-        slow.daemon.ask();
-        let after = slow.daemon.answer();
-        for name in ["big-0", "big-1"] {
-            assert!(after.contains(&format!("{name:?}: ")), "{new}: {name}");
-        }
-        assert!(!after.contains("a.txt"));
-        drop(mappings);
-        slow.end();
+    let (mut slow, mut mappings) = Slow::start();
+    mappings[0].store("KEPT");
+    slow.daemon.ask_to_replace(SLOW);
+    slow.daemon.wait_until_it_sends_big_1(new);
+    // After the write-back of `big-1`, if there was one.
+    mappings[1].store("LATE");
+    slow.daemon.kill();
+    slow.daemon.start_again();
+    assert_eq!(slow.a_txt(), "alpha");
+    for mapping in &mut mappings {
+        assert_eq!(mapping.ask("sync"), "synced");
     }
+    slow.assert_shows(0, "KEPT", 0);
+    slow.assert_shows(1, "LATE", 1);
+    slow.daemon.ask();
+    let after = slow.daemon.answer();
+    for name in ["big-0", "big-1"] {
+        assert!(after.contains(&format!("{name:?}: ")), "{name}");
+    }
+    assert!(!after.contains("a.txt"));
+    drop(mappings);
+    slow.end();
 }
 
 /// Frozen for a moment, the checkout goes on afterwards. `big-0` has a store
@@ -567,14 +582,16 @@ fn a_jj_daemon_that_is_frozen_before_a_checkout_replaces_files_costs_no_store() 
     }
     let (slow, mut mappings) = Slow::start();
     mappings[0].store("KEPT");
-    slow.daemon.ask_to_replace();
+    slow.daemon.ask_to_replace(SLOW);
     slow.daemon.wait_until_it_sends_big_1(false);
     slow.daemon.freeze();
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(500));
     slow.daemon.thaw();
     slow.daemon.wait_until_it_sends_big_1(true);
     slow.daemon.freeze();
     mappings[1].store("LATE");
+    // Longer than the 1 s after which a checkout that waits asks again
+    // (`STREAM_IS_ASKED_EVERY` in `checkout`).
     std::thread::sleep(Duration::from_secs(2));
     slow.daemon.thaw();
     assert_eq!(slow.daemon.answer(), "checked out");
@@ -610,7 +627,7 @@ fn a_store_that_is_written_back_before_the_new_tree_keeps_the_old_file() {
     }
     let (slow, mut mappings) = Slow::start();
     mappings[0].store("KEPT");
-    slow.daemon.ask_to_replace();
+    slow.daemon.ask_to_replace(SLOW);
     slow.daemon.wait_until_it_sends_big_1(true);
     // The new content of `big-1` is missing until it goes on.
     slow.daemon.freeze();
@@ -636,7 +653,8 @@ fn a_store_after_the_new_tree_changes_the_new_file() {
     }
     let (slow, mut mappings) = Slow::start();
     mappings[0].store("KEPT");
-    slow.daemon.ask_to_replace();
+    // Nothing waits for a part of it.
+    slow.daemon.ask_to_replace(Duration::ZERO);
     assert_eq!(slow.daemon.answer(), "checked out");
     mappings[1].store("LATE");
     for mapping in &mut mappings {
@@ -659,7 +677,7 @@ fn a_jj_daemon_that_stays_frozen_ends_the_checkout_and_costs_no_store() {
     }
     let (slow, mut mappings) = Slow::start();
     mappings[0].store("KEPT");
-    slow.daemon.ask_to_replace();
+    slow.daemon.ask_to_replace(SLOW);
     slow.daemon.wait_until_it_sends_big_1(false);
     slow.daemon.freeze();
     std::thread::sleep(CALL_TIMEOUT + Duration::from_secs(3));
@@ -685,7 +703,7 @@ fn a_jjfsd_that_is_killed_between_the_write_back_and_the_new_tree_loses_no_store
     }
     let (mut slow, mut mappings) = Slow::start();
     mappings[0].store("KEPT");
-    slow.daemon.ask_to_replace();
+    slow.daemon.ask_to_replace(SLOW);
     slow.daemon.wait_until_it_sends_big_1(true);
     kill(slow.jjfsd.take().unwrap());
     drop(mappings);

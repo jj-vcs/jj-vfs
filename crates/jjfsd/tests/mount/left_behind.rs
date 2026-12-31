@@ -702,7 +702,7 @@ fn a_directory_with_a_further_name_of_a_file_keeps_its_time_with_ours() {
         for which in [Which::CoreVfs, Which::Legacy] {
             let place = recorded.unpack();
             let before = SystemTime::now();
-            let jjfsd = crate::checkouts::start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             // The default one adds it when the directory is read.
             shown(&place);
             let dir = fs::metadata(place.mount().join(dir)).unwrap();

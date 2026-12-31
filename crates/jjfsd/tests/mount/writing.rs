@@ -48,6 +48,7 @@ use crate::remote::big;
 use crate::state_directory::lost;
 use crate::subject::Left;
 use crate::subject::Place;
+use crate::subject::QUICK_STOP;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::both_as_recorded;
@@ -399,7 +400,9 @@ fn every_answered_write_is_there_after_a_kill() {
 }
 
 fn command_on(daemon: &RemoteDaemon, place: &Place) -> Command {
-    place.writable_command_to(&daemon.socket(), &place.state())
+    let mut command = place.writable_command_to(&daemon.socket(), &place.state());
+    command.args(QUICK_STOP);
+    command
 }
 
 fn start_on(daemon: &RemoteDaemon, place: &Place) -> Jjfsd {
@@ -480,7 +483,7 @@ fn a_frozen_or_killed_daemon_fails_first_changes_only_and_changes_nothing() {
     });
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
     eprintln!("MEASURED first write without jj-daemon: EIO after {took:?}");
-    daemon.start_again();
+    daemon.start_again_without_delay();
     std::thread::sleep(Duration::from_millis(1100));
     let data = fs::read_dir(place.state().join("overlay/data")).unwrap();
     assert_eq!(data.count(), 2, "a change that failed has left bytes");

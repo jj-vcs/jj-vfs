@@ -35,7 +35,6 @@ use rustix::fs::RenameFlags;
 use rustix::fs::renameat_with;
 
 use crate::checkouts::checkout;
-use crate::checkouts::start_which;
 use crate::directory_times::end;
 use crate::fixture::Tree;
 use crate::snapshots::attached;
@@ -86,13 +85,13 @@ fn stays(names: &[&str], change: impl Fn(&Path)) {
     for is_killed in [true, false] {
         let place = Place::new();
         let mount = place.mount();
-        let mut jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let mut jjfsd = place.start_quick(Which::CoreVfs, &server);
         change(&mount);
         let before = seen(&mount, names);
         for restart in 1..=2 {
             std::thread::sleep(PAUSE);
             end(Which::CoreVfs, jjfsd, is_killed);
-            jjfsd = start_which(Which::CoreVfs, &place, &server);
+            jjfsd = place.start_quick(Which::CoreVfs, &server);
             let after = seen(&mount, names);
             assert_eq!(after, before, "killed: {is_killed}, restart {restart}");
         }
@@ -194,7 +193,7 @@ fn what_nobody_looked_at_keeps_its_mode_and_shows_no_old_time() {
     let place = Place::new();
     let mount = place.mount();
     let at = |name: &str| mount.join(name);
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     let new = |name: &str| {
         DirBuilder::new().mode(0o700).create(at(name)).unwrap();
         fs::write(at(name).join("file"), "new").unwrap();
@@ -211,7 +210,7 @@ fn what_nobody_looked_at_keeps_its_mode_and_shows_no_old_time() {
     // It has as many entries as before.
     fs::rename(at("seen/file"), at("seen/other")).unwrap();
     kill(jjfsd);
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     let modes = ["made", "changed", "seen"].map(|name| mode(&at(name)));
     assert_eq!(modes, [0o700, 0o711, 0o700]);
     assert!(time(&at("seen")) >= changed);
@@ -227,7 +226,7 @@ fn nothing_is_kept_of_a_directory_that_a_checkout_took_away() {
     let mut server = Server::new(&tree());
     let place = Place::new();
     let mount = place.mount();
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     let mut session = attached(&mut server);
     let dir = mount.join("gone");
     make(&dir, 0o700);
@@ -238,7 +237,7 @@ fn nothing_is_kept_of_a_directory_that_a_checkout_took_away() {
     assert!(!dir.exists());
     drop(session);
     kill(jjfsd);
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     kill(jjfsd);
     let text = fs::read_to_string(place.state().join("clean-times")).unwrap();
     let last = text.lines().rfind(|line| line.starts_with("gone\t"));
@@ -255,7 +254,7 @@ fn a_directory_that_a_checkout_makes_a_new_one_keeps_its_mode() {
     let mut server = Server::new(&with);
     let place = Place::new();
     let mount = place.mount();
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     let mut session = attached(&mut server);
     let dir = mount.join("was-tracked");
     fs::write(dir.join("new"), "new").unwrap();
@@ -268,7 +267,7 @@ fn a_directory_that_a_checkout_makes_a_new_one_keeps_its_mode() {
     drop(session);
     // Nobody looks before the kill.
     kill(jjfsd);
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     assert_eq!(fs::read(dir.join("newer")).unwrap(), b"newer");
     assert!(!dir.join("file").exists());
     assert_eq!(mode(&dir), 0o700);
@@ -289,7 +288,7 @@ fn a_new_directory_does_not_get_what_was_kept_of_the_one_before() {
                 let what = format!("{second:o}, {how}, in {parent:?}");
                 let place = Place::new();
                 let mount = place.mount();
-                let jjfsd = start_which(Which::CoreVfs, &place, &server);
+                let jjfsd = place.start_quick(Which::CoreVfs, &server);
                 if parent == "new" {
                     make(&mount.join("new"), 0o755);
                 }
@@ -327,7 +326,7 @@ fn a_new_directory_does_not_get_what_was_kept_of_the_one_before() {
                     symlink("one", &link).unwrap();
                 }
                 kill(jjfsd);
-                let jjfsd = start_which(Which::CoreVfs, &place, &server);
+                let jjfsd = place.start_quick(Which::CoreVfs, &server);
                 for path in [&dir, &dir.join("deep")] {
                     assert_eq!(mode(path), second, "{what}: {path:?}");
                     assert!(time(path) >= changed, "{what}: {path:?}");
@@ -382,14 +381,14 @@ fn a_directory_that_lost_an_empty_one_with_a_restart_shows_a_later_time() {
     let server = Server::new(&tree());
     let place = Place::new();
     let dir = place.mount().join("dir");
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     make(&dir, 0o700);
     fs::create_dir(dir.join("empty")).unwrap();
     time(&dir);
     std::thread::sleep(PAUSE);
     let stopped = SystemTime::now();
     kill(jjfsd);
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     assert!(!dir.join("empty").exists());
     assert!(time(&dir) >= stopped);
     assert_eq!(mode(&dir), 0o700);
@@ -405,7 +404,7 @@ fn a_checkout_that_keeps_new_entries_keeps_their_modes_and_times() {
     let mut server = Server::new(&tree());
     let place = Place::new();
     let mount = place.mount();
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     let mut session = attached(&mut server);
     let result = snapshot(&server, &mut session).unwrap();
     make(&mount.join("private"), 0o700);
@@ -419,7 +418,7 @@ fn a_checkout_that_keeps_new_entries_keeps_their_modes_and_times() {
     assert!(mount.join("src/more").exists());
     drop(session);
     kill(jjfsd);
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     assert_eq!(seen(&mount, &names), before);
     kill(jjfsd);
 }
@@ -478,7 +477,7 @@ fn a_directory_that_stays_ignored_gets_no_line() {
     let server = Server::new(&tree);
     let place = Place::new();
     let mount = place.mount();
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     let at = |name: &str| mount.join("target").join(name);
     fs::create_dir(mount.join("target")).unwrap();
     make(&at("working"), 0o700);
@@ -489,7 +488,7 @@ fn a_directory_that_stays_ignored_gets_no_line() {
     rustix::fs::renameat_with(cwd, at("done"), cwd, at("other"), flags).unwrap();
     kill(jjfsd);
     assert_eq!(lines_of_new(&place), Vec::<String>::new());
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     assert_eq!((mode(&at("done")), mode(&at("other"))), (0o711, 0o700));
     kill(jjfsd);
 }
@@ -506,7 +505,7 @@ fn the_default_jjfsd_takes_no_harm_from_what_is_kept_and_does_none() {
     let place = Place::new();
     let mount = place.mount();
     let dir = mount.join("private");
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     make(&dir, 0o700);
     symlink("missing", mount.join("link")).unwrap();
     symlink("missing", mount.join("link.log")).unwrap();
@@ -526,7 +525,7 @@ fn the_default_jjfsd_takes_no_harm_from_what_is_kept_and_does_none() {
         .unwrap();
     file.write_all("gone\t-\n".repeat(5000).as_bytes()).unwrap();
     drop(file);
-    let jjfsd = start_which(Which::Legacy, &place, &server);
+    let jjfsd = place.start_quick(Which::Legacy, &server);
     let text = fs::read_to_string(times_file(&place)).unwrap();
     assert!(text.lines().count() < 100, "it was not written anew");
     let mut left = lines_of_new(&place);
@@ -549,7 +548,7 @@ fn the_default_jjfsd_takes_no_harm_from_what_is_kept_and_does_none() {
     kill(jjfsd);
 
     // Ours brings the directory back that the default one has left.
-    let jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let jjfsd = place.start_quick(Which::CoreVfs, &server);
     assert_eq!(fs::read(dir.join("ignored.log")).unwrap(), b"ignored");
     assert_eq!(mode(&dir), 0o755);
     assert!(time(&dir) >= changed);
@@ -566,7 +565,7 @@ fn what_was_kept_of_a_directory_that_did_not_come_back_goes() {
     let server = Server::new(&tree());
     let place = Place::new();
     let mount = place.mount();
-    let mut jjfsd = start_which(Which::CoreVfs, &place, &server);
+    let mut jjfsd = place.start_quick(Which::CoreVfs, &server);
     let empty = |path: &str| {
         let dir = mount.join(path);
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -581,7 +580,7 @@ fn what_was_kept_of_a_directory_that_did_not_come_back_goes() {
             empty(path);
         }
         kill(jjfsd);
-        jjfsd = start_which(Which::CoreVfs, &place, &server);
+        jjfsd = place.start_quick(Which::CoreVfs, &server);
         for dir in ["", "src", "stays"] {
             fs::read_dir(mount.join(dir)).unwrap().for_each(drop);
         }

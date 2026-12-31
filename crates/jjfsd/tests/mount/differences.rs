@@ -32,7 +32,6 @@ use rustix::fs::Mode;
 use rustix::fs::StatxFlags;
 
 use crate::checkouts::checkout;
-use crate::checkouts::start_which;
 use crate::fixture::workspace_tree;
 use crate::lent::is_lent;
 use crate::lent::lending;
@@ -60,7 +59,7 @@ fn a_directory_that_a_checkout_brings_has_the_time_of_the_first_look() {
     for which in BOTH {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         assert!(fs::read_dir(place.mount()).unwrap().count() > 0);
         let next = workspace_tree().file("lib/new", "new");
@@ -92,7 +91,7 @@ fn neither_makes_a_fifo_or_a_socket_and_the_errors_differ() {
     for (which, expected) in BOTH.into_iter().zip([libc::EPERM, libc::EOPNOTSUPP]) {
         let server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         for kind in [FileType::Fifo, FileType::Socket] {
             let path = place.mount().join("special");
             let error = make(&path, kind).unwrap_err();
@@ -112,7 +111,7 @@ fn neither_moves_a_directory_over_the_marker_and_the_errors_differ() {
     for (which, expected) in BOTH.into_iter().zip([libc::ENOTEMPTY, libc::EPERM]) {
         let server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let at = |name: &str| place.mount().join(name);
         fs::create_dir(at("made")).unwrap();
         let error = fs::rename(at("made"), at(".jj")).unwrap_err();
@@ -132,7 +131,7 @@ fn only_the_default_jjfsd_shows_the_marker_as_from_1970() {
         let before = SystemTime::now() - Duration::from_secs(1);
         let server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let marker = place.mount().join(".jj");
         let shown = fs::metadata(&marker).unwrap();
         match which {
@@ -154,13 +153,13 @@ fn a_new_file_moved_over_an_ignored_one_is_there_after_a_kill_only_with_ours() {
     for which in BOTH {
         let server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let at = |name: &str| place.mount().join(name);
         fs::write(at("t.env"), "old").unwrap();
         fs::write(at("v.txt"), "new").unwrap();
         fs::rename(at("v.txt"), at("t.env")).unwrap();
         kill(jjfsd);
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let content = fs::read(at("t.env"));
         let lost = lost_bytes(&place.state());
         let lost: Vec<_> = lost.iter().map(|path| fs::read(path).unwrap()).collect();
@@ -208,7 +207,7 @@ fn a_snapshot_after_a_rename_to_an_ignored_name_moves_times_only_with_the_defaul
     for which in BOTH {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let at = |name: &str| place.mount().join(name);
         fs::File::create_new(at("empty")).unwrap();
@@ -255,7 +254,7 @@ fn a_restart_moves_only_the_ctime_of_a_file_renamed_to_an_ignored_name() {
     for which in BOTH {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let at = |name: &str| place.mount().join(name);
         let before = times(&at("a.txt"));
@@ -269,7 +268,7 @@ fn a_restart_moves_only_the_ctime_of_a_file_renamed_to_an_ignored_name() {
 
         kill(jjfsd);
         std::thread::sleep(Duration::from_millis(100));
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let started = times(&at("a.env"));
         let moved = [0, 1].map(|time| started[time] > taken[time]);
@@ -355,7 +354,7 @@ fn a_file_with_a_normal_name_again_moves_with_snapshots_only_with_the_default_un
     for which in BOTH {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let at = |name: &str| place.mount().join(name);
         fs::rename(at("a.txt"), at("a.env")).unwrap();
@@ -383,7 +382,7 @@ fn a_file_with_a_normal_name_again_moves_with_snapshots_only_with_the_default_un
 
         let before = shown();
         kill(jjfsd);
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         if is_default {
             assert!(fs::symlink_metadata(at("b.txt")).is_err());
@@ -407,7 +406,7 @@ fn ours_lets_the_kernel_send_more_in_the_background() {
     let server = Server::new(&workspace_tree());
     let limits = BOTH.map(|which| {
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         // The kernel answers after the first request.
         fs::metadata(place.mount().join("a.txt")).unwrap();
         let limit = connection_setting(&place.mount(), "max_background");

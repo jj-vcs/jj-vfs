@@ -35,7 +35,6 @@ use rustix::fs::renameat_with;
 use rustix::fs::statx;
 
 use crate::checkouts::lines;
-use crate::checkouts::start_which;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::jjfsd_guard::Jjfsd;
@@ -524,7 +523,7 @@ fn what_is_ignored_keeps_its_times_over_a_rename_with_both() {
         let mut server = Server::new(&workspace_tree());
         let place = Place::new();
         let at = |name: &str| place.mount().join(name);
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         for dir in ["target", "target/sub"] {
             fs::create_dir(at(dir)).unwrap();

@@ -179,6 +179,11 @@ pub fn connection_setting(mount: &Path, name: &str) -> String {
     fs::read_to_string(connection_file(mount, name)).unwrap()
 }
 
+/// For a test whose stop has changes that no snapshot takes: the stop gives
+/// up on jj-daemon at once, instead of after 5 s, or 15 s while a snapshot is
+/// still to come.
+pub const QUICK_STOP: [&str; 2] = ["--shutdown-wait", "0"];
+
 /// A fake jj-daemon that serves one tree as `repo/ws`.
 pub struct Server {
     pub runtime: tokio::runtime::Runtime,
@@ -309,6 +314,22 @@ impl Place {
             command.args(["--fuse-threads", threads]);
         }
         command
+    }
+
+    /// For `which` with a [`QUICK_STOP`]; of ours, for a mount that takes
+    /// changes.
+    pub fn quick_command(&self, which: Which, server: &Server) -> Command {
+        let mut command = match which {
+            Which::Legacy => self.command(which, server),
+            Which::CoreVfs => self.writable_command_to(&server.daemon.socket, &self.state()),
+        };
+        command.args(QUICK_STOP);
+        command
+    }
+
+    /// Starts a [`Self::quick_command`] and waits for its mount.
+    pub fn start_quick(&self, which: Which, server: &Server) -> Jjfsd {
+        self.start_command(which, &mut self.quick_command(which, server))
     }
 
     /// Starts one and waits for its mount.

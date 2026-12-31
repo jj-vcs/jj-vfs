@@ -28,7 +28,6 @@ use rustix::fs::RenameFlags;
 use rustix::fs::renameat_with;
 
 use crate::checkouts::checkout;
-use crate::checkouts::start_which;
 use crate::fixture::Tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::snapshots::attached;
@@ -126,7 +125,7 @@ fn no_directory_shows_a_time_from_before_a_change_of_an_ignored_name() {
         for is_killed in [true, false] {
             let place = Place::new();
             let mount = place.mount();
-            let jjfsd = start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             prepare(&mount);
             for dir in CHANGES {
                 times(&mount.join(dir));
@@ -138,7 +137,7 @@ fn no_directory_shows_a_time_from_before_a_change_of_an_ignored_name() {
             }
             end(which, jjfsd, is_killed);
 
-            let jjfsd = start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             let look = || CHANGES.map(|dir| times(&mount.join(dir)));
             let shown = look();
             for (dir, (modified, status)) in CHANGES.iter().zip(shown) {
@@ -154,7 +153,7 @@ fn no_directory_shows_a_time_from_before_a_change_of_an_ignored_name() {
                 continue;
             }
             // Nothing changed, so a further restart changes no time.
-            let jjfsd = start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             for (dir, (before, after)) in CHANGES.iter().zip(shown.iter().zip(look())) {
                 assert_eq!(before.0, after.0, "{which:?}, {dir}");
             }
@@ -184,11 +183,11 @@ fn the_root_does_not_show_1970_again_after_a_change_in_it() {
                 let what = format!("{which:?}, {name}, killed: {is_killed}, gone: {is_deleted}");
                 let place = Place::new();
                 let mount = place.mount();
-                kill(start_which(which, &place, &server));
-                let jjfsd = start_which(which, &place, &server);
+                kill(place.start_quick(which, &server));
+                let jjfsd = place.start_quick(which, &server);
                 assert_eq!(times(&mount).0, UNIX_EPOCH, "{what}");
                 kill(jjfsd);
-                let jjfsd = start_which(which, &place, &server);
+                let jjfsd = place.start_quick(which, &server);
                 assert_eq!(times(&mount).0, UNIX_EPOCH, "{what}, once more");
                 let changed = SystemTime::now();
                 fs::write(mount.join(name), "new").unwrap();
@@ -196,7 +195,7 @@ fn the_root_does_not_show_1970_again_after_a_change_in_it() {
                     fs::remove_file(mount.join(name)).unwrap();
                 }
                 end(which, jjfsd, is_killed);
-                let jjfsd = start_which(which, &place, &server);
+                let jjfsd = place.start_quick(which, &server);
                 let shown = times(&mount).0;
                 if shown < changed {
                     wrong += &format!("{what}: {shown:?}\n");
@@ -218,7 +217,7 @@ fn the_root_shows_1970_with_another_tree_after_a_restart_only_with_the_default()
     let old = Server::new(&tree());
     let new = Server::new(&tree().file("more", "in the new tree"));
     let look_with = |which, place: &Place, server: &Server| {
-        let jjfsd = start_which(which, place, server);
+        let jjfsd = place.start_quick(which, server);
         let time = times(&place.mount()).0;
         kill(jjfsd);
         time
@@ -252,7 +251,7 @@ fn the_root_keeps_its_time_over_a_commit_and_a_restart() {
         let mut server = Server::new(&of("old"));
         let place = Place::new();
         let mount = place.mount();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         change(&mount);
         let seen = times(&mount).0;
@@ -266,7 +265,7 @@ fn the_root_keeps_its_time_over_a_commit_and_a_restart() {
         }
         drop(session);
         end(which, jjfsd, is_killed);
-        let jjfsd = start_which(which, &place, &next);
+        let jjfsd = place.start_quick(which, &next);
         let shown = times(&mount).0;
         kill(jjfsd);
         (seen, shown)
@@ -323,7 +322,7 @@ fn a_look_between_two_changes_brings_no_old_time_back() {
         for round in 0..10 {
             let place = Place::new();
             let mount = place.mount();
-            let jjfsd = start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             prepare(&mount);
             let dir = mount.join("add");
             let mut last = times(&dir).0;
@@ -336,7 +335,7 @@ fn a_look_between_two_changes_brings_no_old_time_back() {
                 }
             }
             kill(jjfsd);
-            let jjfsd = start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             let shown = times(&dir).0;
             if shown < last {
                 let early = last.duration_since(shown);

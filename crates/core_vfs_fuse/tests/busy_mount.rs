@@ -29,6 +29,8 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::PoisonError;
+use std::sync::RwLock;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -72,63 +74,97 @@ fn stop(session: Session) -> mpsc::Receiver<Result<(), TransportError>> {
     ended
 }
 
-#[test]
-fn a_stop_next_to_a_busy_mount_has_a_deadline() {
+/// Taken by each case of [`a_stop_next_to_a_busy_mount_has_a_deadline`]:
+/// shared by the cases with a file open, alone by the others. `cargo test`
+/// runs them on threads of one process. There the shell that starts
+/// fusermount for one case gets a copy of the file that a case with a file
+/// open keeps on its busy mount, and its `exec` closes that copy: the kernel
+/// waits for that mount to answer a flush, which it does not, so the unmount
+/// misses its deadline (`HELPER_WAIT` in `own_mount`, which says so). The
+/// cases with a file open expect just that.
+static HELPER: RwLock<()> = RwLock::new(());
+
+/// One test for each case: a stop that has to wait for the helper takes 11 s.
+mod a_stop_next_to_a_busy_mount_has_a_deadline {
+    #[test]
+    fn of_the_other_mount() {
+        super::stop_next_to_a_busy_mount(false, false);
+    }
+
+    #[test]
+    fn of_the_busy_mount() {
+        super::stop_next_to_a_busy_mount(false, true);
+    }
+
+    #[test]
+    fn of_the_other_mount_with_a_file_open() {
+        super::stop_next_to_a_busy_mount(true, false);
+    }
+
+    #[test]
+    fn of_the_busy_mount_with_a_file_open() {
+        super::stop_next_to_a_busy_mount(true, true);
+    }
+}
+
+fn stop_next_to_a_busy_mount(has_file: bool, stops_itself: bool) {
     if !can_mount() {
         return;
     }
-    for has_file in [false, true] {
-        for stops_itself in [false, true] {
-            let what = format!("has_file {has_file}, stops_itself {stops_itself}");
-            let (busy_at, busy, busy_session) = mount();
-            let (other_at, _other, other_session) = mount();
-            let file = has_file.then(|| File::open(busy_at.path.join("file")).unwrap());
-            let waiting = waiting_count(&busy_at.path);
-            busy.update(|state| state.busy = true);
-            let mut stat = Command::new("stat")
-                .arg("-f")
-                .arg(&busy_at.path)
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            drop(busy.wait("statfs", |state| state.calls.contains_key("statfs")));
-            let (at, stopped, rest) = if stops_itself {
-                (&busy_at.path, busy_session, other_session)
-            } else {
-                (&other_at.path, other_session, busy_session)
-            };
-            let asked = (waiting(), busy.state().calls.clone());
-            let start = Instant::now();
-            let ended = stop(stopped);
-            // Root needs no helper.
-            let needs_helper = busy_at.owner.0 != 0;
-            if has_file && needs_helper {
-                let refused = ended.recv_timeout(STOP).expect(&what).unwrap_err();
-                assert!(matches!(refused, TransportError::Unmount(_)), "{refused}");
-                let kind = refused.into_io().kind();
-                assert_eq!(kind, std::io::ErrorKind::TimedOut, "{what}");
-            } else {
-                eventually("the unmount", || mount_entry(at).is_none());
-                // The stop asked the busy mount nothing: a request would wait
-                // in the kernel, and count there, until the mount answers.
-                // This holds however slow the machine is.
-                let now = (waiting(), busy.state().calls.clone());
-                assert_eq!(now, asked, "{what}");
-                assert!(start.elapsed() < Duration::from_secs(5), "{what}");
-            }
-            busy.update(|state| state.busy = false);
-            assert!(stat.wait().unwrap().success());
-            drop(file);
-            if has_file && needs_helper {
-                // The helper is free now. By this time the path could belong
-                // to someone else, so it must leave the mount alone.
-                thread::sleep(Duration::from_secs(1));
-                assert!(mount_entry(at).is_some(), "{what}: unmounted too late");
-                fusermount("-uz", at);
-            } else {
-                ended.recv_timeout(PATIENCE).unwrap().unwrap();
-            }
-            rest.unmount().unwrap();
-        }
+    let (_shared, _alone) = if has_file {
+        let shared = HELPER.read().unwrap_or_else(PoisonError::into_inner);
+        (Some(shared), None)
+    } else {
+        let alone = HELPER.write().unwrap_or_else(PoisonError::into_inner);
+        (None, Some(alone))
+    };
+    let (busy_at, busy, busy_session) = mount();
+    let (other_at, _other, other_session) = mount();
+    let file = has_file.then(|| File::open(busy_at.path.join("file")).unwrap());
+    let waiting = waiting_count(&busy_at.path);
+    busy.update(|state| state.busy = true);
+    let mut stat = Command::new("stat")
+        .arg("-f")
+        .arg(&busy_at.path)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(busy.wait("statfs", |state| state.calls.contains_key("statfs")));
+    let (at, stopped, rest) = if stops_itself {
+        (&busy_at.path, busy_session, other_session)
+    } else {
+        (&other_at.path, other_session, busy_session)
+    };
+    let asked = (waiting(), busy.state().calls.clone());
+    let start = Instant::now();
+    let ended = stop(stopped);
+    // Root needs no helper.
+    let needs_helper = busy_at.owner.0 != 0;
+    if has_file && needs_helper {
+        let refused = ended.recv_timeout(STOP).unwrap().unwrap_err();
+        assert!(matches!(refused, TransportError::Unmount(_)), "{refused}");
+        let kind = refused.into_io().kind();
+        assert_eq!(kind, std::io::ErrorKind::TimedOut);
+    } else {
+        eventually("the unmount", || mount_entry(at).is_none());
+        // The stop asked the busy mount nothing: a request would wait
+        // in the kernel, and count there, until the mount answers.
+        // This holds however slow the machine is.
+        let now = (waiting(), busy.state().calls.clone());
+        assert_eq!(now, asked);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
+    busy.update(|state| state.busy = false);
+    assert!(stat.wait().unwrap().success());
+    drop(file);
+    if has_file && needs_helper {
+        // The helper is free now. By this time the path could belong
+        // to someone else, so it must leave the mount alone.
+        thread::sleep(Duration::from_secs(1));
+        assert!(mount_entry(at).is_some(), "unmounted too late");
+        fusermount("-uz", at);
+    } else {
+        ended.recv_timeout(PATIENCE).unwrap().unwrap();
+    }
+    rest.unmount().unwrap();
 }

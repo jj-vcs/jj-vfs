@@ -7,3 +7,10 @@ cut-short-stops = { max-threads = 2 }
 [[profile.default.overrides]]
 filter = 'binary_id(jjfsd::mount) & test(/^stopping::a_stop_that_is_cut_short/)'
 test-group = 'cut-short-stops'
+
+# core_vfs_fuse's unit tests act as a kernel before 6.8, where a mount has no
+# unique ID: any test that mounts may get the numbers of their mounts once freed,
+# so each of these runs with no other test beside it.
+[[profile.default.overrides]]
+filter = 'binary_id(core_vfs_fuse) & test(/^own_mount::(on_an_older_kernel::|own_mount_test::a_mount_(is_asked_through_the_descriptor_that_pins_it|that_took_the_place_of_ours_during_the_setup_is_not_ours)$)/)'
+threads-required = 'num-test-threads'

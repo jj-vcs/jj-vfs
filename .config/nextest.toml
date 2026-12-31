@@ -1,0 +1,9 @@
+# Tests whose bounds are close to what a busy machine gives them: at most two
+# of the group run at once. CI runs `cargo test`, which does not read this file.
+
+[test-groups]
+cut-short-stops = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(jjfsd::mount) & test(/^stopping::a_stop_that_is_cut_short/)'
+test-group = 'cut-short-stops'

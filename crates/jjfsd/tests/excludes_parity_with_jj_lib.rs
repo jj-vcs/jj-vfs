@@ -17,8 +17,8 @@
 //! snapshot compared to what stock jj would leave out (the excludes first,
 //! then each directory's `.gitignore` from the root down, stopping at an
 //! ignored directory). One family creates files under the excludes in force,
-//! one changes the excludes afterwards and checks what appears. Set
-//! `PARITY_CASES` for more cases than the default.
+//! one changes the excludes afterwards and checks what appears. Which cases
+//! run: [`write_support::seeds`], with `PARITY_SEED` and `PARITY_CASES`.
 
 mod write_support;
 mod write_support_control;
@@ -35,6 +35,7 @@ use jjfsd::control::ControlHandler as _;
 use jjfsd::settings::IgnoreFile;
 use jjfsd::settings::JJ_LIB_VERSION;
 use jjfsd::settings::Settings;
+use write_support::seeds::Plan;
 use write_support_dirs::Mount;
 
 struct Rng(u64);
@@ -266,15 +267,28 @@ fn one_case(seed: u64) {
     }
 }
 
+/// The cases of a test, besides 0 to 9 (see [`write_support::seeds`]).
+fn plan(extras: &'static [u64]) -> Plan {
+    Plan {
+        seed_var: "PARITY_SEED",
+        count_var: "PARITY_CASES",
+        first: 0,
+        extras,
+    }
+}
+
 #[test]
 fn random_excludes_and_gitignores_change_like_stock_jj() {
-    let n: u64 = std::env::var("PARITY_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
-    for seed in 0..n {
-        one_case(seed);
-    }
+    plan(&[178, 184, 194, 199]).run(
+        concat!(
+            module_path!(),
+            "::random_excludes_and_gitignores_change_like_stock_jj"
+        ),
+        |seed| {
+            one_case(seed);
+            0
+        },
+    );
 }
 
 /// Fresh mount, files created with the excludes in force from the start:
@@ -282,61 +296,64 @@ fn random_excludes_and_gitignores_change_like_stock_jj() {
 /// excludes too).
 #[test]
 fn random_excludes_and_gitignores_at_create_equal_stock_jj() {
-    let n: u64 = std::env::var("PARITY_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
-    for seed in 0..n {
-        let mut rng = Rng(seed.wrapping_mul(0xD1B54A32D192ED03) | 1);
-        let ex: Vec<String> = (0..rng.below(3) + 1).map(|_| rules(&mut rng)).collect();
-        let mut gitignores: Vec<(String, String)> = Vec::new();
-        let mut dirs: BTreeSet<String> = BTreeSet::new();
-        for _ in 0..rng.below(4) + 1 {
-            let mut path = String::new();
-            for _ in 0..rng.below(3) + 1 {
-                if !path.is_empty() {
-                    path.push('/');
-                }
-                path.push_str(rng.pick(DIRS));
-                dirs.insert(path.clone());
-            }
-        }
-        // .gitignore only in the root here: a nested one written into an
-        // ignored directory is itself hidden, as in stock (never read).
-        let root_rules = rules(&mut rng);
-        if !root_rules.is_empty() {
-            gitignores.push((String::new(), root_rules.clone()));
-        }
-        let mut files: BTreeSet<String> = BTreeSet::new();
-        for dir in std::iter::once(String::new()).chain(dirs.iter().cloned()) {
-            for f in FILES {
-                if rng.below(2) == 0 {
-                    files.insert(if dir.is_empty() {
-                        (*f).to_owned()
-                    } else {
-                        format!("{dir}/{f}")
-                    });
+    plan(&[]).run(
+        concat!(
+            module_path!(),
+            "::random_excludes_and_gitignores_at_create_equal_stock_jj"
+        ),
+        |seed| {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B54A32D192ED03) | 1);
+            let ex: Vec<String> = (0..rng.below(3) + 1).map(|_| rules(&mut rng)).collect();
+            let mut gitignores: Vec<(String, String)> = Vec::new();
+            let mut dirs: BTreeSet<String> = BTreeSet::new();
+            for _ in 0..rng.below(4) + 1 {
+                let mut path = String::new();
+                for _ in 0..rng.below(3) + 1 {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(rng.pick(DIRS));
+                    dirs.insert(path.clone());
                 }
             }
-        }
-        let m = Mount::fixture();
-        if !root_rules.is_empty() {
-            m.write(".gitignore", root_rules.as_bytes());
-            m.handler().snapshot().unwrap();
-        }
-        m.handler().apply_settings(&settings(&ex)).unwrap();
-        for d in &dirs {
-            m.mkdir(d);
-        }
-        for f in &files {
-            m.write(f, f.as_bytes());
-        }
-        let stock: BTreeSet<String> = files
-            .iter()
-            .filter(|p| !stock_ignored(&ex, &gitignores, p))
-            .cloned()
-            .collect();
-        let got = snapshot_files(&m, &files);
-        assert_eq!(got, stock, "seed {seed}\n ex={ex:?}\n gi={gitignores:?}");
-    }
+            // .gitignore only in the root here: a nested one written into an
+            // ignored directory is itself hidden, as in stock (never read).
+            let root_rules = rules(&mut rng);
+            if !root_rules.is_empty() {
+                gitignores.push((String::new(), root_rules.clone()));
+            }
+            let mut files: BTreeSet<String> = BTreeSet::new();
+            for dir in std::iter::once(String::new()).chain(dirs.iter().cloned()) {
+                for f in FILES {
+                    if rng.below(2) == 0 {
+                        files.insert(if dir.is_empty() {
+                            (*f).to_owned()
+                        } else {
+                            format!("{dir}/{f}")
+                        });
+                    }
+                }
+            }
+            let m = Mount::fixture();
+            if !root_rules.is_empty() {
+                m.write(".gitignore", root_rules.as_bytes());
+                m.handler().snapshot().unwrap();
+            }
+            m.handler().apply_settings(&settings(&ex)).unwrap();
+            for d in &dirs {
+                m.mkdir(d);
+            }
+            for f in &files {
+                m.write(f, f.as_bytes());
+            }
+            let stock: BTreeSet<String> = files
+                .iter()
+                .filter(|p| !stock_ignored(&ex, &gitignores, p))
+                .cloned()
+                .collect();
+            let got = snapshot_files(&m, &files);
+            assert_eq!(got, stock, "seed {seed}\n ex={ex:?}\n gi={gitignores:?}");
+            0
+        },
+    );
 }

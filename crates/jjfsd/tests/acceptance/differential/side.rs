@@ -61,6 +61,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -146,13 +147,24 @@ impl From<io::Error> for CouldNotAct {
 pub struct Marks(Vec<SystemTime>);
 
 impl Marks {
-    /// Longer than the kernel's coarse clock lags behind (a tick, at most
-    /// 10 ms), which stamps some of the times.
-    const GAP: Duration = Duration::from_millis(20);
+    /// Longer than the kernel's coarse clock lags behind, which stamps some
+    /// of the times: one tick of it, and a margin for a late one. Every step
+    /// waits for it once or twice.
+    pub fn gap() -> Duration {
+        static GAP: OnceLock<Duration> = OnceLock::new();
+        *GAP.get_or_init(|| {
+            let tick = rustix::time::clock_getres(rustix::time::ClockId::RealtimeCoarse);
+            let tick = Duration::new(
+                u64::try_from(tick.tv_sec).unwrap_or(0),
+                u32::try_from(tick.tv_nsec).unwrap_or(0),
+            );
+            tick + Duration::from_millis(5)
+        })
+    }
 
     pub fn start() -> Self {
         let marks = Self(vec![SystemTime::now()]);
-        std::thread::sleep(Self::GAP);
+        std::thread::sleep(Self::gap());
         marks
     }
 
@@ -165,7 +177,7 @@ impl Marks {
             "the system clock was set back during the run"
         );
         self.0.push(now);
-        std::thread::sleep(Self::GAP);
+        std::thread::sleep(Self::gap());
     }
 
     fn name(&self, seconds: i64, nanos: i64) -> String {
@@ -664,6 +676,24 @@ impl Side {
     /// Carries out `step` and returns its result, and with `look` everything
     /// the workspace shows after it.
     pub fn step(&mut self, step: &str, look: bool, marks: &Marks) -> Result<Facts, CouldNotAct> {
+        let (mut facts, stopped) = self.act(step, marks)?;
+        if look && !stopped {
+            // The look reads every file. A file system with `relatime`
+            // updates an access time again at the next read only while it is
+            // not after the last change, and without fine-grained timestamps
+            // all three come from the coarse clock: read within the tick of a
+            // change, a file would show the time of the next look, a tick
+            // later the time of this one, by how busy the machine is.
+            std::thread::sleep(Marks::gap());
+            self.look_after(step, marks, &mut facts)?;
+        }
+        Ok(facts)
+    }
+
+    /// Carries out `step` and returns its result, and whether jjfsd has
+    /// stopped, after which nothing is looked at. A look must wait
+    /// [`Marks::gap`] after it: see [`Side::step`].
+    pub fn act(&mut self, step: &str, marks: &Marks) -> Result<(Facts, bool), CouldNotAct> {
         let words: Vec<&str> = step.split(' ').collect();
         let mut facts = Facts::new();
         let result = match words[..] {
@@ -672,7 +702,7 @@ impl Side {
                 self.hands.open.clear();
                 let exit = self.subject.stop();
                 facts.insert((Aspect::Result, String::new()), format!("{exit:?}"));
-                return Ok(facts);
+                return Ok((facts, true));
             }
             ["restart"] => {
                 self.hands.open.clear();
@@ -749,18 +779,19 @@ impl Side {
             },
         };
         facts.insert((Aspect::Result, String::new()), result);
-        if look {
-            // The look reads every file. A file system with `relatime`
-            // updates an access time again at the next read only while it is
-            // not after the last change, and without fine-grained timestamps
-            // all three come from the coarse clock: read within the tick of a
-            // change, a file would show the time of the next look, a tick
-            // later the time of this one, by how busy the machine is.
-            std::thread::sleep(Marks::GAP);
-            self.snapshot("", &mut facts)?;
-            self.look(step, marks, &mut facts)?;
-        }
-        Ok(facts)
+        Ok((facts, false))
+    }
+
+    /// Adds everything the workspace shows after `step` to `facts`.
+    pub fn look_after(
+        &mut self,
+        step: &str,
+        marks: &Marks,
+        facts: &mut Facts,
+    ) -> Result<(), CouldNotAct> {
+        self.snapshot("", facts)?;
+        self.look(step, marks, facts)?;
+        Ok(())
     }
 
     /// Makes the directories above `path` alike on both sides, of which one may

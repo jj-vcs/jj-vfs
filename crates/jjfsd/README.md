@@ -339,6 +339,39 @@ the trace of a jj command, and starts none for background snapshots.
 Until jj-daemon loads workspaces from jj-server, tests use a local backing
 repository registered with `workspace add-vfs --backing`.
 
+## Random Tests
+
+The model tests ([write_model.rs](tests/write_model.rs)) and the excludes
+parity tests ([excludes_parity_with_jj_lib.rs](tests/excludes_parity_with_jj_lib.rs)),
+on their own and under `on_core`, run a few seeds by default: the first ten and
+those that, with them, reached every line that the first 300 reached when they
+were picked ([seeds.rs](tests/write_support/seeds.rs)). The scheduled workflow
+[random-full](../../.github/workflows/random-full.yml) runs 300 of each every
+night, from another first seed each day.
+
+With `CARGO_OFFLOAD=1`, a variable of these tests that does not start with
+`JJ_` (`MODEL_*`, `PARITY_*`, `JJFSD_DIFF_*`) reaches the build VM only when
+named in `CARGO_OFFLOAD_FORWARD_ENV` (see `docs/build-vm.md` in gcs-jj-infra).
+
+* **`JJ_VFS_FULL_RANDOM=1`:** 300 seeds, from `MODEL_SEED` and `PARITY_SEED`
+  (1 and 0 unless set). Any other value is off.
+* **`MODEL_SEED`, `MODEL_COUNT`, `PARITY_SEED`, `PARITY_CASES`:** other seeds.
+  Every seed runs, on as many threads as the machine has; a failure lists each
+  failing seed with the command that runs it alone, which adds its
+  variables to `CARGO_OFFLOAD_FORWARD_ENV` so that it runs that seed with
+  cargo-offload too. A differential replay line does the same.
+* **New default seeds:** the extras hold only for the code and the random draws
+  they were picked with. After a change to a generator of these tests (a new
+  step, another order of draws) or to the code they reach, run
+  [ci/pick-seeds.sh](../../ci/pick-seeds.sh) on Linux (it needs `cargo-llvm-cov`)
+  and paste the extras it prints into each test's plan. Until then the nightly
+  run is what catches what they miss.
+* **The differential profiles** below are not in the nightly run: every run
+  takes all their seeds. Their seeds stay fixed: about a third of other seeds
+  find differences between the two jjfsd that
+  [jjfsd-differences.md](../../docs/jjfsd-differences.md) does not name yet, so
+  new seeds there would fail for that and not for a fault.
+
 ## Testing Against jj-daemon
 
 The conformance test, `crates/jjfsd/tests/conformance.rs`, runs the real
@@ -505,6 +538,13 @@ Such a candidate runs
   not looked at.
 * **`JJFSD_DIFF_SEEDS=5,6,7`, `JJFSD_DIFF_STEPS=500`, `JJFSD_DIFF_ROUNDS=20`:**
   other seeds, longer sequences, more stress rounds.
+* **Side by side:** the generated profiles run their seeds at once (half as
+  many as the machine has threads, over all of them in one process: `cargo
+  test`, as CI runs them; under nextest each profile has its own; `stress` runs
+  outside this), each with mounts of its own. On a short step both jjfsd act
+  before both are looked at, so the wait for the coarse clock before a look
+  comes once per step instead of once per side; a checkout or a
+  restart is acted on and looked at one side after the other.
 * **`JJFSD_DIFF_FUSE_THREADS`:** the `--fuse-threads` of both sides, 8 by
   default.
 * **A mismatch** fails the test with the step and the differences. The sequence

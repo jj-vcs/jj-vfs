@@ -1,0 +1,54 @@
+name: random-full
+
+# The random tests with all their cases. On a pull request each runs a few
+# seeds that reach all the code that 300 do; here they run 300 every night, from
+# another first seed each day, so the nights explore new sequences. None of
+# these tests mounts, so the job needs no FUSE.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: First seed of the model and parity tests (empty for the seed of the day)
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  random-full:
+    name: Random tests, all cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+
+      # Each day a new block of 300 seeds. A failure names its seeds; the
+      # notice says how to run the whole night again. jjfsd-proto has its
+      # generated code checked in, so the build needs no protoc.
+      - name: Run the random tests with all their cases, from the seed of the day
+        env:
+          FIRST_SEED: ${{ inputs.first_seed }}
+          JJ_VFS_FULL_RANDOM: "1"
+          TESTS: >-
+            -p jjfsd --all-features
+            --test write_model --test on_core --test excludes_parity_with_jj_lib
+            -- random_sequences_ random_excludes_
+        run: |
+          day=$(( $(date -u +%s) / 86400 ))
+          first=${FIRST_SEED:-$(( day * 300 + 1 ))}
+          if ! [[ "$first" =~ ^[0-9]+$ ]]; then
+            echo "::error::first_seed must be a number, got '$first'"
+            exit 1
+          fi
+          export MODEL_SEED=$first PARITY_SEED=$first
+          echo "::notice::seeds from $first; again: JJ_VFS_FULL_RANDOM=1 MODEL_SEED=$first PARITY_SEED=$first cargo test $TESTS"
+          # shellcheck disable=SC2086 # TESTS holds several arguments.
+          cargo test $TESTS

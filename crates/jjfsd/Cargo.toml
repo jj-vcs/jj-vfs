@@ -55,5 +55,5 @@ expected-failures = { workspace = true }
 fuser = { workspace = true }
 jjfsd = { path = ".", features = ["test-hooks"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "time"] }
 tokio = { workspace = true, features = ["test-util"] }

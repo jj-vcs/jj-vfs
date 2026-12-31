@@ -36,6 +36,14 @@
 //! * **Nothing passes by not running.** A profile without steps, a step on a
 //!   slot nothing was opened in, an operation that never succeeded and a
 //!   workflow with a step that fails all fail the test.
+//! * **Side by side.** A profile runs its seeds at once, half as many as the
+//!   machine has threads over all generated profiles in one process (`cargo
+//!   test`, as CI runs them; under nextest each profile has its own; `stress`
+//!   runs outside it), each with mounts and a watchdog of its own. On a short
+//!   step both sides act before both are looked at, so the wait for the coarse
+//!   clock before a look comes once per step instead of once per side; a
+//!   checkout or a restart is acted on and looked at one side after the other.
+//!   What must come up over all seeds is checked after them all.
 //! * **The stress profile** (`stress`) has no fixed order, so it checks what
 //!   holds in every order and is neither shrunk nor replayed.
 
@@ -49,8 +57,15 @@ mod stress;
 mod trace;
 
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::path::PathBuf;
+use std::sync::Condvar;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -277,6 +292,46 @@ fn leaves_all_out(pair: &Pair) -> bool {
         .any(|binary| binary.implementation.only_reads())
 }
 
+/// How many seeds of the generated profiles run at once in this process, over
+/// all of them (only one under nextest, which runs each test in its own
+/// process); `stress` runs outside it. A seed keeps two jjfsd busy, so half as
+/// many as the machine has threads: more makes a slow dirty notice likelier to
+/// pass its bound of 10 s.
+fn most_seeds() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
+/// The seeds that run now, at most [`most_seeds`].
+static SEED_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// One of [`SEED_SLOTS`], given back when dropped.
+struct SeedSlot;
+
+impl SeedSlot {
+    fn take() -> Self {
+        let most = most_seeds();
+        let (taken, freed) = &SEED_SLOTS;
+        let mut taken = taken.lock().unwrap_or_else(PoisonError::into_inner);
+        while *taken >= most {
+            taken = freed.wait(taken).unwrap_or_else(PoisonError::into_inner);
+        }
+        *taken += 1;
+        Self
+    }
+}
+
+impl Drop for SeedSlot {
+    fn drop(&mut self) {
+        let (taken, freed) = &SEED_SLOTS;
+        *taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        freed.notify_one();
+    }
+}
+
+/// What the runs of one seed have shown: the operations that succeeded, and
+/// the meant differences that came up.
+type Shown = (BTreeSet<String>, BTreeSet<Meant>);
+
 fn run_profile(profile: &Profile) {
     let left_out = leaves_all_out(&pair(profile.meant));
     let seeds: Vec<u64> = match std::env::var("JJFSD_DIFF_SEEDS") {
@@ -290,52 +345,64 @@ fn run_profile(profile: &Profile) {
             })
             .collect(),
     };
-    let length = number("JJFSD_DIFF_STEPS").unwrap_or(profile.steps);
-    // By operation, over all seeds: a profile whose links all fail, say,
-    // compares nothing about links.
-    let mut succeeded = BTreeSet::new();
-    let mut applied = BTreeSet::new();
-    for seed in &seeds {
-        let mut trace = Trace {
-            name: format!("{}-{seed}", profile.name),
-            mode: Mode::EveryStep,
-            steps: Vec::new(),
-        };
-        run(
-            &format!("{}/every-step", trace.name),
-            profile.meant,
-            |pair| {
-                let mut rng = Rng::new(*seed);
-                let mut queued = None;
-                let mut made = 0;
-                let report = pair.run(trace.mode, |view| {
-                    made += 1;
-                    (made <= length)
-                        .then(|| generate::step(&mut rng, &mut queued, profile.weights, view))
-                });
-                trace.steps.clone_from(&report.steps);
-                succeeded.extend(report.succeeded.iter().cloned());
-                applied.extend(report.applied.iter().copied());
-                settle(pair, &trace, &report)
-            },
-        );
-        if trace.steps.is_empty() && !left_out {
-            return; // FUSE is missing, and `run` has said so.
-        }
-        trace.mode = Mode::Sparse;
-        run(&format!("{}/sparse", trace.name), profile.meant, |pair| {
-            let report = pair.run_steps(trace.mode, &trace.steps);
-            applied.extend(report.applied.iter().copied());
-            settle(pair, &trace, &report)
-        });
-    }
     assert!(
         !seeds.is_empty(),
         "the profile {} has no seeds",
         profile.name
     );
+    let length = number("JJFSD_DIFF_STEPS").unwrap_or(profile.steps);
+    // Seeds side by side, each with mounts and a watchdog of its own. A pool of
+    // as many workers as may run at once bounds the threads for a long
+    // `JJFSD_DIFF_SEEDS`; each takes a slot of `SEED_SLOTS` per seed. A seed
+    // that fails does not stop the others: every failure is told after all.
+    let next = AtomicUsize::new(0);
+    let ran = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..most_seeds().min(seeds.len()) {
+            scope.spawn(|| {
+                while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let _slot = SeedSlot::take();
+                    let one = catch_unwind(AssertUnwindSafe(|| {
+                        run_seed(profile, seed, length, left_out)
+                    }));
+                    let mut ran = ran.lock().unwrap_or_else(PoisonError::into_inner);
+                    ran.push((seed, one));
+                }
+            });
+        }
+    });
+    let mut ran = ran.into_inner().unwrap_or_else(PoisonError::into_inner);
+    ran.sort_by_key(|(seed, _)| *seed);
+    let mut shown: Vec<Option<Shown>> = Vec::new();
+    let mut failed = Vec::new();
+    for (seed, one) in ran {
+        match one {
+            Ok(one) => shown.push(one),
+            Err(panic) => failed.push((seed, panic)),
+        }
+    }
+    if failed.len() == 1 {
+        let (_, panic) = failed.remove(0);
+        std::panic::resume_unwind(panic);
+    }
+    if !failed.is_empty() {
+        let told: Vec<String> = (failed.iter())
+            .map(|(seed, panic)| format!("seed {seed}: {}", harness::panic_message(&**panic)))
+            .collect();
+        panic!("{} seeds failed:\n{}", told.len(), told.join("\n"));
+    }
     if left_out {
         return; // Nothing ran, so no operation has succeeded.
+    }
+    let Some(shown) = shown.into_iter().collect::<Option<Vec<_>>>() else {
+        return; // FUSE is missing, and `run` has said so.
+    };
+    // By operation, over all seeds: a profile whose links all fail, say,
+    // compares nothing about links.
+    let (mut succeeded, mut applied) = (BTreeSet::new(), BTreeSet::new());
+    for (seed_succeeded, seed_applied) in shown {
+        succeeded.extend(seed_succeeded);
+        applied.extend(seed_applied);
     }
     if std::env::var_os("JJFSD_DIFF_SEEDS").is_none() && length >= profile.steps {
         let idle: Vec<_> = (profile.weights.iter().map(|(_, verb)| *verb))
@@ -348,6 +415,45 @@ fn run_profile(profile: &Profile) {
         );
         check_applied(profile.name, profile.meant, &applied);
     }
+}
+
+/// Runs the sequence of `seed`, `length` steps long, in both passes. `None`
+/// when FUSE is missing.
+fn run_seed(profile: &Profile, seed: u64, length: usize, left_out: bool) -> Option<Shown> {
+    let (mut succeeded, mut applied) = (BTreeSet::new(), BTreeSet::new());
+    let mut trace = Trace {
+        name: format!("{}-{seed}", profile.name),
+        mode: Mode::EveryStep,
+        steps: Vec::new(),
+    };
+    run(
+        &format!("{}/every-step", trace.name),
+        profile.meant,
+        |pair| {
+            let mut rng = Rng::new(seed);
+            let mut queued = None;
+            let mut made = 0;
+            let report = pair.run(trace.mode, |view| {
+                made += 1;
+                (made <= length)
+                    .then(|| generate::step(&mut rng, &mut queued, profile.weights, view))
+            });
+            trace.steps.clone_from(&report.steps);
+            succeeded.extend(report.succeeded.iter().cloned());
+            applied.extend(report.applied.iter().copied());
+            settle(pair, &trace, &report)
+        },
+    );
+    if trace.steps.is_empty() && !left_out {
+        return None;
+    }
+    trace.mode = Mode::Sparse;
+    run(&format!("{}/sparse", trace.name), profile.meant, |pair| {
+        let report = pair.run_steps(trace.mode, &trace.steps);
+        applied.extend(report.applied.iter().copied());
+        settle(pair, &trace, &report)
+    });
+    Some((succeeded, applied))
 }
 
 /// Fails if one of the differences `meant` did not come up in any run: then
@@ -438,9 +544,13 @@ fn investigate(pair: &Pair, trace: &Trace, report: &Report, mismatch: &Mismatch)
         ..trace.clone()
     };
     let path = shrunk.save(".min", &least);
+    // cargo-offload passes the variable to the build VM only when named there.
+    let named = std::env::var("CARGO_OFFLOAD_FORWARD_ENV")
+        .map_or_else(|_| String::new(), |named| format!("{named},"));
     message += &format!(
-        "\n  shrunk to {} steps: {least}\n    {}\n  trace: {}\n  replay: JJFSD_DIFF_REPLAY={} \
-         cargo test -p jjfsd --test acceptance differential::replay_a_trace",
+        "\n  shrunk to {} steps: {least}\n    {}\n  trace: {}\n  replay: \
+         CARGO_OFFLOAD_FORWARD_ENV={named}JJFSD_DIFF_REPLAY JJFSD_DIFF_REPLAY={} cargo test -p \
+         jjfsd --test acceptance differential::replay_a_trace",
         shrunk.steps.len(),
         shrunk.steps.join("\n    "),
         path.display(),

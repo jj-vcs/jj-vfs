@@ -17,6 +17,8 @@
 
 #![allow(dead_code)]
 
+pub mod seeds;
+
 use std::sync::Arc;
 
 use core_vfs_reimpl::clock::RealClock;

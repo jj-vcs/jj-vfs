@@ -537,7 +537,12 @@ impl VfsObjects for Objects {
                 if stall_after.is_some_and(|after| index >= after) {
                     std::future::pending::<()>().await;
                 }
-                tokio::time::sleep(delay).await;
+                // A sleep of zero still waits for the next tick of tokio's
+                // clock, about 1 ms: 6 s for a file of 6 MiB in chunks of 1000
+                // bytes.
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 chunk
             },
         );

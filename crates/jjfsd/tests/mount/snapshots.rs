@@ -525,6 +525,15 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         let counts = written.iter();
         counts.map(|count| count.load(Ordering::SeqCst)).collect()
     };
+    // A first write fetches the content of its file, which can take longer
+    // than all the snapshots below on a busy machine: the writes have to
+    // overlap the snapshots.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while so_far().contains(&0) {
+        assert!(Instant::now() < deadline, "no first write: {:?}", so_far());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let first = so_far();
     let mut slowest = Duration::ZERO;
     for round in 0..40 {
         let before = so_far();
@@ -543,6 +552,9 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         writer.join().unwrap();
     }
     let last = so_far();
+    for (n, (first, last)) in first.iter().zip(&last).enumerate() {
+        assert!(last > first, "{}: no write during the snapshots", names[n]);
+    }
     assert!(last.iter().all(|count| *count > 40), "{last:?}");
     eprintln!("MEASURED {last:?} writes during 40 snapshots, the slowest took {slowest:?}");
     let result = snapshot(&server, &mut session).unwrap();

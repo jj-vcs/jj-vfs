@@ -50,6 +50,7 @@ use crate::grpc_common::SettingsReply;
 use crate::naming::change_names;
 use crate::remote::RemoteDaemon;
 use crate::state_directory::lost;
+use crate::stopping::until;
 use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::Server;
@@ -525,6 +526,8 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         let counts = written.iter();
         counts.map(|count| count.load(Ordering::SeqCst)).collect()
     };
+    // Otherwise all 40 snapshots can be done before a writer's first write.
+    until("a writer has not written", || !so_far().contains(&0));
     let mut slowest = Duration::ZERO;
     for round in 0..40 {
         let before = so_far();

@@ -425,16 +425,21 @@ fn a_file_that_goes_while_others_read_it_is_whole_or_gone() {
                     })
                 })
                 .collect();
-            for _ in 0..300 {
-                fs::write(&path, "content").unwrap();
-                fs::remove_file(&path).unwrap();
-            }
+            let write = scope.spawn(|| {
+                for _ in 0..300 {
+                    fs::write(&path, "content").unwrap();
+                    fs::remove_file(&path).unwrap();
+                }
+            });
+            let written = write.join();
+            // Before a panic, or the readers never end.
             done.store(true, Ordering::SeqCst);
             for reader in readers {
                 let (some, none) = reader.join().unwrap();
                 found += some;
                 gone += none;
             }
+            written.unwrap();
         });
         eprintln!("MEASURED {name}: {found} reads found it, {gone} did not");
         assert!(found > 0 && gone > 0);

@@ -119,14 +119,19 @@ fn reserve_path(index: &Path) -> std::path::PathBuf {
 pub fn fill_reserve(index: &Path) {
     #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let path = reserve_path(index);
-    if fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= RESERVE_BYTES) {
+    if fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= RESERVE_BYTES)
+        || is_dangling_link(&path)
+    {
         return;
     }
+    // O_NONBLOCK: a FIFO there fails the open instead of blocking the start.
     let made = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open(&path)
         .and_then(|file| {
             // SAFETY: `file` is open for the call, and the arguments are in
@@ -1317,7 +1322,8 @@ pub struct Loaded {
     pub intact: bool,
 }
 
-/// Replays the index at `path`; a missing index is an empty one.
+/// Replays the index at `path`; a missing index is an empty one, and anything
+/// but a regular file there is `InvalidInput` (see [`load_checked`]).
 pub fn load(path: &Path) -> io::Result<BTreeMap<String, Persist>> {
     Ok(load_checked(path)?.entries)
 }
@@ -1388,9 +1394,73 @@ pub fn append_marks(path: &Path, marks: &[(String, String)]) -> io::Result<()> {
     written
 }
 
+/// The bytes of the regular file at `path`. Anything else fails with
+/// `InvalidInput`: checked before the open, so that a socket fails as one and
+/// a device found by that check is not opened, and again on the open file,
+/// which is opened with `O_NONBLOCK` in case a FIFO took the file's place in
+/// between. A link to nothing fails too, rather than reading as a missing
+/// index: the start would then set every file of the overlay aside.
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let not_regular = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a regular file, the only kind jjfsd makes there",
+                path.display()
+            ),
+        )
+    };
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(not_regular()),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_ok() =>
+        {
+            return Err(not_regular());
+        }
+        Err(error) => return Err(error),
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Whether `path` is a link that leads nowhere: creating the file there would
+/// make it outside the state directory.
+pub(crate) fn is_dangling_link(path: &Path) -> bool {
+    path.is_symlink() && matches!(path.try_exists(), Ok(false))
+}
+
+/// Creates the temporary file `path` anew, to write and then rename into
+/// place. Whatever is at that name is removed first, so that a FIFO or a link
+/// left there is replaced instead of opened, which would block the start or
+/// write through the link.
+pub(crate) fn create_temporary(path: &Path) -> io::Result<fs::File> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
 /// Replays the index at `path` like [`load`], and tells how clean it was.
+/// Anything but a regular file there (a FIFO, a directory, a link to nothing)
+/// fails with `InvalidInput`, without waiting for a writer.
 pub fn load_checked(path: &Path) -> io::Result<Loaded> {
-    let text = match fs::read(path) {
+    let text = match read_regular(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Loaded {
@@ -1620,7 +1690,7 @@ fn write_index(
         text.push_str(&record_line(verb, name, entry));
     }
     let written = (|| {
-        let mut file = fs::File::create(&temporary)?;
+        let mut file = create_temporary(&temporary)?;
         file.write_all(text.as_bytes())?;
         // On disk before it replaces the index, and the replacement too.
         file.sync_all()?;
@@ -1658,6 +1728,68 @@ fn write_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FIFO at the index, a directory, a socket, or a link to a FIFO, a
+    /// socket, a device or nothing fails the load instead of blocking the
+    /// start until something writes to it, or reading as an empty index.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_index_that_is_not_a_regular_file_fails_without_blocking() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let directory = dir.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        let socket = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let fifo_link = dir.path().join("fifo-link");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let socket_link = dir.path().join("socket-link");
+        std::os::unix::fs::symlink(&socket, &socket_link).unwrap();
+        let device_link = dir.path().join("device-link");
+        std::os::unix::fs::symlink("/dev/null", &device_link).unwrap();
+        let dangling_link = dir.path().join("dangling-link");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling_link).unwrap();
+        for path in [
+            fifo,
+            directory,
+            socket,
+            fifo_link,
+            socket_link,
+            device_link,
+            dangling_link,
+        ] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let loading = path.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(load_checked(&loading).map(drop));
+            });
+            // A load stuck opening the FIFO leaves its thread blocked; the
+            // test process ends it when it exits.
+            let loaded = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("loading {} blocked", path.display()));
+            let error = loaded.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(
+                error.to_string().contains(&*path.to_string_lossy()),
+                "{error}"
+            );
+        }
+        // A link to a regular index is followed, as before.
+        let index = dir.path().join("index");
+        fs::write(&index, "").unwrap();
+        let index_link = dir.path().join("index-link");
+        std::os::unix::fs::symlink(&index, &index_link).unwrap();
+        assert!(load_checked(&index_link).unwrap().intact);
+    }
 
     fn file(data: &str) -> Persist {
         Persist {

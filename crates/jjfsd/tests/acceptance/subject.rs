@@ -1338,7 +1338,8 @@ impl Subject {
 
 impl Subject {
     /// Every file in a `lost-*` of the state directory, the ones with names
-    /// and targets among them, with its content.
+    /// and targets among them, by its path in the state directory, with its
+    /// content.
     pub fn lost_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut dirs: Vec<PathBuf> = self
             .lost_entries()
@@ -1353,7 +1354,8 @@ impl Subject {
                     dirs.push(path);
                 } else {
                     let bytes = fs::read(&path).expect("read a file in lost-*");
-                    found.insert(path, bytes);
+                    let path = path.strip_prefix(&self.state).expect("below the state");
+                    found.insert(path.to_owned(), bytes);
                 }
             }
         }

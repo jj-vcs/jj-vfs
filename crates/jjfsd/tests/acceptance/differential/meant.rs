@@ -260,6 +260,14 @@ impl Start {
     }
 }
 
+/// Whether no snapshot tells that `path` has to go to `lost-*`: an ignored one
+/// below a name that is a file or a symlink in `committed`, so what was there
+/// took the place of that name. It goes there with its directory, so what the
+/// mount showed before the restart tells it.
+pub fn is_unjudged_in_lost(committed: &Tree, path: &str) -> bool {
+    ignores(path) && above(path).any(|dir| committed.entries().contains_key(dir))
+}
+
 /// Whether the differences document says that an exchange of `one` and `other`
 /// is refused. `left` are the changes to `committed`, `then` the tree with them
 /// and `there` what the mount shows at the two paths and below them.
@@ -1993,6 +2001,25 @@ mod tests {
         assert_eq!(aside, ["a/f", "d", "d/x"]);
         // The committed `d/x` is there again, and `link` is not gone.
         assert_eq!(start.may_be_undone, BTreeSet::from(["moved/x".to_owned()]));
+    }
+
+    #[test]
+    fn only_what_is_ignored_in_the_place_of_a_name_is_not_judged_in_lost() {
+        let committed = Tree::new().file("src/lib.rs", "lib").symlink("link", "src");
+        for path in ["src/lib.rs/x.env", "link/target/o"] {
+            assert!(is_unjudged_in_lost(&committed, path), "{path}");
+        }
+        for path in [
+            // Not ignored: a snapshot reports it.
+            "src/lib.rs/f",
+            // Ignored, but it takes no place.
+            "src/x.env",
+            "src/lib.rs",
+            // What belongs to no path.
+            "lost-1/overlay/1",
+        ] {
+            assert!(!is_unjudged_in_lost(&committed, path), "{path}");
+        }
     }
 
     /// Whether a restart fails that leaves a new file `d/f`, a new symlink and

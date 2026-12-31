@@ -20,6 +20,8 @@ use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -27,18 +29,55 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use jjfsd::cas_grpc::CALL_TIMEOUT;
+
 use crate::fixture::Tree;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::connection_setting;
-use crate::subject::output_of;
 use crate::subject::stop;
 use crate::subject::within;
 
 const READERS: usize = 300;
 const LIMIT: Duration = Duration::from_secs(5);
+/// How long one listing or stat may take next to stuck readers. A fifth of the
+/// idle deadline of a jj-daemon call, which a stuck read waits out: far above
+/// what a busy machine adds to a call, and still well short of that wait.
+const ONE_LOOK: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() / 5);
+
+/// Lists every directory under `root` and stats every name in it, one call
+/// after another, as `ls -lR` does. Returns the number of calls and the slowest
+/// of them, with its path.
+fn look_at_everything(root: &Path) -> (usize, Duration, PathBuf) {
+    let mut times = Vec::new();
+    let mut time = |path: &Path, call: &mut dyn FnMut()| {
+        let start = Instant::now();
+        call();
+        times.push((start.elapsed(), path.to_owned()));
+    };
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        let mut names = Vec::new();
+        time(&directory, &mut || {
+            names = fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+        });
+        for path in names {
+            time(&path, &mut || {
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    directories.push(path.clone());
+                }
+            });
+        }
+    }
+    let calls = times.len();
+    let (slowest, path) = times.into_iter().max().expect("the root is listed");
+    (calls, slowest, path)
+}
 
 #[test]
 fn listings_and_stats_answer_while_300_readers_are_stuck() {
@@ -99,11 +138,17 @@ fn listings_and_stats_answer_while_300_readers_are_stuck() {
         });
         slowest = slowest.max(took);
     }
+    // Each call is timed on its own: hundreds of them one after another add up
+    // to more than any small limit on a busy machine. The overall limit only
+    // catches a hang: 600 s is over a second for each of the ~470 calls, a
+    // thousand times what they take on a busy machine.
     let mount = place.mount();
-    let (output, took) = within(LIMIT, move || {
-        output_of(Command::new("ls").arg("-lR").arg(mount))
-    });
-    assert!(output.status.success());
+    let ((calls, slowest_look, slowest_path), took) =
+        within(Duration::from_secs(600), move || look_at_everything(&mount));
+    assert!(
+        slowest_look < ONE_LOOK,
+        "{slowest_path:?} took {slowest_look:?}"
+    );
     let threads = fs::read_dir(format!("/proc/{}/task", jjfsd.id()))
         .unwrap()
         .count();
@@ -113,8 +158,8 @@ fn listings_and_stats_answer_while_300_readers_are_stuck() {
         "they are not stuck any more"
     );
     eprintln!(
-        "MEASURED {READERS} stuck readers: slowest of 50 cold ls+stat {slowest:?}, ls -lR of all \
-         {took:?}, {threads} threads"
+        "MEASURED {READERS} stuck readers: slowest of 50 cold ls+stat {slowest:?}, {calls} calls \
+         listing all in {took:?}, slowest {slowest_look:?}, {threads} threads"
     );
 
     // jj-daemon answers new calls again. Those that are stuck stay so until

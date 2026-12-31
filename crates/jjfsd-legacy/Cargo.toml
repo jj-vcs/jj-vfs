@@ -25,7 +25,7 @@ fuser = { workspace = true }
 hyper-util = { workspace = true }
 jjfsd-proto = { workspace = true }
 libc = { workspace = true }
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "time"] }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

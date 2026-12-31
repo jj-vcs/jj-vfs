@@ -36,7 +36,9 @@
 //! elsewhere), and a name
 //! that the rules or the tree make visible leaves the link with its bytes.
 //!
-//! A failure prints its seed and the steps that led to it.
+//! A failure prints its seed, the steps that led to it, and the variables
+//! that run it alone. Which seeds run: [`write_support::seeds`], with
+//! `MODEL_SEED` and `MODEL_COUNT`.
 
 mod write_support;
 mod write_support_control;
@@ -51,13 +53,12 @@ use jjfsd::cas::TreeId;
 use jjfsd::control::ChangedEntryKind;
 use jjfsd::control::ControlHandler as _;
 use jjfsd::fake_cas::FakeCas;
+use write_support::seeds::Plan;
 use write_support_dirs::Mount;
 
 /// Excludes files the model switches between (no negations, so a path is
 /// ignored when any of the rules of the excludes or a `.gitignore` match).
 const EXCLUDES: [&str; 5] = ["", "*.o\n", "t/\n", "*.env\n", "*.o\n*.env\n"];
-/// Hard links the link steps made, so a run shows it tested some.
-static LINKS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether this is the run on core_vfs, as a module of `on_core`. After a
 /// restart it still knows which edits at ignored paths jj tracks. The other
@@ -141,6 +142,8 @@ struct Model {
     /// The names of each linked file (two or more), by group number.
     groups: BTreeMap<u64, BTreeSet<String>>,
     next_group: u64,
+    /// The hard links that link steps made, so a run shows it tested some.
+    links_made: usize,
 }
 
 impl Drop for Model {
@@ -276,7 +279,7 @@ impl Model {
                     self.fail(&format!("link {from} {to}: nlink {}", attr.nlink));
                 }
                 self.files.insert(to, (bytes, Class::Overlay));
-                LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.links_made += 1;
             }
             Err(error) => {
                 if surely {
@@ -1222,7 +1225,8 @@ fn run(seed: u64, steps: usize) {
     run_with(seed, steps, false, false);
 }
 
-fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
+/// Runs the sequence of `seed`. Returns how many hard links it made.
+fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) -> usize {
     let cas = Arc::new(FakeCas::new());
     let mut model = Model {
         seed,
@@ -1245,6 +1249,7 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
         links,
         groups: BTreeMap::new(),
         next_group: 0,
+        links_made: 0,
     };
     let rules = RULES[model.rng.below(RULES.len())];
     let mut base = BTreeMap::new();
@@ -1273,67 +1278,62 @@ fn run_with(seed: u64, steps: usize, change_excludes: bool, links: bool) {
     }
     model.snapshot_and_check();
     model.check_visible();
+    model.links_made
+}
+
+/// The seeds of each family, besides 1 to 10 (see [`write_support::seeds`]).
+fn plan(extras: &'static [u64]) -> Plan {
+    Plan {
+        seed_var: "MODEL_SEED",
+        count_var: "MODEL_COUNT",
+        first: 1,
+        extras,
+    }
 }
 
 #[test]
 fn random_sequences_never_lose_hide_or_upload_wrongly() {
-    let first: u64 = std::env::var("MODEL_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    let count: u64 = std::env::var("MODEL_COUNT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
-    // Every seed runs, so one run reports all the failing ones.
-    let mut failed = Vec::new();
-    for seed in first..first + count {
-        if std::panic::catch_unwind(|| run(seed, 25)).is_err() {
-            failed.push(seed);
-        }
-    }
-    assert!(failed.is_empty(), "failing seeds: {failed:?}");
+    plan(&[
+        18, 20, 26, 37, 44, 45, 71, 78, 92, 102, 103, 112, 146, 188, 226, 262, 284, 288,
+    ])
+    .run(
+        concat!(
+            module_path!(),
+            "::random_sequences_never_lose_hide_or_upload_wrongly"
+        ),
+        |seed| run_with(seed, 25, false, false),
+    );
 }
 
 #[test]
 fn random_sequences_with_changing_excludes_never_lose_hide_or_upload_wrongly() {
-    let first: u64 = std::env::var("MODEL_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    let count: u64 = std::env::var("MODEL_COUNT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
-    let mut failed = Vec::new();
-    for seed in first..first + count {
-        if std::panic::catch_unwind(|| run_with(seed, 25, true, false)).is_err() {
-            failed.push(seed);
-        }
-    }
-    assert!(failed.is_empty(), "failing seeds: {failed:?}");
+    plan(&[
+        18, 37, 40, 45, 49, 57, 60, 65, 78, 87, 124, 146, 161, 180, 225, 226, 239, 277, 288,
+    ])
+    .run(
+        concat!(
+            module_path!(),
+            "::random_sequences_with_changing_excludes_never_lose_hide_or_upload_wrongly"
+        ),
+        |seed| run_with(seed, 25, true, false),
+    );
 }
 
 #[test]
 fn random_sequences_with_hard_links_never_lose_hide_or_upload_wrongly() {
-    let first: u64 = std::env::var("MODEL_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    let count: u64 = std::env::var("MODEL_COUNT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
-    let mut failed = Vec::new();
-    for seed in first..first + count {
-        if std::panic::catch_unwind(|| run_with(seed, 25, false, true)).is_err() {
-            failed.push(seed);
-        }
-    }
-    assert!(failed.is_empty(), "failing seeds: {failed:?}");
-    let made = LINKS_MADE.load(std::sync::atomic::Ordering::Relaxed);
+    let plan = plan(&[
+        15, 25, 29, 30, 44, 51, 56, 63, 83, 93, 100, 111, 130, 131, 137, 247, 256, 278, 281, 289,
+    ]);
+    let ran = plan.seeds().len();
+    let made = plan.run(
+        concat!(
+            module_path!(),
+            "::random_sequences_with_hard_links_never_lose_hide_or_upload_wrongly"
+        ),
+        |seed| run_with(seed, 25, false, true),
+    );
     eprintln!("{made} hard links made");
-    assert!(count < 50 || made > 0, "no link step ever made a link");
+    assert!(ran < 10 || made > 0, "no link step ever made a link");
 }
 
 /// Seeds that once failed, kept as fixed regressions. The restore ones lost

@@ -19,7 +19,10 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::time::Duration;
+use std::time::Instant;
 
+use super::generate::is_slow;
 use super::meant::Expected;
 use super::meant::Meant;
 use super::meant::Start;
@@ -34,6 +37,12 @@ use super::trace::Mode;
 use crate::binary::Binary;
 use crate::harness::panic_message;
 use crate::watch;
+
+/// How long one side's action on a step that is not slow may take: as long as
+/// the kernel keeps an absent name, the shortest it keeps anything. A busy
+/// machine stalls a fast step for a few hundred milliseconds now and then, so
+/// a tighter bound would fail for that.
+const SLOW: Duration = Duration::from_secs(1);
 
 pub struct Pair<'a> {
     pub baseline: &'a Binary,
@@ -196,7 +205,7 @@ impl Pair<'_> {
                 caught(|| sides[0].edits_and_tree())
             });
             let committed = sides[0].committed().clone();
-            let mut seen = Vec::new();
+            let seen;
             if let Some(refused) = expected
                 .has(Meant::ExchangeRefused)
                 .then(|| exchange_refused(&mut sides, &step, look, &marks))
@@ -205,9 +214,48 @@ impl Pair<'_> {
                 expected.applies(Meant::ExchangeRefused);
                 seen = refused;
             } else {
-                for side in &mut sides {
-                    seen.push(caught(|| side.step(&step, look, &marks)));
+                // A slow step (see `is_slow`) acts and is looked at on one
+                // side, then on the other: while the candidate acted, an absent
+                // name the baseline's kernel kept could reach the end of its
+                // life and hide an invalidation that was missed. On any other
+                // step both sides act, the coarse clock is waited out once, and
+                // both are looked at: the baseline's look then comes later by
+                // one fast action, less than the wait for the clock that came
+                // between its action and its look before.
+                // The sides each batch has, from and to.
+                let batches: &[(usize, usize)] = if is_slow(&step) {
+                    &[(0, 1), (1, 2)]
+                } else {
+                    &[(0, 2)]
+                };
+                let mut all = Vec::new();
+                for &(from, to) in batches {
+                    let acted: Vec<_> = (sides[from..to].iter_mut())
+                        .map(|side| {
+                            let began = Instant::now();
+                            let acted = caught(|| side.act(&step, &marks));
+                            let took = began.elapsed();
+                            let verb = step.split(' ').next().unwrap_or_default();
+                            assert!(
+                                to - from == 1 || took < SLOW,
+                                "step {verb} is slow: add it to is_slow (it took {took:?})"
+                            );
+                            acted
+                        })
+                        .collect();
+                    if look && acted.iter().any(|acted| matches!(acted, Ok((_, false)))) {
+                        std::thread::sleep(Marks::gap());
+                    }
+                    for (side, acted) in sides[from..to].iter_mut().zip(acted) {
+                        all.push(acted.and_then(|(mut facts, stopped)| {
+                            if look && !stopped {
+                                caught(|| side.look_after(&step, &marks, &mut facts))?;
+                            }
+                            Ok(facts)
+                        }));
+                    }
                 }
+                seen = all;
             }
             if let Some(Err(CouldNotAct::EmptySlot)) = seen
                 .iter()

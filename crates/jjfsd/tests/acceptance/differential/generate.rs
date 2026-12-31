@@ -78,6 +78,13 @@ pub const FULL: &[(u32, &str)] = &[
     (2, "restart"),
 ];
 
+/// Whether a step takes long enough that both sides must not act on it before
+/// both are looked at (see lockstep.rs): a checkout or a restart takes up to a
+/// few hundred milliseconds, other steps a few.
+pub fn is_slow(step: &str) -> bool {
+    matches!(step.split(' ').next(), Some("checkout" | "restart"))
+}
+
 pub const READ_ONLY: &[(u32, &str)] = &[
     (5, "open"),
     (6, "read-at"),

@@ -62,7 +62,7 @@ fn start(place: &Place, server: &Server, wait: &str) -> Jjfsd {
     place.start_command(Which::CoreVfs, &mut command)
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
+pub fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + SOON;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");

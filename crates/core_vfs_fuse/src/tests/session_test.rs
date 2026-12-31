@@ -39,34 +39,58 @@ use crate::own_mount::on_an_older_kernel::common::can_mount;
 use crate::own_mount::on_an_older_kernel::common::config;
 use crate::own_mount::on_an_older_kernel::common::fusermount;
 
-#[test]
-fn an_error_that_ended_the_session_reaches_the_caller_with_its_errno() {
+/// One test for each error: each end takes 5 s.
+mod an_error_that_ended_the_session_reaches_the_caller_with_its_errno {
+    #[test]
+    fn eio() {
+        super::reaches_the_caller(Some(libc::EIO));
+    }
+
+    #[test]
+    fn ebadf() {
+        super::reaches_the_caller(Some(libc::EBADF));
+    }
+
+    #[test]
+    fn enodev() {
+        super::reaches_the_caller(Some(libc::ENODEV));
+    }
+
+    #[test]
+    fn eperm() {
+        super::reaches_the_caller(Some(libc::EPERM));
+    }
+
+    #[test]
+    fn none() {
+        super::reaches_the_caller(None);
+    }
+}
+
+fn reaches_the_caller(errno: Option<i32>) {
     if !can_mount() {
         return;
     }
-    let errnos = [libc::EIO, libc::EBADF, libc::ENODEV, libc::EPERM].map(Some);
-    for errno in errnos.into_iter().chain([None]) {
-        let at = MountPoint::new();
-        let fs = Arc::new(FlatFs::new(at.owner, []));
-        let mut session = fs.mount(&at, &config(1));
-        let (done, finished) = mpsc::channel();
-        let real = std::mem::replace(&mut session.finished, finished);
-        // Lazily: a program may look at the new mount, as a test of a dead
-        // mount does at every mount with the numbers of its own, and then a
-        // plain unmount fails with EBUSY. The session ends once it lets go.
-        fusermount("-uz", &at.path);
-        real.recv_timeout(PATIENCE).unwrap().unwrap();
-        let error = errno.map_or_else(|| io::Error::other("x"), io::Error::from_raw_os_error);
-        done.send(Err(error)).unwrap();
-        match session.join() {
-            Err(TransportError::Session(error)) => {
-                assert_eq!(error.raw_os_error(), errno);
-                let expected = errno.unwrap_or(libc::EIO);
-                let error = VfsError::from(TransportError::Session(error));
-                assert_eq!(error.errno(), expected);
-            }
-            other => panic!("{errno:?}: {other:?}"),
+    let at = MountPoint::new();
+    let fs = Arc::new(FlatFs::new(at.owner, []));
+    let mut session = fs.mount(&at, &config(1));
+    let (done, finished) = mpsc::channel();
+    let real = std::mem::replace(&mut session.finished, finished);
+    // Lazily: a program may look at the new mount, as a test of a dead
+    // mount does at every mount with the numbers of its own, and then a
+    // plain unmount fails with EBUSY. The session ends once it lets go.
+    fusermount("-uz", &at.path);
+    real.recv_timeout(PATIENCE).unwrap().unwrap();
+    let error = errno.map_or_else(|| io::Error::other("x"), io::Error::from_raw_os_error);
+    done.send(Err(error)).unwrap();
+    match session.join() {
+        Err(TransportError::Session(error)) => {
+            assert_eq!(error.raw_os_error(), errno);
+            let expected = errno.unwrap_or(libc::EIO);
+            let error = VfsError::from(TransportError::Session(error));
+            assert_eq!(error.errno(), expected);
         }
+        other => panic!("{errno:?}: {other:?}"),
     }
 }
 

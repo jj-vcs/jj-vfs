@@ -59,10 +59,9 @@ pub fn command(place: &Place, server: &Server) -> Command {
     place.writable_command_to(&server.daemon.socket, &place.state())
 }
 
-/// Its stop does not wait long, as no test here takes a snapshot meanwhile.
+/// Its stop does not wait, as no test here takes a snapshot meanwhile.
 pub fn start(place: &Place, server: &Server) -> Jjfsd {
-    let mut command = command(place, server);
-    place.start_command(Which::CoreVfs, command.args(["--shutdown-wait", "1"]))
+    place.start_quick(Which::CoreVfs, server)
 }
 
 /// A place with ignored files in `target`, as [`with_ignored_files`] makes
@@ -108,7 +107,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     }
     let server = Server::new(&workspace_tree());
     let place = with_recorded_files();
-    let legacy = place.start(Which::Legacy, &server);
+    let legacy = place.start_quick(Which::Legacy, &server);
     let expected = shown(&place);
     // The kernel looks at the mode of `.jj` before it asks for the change. It
     // does not stop root, who gets the refusal of the jjfsd that runs.
@@ -163,7 +162,7 @@ fn ignored_files_are_served_and_unfinished_changes_are_refused() {
     expect_in_use(Which::CoreVfs, &server, &place.state());
     stop_with(Left::Changes, &place, &mut command(&place, &server), ours);
 
-    let legacy = place.start(Which::Legacy, &server);
+    let legacy = place.start_quick(Which::Legacy, &server);
     assert_eq!(shown(&place), expected);
     expect_in_use_by_writable(&server, &place.state());
     end_default(legacy);

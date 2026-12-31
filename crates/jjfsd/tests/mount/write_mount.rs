@@ -30,7 +30,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::checkouts::checkout;
-use crate::checkouts::start_which;
 use crate::checkouts::with_changes;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
@@ -59,7 +58,7 @@ impl Mounted {
     fn new(which: Which, base: Tree) -> Self {
         let mut server = Server::new(&base);
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let session = attached(&mut server);
         Self {
             jjfsd,

@@ -55,6 +55,7 @@ use crate::state_directory::lost;
 use crate::state_directory::lost_bytes;
 use crate::subject::Left;
 use crate::subject::Place;
+use crate::subject::QUICK_STOP;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::both_as_recorded;
@@ -136,13 +137,6 @@ pub fn with_changes(server: &Server, tree: &Tree, result: &SnapshotResult) -> Tr
     tree
 }
 
-pub fn start_which(which: Which, place: &Place, server: &Server) -> crate::jjfsd_guard::Jjfsd {
-    match which {
-        Which::Legacy => place.start(which, server),
-        Which::CoreVfs => start(place, server),
-    }
-}
-
 #[track_caller]
 pub fn end_which(which: Which, jjfsd: crate::jjfsd_guard::Jjfsd) {
     match which {
@@ -198,7 +192,7 @@ fn a_session_of_work(which: Which) -> Steps {
         .symlink("link", "a.txt");
     let mut server = Server::new(&base);
     let place = Place::new();
-    let jjfsd = start_which(which, &place, &server);
+    let jjfsd = place.start_quick(which, &server);
     let mut session = attached(&mut server);
     let at = |name: &str| place.mount().join(name);
     let mut steps = Vec::new();
@@ -255,7 +249,7 @@ fn a_session_of_work(which: Which) -> Steps {
     let keep = Some(third.snapshot_gen);
     checkout(&server, &mut session, &root, keep, &[]).unwrap();
     end_which(which, jjfsd);
-    let jjfsd = start_which(which, &place, &server);
+    let jjfsd = place.start_quick(which, &server);
     let mut session = attached(&mut server);
     steps.push(("after a restart", seen(&server, &mut session, &place)));
     let root = base.load(&server.daemon.fake);
@@ -281,7 +275,7 @@ fn a_session_of_renames(which: Which) -> Steps {
     let base = workspace_tree().file("deep/er/f", "deep");
     let mut server = Server::new(&base);
     let place = Place::new();
-    let jjfsd = start_which(which, &place, &server);
+    let jjfsd = place.start_quick(which, &server);
     let mut session = attached(&mut server);
     let at = |name: &str| place.mount().join(name);
     let rename = |from: &str, to: &str| fs::rename(at(from), at(to)).unwrap();
@@ -492,14 +486,15 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     if !can_mount() {
         return;
     }
-    let mut daemon = RemoteDaemon::start(Some(Duration::from_millis(20)));
+    let mut daemon = RemoteDaemon::start(Some(Duration::ZERO));
     let place = Place::new();
     let mut command = place.writable_command_to(&daemon.socket(), &place.state());
+    command.args(QUICK_STOP);
     let ours = place.start_command(Which::CoreVfs, &mut command);
     let (path, big) = (place.mount().join("a.txt"), place.mount().join("big-0"));
     fs::write(&path, "one").unwrap();
 
-    daemon.ask_to_drop_big_0();
+    daemon.ask_to_drop_big_0(Duration::from_millis(20));
     daemon.wait_until_it_sends_big_0();
     daemon.kill();
     fs::write(&path, "two").unwrap();
@@ -510,7 +505,7 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_checkout_costs_nothing() {
     let after = daemon.answer();
     assert_eq!(after, r#"{"a.txt": ("two", false)}"#);
 
-    daemon.ask_to_drop_big_0();
+    daemon.ask_to_drop_big_0(Duration::from_millis(20));
     daemon.wait_until_it_sends_big_0();
     daemon.freeze();
     let (write, file) = (Instant::now(), path.clone());
@@ -548,7 +543,7 @@ fn requests_that_wait_for_replaced_content_hold_a_checkout_up_only_so_long() {
     let mut server = Server::new(&old);
     let root = new.load(&server.daemon.fake);
     let place = Place::new();
-    let mut command = command(&place, &server);
+    let mut command = place.quick_command(Which::CoreVfs, &server);
     command.arg("--reads-may-hold-a-checkout=2");
     let ours = place.start_command(Which::CoreVfs, &mut command);
     let mut session = attached(&mut server);
@@ -1193,7 +1188,7 @@ fn a_file_renamed_to_an_ignored_name_leaves_the_commit_and_stays_on_both() {
             .file("dir/edited.txt", "old");
         let mut server = Server::new(&tree);
         let place = Place::new();
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let at = |path: &str| place.mount().join(path);
         assert_eq!(fs::read(at("read.txt")).unwrap(), b"read");
@@ -1222,7 +1217,7 @@ fn a_file_renamed_to_an_ignored_name_leaves_the_commit_and_stays_on_both() {
         };
         all_there("after the checkout");
         kill(jjfsd);
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         all_there("after a kill");
         end_with(Left::Unchecked, which, &place, &server, jjfsd);
     }
@@ -1255,7 +1250,7 @@ fn a_committed_file_takes_the_place_of_a_directory_with_nothing_new_in_it() {
             let base = Tree::new().file(".gitignore", "*.o\n");
             let mut server = Server::new(&base);
             let place = Place::new();
-            let jjfsd = start_which(which, &place, &server);
+            let jjfsd = place.start_quick(which, &server);
             let mut session = attached(&mut server);
             let new = place.mount().join("new");
             fill(&new);
@@ -1297,7 +1292,7 @@ fn a_file_where_an_ignored_directory_was_is_back_after_a_restart() {
         let mut server = Server::new(&base.clone().file("deep/x", "x"));
         let place = Place::new();
         let mount = place.mount();
-        let jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let jjfsd = place.start_quick(Which::CoreVfs, &server);
         let mut session = attached(&mut server);
         fs::create_dir(mount.join("deep/ignored.log")).unwrap();
         let taken = snapshot(&server, &mut session).unwrap();
@@ -1314,7 +1309,7 @@ fn a_file_where_an_ignored_directory_was_is_back_after_a_restart() {
         drop(session);
         kill(jjfsd);
 
-        let jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let jjfsd = place.start_quick(Which::CoreVfs, &server);
         let mut session = attached(&mut server);
         let taken = snapshot(&server, &mut session);
         let taken = taken.unwrap_or_else(|error| panic!("{what}: {error:?}"));

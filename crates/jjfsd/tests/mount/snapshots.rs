@@ -42,7 +42,6 @@ use rustix::process::kill_process;
 
 use crate::checkouts::checkout;
 use crate::checkouts::end_which;
-use crate::checkouts::start_which;
 use crate::fixture::Tree;
 use crate::fixture::workspace_tree;
 use crate::grpc_common::Session;
@@ -52,6 +51,7 @@ use crate::remote::RemoteDaemon;
 use crate::state_directory::lost;
 use crate::subject::Left;
 use crate::subject::Place;
+use crate::subject::QUICK_STOP;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::both_as_recorded;
@@ -168,11 +168,7 @@ fn a_snapshot_reports_the_same_as_with_the_default_jjfsd() {
     let mut seen = Vec::new();
     for which in [Which::Legacy, Which::CoreVfs] {
         let place = with_an_ignored_file();
-        let mut command = match which {
-            Which::Legacy => place.command(which, &server),
-            Which::CoreVfs => command(&place, &server),
-        };
-        let jjfsd = place.start_command(which, &mut command);
+        let jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let before = snapshot(&server, &mut session).unwrap();
         assert_eq!(before.entries, [], "{which:?}");
@@ -205,10 +201,7 @@ fn names_that_come_and_go_are_reported_as_with_the_default_jjfsd() {
     let mut seen = Vec::new();
     for which in [Which::Legacy, Which::CoreVfs] {
         let place = with_an_ignored_file();
-        let mut command = match which {
-            Which::Legacy => place.command(which, &server),
-            Which::CoreVfs => command(&place, &server),
-        };
+        let mut command = place.quick_command(which, &server);
         let jjfsd = place.start_command(which, &mut command);
         let mut session = attached(&mut server);
         change_names(&place.mount());
@@ -274,31 +267,45 @@ fn with_a_secret(server: &Server) -> Place {
 }
 
 /// The rules of the tree do not ignore it, with a `.gitignore` or without one.
-#[test]
-fn what_the_excludes_ignore_is_not_reported_as_with_the_default_jjfsd() {
+mod what_the_excludes_ignore_is_not_reported_as_with_the_default_jjfsd {
+    use super::*;
+
+    #[test]
+    fn in_a_bare_tree_by_ours() {
+        not_reported(Which::CoreVfs, &Tree::new().file("a.txt", "alpha"));
+    }
+
+    #[test]
+    fn in_a_bare_tree_by_the_default() {
+        not_reported(Which::Legacy, &Tree::new().file("a.txt", "alpha"));
+    }
+
+    #[test]
+    fn in_a_tree_with_rules_by_ours() {
+        not_reported(Which::CoreVfs, &workspace_tree());
+    }
+
+    #[test]
+    fn in_a_tree_with_rules_by_the_default() {
+        not_reported(Which::Legacy, &workspace_tree());
+    }
+}
+
+fn not_reported(which: Which, tree: &Tree) {
     if !can_mount() {
         return;
     }
-    let bare = Tree::new().file("a.txt", "alpha");
-    for tree in [bare, workspace_tree()] {
-        for which in [Which::Legacy, Which::CoreVfs] {
-            let mut server = Server::new(&tree);
-            let place = with_a_secret(&server);
-            let mut command = match which {
-                Which::Legacy => place.command(which, &server),
-                Which::CoreVfs => command(&place, &server),
-            };
-            let jjfsd = place.start_command(which, &mut command);
-            let mut session = attached(&mut server);
-            fs::write(place.mount().join("a.txt"), "new").unwrap();
-            for _ in 0..2 {
-                let result = snapshot(&server, &mut session).unwrap();
-                let expected = BTreeMap::from([("a.txt".to_owned(), ("new".to_owned(), false))]);
-                assert_eq!(reported(&server, &result), expected, "{which:?}");
-            }
-            end_with(Left::Changes, which, &place, &server, jjfsd);
-        }
+    let mut server = Server::new(tree);
+    let place = with_a_secret(&server);
+    let jjfsd = place.start_quick(which, &server);
+    let mut session = attached(&mut server);
+    fs::write(place.mount().join("a.txt"), "new").unwrap();
+    for _ in 0..2 {
+        let result = snapshot(&server, &mut session).unwrap();
+        let expected = BTreeMap::from([("a.txt".to_owned(), ("new".to_owned(), false))]);
+        assert_eq!(reported(&server, &result), expected);
     }
+    end_with(Left::Changes, which, &place, &server, jjfsd);
 }
 
 /// The excludes change while the mount runs, and it is killed after the
@@ -398,10 +405,10 @@ fn what_was_below_a_file_of_the_tree_holds_nothing_up_as_with_the_default_jjfsd(
                 let case = format!("{which:?}, {how}, {snapshots} snapshots");
                 let mut server = Server::new(&tree);
                 let place = Place::new();
-                let jjfsd = start_which(which, &place, &server);
+                let jjfsd = place.start_quick(which, &server);
                 change(&place.mount());
                 kill(jjfsd);
-                let jjfsd = start_which(which, &place, &server);
+                let jjfsd = place.start_quick(which, &server);
                 let mut session = attached(&mut server);
                 let taken: Vec<_> = (0..snapshots)
                     .map(|_| match snapshot(&server, &mut session) {
@@ -437,11 +444,7 @@ fn with_excludes(which: Which, tree: &Tree) -> [Reported; 2] {
     let legacy = place.start(Which::Legacy, &server);
     fs::write(place.mount().join("my.secret"), "key").unwrap();
     end_default(legacy);
-    let mut command = match which {
-        Which::Legacy => place.command(which, &server),
-        Which::CoreVfs => command(&place, &server),
-    };
-    let jjfsd = place.start_command(which, &mut command);
+    let jjfsd = place.start_quick(which, &server);
     let mut session = attached(&mut server);
     fs::write(place.mount().join("a.txt"), "new").unwrap();
     let first = snapshot(&server, &mut session).unwrap();
@@ -460,21 +463,39 @@ fn with_excludes(which: Which, tree: &Tree) -> [Reported; 2] {
 }
 
 /// The rules of the tree do not ignore it, with a `.gitignore` or without one.
-#[test]
-fn a_snapshot_goes_by_the_excludes_of_the_user_as_with_the_default_jjfsd() {
+mod a_snapshot_goes_by_the_excludes_of_the_user_as_with_the_default_jjfsd {
+    use super::*;
+
+    #[test]
+    fn in_a_bare_tree_by_ours() {
+        goes_by_the_excludes(Which::CoreVfs, &Tree::new().file("a.txt", "alpha"));
+    }
+
+    #[test]
+    fn in_a_bare_tree_by_the_default() {
+        goes_by_the_excludes(Which::Legacy, &Tree::new().file("a.txt", "alpha"));
+    }
+
+    #[test]
+    fn in_a_tree_with_rules_by_ours() {
+        goes_by_the_excludes(Which::CoreVfs, &workspace_tree());
+    }
+
+    #[test]
+    fn in_a_tree_with_rules_by_the_default() {
+        goes_by_the_excludes(Which::Legacy, &workspace_tree());
+    }
+}
+
+fn goes_by_the_excludes(which: Which, tree: &Tree) {
     if !can_mount() {
         return;
     }
-    let bare = Tree::new().file("a.txt", "alpha");
-    for (what, tree) in [("bare", bare), ("with rules", workspace_tree())] {
-        let [first, second] = with_excludes(Which::CoreVfs, &tree);
-        let changed = ("a.txt".to_owned(), ("new".to_owned(), false));
-        let secret = ("my.secret".to_owned(), ("key".to_owned(), false));
-        assert_eq!(first, BTreeMap::from([changed.clone()]), "{what}");
-        assert_eq!(second, BTreeMap::from([changed, secret]), "{what}");
-        let legacy = with_excludes(Which::Legacy, &tree);
-        assert_eq!([first, second], legacy, "{what}");
-    }
+    let [first, second] = with_excludes(which, tree);
+    let changed = ("a.txt".to_owned(), ("new".to_owned(), false));
+    let secret = ("my.secret".to_owned(), ("key".to_owned(), false));
+    assert_eq!(first, BTreeMap::from([changed.clone()]));
+    assert_eq!(second, BTreeMap::from([changed, secret]));
 }
 
 /// Each writer counts up in a file of its own. A snapshot has at least the
@@ -525,6 +546,15 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         let counts = written.iter();
         counts.map(|count| count.load(Ordering::SeqCst)).collect()
     };
+    // A first write fetches the content of its file, which can take longer
+    // than all the snapshots below on a busy machine: the writes have to
+    // overlap the snapshots.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while so_far().contains(&0) {
+        assert!(Instant::now() < deadline, "no first write: {:?}", so_far());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let first = so_far();
     let mut slowest = Duration::ZERO;
     for round in 0..40 {
         let before = so_far();
@@ -543,6 +573,9 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         writer.join().unwrap();
     }
     let last = so_far();
+    for (n, (first, last)) in first.iter().zip(&last).enumerate() {
+        assert!(last > first, "{}: no write during the snapshots", names[n]);
+    }
     assert!(last.iter().all(|count| *count > 40), "{last:?}");
     eprintln!("MEASURED {last:?} writes during 40 snapshots, the slowest took {slowest:?}");
     let result = snapshot(&server, &mut session).unwrap();
@@ -603,10 +636,10 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_snapshot_costs_nothing() {
     let mut daemon = RemoteDaemon::slow_to_store(Duration::from_secs(2));
     let place = Place::new();
     let mut command = place.writable_command_to(&daemon.socket(), &place.state());
+    command.args(QUICK_STOP);
     let ours = place.start_command(Which::CoreVfs, &mut command);
     let path = place.mount().join("a.txt");
     fs::write(&path, "one").unwrap();
-
     daemon.ask();
     wait_for_pins(&place);
     daemon.freeze();
@@ -622,7 +655,6 @@ fn a_jj_daemon_that_is_killed_or_frozen_during_a_snapshot_costs_nothing() {
     daemon.ask();
     let second = daemon.answer();
     assert!(second.contains(r#""a.txt": ("two", false)"#), "{second}");
-
     daemon.ask();
     wait_for_pins(&place);
     daemon.kill();

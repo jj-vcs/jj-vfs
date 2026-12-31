@@ -31,7 +31,6 @@ use crate::checkouts::as_recorded;
 use crate::checkouts::checkout;
 use crate::checkouts::end_which;
 use crate::checkouts::seen;
-use crate::checkouts::start_which;
 use crate::checkouts::with_changes;
 use crate::fixture::Tree;
 use crate::grpc_common::Session;
@@ -74,7 +73,7 @@ fn rules_that_change(which: Which) -> Steps {
         .file("sub/f", "f");
     let mut server = with_excludes(&base, "*.user\n*.both\n");
     let place = Place::new();
-    let jjfsd = start_which(which, &place, &server);
+    let jjfsd = place.start_quick(which, &server);
     let mut session = attached(&mut server);
     let at = |name: &str| place.mount().join(name);
     let mut steps = Vec::new();
@@ -119,7 +118,7 @@ fn rules_that_change(which: Which) -> Steps {
         // The default one sets aside what no checkout has applied.
         let before = shown(&place);
         kill(jjfsd);
-        let jjfsd = start_which(which, &place, &server);
+        let jjfsd = place.start_quick(which, &server);
         assert_eq!(shown(&place), before);
         end_with(Left::Changes, which, &place, &server, jjfsd);
     } else {
@@ -150,7 +149,7 @@ fn rules_that_a_checkout_brings(which: Which) -> Steps {
         .file("sub/f", "f");
     let mut server = with_excludes(&base, "*.user\n");
     let place = Place::new();
-    let jjfsd = start_which(which, &place, &server);
+    let jjfsd = place.start_quick(which, &server);
     let mut session = attached(&mut server);
     let at = |name: &str| place.mount().join(name);
     let mut steps = Vec::new();
@@ -255,7 +254,7 @@ m.flush()";
     for (what, change) in changes {
         let mut server = Server::new(&base);
         let place = Place::new();
-        let jjfsd = start_which(Which::CoreVfs, &place, &server);
+        let jjfsd = place.start_quick(Which::CoreVfs, &server);
         let mut session = attached(&mut server);
         let at = |name: &str| place.mount().join(name);
         fs::write(at("x.o"), "object").unwrap();
@@ -283,7 +282,7 @@ fn a_link_that_is_not_ignored_any_more_keeps_its_time() {
     for which in [Which::Legacy, Which::CoreVfs] {
         let mut server = with_excludes(&base, "*.user\n");
         let place = Place::new();
-        let mut jjfsd = start_which(which, &place, &server);
+        let mut jjfsd = place.start_quick(which, &server);
         let mut session = attached(&mut server);
         let at = |name: &str| place.mount().join(name);
         fs::create_dir(at("build")).unwrap();
@@ -299,7 +298,7 @@ fn a_link_that_is_not_ignored_any_more_keeps_its_time() {
         assert_eq!(time("x.user") == old, which == Which::CoreVfs, "{which:?}");
         if which == Which::CoreVfs {
             kill(jjfsd);
-            jjfsd = start_which(which, &place, &server);
+            jjfsd = place.start_quick(which, &server);
             assert_eq!(time("x.user"), old);
         }
         end_with(Left::Unchecked, which, &place, &server, jjfsd);

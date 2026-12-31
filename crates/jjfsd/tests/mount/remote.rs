@@ -94,6 +94,17 @@ fn the_process() {
         *fake.read_chunk.lock().unwrap() = Some(CHUNK);
         *fake.read_delay.lock().unwrap() = Duration::from_millis(delay.parse().unwrap());
     }
+    // A checkout asked for with a delay: that delay for every read while it
+    // runs, also one that is not part of it, and the usual one after it.
+    let asked = |name: &str| {
+        let path = directory.join(name);
+        let delay = fs::read_to_string(&path).ok()?;
+        fs::remove_file(path).unwrap();
+        let delay = Duration::from_millis(delay.parse().unwrap());
+        let mut read_delay = server.daemon.fake.read_delay.lock().unwrap();
+        Some(std::mem::replace(&mut *read_delay, delay))
+    };
+    let restore = |delay: Duration| *server.daemon.fake.read_delay.lock().unwrap() = delay;
     // In place of the one of the process before, in one step.
     let new = directory.join("new");
     std::os::unix::fs::symlink(&server.daemon.socket, &new).unwrap();
@@ -121,7 +132,7 @@ fn the_process() {
             reply(&directory, &answer);
         }
         if let Some(session) = &mut session
-            && fs::remove_file(directory.join("ask-to-drop")).is_ok()
+            && let Some(usual) = asked("ask-to-drop")
         {
             let root = tree().without("big-0").load(&server.daemon.fake);
             let reads = || {
@@ -141,6 +152,7 @@ fn the_process() {
                 over.store(true, Ordering::SeqCst);
                 result
             });
+            restore(usual);
             let answer = match result {
                 Ok(()) => "checked out".to_owned(),
                 Err(error) => format!("error: {}", error.message),
@@ -148,7 +160,7 @@ fn the_process() {
             reply(&directory, &answer);
         }
         if let Some(session) = &mut session
-            && fs::remove_file(directory.join("ask-to-replace")).is_ok()
+            && let Some(usual) = asked("ask-to-replace")
         {
             let new = tree().file("big-0", big(8)).file("big-1", big(9));
             let root = new.file("a.txt", "new").load(&server.daemon.fake);
@@ -175,6 +187,7 @@ fn the_process() {
                 over.store(true, Ordering::SeqCst);
                 result
             });
+            restore(usual);
             let answer = match result {
                 Ok(()) => "checked out".to_owned(),
                 Err(error) => format!("error: {}", error.message),
@@ -185,8 +198,14 @@ fn the_process() {
 }
 
 fn reply(directory: &Path, answer: &str) {
-    fs::write(directory.join("new-answer"), answer).unwrap();
-    fs::rename(directory.join("new-answer"), directory.join("answer")).unwrap();
+    put(directory, "answer", answer);
+}
+
+/// Writes `name` in one step.
+fn put(directory: &Path, name: &str, text: &str) {
+    let new = directory.join(format!("new-{name}"));
+    fs::write(&new, text).unwrap();
+    fs::rename(new, directory.join(name)).unwrap();
 }
 
 pub struct RemoteDaemon {
@@ -262,6 +281,13 @@ impl RemoteDaemon {
         *self.process.get_mut().unwrap() = Self::spawn(&self.dir, self.delay);
     }
 
+    /// The same, but it sends without waiting from now on. For one that
+    /// [`RemoteDaemon::start`] started with a delay.
+    pub fn start_again_without_delay(&mut self) {
+        self.delay = Some((CHUNK_DELAY, Duration::ZERO));
+        self.start_again();
+    }
+
     /// Makes it ask jjfsd for a snapshot.
     pub fn ask(&self) {
         let _ = fs::remove_file(self.dir.path().join("answer"));
@@ -269,11 +295,17 @@ impl RemoteDaemon {
     }
 
     /// Makes it ask for a checkout to the same tree without `big-0`, whose file
-    /// is to stay. Every change is kept.
-    pub fn ask_to_drop_big_0(&self) {
+    /// is to stay. Every change is kept. While the checkout runs, it waits
+    /// `delay` after each 64 KiB that it sends, for the checkout or any other
+    /// read.
+    pub fn ask_to_drop_big_0(&self, delay: Duration) {
         let _ = fs::remove_file(self.dir.path().join("answer"));
         let _ = fs::remove_file(self.dir.path().join("sends-big-0"));
-        fs::write(self.dir.path().join("ask-to-drop"), "").unwrap();
+        put(
+            self.dir.path(),
+            "ask-to-drop",
+            &delay.as_millis().to_string(),
+        );
     }
 
     /// Waits until jjfsd has asked for `big-0` for that checkout.
@@ -288,12 +320,17 @@ impl RemoteDaemon {
     }
 
     /// Makes it ask for a checkout to a tree with other content in `big-0`,
-    /// `big-1` and `a.txt`. Every change is kept.
-    pub fn ask_to_replace(&self) {
+    /// `big-1` and `a.txt`. Every change is kept. It waits `delay` as for
+    /// [`RemoteDaemon::ask_to_drop_big_0`].
+    pub fn ask_to_replace(&self, delay: Duration) {
         for left in ["answer", "sends-old", "sends-new"] {
             let _ = fs::remove_file(self.dir.path().join(left));
         }
-        fs::write(self.dir.path().join("ask-to-replace"), "").unwrap();
+        put(
+            self.dir.path(),
+            "ask-to-replace",
+            &delay.as_millis().to_string(),
+        );
     }
 
     /// Waits until jjfsd has asked for the content that `big-1` has before that

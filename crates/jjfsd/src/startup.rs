@@ -24,9 +24,11 @@
 //!   [`wait_for_first_settings`], and only then the mount.
 //! * **Nothing is mounted before the settings:** the mount would serve a tree
 //!   that jj-daemon, and the ignore rules, may not yet agree with.
-//! * **Waits:** the first settings are bounded by the deadlines of the
-//!   `Control` stream (see [`crate::control::ControlOptions`]), and a signal
-//!   ends that wait. An unmount from outside is noticed within 500 ms.
+//! * **Waits:** [`connect`] waits up to [`SOCKET_WAIT`] for jj-daemon's socket,
+//!   then each call has its own deadline. The first settings are bounded by the
+//!   deadlines of the `Control` stream (see
+//!   [`crate::control::ControlOptions`]), and a signal ends that wait. An
+//!   unmount from outside is noticed within 500 ms.
 
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -44,6 +46,7 @@ use crate::cas::CasClient;
 use crate::cas::TreeId;
 use crate::cas::WorkspaceRef;
 use crate::cas_grpc::GrpcCasClient;
+use crate::cas_grpc::SOCKET_WAIT;
 use crate::cli::Args;
 use crate::overlay::create_state_dir;
 use crate::settings::SettingsHandle;
@@ -130,9 +133,31 @@ pub struct Connected {
 }
 
 /// Connects to jj-daemon and asks for the root tree of `workspace`. Fails if it
-/// speaks another major version or does not serve the workspace.
+/// speaks another major version or does not serve the workspace. Waits up to
+/// [`SOCKET_WAIT`] for jj-daemon to listen first, so both can start together.
+///
+/// Worst case, about 25 s: that wait, which also bounds the dial and the
+/// first `Hello`, then another `Hello` and `WorkspaceInfo`, each bounded by
+/// [`crate::cas_grpc::CALL_TIMEOUT`] (10 s). Nothing is mounted or created
+/// yet.
 pub async fn connect(socket: &Path, workspace: &WorkspaceRef) -> VfsResult<Connected> {
-    let grpc = GrpcCasClient::connect(socket).await?;
+    connect_within(socket, workspace, SOCKET_WAIT, |error| {
+        tracing::debug!(%error, socket = %socket.display(), "jj-daemon is not listening yet");
+    })
+    .await
+}
+
+/// Like [`connect`], waiting up to `wait` for jj-daemon and passing each
+/// retried dial error to `on_retry` (see [`GrpcCasClient::connect_waiting`]).
+/// For tests.
+#[doc(hidden)]
+pub async fn connect_within(
+    socket: &Path,
+    workspace: &WorkspaceRef,
+    wait: Duration,
+    on_retry: impl FnMut(&VfsError),
+) -> VfsResult<Connected> {
+    let grpc = GrpcCasClient::connect_waiting(socket, wait, on_retry).await?;
     let channel = grpc.channel();
     let cas: Arc<dyn CasClient> = Arc::new(grpc);
     let hello = cas.hello().await?;

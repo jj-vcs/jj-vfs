@@ -876,6 +876,39 @@ fn a_file_in_a_directory_renamed_twice_around_a_snapshot_records_no_time_for_its
     );
 }
 
+/// `a.txt` goes to `b.txt`, a snapshot sees that, and a checkout of the first
+/// tree brings `a.txt` back: it is clean again, so its time survives a
+/// restart. An ignored build directory, whose entries every checkout keeps,
+/// must not change that.
+fn renamed_back_by_a_checkout(with_ignored_build_dir: bool) {
+    let (cas, root) = write_support_dirs::fixture_with_rules("target/\n");
+    let m = Mount::new(cas, root.clone());
+    if with_ignored_build_dir {
+        m.mkdir("target");
+        m.write("target/out", b"built");
+    }
+    mtime(&m, "a.txt");
+    m.rename("a.txt", "b.txt");
+    let outcome = m.handler().snapshot().unwrap();
+    m.handler()
+        .checkout(&root, Some(outcome.snapshot_gen))
+        .unwrap();
+    let clean = mtime(&m, "a.txt");
+    pause();
+    let m = m.restart(root);
+    assert_eq!(mtime(&m, "a.txt"), clean);
+}
+
+#[test]
+fn a_file_a_checkout_brings_back_after_a_rename_keeps_its_mtime_across_a_restart() {
+    renamed_back_by_a_checkout(false);
+}
+
+#[test]
+fn a_file_a_checkout_brings_back_next_to_an_ignored_directory_keeps_its_mtime_across_a_restart() {
+    renamed_back_by_a_checkout(true);
+}
+
 #[test]
 fn a_renamed_symlink_and_a_checkout_failing_after_the_read_pass_records_no_old_time() {
     // The only test whose checkout reaches the `if applied.is_ok()` guard

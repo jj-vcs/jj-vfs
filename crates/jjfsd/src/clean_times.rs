@@ -70,7 +70,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::io::Write as _;
@@ -220,8 +219,8 @@ struct Inner {
     /// holding an origin path at or below one is no longer there, so no time
     /// is recorded for it, until a successful checkout gives the nodes it
     /// visits their current paths (see [`CleanTimes::placed_again`]). A failed
-    /// or refused checkout, and any that keeps a change (it does not descend
-    /// into it), leave the paths.
+    /// or refused checkout leaves the paths, and one that keeps an entry (it
+    /// does not descend into it) those that entry can still hold.
     ///
     /// A `JjFile` also has its own `moved` flag, and both are needed: the flag
     /// follows one file for as long as it stands away from its origin path (a
@@ -1142,21 +1141,31 @@ impl CleanTimes {
     }
 
     /// Ends the `moved_away` of a checkout that succeeded: the nodes it
-    /// visited have their current paths now. While the checkout kept any
-    /// change (`kept` is not empty), every path stays. It does not descend
-    /// into a kept entry, and a kept entry can be a rename that was made
-    /// twice around a snapshot (`link` to `link2`, a snapshot, `link2` to
-    /// `link3`): the node at `link3` still carries the origin `link`, and a
-    /// symlink or a node below a renamed directory has no `moved` flag of its
-    /// own, so only this set keeps `link` unrecorded. Keeping every path
-    /// while any change is kept is coarse, and it only costs records: the old
-    /// paths stay unrecorded until a later checkout that keeps nothing places
-    /// everything, and an unrecorded path never gets an older time. A
-    /// checkout that failed or was refused calls nothing, so every path stays.
-    pub fn placed_again(&self, kept: &HashSet<String>) {
-        if kept.is_empty() {
-            self.inner().moved_away.clear();
+    /// visited have their current paths now. It did not descend into the
+    /// entries it kept, so a path stays where one of `kept` is at, above or
+    /// below it. `kept` also has the paths those nodes still carry: after
+    /// `link` to `link2`, a snapshot, `link2` to `link3`, the kept node at
+    /// `link3` has the origin `link`, and a symlink or a node below a renamed
+    /// directory has no `moved` flag, so only this set keeps `link`
+    /// unrecorded. A kept directory is kept as the root (`""`): every path
+    /// stays. A checkout that failed or was refused calls nothing.
+    pub fn placed_again(&self, kept: &BTreeSet<String>) {
+        if kept.contains("") {
+            return;
         }
+        self.inner().moved_away.retain(|path| {
+            std::iter::successors(Some(path.as_str()), |at| at.rsplit_once('/').map(|(up, _)| up))
+                .any(|at| kept.contains(at))
+                // '0' follows '/': the range holds the paths below `path`.
+                // Defensive: it also keeps `path` for a new entry kept below
+                // it (`d` to `x`, a snapshot, then `d/new`), which needs
+                // nothing; it is needed only for an origin below `path`. Such
+                // an origin got there by a rename, which made the origin moved
+                // away itself; only a second name of a tracked file (a hard
+                // link) could carry one without a rename, and those are
+                // refused.
+                || kept.range(format!("{path}/")..format!("{path}0")).next().is_some()
+        });
     }
 
     /// For a checkout, which holds this while it changes the workspace.

@@ -217,9 +217,31 @@ impl Server {
 pub const FROZEN_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Has `command` wait [`FROZEN_CALL_TIMEOUT`] for each CAS call to jj-daemon.
-pub fn outwait_the_freeze(command: &mut Command) {
-    let secs = FROZEN_CALL_TIMEOUT.as_secs().to_string();
-    command.args(["--call-timeout", &secs]);
+pub fn outwait_the_freeze(command: &mut Command) -> &mut Command {
+    call_timeout(command, FROZEN_CALL_TIMEOUT)
+}
+
+/// How long jjfsd waits for each CAS call to jj-daemon in the tests that wait
+/// for it to give up the call of a frozen jj-daemon, instead of
+/// `CALL_TIMEOUT`. It bounds a unary call, and each chunk of a stream; a
+/// whole fetch gets [`jjfsd::cas_grpc::FETCH_TIMEOUTS`] of them plus time for
+/// its size when the size is known. The fakes of these tests sleep 20 to
+/// 50 ms before they send each 64 KiB chunk (the delay given to
+/// [`crate::remote::RemoteDaemon::start`] or to
+/// [`crate::remote::RemoteDaemon::ask_to_replace`]), so a call that works
+/// waits for its next chunk far less than 3 s, unless the machine stalls
+/// jjfsd or the fake for that long.
+pub const SHORT_CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Has `command` give up each CAS call to jj-daemon after
+/// [`SHORT_CALL_TIMEOUT`].
+pub fn give_up_calls_soon(command: &mut Command) -> &mut Command {
+    call_timeout(command, SHORT_CALL_TIMEOUT)
+}
+
+fn call_timeout(command: &mut Command, timeout: Duration) -> &mut Command {
+    let secs = timeout.as_secs().to_string();
+    command.args(["--call-timeout", &secs])
 }
 
 /// The directories of one jjfsd. They outlive it, for a restart.

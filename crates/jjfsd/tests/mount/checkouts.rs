@@ -1118,6 +1118,9 @@ fn requests_in_a_directory_that_a_checkout_changes_all_end_and_so_does_that() {
     }
     request("mkdir", Box::new(move || fs::create_dir(made).unwrap()));
     std::thread::sleep(Duration::from_millis(200));
+    // No request has reported its end before the checkout is asked for.
+    let waits = matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(waits, "a request ended before the checkout");
     let asked = Instant::now();
     ask(&session, &root, Some(0), &[]);
     let mut names: Vec<_> = (0..4)

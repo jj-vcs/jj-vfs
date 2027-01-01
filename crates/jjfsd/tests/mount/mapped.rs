@@ -36,7 +36,6 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use std::time::Instant;
 
-use jjfsd::cas_grpc::CALL_TIMEOUT;
 use rustix::process::Pid;
 
 use crate::checkouts::checkout;
@@ -52,11 +51,13 @@ use crate::snapshots::snapshot;
 use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::QUICK_STOP;
+use crate::subject::SHORT_CALL_TIMEOUT;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::connection_file;
 use crate::subject::freeze;
+use crate::subject::give_up_calls_soon;
 use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
@@ -468,12 +469,26 @@ struct Slow {
 
 impl Slow {
     fn start() -> (Self, [Mapping; 2]) {
+        Self::start_with(false)
+    }
+
+    /// With [`give_up_calls_soon`] for the first jjfsd, not for the ones that
+    /// [`Slow::end`] and restarts start.
+    fn start_giving_up_soon() -> (Self, [Mapping; 2]) {
+        Self::start_with(true)
+    }
+
+    fn start_with(gives_up_soon: bool) -> (Self, [Mapping; 2]) {
         let mut slow = Self {
             daemon: RemoteDaemon::start(Some(Duration::ZERO)),
             place: Place::new(),
             jjfsd: None,
         };
-        slow.start_jjfsd();
+        let mut command = slow.command();
+        if gives_up_soon {
+            give_up_calls_soon(&mut command);
+        }
+        slow.jjfsd = Some(slow.place.start_command(Which::CoreVfs, &mut command));
         let mappings = [0, 1].map(|n| Mapping::new(&slow.path(n)));
         (slow, mappings)
     }
@@ -675,16 +690,20 @@ fn a_jj_daemon_that_stays_frozen_ends_the_checkout_and_costs_no_store() {
     if !can_mount() {
         return;
     }
-    let (slow, mut mappings) = Slow::start();
+    let (slow, mut mappings) = Slow::start_giving_up_soon();
     mappings[0].store("KEPT");
     slow.daemon.ask_to_replace(SLOW);
     slow.daemon.wait_until_it_sends_big_1(false);
     slow.daemon.freeze();
-    std::thread::sleep(CALL_TIMEOUT + Duration::from_secs(3));
+    std::thread::sleep(SHORT_CALL_TIMEOUT + Duration::from_secs(3));
     slow.daemon.thaw();
     let answer = slow.daemon.answer();
     assert!(answer.starts_with("error: "), "{answer}");
-    assert!(answer.contains("big-1"), "{answer}");
+    assert!(
+        answer.contains("big-1: it cannot take a write ("),
+        "{answer}"
+    );
+    assert!(answer.contains("jj-daemon call timed out"), "{answer}");
     assert_eq!(slow.a_txt(), "alpha");
     // What failed stands for a second.
     std::thread::sleep(Duration::from_millis(1200));

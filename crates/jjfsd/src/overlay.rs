@@ -3504,6 +3504,7 @@ mod fifo_tests {
     use super::*;
 
     type Step = fn(&Path) -> String;
+    type Make = fn(&Path);
 
     fn mkfifo(path: &Path) {
         rustix::fs::mkfifoat(
@@ -3514,13 +3515,26 @@ mod fifo_tests {
         .unwrap();
     }
 
-    /// Runs `step` on a new state directory with a FIFO at `name`; `None` if
-    /// it has not returned after 5 s. A step stuck on the FIFO leaves its
-    /// thread blocked, and the directory leaked for it; the test process ends
-    /// both when it exits.
     fn run_with_fifo_at(name: &str, step: Step) -> Option<String> {
+        run_with_at(name, mkfifo, step)
+    }
+
+    /// Runs `step` on a new state directory in which `make` made `name`.
+    fn run_with_at(name: &str, make: Make, step: Step) -> Option<String> {
+        let name = name.to_owned();
+        run_in_state(move |state| {
+            make(&state.join(name));
+            step(state)
+        })
+    }
+
+    /// Runs `step` on a new state directory; `None` if it has not returned
+    /// after 5 s. A step stuck on a FIFO leaves its thread blocked, and the
+    /// directory leaked for it; the test process ends both when it exits.
+    fn run_in_state<T: Send + 'static>(
+        step: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Option<T> {
         let dir = tempfile::tempdir().unwrap();
-        mkfifo(&dir.path().join(name));
         let state = dir.path().to_owned();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3533,25 +3547,212 @@ mod fifo_tests {
         result
     }
 
+    /// Makes the `nth` open of `path` by `open_regular` on this thread find
+    /// what `make` put in its place after the check.
+    fn swap_at_open(path: &Path, nth: usize, make: Make) {
+        let path = path.to_owned();
+        let mut seen = 0;
+        overlay_index::BETWEEN_CHECK_AND_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |opened| {
+                seen += usize::from(opened == path);
+                if seen < nth {
+                    return false;
+                }
+                let _ = fs::remove_file(&path);
+                make(&path);
+                true
+            }));
+        });
+    }
+
+    /// A state file that turns into something else between `open_regular`'s
+    /// check and its open fails with an error of the kind the open gave, or
+    /// `InvalidInput`, that names it. A file that goes is no missing file:
+    /// the index would read as empty, and its files be set aside. It does not
+    /// block, and a link there makes no file where it points.
+    #[test]
+    fn a_state_file_swapped_after_its_check_fails_without_blocking() {
+        type Swapped = fn(&Path) -> io::Result<()>;
+        let kind = |errno| io::Error::from_raw_os_error(errno).kind();
+        let rows: Vec<(&str, Option<io::ErrorKind>, Swapped)> = vec![
+            (
+                "an index read that goes after the check",
+                Some(io::ErrorKind::InvalidInput),
+                |state| {
+                    let index = state.join("index");
+                    fs::write(&index, "")?;
+                    swap_at_open(&index, 1, |_| {});
+                    overlay_index::load_checked(&index).map(drop)
+                },
+            ),
+            (
+                "a FIFO at an index read",
+                Some(io::ErrorKind::InvalidInput),
+                |state| {
+                    let index = state.join("index");
+                    fs::write(&index, "")?;
+                    // Opened for reading, the FIFO opens: only the check of
+                    // the open file refuses it.
+                    swap_at_open(&index, 1, mkfifo);
+                    overlay_index::load_checked(&index).map(drop)
+                },
+            ),
+            (
+                "the file a linked index leads to goes after the check",
+                Some(io::ErrorKind::InvalidInput),
+                |state| {
+                    let (index, target) = (state.join("index"), state.join("target"));
+                    fs::write(&target, "")?;
+                    std::os::unix::fs::symlink(&target, &index)?;
+                    let gone = target.clone();
+                    overlay_index::BETWEEN_CHECK_AND_OPEN.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move |_| {
+                            let _ = fs::remove_file(&gone);
+                            true
+                        }));
+                    });
+                    let opened =
+                        overlay_index::Journal::open_with(&index, BTreeMap::new(), BTreeSet::new());
+                    if target.exists() {
+                        return Err(io::Error::other("made the file the link leads to again"));
+                    }
+                    opened.map(drop)
+                },
+            ),
+            (
+                "a link at an index created",
+                Some(kind(libc::ELOOP)),
+                |state| {
+                    let index = state.join("index");
+                    swap_at_open(&index, 1, |path| {
+                        std::os::unix::fs::symlink(path.with_extension("made"), path).unwrap();
+                    });
+                    let opened =
+                        overlay_index::Journal::open_with(&index, BTreeMap::new(), BTreeSet::new());
+                    if index.with_extension("made").exists() {
+                        return Err(io::Error::other("made the file the link points to"));
+                    }
+                    opened.map(drop)
+                },
+            ),
+            (
+                "a link in place of an index opened to append",
+                Some(kind(libc::ELOOP)),
+                |state| {
+                    let index = state.join("index");
+                    fs::write(&index, "")?;
+                    swap_at_open(&index, 1, |path| {
+                        std::os::unix::fs::symlink(path.with_extension("made"), path).unwrap();
+                    });
+                    let opened =
+                        overlay_index::Journal::open_with(&index, BTreeMap::new(), BTreeSet::new());
+                    if index.with_extension("made").exists() {
+                        return Err(io::Error::other("made the file the link points to"));
+                    }
+                    opened.map(drop)
+                },
+            ),
+            (
+                "a directory at an index appended to",
+                Some(io::ErrorKind::IsADirectory),
+                |state| {
+                    let index = state.join("index");
+                    fs::write(&index, "")?;
+                    swap_at_open(&index, 1, |path| fs::create_dir(path).unwrap());
+                    overlay_index::Journal::open_with(&index, BTreeMap::new(), BTreeSet::new())
+                        .map(drop)
+                },
+            ),
+            (
+                "a FIFO at an index reopened after a rewrite",
+                Some(kind(libc::ENXIO)),
+                |state| {
+                    let index = state.join("index");
+                    let mut journal = overlay_index::Journal::open(&index, BTreeMap::new())?;
+                    journal.mark_broken();
+                    swap_at_open(&index, 1, mkfifo);
+                    journal.repair()
+                },
+            ),
+            (
+                "a FIFO at the modes opened after a rewrite",
+                None,
+                |state| {
+                    let modes = state.join(crate::mode_store::FILE_NAME);
+                    // No header: the start rewrites it, then opens it to
+                    // append.
+                    fs::write(&modes, "x\n")?;
+                    // The first open is the load's read.
+                    swap_at_open(&modes, 2, mkfifo);
+                    let log = tempfile::NamedTempFile::new()?;
+                    let subscriber = tracing_subscriber::fmt()
+                        .with_ansi(false)
+                        .with_writer(log.reopen()?)
+                        .finish();
+                    let store = crate::telemetry::with_test_subscriber(subscriber, || {
+                        crate::mode_store::ModeStore::open(state)
+                    })?;
+                    if store.appends() {
+                        return Err(io::Error::other("appends to what took the log's place"));
+                    }
+                    let said = fs::read_to_string(log.path())?;
+                    let warning = said.lines().find(|line| line.contains("for appending"));
+                    if !warning.is_some_and(|line| line.contains(&*modes.to_string_lossy())) {
+                        return Err(io::Error::other(format!(
+                            "no warning names the file: {said}"
+                        )));
+                    }
+                    Ok(())
+                },
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, expected, step) in rows {
+            let ran = run_in_state(move |state| {
+                let result = step(state);
+                let swapped =
+                    overlay_index::BETWEEN_CHECK_AND_OPEN.with(|hook| hook.borrow().is_none());
+                (result, swapped, state.to_owned())
+            });
+            let Some((result, swapped, state)) = ran else {
+                wrong.push(format!("{case}: blocked"));
+                continue;
+            };
+            if !swapped {
+                wrong.push(format!(
+                    "{case}: no open of the path through `open_regular` to swap at (did the \
+                     caller stop using it?)"
+                ));
+            }
+            match (result, expected) {
+                (Ok(()), None) => {}
+                (Err(error), Some(kind)) => {
+                    if error.kind() != kind {
+                        wrong.push(format!("{case}: {:?}, not {kind:?}: {error}", error.kind()));
+                    }
+                    // Every row that fails is of the index.
+                    let index = state.join("index");
+                    if !error.to_string().contains(&*index.to_string_lossy()) {
+                        wrong.push(format!("{case}: does not name the index: {error}"));
+                    }
+                }
+                (result, _) => wrong.push(format!("{case}: {result:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A FIFO in place of any file the start reads or opens there, the index
     /// aside, fails or is skipped instead of blocking the start until
     /// something opens its other end. `lost-*` stands for what
     /// `sync_lost_dirs`, which every writable start runs, skips.
     #[test]
     fn a_fifo_among_the_state_files_does_not_block_the_start() {
-        let steps: [(&str, Step); 6] = [
-            (OWNER, |state| {
-                format!("{:?}", check_owner(state, &WorkspaceRef::new("r", "w")))
-            }),
-            (crate::mode_store::FILE_NAME, |state| {
-                format!("{:?}", crate::mode_store::ModeStore::open(state).map(drop))
-            }),
+        // The owner, modes and clean-times files are in
+        // `a_state_file_of_another_kind_fails_without_blocking`.
+        let steps: [(&str, Step); 3] = [
             ("lock", |state| {
                 format!("{:?}", lock_state_dir(state).map(drop))
-            }),
-            (crate::clean_times::FILE_NAME, |state| {
-                drop(crate::clean_times::CleanTimes::open(state));
-                String::new()
             }),
             ("index.reserve", |state| {
                 let index = state.join("index");
@@ -3565,12 +3766,86 @@ mod fifo_tests {
         for (name, step) in steps {
             let result =
                 run_with_fifo_at(name, step).unwrap_or_else(|| panic!("a FIFO at {name} blocked"));
-            // What the start must read or lock is refused, not taken as
-            // missing.
-            if [OWNER, crate::mode_store::FILE_NAME, "lock"].contains(&name) {
+            // A lock the start must take is refused, not taken as missing.
+            if name == "lock" {
                 assert!(result.contains("InvalidInput"), "{name}: {result}");
             }
         }
+    }
+
+    /// A FIFO, a socket or a directory in place of a state file that the
+    /// start reads, or that it appends to, fails the start with an error that
+    /// names it, or (the clean times, the bytes of a rules file) is taken as
+    /// unreadable, instead of blocking until something opens a FIFO's other
+    /// end.
+    #[test]
+    fn a_state_file_of_another_kind_fails_without_blocking() {
+        let kinds: [(&str, Make); 3] = [
+            ("FIFO", mkfifo),
+            ("socket", |path| {
+                drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            }),
+            ("directory", |path| fs::create_dir(path).unwrap()),
+        ];
+        // The name, whether the start must fail on it, and the step.
+        let steps: [(&str, bool, Step); 7] = [
+            (OWNER, true, |state| {
+                format!("{:?}", check_owner(state, &WorkspaceRef::new("r", "w")))
+            }),
+            (crate::mode_store::FILE_NAME, true, |state| {
+                format!("{:?}", crate::mode_store::ModeStore::open(state).map(drop))
+            }),
+            ("index", true, |state| {
+                format!(
+                    "{:?}",
+                    overlay_index::Journal::open_with(
+                        &state.join("index"),
+                        BTreeMap::new(),
+                        BTreeSet::new()
+                    )
+                    .map(drop)
+                )
+            }),
+            ("index", true, |state| {
+                format!("{:?}", overlay_index::cut_torn_tail(&state.join("index")))
+            }),
+            ("index", true, |state| {
+                let marks = [("a".to_owned(), "b".to_owned())];
+                format!(
+                    "{:?}",
+                    overlay_index::append_marks(&state.join("index"), &marks)
+                )
+            }),
+            (crate::clean_times::FILE_NAME, false, |state| {
+                drop(crate::clean_times::CleanTimes::open(state));
+                String::new()
+            }),
+            // Unreadable: the rules are unknown, not empty.
+            ("rules", false, |state| {
+                match crate::classify::read_rules(&state.join("rules")) {
+                    None => String::new(),
+                    Some(bytes) => format!("read {bytes:?}"),
+                }
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (kind, make) in kinds {
+            for (index, (name, must_fail, step)) in steps.into_iter().enumerate() {
+                let Some(result) = run_with_at(name, make, step) else {
+                    wrong.push(format!("{kind} at {name} (step {index}) blocked"));
+                    continue;
+                };
+                let right = if must_fail {
+                    result.contains("InvalidInput") && result.contains(name)
+                } else {
+                    result.is_empty()
+                };
+                if !right {
+                    wrong.push(format!("{kind} at {name} (step {index}): {result}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The same for the temporary names that a start writes and renames

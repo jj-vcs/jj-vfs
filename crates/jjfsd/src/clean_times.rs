@@ -593,7 +593,9 @@ fn reopen(path: &Path) -> Option<fs::File> {
     if FAIL_REOPEN.with(|fail| fail.replace(false)) {
         return None;
     }
-    fs::OpenOptions::new().append(true).open(path).ok()
+    crate::overlay_index::open_regular(path, fs::OpenOptions::new().append(true))
+        .inspect_err(|error| tracing::warn!("cannot reopen after a compaction: {error}"))
+        .ok()
 }
 
 fn sync_lines(file: &fs::File) -> io::Result<()> {
@@ -662,8 +664,6 @@ impl CleanTimes {
     /// compacted. Never fails: what cannot be read or written only means
     /// that times are not remembered.
     pub fn open(state_dir: &Path) -> Self {
-        use std::os::unix::fs::OpenOptionsExt as _;
-
         let path = state_dir.join(FILE_NAME);
         let is_new = matches!(path.try_exists(), Ok(false));
         let loaded = load(&path);
@@ -703,20 +703,17 @@ impl CleanTimes {
         if crate::overlay_index::is_dangling_link(&path) {
             discard_file(&path);
         }
-        // O_NONBLOCK: a FIFO there fails the open instead of blocking the
-        // start.
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|error| {
-                tracing::warn!("cannot open {}: {error}", path.display());
-                // No tombstone can be written: as for a failed append, no
-                // file is better than a stale one.
-                discard_file(&path);
-            })
-            .ok();
+        let file = crate::overlay_index::open_regular(
+            &path,
+            fs::OpenOptions::new().create(true).append(true),
+        )
+        .map_err(|error| {
+            tracing::warn!("cannot open the clean times: {error}");
+            // No tombstone can be written: as for a failed append, no
+            // file is better than a stale one.
+            discard_file(&path);
+        })
+        .ok();
         Self {
             inner: Mutex::new(Inner {
                 lines: if compact { records.len() } else { lines },
@@ -1739,6 +1736,38 @@ mod tests {
             None,
             "a forgotten record came back"
         );
+    }
+
+    /// A FIFO that takes the file's place after a compaction's rename fails
+    /// the reopen, instead of blocking it, with the store's lock held, until
+    /// something opens the other end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_in_place_of_the_compacted_file_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let store = CleanTimes::open(&state);
+            let path = state.join(FILE_NAME);
+            // Between the rename and the reopen: the compaction's is the
+            // first directory sync on this thread after `open`.
+            AT_DIR_SYNC.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&path).unwrap();
+                    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+                    rustix::fs::mkfifoat(rustix::fs::CWD, &path, mode).unwrap();
+                }));
+            });
+            for round in 0..(SLACK_FLOOR + SLACK_FACTOR) {
+                store.forget(&format!("untracked{round}"));
+            }
+            let _ = sender.send(store.inner().file.is_none());
+        });
+        let dropped = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the reopen blocked");
+        assert!(dropped, "the FIFO is the file appended to");
     }
 
     #[test]

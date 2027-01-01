@@ -260,8 +260,9 @@ impl RuleCell {
 }
 
 /// `None` if they cannot be read.
-fn read_rules(path: &Path) -> Option<Vec<u8>> {
-    match fs::read(path) {
+pub(crate) fn read_rules(path: &Path) -> Option<Vec<u8>> {
+    // Not `fs::read`: a FIFO there would block the caller.
+    match crate::overlay_index::read_regular(path) {
         Ok(bytes) => Some(bytes),
         // Created and never written.
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),

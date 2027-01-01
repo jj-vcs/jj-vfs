@@ -156,8 +156,10 @@ fn the_process() {
             server.daemon.fake.files_read.lock().unwrap().clear();
             let ids = || {
                 let read = server.daemon.fake.files_read.lock().unwrap();
-                let ids = read.iter().filter(|(path, _)| path == "big-1");
-                ids.map(|(_, id)| id.clone()).collect::<HashSet<_>>().len()
+                let ids = read.iter().filter(|read| read.path == "big-1");
+                ids.map(|read| read.id.clone())
+                    .collect::<HashSet<_>>()
+                    .len()
             };
             let over = AtomicBool::new(false);
             let result = std::thread::scope(|scope| {

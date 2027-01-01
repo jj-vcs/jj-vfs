@@ -525,6 +525,14 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
         let counts = written.iter();
         counts.map(|count| count.load(Ordering::SeqCst)).collect()
     };
+    // A snapshot of clean files takes next to nothing: the rounds would be
+    // over before the first writes, which wait for the content to come.
+    let deadline = Instant::now() + PATIENCE;
+    while so_far().contains(&0) {
+        assert!(Instant::now() < deadline, "not all wrote: {:?}", so_far());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let first = so_far();
     let mut slowest = Duration::ZERO;
     for round in 0..40 {
         let before = so_far();
@@ -538,13 +546,18 @@ fn writes_during_snapshots_are_in_this_one_or_the_next() {
             .all(|(seen, before)| seen >= before);
         assert!(all, "round {round}: {seen:?} after {before:?}");
     }
+    let during: Vec<_> = so_far()
+        .iter()
+        .zip(&first)
+        .map(|(now, then)| now - then)
+        .collect();
     over.store(true, Ordering::SeqCst);
     for writer in writers {
         writer.join().unwrap();
     }
+    assert!(during.iter().all(|count| *count > 40), "{during:?}");
+    eprintln!("MEASURED {during:?} writes during 40 snapshots, the slowest took {slowest:?}");
     let last = so_far();
-    assert!(last.iter().all(|count| *count > 40), "{last:?}");
-    eprintln!("MEASURED {last:?} writes during 40 snapshots, the slowest took {slowest:?}");
     let result = snapshot(&server, &mut session).unwrap();
     assert_eq!(counts(&server, &result), last);
     kill(ours);

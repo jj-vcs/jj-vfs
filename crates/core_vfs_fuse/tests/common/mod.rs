@@ -190,6 +190,8 @@ pub struct State {
     /// References that came back, for each inode.
     pub returned: HashMap<InodeId, u64>,
     pub calls: HashMap<&'static str, usize>,
+    /// The `getattr` calls for each inode.
+    pub getattrs: HashMap<InodeId, usize>,
     /// Entries `readdirplus` offered that did not fit.
     pub refused: Vec<InodeId>,
     /// Replies to reads of a file whose name starts with `held`.
@@ -258,6 +260,12 @@ impl FlatFs {
 
     pub fn calls(&self, op: &str) -> usize {
         self.state().calls.get(op).copied().unwrap_or(0)
+    }
+
+    /// The `getattr` calls for `ino`. Tests count those of their own file,
+    /// since other processes may stat the mount root at any time.
+    pub fn getattrs(&self, ino: InodeId) -> usize {
+        self.state().getattrs.get(&ino).copied().unwrap_or(0)
     }
 
     pub fn mount(self: &Arc<Self>, at: &MountPoint, config: &SessionConfig) -> Session {
@@ -387,7 +395,8 @@ impl Operations for FlatFs {
         _fh: Option<FileHandle>,
         reply: AttrReply,
     ) {
-        let state = self.call("getattr");
+        let mut state = self.call("getattr");
+        *state.getattrs.entry(ino).or_default() += 1;
         reply.attr(&AttrResult {
             attr: self.attr(&state, ino),
             can_cache: self.can_cache,

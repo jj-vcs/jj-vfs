@@ -372,12 +372,13 @@ fn what_may_not_be_cached_is_asked_for_every_time() {
         }
         assert_eq!(fs.calls("lookup"), before + 3, "{name}");
     }
+    let ino = fs.state().files[OsStr::new("a")];
     let open = fs::File::open(at.path.join("a")).unwrap();
-    let before = fs.calls("getattr");
+    let before = fs.getattrs(ino);
     for _ in 0..3 {
         open.metadata().unwrap();
     }
-    assert_eq!(fs.calls("getattr"), before + 3);
+    assert_eq!(fs.getattrs(ino), before + 3);
     drop(open);
     session.unmount().unwrap();
     eventually("the end", || fs.state().destroyed);
@@ -423,7 +424,8 @@ fn entries_and_attributes_have_a_timeout_each() {
             ..CacheTtls::default()
         };
         let session = fs.mount(&at, &SessionConfig { cache, ..config(2) });
-        let asked = || (fs.calls("lookup"), fs.calls("getattr"));
+        let ino = fs.state().files[OsStr::new("a")];
+        let asked = || (fs.calls("lookup"), fs.getattrs(ino));
         fs::metadata(at.path.join("a")).unwrap();
         let before = asked();
         // Of the open file, so the kernel looks up no name and the attributes

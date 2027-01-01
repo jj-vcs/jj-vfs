@@ -77,6 +77,7 @@ use core_vfs_fuse::Session;
 use core_vfs_fuse::SessionConfig;
 use core_vfs_fuse::TransportError;
 use core_vfs_fuse::WaitLimits;
+use jjfsd::cas_grpc::CALL_TIMEOUT;
 use jjfsd::clean_times::CleanTimes;
 use jjfsd::cli::Args;
 use jjfsd::cli::version_report;
@@ -146,8 +147,17 @@ const READ_ONLY: &str = "read-only";
 /// checkout, for tests: see [`READS_MAY_TAKE`].
 const READS_MAY_HOLD: &str = "reads-may-hold-a-checkout";
 
+/// The name of the hidden option with the seconds of the deadline of each CAS
+/// call to jj-daemon (trees, files, symlinks, writes) instead of
+/// [`CALL_TIMEOUT`], for tests that freeze jj-daemon for longer than their own
+/// steps take. The `Control` stream keeps its own deadlines. It also scales the
+/// deadlines derived from it: the connect timeout, and those of fetches and
+/// answers (see
+/// [`jjfsd::cas_grpc::fetch_deadline`] and `answer_deadline`).
+const CALL_TIMEOUT_OPTION: &str = "call-timeout";
+
 fn main() -> ExitCode {
-    let (args, writable) = match parse_args() {
+    let (args, writable, call_timeout) = match parse_args() {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{NAME}: {error}");
@@ -161,7 +171,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run(args, writable) {
+    match run(args, writable, call_timeout) {
         Ok(Stopped::Clean) => ExitCode::SUCCESS,
         Ok(Stopped::ChangesLeft) => ExitCode::from(EXIT_CHANGES_LEFT),
         Err(error) => {
@@ -237,6 +247,12 @@ fn command() -> clap::Command {
                 .conflicts_with(READ_ONLY)
                 .value_parser(clap::value_parser!(u64).range(1..=60)),
         )
+        .arg(
+            clap::Arg::new(CALL_TIMEOUT_OPTION)
+                .long(CALL_TIMEOUT_OPTION)
+                .hide(true)
+                .value_parser(clap::value_parser!(u64).range(1..=600)),
+        )
 }
 
 /// How to serve local changes.
@@ -248,9 +264,9 @@ struct Writable {
 }
 
 /// The arguments, checked for what this binary cannot do, and how to serve
-/// local changes, if at all. Exits by itself on `--help`, `--version` and
-/// arguments that clap refuses.
-fn parse_args() -> Result<(Args, Option<Writable>), String> {
+/// local changes, if at all, and the deadline of CAS calls to jj-daemon. Exits
+/// by itself on `--help`, `--version` and arguments that clap refuses.
+fn parse_args() -> Result<(Args, Option<Writable>, Duration), String> {
     let matches = command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let passthrough = args.passthrough(std::env::var_os(jjfsd::cli::PASSTHROUGH_ENV))?;
@@ -259,16 +275,18 @@ fn parse_args() -> Result<(Args, Option<Writable>), String> {
         reads_may_take: limit.map_or(READS_MAY_TAKE, Duration::from_secs),
         passthrough,
     });
-    Ok((args, writable))
+    let call_timeout = matches.get_one(CALL_TIMEOUT_OPTION).copied();
+    let call_timeout = call_timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
+    Ok((args, writable, call_timeout))
 }
 
-fn run(args: Args, writable: Option<Writable>) -> VfsResult<Stopped> {
+fn run(args: Args, writable: Option<Writable>, call_timeout: Duration) -> VfsResult<Stopped> {
     validate_workspace(&args.workspace)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| VfsError::internal("cannot start the runtime").with_source(error))?;
-    let result = serve(&args, writable, runtime.handle());
+    let result = serve(&args, writable, call_timeout, runtime.handle());
     // Whatever still runs has nobody to answer to.
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
@@ -284,6 +302,7 @@ enum State {
 fn serve(
     args: &Args,
     writable: Option<Writable>,
+    call_timeout: Duration,
     runtime: &tokio::runtime::Handle,
 ) -> VfsResult<Stopped> {
     let Places {
@@ -295,7 +314,7 @@ fn serve(
         channel,
         cas,
         root_tree_id,
-    } = runtime.block_on(connect(&socket, &args.workspace))?;
+    } = runtime.block_on(connect(&socket, &args.workspace, call_timeout))?;
     create_private_dir(&state_dir)?;
     // Before anything computes how many files it may hold open.
     jjfsd::overlay::raise_open_file_limit();
@@ -617,7 +636,8 @@ struct LastStep(Leaving);
 /// How long the kernel may take to forget a name, and as long again after an
 /// abort. Whoever sent a second signal wants the stop to end, so this is short.
 /// Requests that need no jj-daemon are answered in far less. One that waits for
-/// a frozen jj-daemon would take 10 s, and its program loses the mount anyway.
+/// a frozen jj-daemon would take its call deadline (10 s, or `--call-timeout`),
+/// and its program loses the mount anyway.
 const FORGETTING: Duration = Duration::from_secs(1);
 
 impl Drop for LastStep {

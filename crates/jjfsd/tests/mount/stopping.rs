@@ -52,6 +52,7 @@ use crate::subject::can_mount;
 use crate::subject::connection_file;
 use crate::subject::exit_within;
 use crate::subject::mounted_source;
+use crate::subject::outwait_the_freeze;
 use crate::writable::command;
 use crate::writing::kill;
 
@@ -66,7 +67,8 @@ fn start(place: &Place, server: &Server, wait: &str) -> Jjfsd {
     place.start_command(Which::CoreVfs, &mut command)
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
+/// Waits until `done`, at most [`SOON`], and fails with `what` after that.
+pub fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + SOON;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
@@ -741,6 +743,7 @@ fn cut_short_while_the_kernel_waits_to_forget(threads: usize, for_a_page: bool) 
         // With passthrough, the kernel is offered the pipe for a file,
         // refuses it, and no read waits.
         command.args(["--shutdown-wait", "1", "--no-passthrough"]);
+        outwait_the_freeze(&mut command);
         command
     };
     let commands = [command(), command(), command()];
@@ -798,6 +801,9 @@ fn cut_short_while_the_kernel_waits_to_forget(threads: usize, for_a_page: bool) 
     eprintln!("MEASURED {case}: the end took {took:?}");
     assert!(took < END_AFTER_A_CUT, "{case}: {took:?}");
     assert_eq!(status.code(), CHANGES_LEFT, "{case}: {}", place.log());
+    // The stop ended by its own abort.
+    let aborted = "aborted the connection of the mount";
+    assert!(place.log().contains(aborted), "{case}: {}", place.log());
     for _ in 0..threads + 2 {
         assert_eq!(asker.heard(), "error", "{case}");
     }
@@ -837,6 +843,7 @@ fn a_stop_that_is_cut_short_ends_while_jj_daemon_is_frozen() {
                 place.command_with_threads(Which::CoreVfs, &server, Some(threads))
             };
             command.args(["--shutdown-wait", "1"]);
+            outwait_the_freeze(&mut command);
             command
         };
         let (mut first, mut second) = (command(), command());
@@ -857,6 +864,10 @@ fn a_stop_that_is_cut_short_ends_while_jj_daemon_is_frozen() {
             until("the kernel forgets at once", || waits_to_forget(&jjfsd));
             fs::write(place.mount().join("late.txt"), "late").unwrap();
         }
+        assert!(
+            matches!(looked_up.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "{case}: the lookup ended before the stop"
+        );
         cut_short(&jjfsd, &place);
         let begun = Instant::now();
         let status = exit_within(&mut jjfsd, SOON);
@@ -878,7 +889,8 @@ fn a_stop_that_is_cut_short_ends_while_jj_daemon_is_frozen() {
 
 /// The kernel lets a killed program go only with the answer that it waits for,
 /// and the session waits for the program. The bytes here take more than a
-/// minute, the directory comes when the call is given up after ten seconds.
+/// minute, and the directory comes only when the call is given up, after
+/// [`FROZEN_CALL_TIMEOUT`](crate::subject::FROZEN_CALL_TIMEOUT).
 #[test]
 fn a_program_killed_while_it_waits_for_jj_daemon_does_not_hold_up_the_stop() {
     if !can_mount() {
@@ -901,6 +913,7 @@ fn a_program_killed_while_it_waits_for_jj_daemon_does_not_hold_up_the_stop() {
                 place.command(Which::CoreVfs, &server)
             };
             command.args(["--shutdown-wait", "3600"]);
+            outwait_the_freeze(&mut command);
             let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
             // The root is here, so that the next tree is the one of `dir`.
             assert_eq!(fs::read_dir(place.mount()).unwrap().count(), 3);
@@ -926,6 +939,8 @@ fn a_program_killed_while_it_waits_for_jj_daemon_does_not_hold_up_the_stop() {
             });
             jjfsd.sigterm();
             until_detached(&place);
+            let waits = program.try_wait().unwrap().is_none();
+            assert!(waits, "{case}: the program ended before the kill");
             program.kill().unwrap();
             let killed = Instant::now();
             let status = exit_within(&mut jjfsd, Duration::from_secs(6));

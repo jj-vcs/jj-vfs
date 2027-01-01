@@ -461,17 +461,22 @@ impl Journal {
         entries: BTreeMap<String, Persist>,
         mut tracked: BTreeSet<String>,
     ) -> io::Result<Self> {
+        use std::os::unix::fs::FileExt as _;
+
         tracked.retain(|path| entries.contains_key(path));
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = open_regular(
+            path,
+            fs::OpenOptions::new().create(true).read(true).append(true),
+        )?;
         fill_reserve(path);
         // Only a header of version 2 or more lets `link` lines follow: a
         // `version\t1` header, which the jjfsd before hard links writes, is
-        // read by it as an index that drops them.
-        let version = fs::read(path).ok().and_then(|bytes| {
-            let first = bytes
+        // read by it as an index that drops them. Read from the file opened
+        // above, whose kind is checked; the header is far shorter than 64
+        // bytes.
+        let mut head = [0; 64];
+        let version = file.read_at(&mut head, 0).ok().and_then(|read| {
+            let first = head[..read]
                 .split(|byte| *byte == b'\n')
                 .next()
                 .unwrap_or_default();
@@ -751,7 +756,7 @@ impl Journal {
         if std::mem::take(&mut self.fail_reopen) {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
-        let file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        let file = open_regular(&self.path, fs::OpenOptions::new().append(true))?;
         self.length = file.metadata()?.len();
         self.file = file;
         Ok(())
@@ -1331,16 +1336,17 @@ pub fn load(path: &Path) -> io::Result<BTreeMap<String, Persist>> {
 /// Cuts a fragment of a line off the end of the index at `path`: what follows
 /// its last newline. Needs no room on the disk.
 pub fn cut_torn_tail(path: &Path) -> io::Result<()> {
-    let bytes = fs::read(path)?;
+    use std::io::Read as _;
+
+    let mut file = open_regular(path, fs::OpenOptions::new().read(true).write(true))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let whole = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |end| end + 1);
     if whole < bytes.len() {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .set_len(whole as u64)?;
+        file.set_len(whole as u64)?;
     }
     Ok(())
 }
@@ -1359,9 +1365,9 @@ pub fn append_marks(path: &Path, marks: &[(String, String)]) -> io::Result<()> {
         .iter()
         .map(|(from, to)| format!("mv\t{}\t{}\n", escape(from), escape(to)))
         .collect();
-    let mut file = fs::OpenOptions::new().append(true).open(path)?;
+    let mut file = open_regular(path, fs::OpenOptions::new().append(true))?;
     let length = file.metadata()?.len();
-    let mut append = || {
+    let append = |file: &mut fs::File| {
         #[cfg(feature = "test-hooks")]
         if let Some(reserve_helps) = FULL_FOR_MARKS.with(std::cell::Cell::get)
             && !(reserve_helps && !reserve_held(path))
@@ -1373,35 +1379,47 @@ pub fn append_marks(path: &Path, marks: &[(String, String)]) -> io::Result<()> {
         // A full disk can show only here.
         file.sync_data()
     };
-    let mut written = append();
+    let mut written = append(&mut file);
     if let Err(error) = &written {
         let full = error.raw_os_error() == Some(libc::ENOSPC);
         // Without what part of the lines reached the file.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .set_len(length)?;
+        file.set_len(length)?;
         if full && release_reserve(path) {
-            written = append();
+            written = append(&mut file);
             if written.is_err() {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(path)?
-                    .set_len(length)?;
+                file.set_len(length)?;
             }
         }
     }
     written
 }
 
-/// The bytes of the regular file at `path`. Anything else fails with
-/// `InvalidInput`: checked before the open, so that a socket fails as one and
-/// a device found by that check is not opened, and again on the open file,
-/// which is opened with `O_NONBLOCK` in case a FIFO took the file's place in
-/// between. A link to nothing fails too, rather than reading as a missing
-/// index: the start would then set every file of the overlay aside.
-pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read as _;
+#[cfg(test)]
+pub(crate) type OpenHook = Box<dyn FnMut(&Path) -> bool>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [`open_regular`] on this thread between its check and its
+    /// open, with the path; taken once it returns true.
+    pub(crate) static BETWEEN_CHECK_AND_OPEN: std::cell::RefCell<Option<OpenHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the regular file at `path` with `options`; a missing one is created
+/// if they say so. Anything else fails with `InvalidInput`: checked before the
+/// open, so that a socket fails as one and a device found by that check is not
+/// opened, and again on the open file, which is opened with `O_NONBLOCK` in
+/// case a FIFO took the file's place in between. A link to nothing fails too,
+/// rather than counting as a missing file: an index would then read as empty
+/// and the start set every file of the overlay aside, and a create would make
+/// a file outside the state directory. For that reason the open follows a link
+/// only if the check saw one, and a file that the check saw and the open did
+/// not find is `InvalidInput` too. Nor does it create the file through a link:
+/// a caller that would create it gets that `InvalidInput` if the file the link
+/// led to went after the check. Every other error names `path` and keeps the
+/// [`io::ErrorKind`] of the call that failed. Changes `options`: its custom
+/// flags, and no create through a link.
+pub(crate) fn open_regular(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let not_regular = || {
@@ -1413,26 +1431,64 @@ pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
             ),
         )
     };
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
+    let with_path = |error| with_path(path, error);
+    // Whether the check saw a file, and whether through a link.
+    let (seen, link) = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => (true, true),
+            // A link to nothing too.
+            Ok(_) => return Err(not_regular()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(not_regular()),
+            Err(error) => return Err(with_path(error)),
+        },
+        Ok(metadata) if metadata.is_file() => (true, false),
         Ok(_) => return Err(not_regular()),
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_ok() =>
-        {
-            return Err(not_regular());
+        // The open fails the same way, or creates the file.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (false, false),
+        Err(error) => return Err(with_path(error)),
+    };
+    #[cfg(test)]
+    BETWEEN_CHECK_AND_OPEN.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        if hook.as_mut().is_some_and(|hook| hook(path)) {
+            *hook = None;
         }
-        Err(error) => return Err(error),
+    });
+    if link {
+        options.create(false);
     }
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
+    let flags = libc::O_NONBLOCK | if link { 0 } else { libc::O_NOFOLLOW };
+    let file = options
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound if seen => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} went while jjfsd opened it: {error}", path.display()),
+            ),
+            _ => with_path(error),
+        })?;
+    if !file.metadata().map_err(with_path)?.is_file() {
         return Err(not_regular());
     }
+    Ok(file)
+}
+
+/// The bytes of the regular file at `path`; anything else fails as
+/// [`open_regular`] says.
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    open_regular(path, fs::OpenOptions::new().read(true))?
+        .read_to_end(&mut bytes)
+        .map_err(|error| with_path(path, error))?;
     Ok(bytes)
+}
+
+/// `error`, with `path` named in it and its kind kept.
+fn with_path(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
 /// Whether `path` is a link that leads nowhere: creating the file there would

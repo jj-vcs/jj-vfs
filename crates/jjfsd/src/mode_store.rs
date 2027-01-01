@@ -285,16 +285,11 @@ fn load(path: &Path) -> io::Result<Loaded> {
             });
         }
         Err(error) => {
-            // A file of the wrong kind is refused with its path already said.
-            let what = if error.kind() == io::ErrorKind::InvalidInput {
-                error.to_string()
-            } else {
-                format!("{}: {error}", path.display())
-            };
+            // The error names the path.
             return Err(io::Error::new(
                 error.kind(),
                 format!(
-                    "{what}. jjfsd does not start without the modes of tracked files; to start \
+                    "{error}. jjfsd does not start without the modes of tracked files; to start \
                      anyway, move the file aside: every tracked file then shows 644 or 755"
                 ),
             ));
@@ -455,9 +450,7 @@ fn rewrite(
 }
 
 fn open_log(path: &Path, len: u64, lines: usize) -> Option<Log> {
-    let opened = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
+    let opened = crate::overlay_index::open_regular(path, fs::OpenOptions::new().write(true))
         .and_then(|file| Ok((file.metadata()?.len(), file)));
     match opened {
         Ok((size, file)) => Some(Log {
@@ -467,7 +460,7 @@ fn open_log(path: &Path, len: u64, lines: usize) -> Option<Log> {
             lines,
         }),
         Err(error) => {
-            tracing::warn!("cannot open {} for appending: {error}", path.display());
+            tracing::warn!("cannot open the modes for appending: {error}");
             None
         }
     }
@@ -613,6 +606,12 @@ impl ModeStore {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether changes are appended to the file, not written anew.
+    #[cfg(test)]
+    pub(crate) fn appends(&self) -> bool {
+        self.lock().log.is_some()
     }
 
     /// The mode recorded for `path` with this content, if any.

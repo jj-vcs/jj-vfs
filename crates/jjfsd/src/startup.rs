@@ -130,9 +130,15 @@ pub struct Connected {
 }
 
 /// Connects to jj-daemon and asks for the root tree of `workspace`. Fails if it
-/// speaks another major version or does not serve the workspace.
-pub async fn connect(socket: &Path, workspace: &WorkspaceRef) -> VfsResult<Connected> {
-    let grpc = GrpcCasClient::connect(socket).await?;
+/// speaks another major version or does not serve the workspace. `timeout` is
+/// the base deadline of the CAS calls, which streams and fetches scale (see
+/// [`GrpcCasClient::connect_with_timeout`]).
+pub async fn connect(
+    socket: &Path,
+    workspace: &WorkspaceRef,
+    timeout: Duration,
+) -> VfsResult<Connected> {
+    let grpc = GrpcCasClient::connect_with_timeout(socket, timeout).await?;
     let channel = grpc.channel();
     let cas: Arc<dyn CasClient> = Arc::new(grpc);
     let hello = cas.hello().await?;

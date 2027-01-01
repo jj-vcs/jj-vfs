@@ -29,15 +29,18 @@ use std::time::Instant;
 use crate::fixture::Tree;
 use crate::jjfsd_guard::Jjfsd;
 use crate::remote::RemoteDaemon;
+use crate::stopping::until;
 use crate::subject::Place;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::connection_file;
+use crate::subject::connection_setting;
 use crate::subject::exit_within;
 use crate::subject::expect_in_use;
 use crate::subject::mounted_source;
 use crate::subject::output_of;
+use crate::subject::outwait_the_freeze;
 use crate::subject::stop;
 use crate::subject::within;
 
@@ -581,6 +584,7 @@ fn an_aborted_connection_ends_it_and_leaves_no_dead_mount() {
     let daemon = RemoteDaemon::start(None);
     let place = Place::new();
     let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
+    outwait_the_freeze(&mut command);
     let mut jjfsd = place.start_command(Which::CoreVfs, &mut command);
     let path = place.mount().join("big-0");
     let abort = connection_file(&place.mount(), "abort");
@@ -588,10 +592,17 @@ fn an_aborted_connection_ends_it_and_leaves_no_dead_mount() {
     // Their handles are released only after everything was cancelled.
     let files = ["a.txt", "big-1"].map(|name| File::open(place.mount().join(name)).unwrap());
     let directories = ["", "cold"].map(|name| fs::read_dir(place.mount().join(name)).unwrap());
-    // A read is waiting: it must not hold up the end.
+    // A read is waiting: it must not hold up the end. Opened first, so that
+    // the read is the one request that the connection counts as waiting.
+    let mut file = File::open(&path).unwrap();
     daemon.freeze();
-    let reader = std::thread::spawn(move || fs::read(path));
-    std::thread::sleep(Duration::from_millis(500));
+    // One read: `read_to_end` would ask for the size first, and that request
+    // could be the one counted as waiting.
+    let reader = std::thread::spawn(move || file.read(&mut [0; 4096]));
+    until("the read does not wait", || {
+        connection_setting(&place.mount(), "waiting").trim() != "0"
+    });
+    assert!(!reader.is_finished(), "the read ended before the abort");
     let start = Instant::now();
     fs::write(&abort, "1").unwrap();
     let status = exit_within(&mut jjfsd, SOON);

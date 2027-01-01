@@ -209,6 +209,19 @@ impl Server {
     }
 }
 
+/// How long jjfsd waits for each CAS call to jj-daemon in the tests that freeze
+/// it, instead of `CALL_TIMEOUT`: the steps from the frozen call to what ends
+/// it (the stop, a kill, an abort) must not outlast that wait, also on a busy
+/// machine. Longer than the minute after which the `Deadline` of the stop tests
+/// aborts a mount, so that a hang is reported as one.
+pub const FROZEN_CALL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Has `command` wait [`FROZEN_CALL_TIMEOUT`] for each CAS call to jj-daemon.
+pub fn outwait_the_freeze(command: &mut Command) {
+    let secs = FROZEN_CALL_TIMEOUT.as_secs().to_string();
+    command.args(["--call-timeout", &secs]);
+}
+
 /// The directories of one jjfsd. They outlive it, for a restart.
 pub struct Place {
     dir: TempDir,

@@ -162,7 +162,11 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
         channel,
         cas,
         root_tree_id,
-    } = handle.block_on(connect(&socket, &args.workspace))?;
+    } = handle.block_on(connect(
+        &socket,
+        &args.workspace,
+        jjfsd::cas_grpc::CALL_TIMEOUT,
+    ))?;
 
     // Only after a successful connect, `Hello` and `ListWorkspaces`, so a
     // daemon that refuses us leaves no directory behind. A failure to mount

@@ -799,10 +799,14 @@ fn a_rename_that_lacks_something_changes_nothing() {
     // Whether the directory is empty only its tree tells.
     let deep = target.ino("src/deep");
     let away = || VfsError::new(VfsErrorKind::Unavailable, "away");
+    let reads = cas.calls().read_tree;
     cas.inject_error(Rpc::ReadTree, away());
-    assert_ne!(target.mv("empty", "src/deep", PLAIN), 0);
+    assert_eq!(target.mv("empty", "src/deep", PLAIN), libc::EIO);
+    assert_eq!(cas.calls().read_tree, reads + 1);
     cas.clear_error(Rpc::ReadTree);
     assert_eq!(target.ino("src/deep"), deep);
+    // A failed read of a tree stands for `FAILURE_HOLD`, one second.
+    std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(target.mv("empty", "src/deep", PLAIN), libc::ENOTEMPTY);
     assert_eq!(target.show().len(), 9);
     // One that nobody has listed moves without its tree.
@@ -810,6 +814,49 @@ fn a_rename_that_lacks_something_changes_nothing() {
     assert_eq!(target.mv("src/deep", "deep", PLAIN), 0);
     cas.clear_error(Rpc::ReadTree);
     assert_eq!(target.read("deep/x").unwrap(), b"x");
+}
+
+/// A directory of a tree can be empty on the mount: jj-daemon leaves git
+/// submodules out of its listing, and a git tree can hold an empty tree. The
+/// target's tree tells, whether the kernel has looked it up or not.
+#[test]
+fn a_directory_can_replace_one_whose_tree_shows_nothing() {
+    let (cas, _) = fixture_with_rules(RULES);
+    let hollow = cas.insert_tree(Vec::new());
+    let full = cas.insert_tree(vec![file("x", cas.insert_file(b"x"))]);
+    let root = cas.insert_tree(vec![
+        file(".gitignore", cas.insert_file(RULES.as_bytes())),
+        tree("hollow", hollow),
+        tree("full", full),
+    ]);
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    target.mkdir("one", 0o755).unwrap();
+    target.mkdir("two", 0o755).unwrap();
+    // Not looked up: only the listing of the root names it.
+    assert_eq!(target.mv("one", "full", PLAIN), libc::ENOTEMPTY);
+    let hollow = target.ino("hollow");
+    assert_eq!(target.mv("one", "hollow", PLAIN), 0);
+    assert_ne!(target.ino("hollow"), hollow);
+    assert_eq!(target.mv("two", "full", PLAIN), libc::ENOTEMPTY);
+}
+
+/// What the kernel checks before it asks, for callers that call directly.
+#[test]
+fn a_rename_of_a_directory_is_checked_in_the_order_of_the_kernel() {
+    let (cas, root) = fixture_with_rules(RULES);
+    let state = tempfile::tempdir().unwrap();
+    let target = Target::start(&cas, &root, state.path());
+    let before = target.show();
+    // A name onto itself: nothing to do.
+    assert_eq!(target.mv("src", "src", PLAIN), 0);
+    assert_eq!(target.show(), before);
+    // Below itself, over a directory that is not empty.
+    target.mkdir("src/deep/full", 0o755).unwrap();
+    target.create("src/deep/full/f", b"f");
+    let full = target.show();
+    assert_eq!(target.mv("src", "src/deep/full", PLAIN), libc::EINVAL);
+    assert_eq!(target.show(), full);
 }
 
 /// Only an ignored entry needs the rules, to tell whether it stays one.

@@ -359,3 +359,200 @@ fn rename_symlink_moves_link_and_keeps_target() {
     assert_eq!(vfs.readlink(link), OsString::from("target"));
     assert_eq!(vfs.paths().read_file("/target"), b"data");
 }
+
+/// Source and target parent names for the overwrite cases: one directory, or
+/// two.
+const LAYOUTS: [(&str, &str); 2] = [("p", "p"), ("s", "t")];
+
+/// Makes the parent directories of `layout` and returns their inodes.
+fn parents(vfs: &TestVfs, (src, tgt): (&str, &str)) -> (InodeId, InodeId) {
+    let src_parent = vfs.mkdir(InodeId::ROOT, src);
+    let tgt_parent = if src == tgt {
+        src_parent
+    } else {
+        vfs.mkdir(InodeId::ROOT, tgt)
+    };
+    (src_parent, tgt_parent)
+}
+
+fn rename_errno(vfs: &TestVfs, dirs: (InodeId, InodeId), flags: RenameFlags) -> i32 {
+    vfs.try_rename(dirs.0, "a", dirs.1, "b", flags)
+        .unwrap_err()
+        .errno()
+}
+
+#[test]
+fn rename_overwrite_nonempty_directory_returns_enotempty() {
+    for layout @ (s, t) in LAYOUTS {
+        let vfs = TestVfs::new();
+        let dirs = parents(&vfs, layout);
+        let a = vfs.mkdir(dirs.0, "a");
+        let f = vfs.paths().write_file(&format!("/{t}/b/f"), "f");
+        let b = vfs.paths().ino(&format!("/{t}/b"));
+        vfs.clear_events();
+
+        let errno = rename_errno(&vfs, dirs, RenameFlags::empty());
+
+        assert_eq!(errno, libc::ENOTEMPTY, "{layout:?}");
+        assert!(vfs.take_events().is_empty());
+        assert_eq!(vfs.paths().ino(&format!("/{s}/a")), a);
+        assert_eq!(vfs.paths().ino(&format!("/{t}/b")), b);
+        assert_eq!(
+            vfs.core().get_full_paths(vfs.op(), f).unwrap(),
+            vec![PathBuf::from(format!("/{t}/b/f"))]
+        );
+    }
+}
+
+#[test]
+fn rename_file_over_directory_returns_eisdir() {
+    for layout @ (s, t) in LAYOUTS {
+        let vfs = TestVfs::new();
+        let dirs = parents(&vfs, layout);
+        let file = vfs.mknod(dirs.0, "a");
+        let b = vfs.mkdir(dirs.1, "b");
+        vfs.clear_events();
+
+        let errno = rename_errno(&vfs, dirs, RenameFlags::empty());
+
+        assert_eq!(errno, libc::EISDIR, "{layout:?}");
+        assert!(vfs.take_events().is_empty());
+        assert_eq!(vfs.paths().ino(&format!("/{s}/a")), file);
+        assert_eq!(vfs.paths().ino(&format!("/{t}/b")), b);
+    }
+}
+
+#[test]
+fn rename_directory_over_file_returns_enotdir() {
+    for layout @ (s, t) in LAYOUTS {
+        let vfs = TestVfs::new();
+        let dirs = parents(&vfs, layout);
+        let a = vfs.mkdir(dirs.0, "a");
+        let file = vfs.mknod(dirs.1, "b");
+        vfs.clear_events();
+
+        let errno = rename_errno(&vfs, dirs, RenameFlags::empty());
+
+        assert_eq!(errno, libc::ENOTDIR, "{layout:?}");
+        assert!(vfs.take_events().is_empty());
+        assert_eq!(vfs.paths().ino(&format!("/{s}/a")), a);
+        assert_eq!(vfs.paths().ino(&format!("/{t}/b")), file);
+    }
+}
+
+#[test]
+fn rename_directory_over_empty_directory_in_another_directory_replaces_it() {
+    let vfs = TestVfs::new();
+    let dirs = parents(&vfs, ("s", "t"));
+    let a = vfs.mkdir(dirs.0, "a");
+    let b = vfs.mkdir(dirs.1, "b");
+
+    vfs.rename(dirs.0, "a", dirs.1, "b");
+
+    assert_eq!(vfs.paths().ino("/t/b"), a);
+    assert!(vfs.readdir_names(dirs.0).is_empty());
+    assert_eq!(vfs.getattr(b).nlink, 0);
+}
+
+#[test]
+fn rename_exchange_swaps_a_directory_with_a_nonempty_directory() {
+    for layout @ (s, t) in LAYOUTS {
+        let vfs = TestVfs::new();
+        let dirs = parents(&vfs, layout);
+        let a = vfs.mkdir(dirs.0, "a");
+        let f = vfs.paths().write_file(&format!("/{t}/b/f"), "f");
+        let b = vfs.paths().ino(&format!("/{t}/b"));
+
+        vfs.try_rename(dirs.0, "a", dirs.1, "b", RenameFlags::EXCHANGE)
+            .unwrap();
+
+        assert_eq!(vfs.paths().ino(&format!("/{s}/a")), b, "{layout:?}");
+        assert_eq!(vfs.paths().ino(&format!("/{t}/b")), a);
+        assert_eq!(vfs.paths().ino(&format!("/{s}/a/f")), f);
+    }
+}
+
+#[test]
+fn rename_noreplace_between_hardlinks_of_same_inode_returns_eexist() {
+    for layout in LAYOUTS {
+        let vfs = TestVfs::new();
+        let dirs = parents(&vfs, layout);
+        let file = vfs.mknod(dirs.0, "x");
+        vfs.link(file, dirs.1, "y");
+        vfs.clear_events();
+
+        let errno = vfs
+            .try_rename(dirs.0, "x", dirs.1, "y", RenameFlags::NOREPLACE)
+            .unwrap_err()
+            .errno();
+
+        assert_eq!(errno, libc::EEXIST, "{layout:?}");
+        assert!(vfs.take_events().is_empty());
+        assert_eq!(vfs.getattr(file).nlink, 2);
+    }
+}
+
+/// As Linux: the target holds the source, so it is not empty.
+#[test]
+fn rename_onto_the_parent_of_the_source_is_refused_as_linux_does() {
+    for make_dir in [true, false] {
+        let vfs = TestVfs::new();
+        let a = vfs.mkdir(InodeId::ROOT, "a");
+        let b = if make_dir {
+            vfs.mkdir(a, "b")
+        } else {
+            vfs.mknod(a, "b")
+        };
+        let cases = [
+            (RenameFlags::empty(), libc::ENOTEMPTY),
+            (RenameFlags::NOREPLACE, libc::EEXIST),
+            (RenameFlags::EXCHANGE, libc::EINVAL),
+        ];
+        vfs.clear_events();
+
+        for (flags, expected) in cases {
+            let errno = vfs
+                .try_rename(a, "b", InodeId::ROOT, "a", flags)
+                .unwrap_err()
+                .errno();
+            assert_eq!(errno, expected, "dir: {make_dir}, {flags:?}");
+        }
+
+        assert!(vfs.take_events().is_empty());
+        assert_eq!(vfs.paths().ino("/a/b"), b);
+    }
+}
+
+/// A create that resolved the replaced directory before the rename must not
+/// put a name in it afterwards, as in a removed directory on Linux.
+#[test]
+fn create_in_a_directory_replaced_by_rename_returns_enoent() {
+    for layout in LAYOUTS {
+        let vfs = TestVfs::new();
+        let dirs = parents(&vfs, layout);
+        vfs.mkdir(dirs.0, "a");
+        let b = vfs.mkdir(dirs.1, "b");
+        vfs.rename(dirs.0, "a", dirs.1, "b");
+
+        let mknod = vfs.core().mknod(vfs.op(), b, OsStr::new("x"), 0o644);
+        let mkdir = vfs.core().mkdir(vfs.op(), b, OsStr::new("y"), 0o755);
+
+        assert_eq!(mknod.unwrap_err().errno(), libc::ENOENT, "{layout:?}");
+        assert_eq!(mkdir.unwrap_err().errno(), libc::ENOENT, "{layout:?}");
+        assert!(vfs.readdir_names(b).is_empty());
+    }
+}
+
+/// A parent that is not a directory is `ENOTDIR`, even once it has no name.
+#[test]
+fn create_in_an_unlinked_file_returns_enotdir() {
+    let vfs = TestVfs::new();
+    let file = vfs.mknod(InodeId::ROOT, "f");
+    let fh = vfs.open_rw(file);
+    vfs.unlink(InodeId::ROOT, "f");
+
+    let mkdir = vfs.core().mkdir(vfs.op(), file, OsStr::new("d"), 0o755);
+
+    assert_eq!(mkdir.unwrap_err().errno(), libc::ENOTDIR);
+    vfs.release(file, fh);
+}

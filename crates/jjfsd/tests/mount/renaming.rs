@@ -575,3 +575,22 @@ fn what_is_ignored_keeps_its_times_over_a_rename_with_both() {
         kill(jjfsd);
     }
 }
+
+/// `.jj` does not move, not even over a directory that is not empty, which
+/// the kernel leaves to jjfsd.
+#[test]
+fn the_marker_does_not_move_over_a_directory_that_is_not_empty() {
+    if !can_mount() {
+        return;
+    }
+    let server = Server::new(&workspace_tree());
+    let place = Place::new();
+    let jjfsd = start(&place, &server);
+    let at = |name: &str| place.mount().join(name);
+    fs::create_dir(at("full")).unwrap();
+    fs::write(at("full/f"), b"f").unwrap();
+    let error = fs::rename(at(".jj"), at("full")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    assert!(at(".jj/repo").is_dir() && at("full/f").is_file());
+    kill(jjfsd);
+}

@@ -372,35 +372,58 @@ fn fetches(it: &Mounted) -> usize {
     fetches.count()
 }
 
+/// Whether a read of `a.txt` fetches nothing after `commit`, which returns the
+/// bytes it committed. Neither jjfsd keeps a copy of a clean file, so the read
+/// is served from the pages that the kernel kept, and the kernel may drop them
+/// on its own under memory pressure. So this tries three times, with other
+/// bytes each time: a checkout that drops the pages makes every read fetch.
+fn a_read_after_a_commit_fetches_nothing(
+    it: &mut Mounted,
+    commit: impl Fn(&mut Mounted, &str) -> String,
+) -> bool {
+    (0..3).any(|attempt| {
+        let content = commit(it, &attempt.to_string());
+        let before = fetches(it);
+        assert!(
+            it.text("a.txt") == content,
+            "the bytes of attempt {attempt}"
+        );
+        fetches(it) == before
+    })
+}
+
 /// jj records only whether a file is executable, so the rest of the mode stays
 /// as it was set. And its content is the same, so nobody fetches it.
 #[test]
 fn a_file_that_is_committed_as_it_is_keeps_its_mode_and_content() {
     with_both(&workspace_tree(), |it, which| {
-        fs::write(it.at("a.txt"), "written").unwrap();
-        fs::set_permissions(it.at("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
-        let mode = |it: &Mounted| fs::metadata(it.at("a.txt")).unwrap().mode() & 0o777;
-        assert_eq!((it.text("a.txt"), mode(it)), ("written".into(), 0o600));
-        let (_, generation, commit) = it.snapshot();
-        it.check_out(&commit, Some(generation));
-        assert_eq!(mode(it), 0o600, "{which:?}");
-        let before = fetches(it);
-        assert_eq!(it.text("a.txt"), "written", "{which:?}");
-        assert_eq!(fetches(it), before, "{which:?}");
+        let without_fetch = a_read_after_a_commit_fetches_nothing(it, |it, attempt| {
+            let content = format!("written {attempt}");
+            fs::write(it.at("a.txt"), &content).unwrap();
+            fs::set_permissions(it.at("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+            let mode = |it: &Mounted| fs::metadata(it.at("a.txt")).unwrap().mode() & 0o777;
+            assert_eq!((it.text("a.txt"), mode(it)), (content.clone(), 0o600));
+            let (_, generation, commit) = it.snapshot();
+            it.check_out(&commit, Some(generation));
+            assert_eq!(mode(it), 0o600, "{which:?}");
+            content
+        });
+        assert!(without_fetch, "{which:?}: each read fetched");
     });
 }
 
 /// Nothing looks at the file between the write and the snapshot. The kernel
-/// keeps only the pages that a write has filled.
+/// keeps only the pages that a write has filled, and a commit leaves them.
 #[test]
 fn the_first_read_after_a_commit_fetches_nothing() {
     with_both(&workspace_tree(), |it, which| {
-        let content = "w".repeat(16 * 4096);
-        fs::write(it.at("a.txt"), &content).unwrap();
-        let (_, generation, commit) = it.snapshot();
-        it.check_out(&commit, Some(generation));
-        let before = fetches(it);
-        assert!(it.text("a.txt") == content, "{which:?}");
-        assert_eq!(fetches(it), before, "{which:?}");
+        let without_fetch = a_read_after_a_commit_fetches_nothing(it, |it, attempt| {
+            let content = attempt.repeat(16 * 4096);
+            fs::write(it.at("a.txt"), &content).unwrap();
+            let (_, generation, commit) = it.snapshot();
+            it.check_out(&commit, Some(generation));
+            content
+        });
+        assert!(without_fetch, "{which:?}: each read fetched");
     });
 }

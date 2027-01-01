@@ -241,3 +241,52 @@ fn a_restart_onto_another_tree_shows_the_new_one() {
     assert_eq!(fs::read(mount.join("new")).unwrap(), b"x");
     stop(jjfsd);
 }
+
+/// A cold sequential read of a large file, in the pieces `dd` or a linker
+/// reads, returns its bytes, on the mount that takes changes, as a workspace
+/// has it. What it asked jj-daemon for is printed: reads that the kernel sends
+/// at once may arrive out of order, and one that does fetches its exact range
+/// beside the window, so the count varies from run to run.
+#[test]
+fn a_cold_sequential_read_returns_the_file() {
+    if !can_mount() {
+        return;
+    }
+    const SIZE: usize = 10 << 20;
+    let pieces = [("big-1m", 1 << 20), ("big-128k", 128 << 10)];
+    let mut tree = Tree::new();
+    let mut contents = Vec::new();
+    for (index, (name, _)) in pieces.iter().enumerate() {
+        // Different content, so that no file id is shared.
+        let mut content = pattern(SIZE);
+        content[0] = index as u8;
+        tree = tree.file(name, content.clone());
+        contents.push(content);
+    }
+    let server = Server::new(&tree);
+    // Fewer messages; what is asked for stays the same.
+    *server.daemon.fake.read_chunk.lock().unwrap() = Some(64 << 10);
+    let place = Place::new();
+    let jjfsd = crate::writable::start(&place, &server);
+    for ((name, piece), content) in pieces.into_iter().zip(contents) {
+        let started = Instant::now();
+        let mut file = File::open(place.mount().join(name)).unwrap();
+        let mut buffer = vec![0; piece];
+        let mut read = Vec::with_capacity(SIZE);
+        loop {
+            let n = io::Read::read(&mut file, &mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            read.extend_from_slice(&buffer[..n]);
+        }
+        assert!(read == content, "{name}");
+        let took = started.elapsed();
+        let ranges: Vec<_> = (server.daemon.fake.files_read.lock().unwrap().iter())
+            .filter(|read| read.path == name)
+            .map(|read| (read.offset, read.length))
+            .collect();
+        eprintln!("{name}: {took:?}, ReadFile ranges {ranges:?}");
+    }
+    stop(jjfsd);
+}

@@ -263,3 +263,32 @@ fn a_checkout_with_other_content_gives_the_descriptor_of_a_writer_back() {
     ws.release(&large.tree.f.op, ino, fh).unwrap();
     assert!(slots_are_free(&large.tree.f));
 }
+
+/// Reads that arrive at once and out of order, as the kernel's read-ahead
+/// sends them, wait for the one that asks for the descriptor: jj-daemon is
+/// asked once, and for no range.
+#[test]
+fn reads_out_of_order_ask_for_the_descriptor_once() {
+    let content = pattern(10 << 20);
+    let file = Open::new(&content);
+    serve_cached(&file.f.daemon.fake);
+    let gate = file.f.daemon.fake.hold_open_content("f");
+    let piece = 128 << 10;
+    let readers: Vec<_> = [piece, 0, 2 * piece]
+        .into_iter()
+        .map(|offset| {
+            let file = file.clone();
+            std::thread::spawn(move || (offset, file.read(offset, piece).unwrap()))
+        })
+        .collect();
+    assert!(gate.wait_held(1));
+    gate.open();
+    for reader in readers {
+        let (offset, bytes) = reader.join().unwrap();
+        assert!(bytes == content[offset..offset + piece], "at {offset}");
+    }
+    for offset in (0..content.len()).step_by(piece) {
+        assert!(file.read(offset, piece).unwrap() == content[offset..offset + piece]);
+    }
+    assert_eq!(file.calls(), (1, 0));
+}

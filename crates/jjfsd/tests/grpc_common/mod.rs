@@ -203,6 +203,14 @@ impl ReplyGate {
     }
 }
 
+/// What one `ReadFile` asked for.
+pub struct FileRead {
+    pub path: String,
+    pub id: Vec<u8>,
+    pub offset: u64,
+    pub length: Option<u64>,
+}
+
 /// Everything the fake serves and records.
 #[derive(Default)]
 pub struct Fake {
@@ -241,8 +249,8 @@ pub struct Fake {
     pub inline_targets: Mutex<bool>,
     /// Makes `ReadFile` fail with this status.
     pub read_file_status: Mutex<Option<Code>>,
-    /// The path and the file id of each `ReadFile`.
-    pub files_read: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Each `ReadFile`.
+    pub files_read: Mutex<Vec<FileRead>>,
     /// Makes `ReadSymlink` fail with this status.
     pub read_symlink_status: Mutex<Option<Code>>,
     /// Makes every `WriteFile` fail with this status, right after its header.
@@ -505,7 +513,12 @@ impl VfsObjects for Objects {
         let stall_after = *self.0.read_stall_after.lock().unwrap();
         self.0
             .note("read_file", &request.workspace, &request.repo_path);
-        let read = (request.repo_path.clone(), request.file_id.clone());
+        let read = FileRead {
+            path: request.repo_path.clone(),
+            id: request.file_id.clone(),
+            offset: request.offset,
+            length: request.length,
+        };
         self.0.files_read.lock().unwrap().push(read);
         if let Some(code) = *self.0.read_file_status.lock().unwrap() {
             return Err(Status::new(code, "injected"));

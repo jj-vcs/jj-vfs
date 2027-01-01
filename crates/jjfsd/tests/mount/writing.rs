@@ -49,12 +49,14 @@ use crate::state_directory::lost;
 use crate::subject::Left;
 use crate::subject::Place;
 use crate::subject::QUICK_STOP;
+use crate::subject::SHORT_CALL_TIMEOUT;
 use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::both_as_recorded;
 use crate::subject::can_mount;
 use crate::subject::end_default;
 use crate::subject::freeze;
+use crate::subject::give_up_calls_soon;
 use crate::subject::stop_with;
 use crate::subject::within;
 use crate::writable::command;
@@ -450,14 +452,17 @@ fn a_frozen_or_killed_daemon_fails_first_changes_only_and_changes_nothing() {
     }
     let mut daemon = RemoteDaemon::start(Some(Duration::from_millis(20)));
     let place = Place::new();
-    let ours = start_on(&daemon, &place);
+    let ours = place.start_command(
+        Which::CoreVfs,
+        give_up_calls_soon(&mut command_on(&daemon, &place)),
+    );
     let at = |name: &str| place.mount().join(name);
     open_to_write(at("a.txt")).unwrap().write_all(b"A").unwrap();
     for name in ["big-0", "big-1", "big-2"] {
         fs::metadata(at(name)).unwrap();
     }
 
-    // Frozen in the middle of the content.
+    // Frozen while the write waits for its content.
     let path = at("big-0");
     let write = std::thread::spawn(move || open_to_write(path).unwrap().write_all(b"new"));
     std::thread::sleep(Duration::from_millis(300));
@@ -471,6 +476,13 @@ fn a_frozen_or_killed_daemon_fails_first_changes_only_and_changes_nothing() {
         fs::write(emptied, "short").unwrap();
     });
     eprintln!("MEASURED writes that need no jj-daemon while it is frozen: {took:?}");
+    // They take milliseconds. Had they waited for the frozen write, they would
+    // have taken the call deadline.
+    let soon = SHORT_CALL_TIMEOUT - Duration::from_secs(1);
+    assert!(
+        took < soon,
+        "the writes that need no jj-daemon took {took:?}"
+    );
     let (result, took) = within(FAILS_WITHIN, move || write.join().unwrap());
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
     eprintln!("MEASURED first write while jj-daemon is frozen: EIO after {took:?}");

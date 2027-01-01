@@ -24,6 +24,7 @@ use std::fs::File;
 use std::io;
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -40,17 +41,26 @@ use crate::subject::Server;
 use crate::subject::Which;
 use crate::subject::can_mount;
 use crate::subject::end;
+use crate::subject::give_up_calls_soon;
 use crate::subject::stop;
 use crate::subject::within;
 
-/// Longer than any read may take that fails: two call deadlines of 10 s each,
-/// and time for a loaded machine.
+/// Longer than any read may take that fails: two call deadlines (10 s each,
+/// or `SHORT_CALL_TIMEOUT`), and time for a loaded machine.
 const FAILS_WITHIN: Duration = Duration::from_secs(60);
 
 fn mount(daemon: &RemoteDaemon) -> (Place, Jjfsd) {
+    mount_with(daemon, |command| command)
+}
+
+/// [`mount`], with `edit` applied to the command of jjfsd.
+fn mount_with(
+    daemon: &RemoteDaemon,
+    edit: impl FnOnce(&mut Command) -> &mut Command,
+) -> (Place, Jjfsd) {
     let place = Place::new();
     let mut command = place.command_to(Which::CoreVfs, &daemon.socket(), &place.state());
-    let jjfsd = place.start_command(Which::CoreVfs, &mut command);
+    let jjfsd = place.start_command(Which::CoreVfs, edit(&mut command));
     (place, jjfsd)
 }
 
@@ -128,7 +138,7 @@ fn a_frozen_daemon_fails_reads_in_bounded_time_and_recovers() {
         return;
     }
     let daemon = RemoteDaemon::start(slow());
-    let (place, jjfsd) = mount(&daemon);
+    let (place, jjfsd) = mount_with(&daemon, give_up_calls_soon);
     let cold = place.mount().join("cold/b.txt");
 
     let (read, took) = read_while(&place, || daemon.freeze());

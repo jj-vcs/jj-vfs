@@ -14,6 +14,7 @@
 //! How a writable mount stops where the default jjfsd stops in another way,
 //! or not at all. What both do is in `as_jjfsd`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::BufRead as _;
 use std::io::BufReader;
@@ -458,8 +459,10 @@ fn the_start_names_lost_files_only_if_there_are_any() {
 }
 
 /// Nobody looks for changes after the end of the wait, so a write that comes
-/// then is refused, or counted. The writes come at different times after it,
-/// 250 µs apart. Each stop takes 1 s, so five times in each test.
+/// then is refused, or counted. A program writes one file after another until
+/// one is refused, and the second signal comes while it does, at different
+/// times after its first answered write, 250 µs apart. Each stop takes 1 s, so
+/// five times in each test.
 mod no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short {
     #[test]
     fn delays_0_to_4() {
@@ -482,40 +485,111 @@ mod no_write_is_answered_and_not_told_of_after_a_stop_is_cut_short {
     }
 }
 
-/// `delays` in quarters of a millisecond.
+/// `delays` in quarters of a millisecond, from the first answered write to the
+/// second signal. jjfsd refuses changes within microseconds of that signal, so
+/// a single write sent after it was never answered: the writes have to be going
+/// on when it comes.
 fn late_writes(delays: std::ops::Range<u64>) {
     if !can_mount() {
         return;
     }
     let server = Server::new(&Tree::new().file("a.txt", "alpha"));
-    let (mut answered, mut refused) = (0, 0);
-    let count = delays.end - delays.start;
+    let (mut answered, mut refused) = (Vec::new(), 0);
     for delay in delays {
         let place = Place::new();
         let mut jjfsd = start(&place, &server, "1");
-        let dir = fs::File::open(place.mount()).unwrap();
+        // Declared first, so that on a panic the deadline goes before it.
+        let mut writer;
+        let deadline = Deadline::new(&place.mount());
+        writer = Asker::running(Asker::LATE_WRITES, &place.mount());
         jjfsd.sigterm();
         until_detached(&place);
         until("it does not wait for the program", || {
             place.log().contains("programs still use")
         });
-        let inside = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        jjfsd.sigterm();
+        writer.go();
+        assert_eq!(
+            writer.heard(),
+            "first",
+            "{delay}: no write was answered before the stop"
+        );
         std::thread::sleep(Duration::from_micros(delay * 250));
-        let written = fs::write(inside.join("late.txt"), "late");
+        jjfsd.sigterm();
         let status = exit_within(&mut jjfsd, SOON);
-        drop(dir);
-        if let Err(error) = written {
-            refused += u32::from(error.raw_os_error() == Some(libc::EROFS));
-            continue;
-        }
-        answered += 1;
+        let ended = writer.heard();
+        drop((deadline, writer));
+        let fields: Vec<&str> = ended.split(' ').collect();
+        let [created, written, failed, errno] = fields[..] else {
+            panic!("{delay}: {ended}")
+        };
+        let created: usize = created.parse().unwrap();
+        let written: usize = written.parse().unwrap();
+        let errno: i32 = errno.parse().unwrap();
+        answered.push(written);
         assert_eq!(status.code(), CHANGES_LEFT, "{delay}: {}", place.log());
+        assert!(
+            place
+                .log()
+                .contains("signalled; programs that still use the mount lose their files"),
+            "{delay}: {}",
+            place.log()
+        );
+        let manifest = fs::read_to_string(place.state().join("manifest")).unwrap();
+        let told: HashSet<&str> = manifest
+            .lines()
+            .filter_map(|line| line.strip_prefix("file\t"))
+            .filter_map(|line| line.rsplit('\t').next())
+            .collect();
+        for name in (0..created).map(late) {
+            assert!(
+                told.contains(name.as_str()),
+                "{delay}: {name} is not told of: {manifest}"
+            );
+        }
+        match failed {
+            "create" | "write" | "close" => {}
+            "short" => panic!("{delay}: late-{written}.txt was written in part"),
+            "none" => panic!("{delay}: nothing was refused after 10 000 files"),
+            other => panic!("{delay}: the writer says {other}"),
+        }
+        // A writer that is off the processor until jjfsd has gone meets no
+        // mount instead of a refusal; at least one stop of each test must not.
+        let ends = [libc::EROFS, libc::ENOTCONN, libc::ECONNABORTED];
+        assert!(
+            ends.contains(&errno),
+            "{delay}: {failed} ended with errno {errno}"
+        );
+        let change_refused = matches!(failed, "create" | "write");
+        refused += usize::from(change_refused && errno == libc::EROFS);
         let jjfsd = start(&place, &server, "1");
-        assert_eq!(read(&place, "late.txt"), "late");
+        let reads = Deadline::new(&place.mount());
+        for i in 0..written {
+            assert_eq!(read(&place, &late(i)), format!("late {i}"), "{delay}");
+        }
+        // Its create was answered, and its write too if only the close failed.
+        // A write whose answer was lost with the mount may have been stored.
+        if created > written {
+            let bytes = fs::read(place.mount().join(late(written))).unwrap();
+            let content = format!("late {written}").into_bytes();
+            let stored = match (failed, errno) {
+                ("write", libc::EROFS) => bytes.is_empty(),
+                ("write", _) => bytes.is_empty() || bytes == content,
+                _ => bytes == content,
+            };
+            assert!(stored, "{delay}: {}: {bytes:?}", late(written));
+        }
+        drop(reads);
         kill(jjfsd);
     }
-    eprintln!("MEASURED of {count} late writes, {answered} were answered and {refused} refused");
+    eprintln!("MEASURED answered late writes per stop {answered:?}, {refused} stops refused one");
+    assert!(
+        refused > 0,
+        "no stop refused a write: every one ended after jjfsd"
+    );
+}
+
+fn late(i: usize) -> String {
+    format!("late-{i}.txt")
 }
 
 /// Whether the thread that tells the kernel what to forget waits in it, where
@@ -560,10 +634,54 @@ for line in sys.stdin:
     threading.Thread(target=ask, args=(order, path)).start()
 ";
 
+    /// Opens the mount `held` as a directory, and on `go` writes `late-0.txt`,
+    /// `late-1.txt` and so on in it (each `late <i>`), until a call fails.
+    /// Says `first` after the first whole file, and then how many creates were
+    /// answered, how many files were written and closed, and the first failure:
+    /// the call (`create`, `write`, `close`, `short` for a write in part, or
+    /// `none` after 10 000 files) and its errno.
+    const LATE_WRITES: &str = "import os, sys
+held = os.open(sys.argv[1], os.O_RDONLY)
+os.write(1, b'open\\n')
+sys.stdin.readline()
+created, written, failed, errno = 0, 0, 'none', 0
+flags = os.O_WRONLY | os.O_CREAT
+while written < 10000:
+    try:
+        file = os.open(f'late-{written}.txt', flags, 0o644, dir_fd=held)
+    except OSError as error:
+        failed, errno = 'create', error.errno
+    else:
+        created += 1
+        content = f'late {written}'.encode()
+        try:
+            if os.write(file, content) != len(content):
+                failed = 'short'
+        except OSError as error:
+            failed, errno = 'write', error.errno
+        try:
+            os.close(file)
+        except OSError as error:
+            if failed == 'none':
+                failed, errno = 'close', error.errno
+        if failed == 'none':
+            written += 1
+            if written == 1:
+                os.write(1, b'first\\n')
+    if failed != 'none':
+        break
+os.write(1, f'{created} {written} {failed} {errno}\\n'.encode())
+";
+
     /// It opens `held` now.
     fn new(held: &Path) -> Self {
+        Self::running(Self::SCRIPT, held)
+    }
+
+    /// A program that says `open` once it has opened `held`.
+    fn running(script: &str, held: &Path) -> Self {
         let mut program = Command::new("python3")
-            .args(["-c", Self::SCRIPT])
+            .args(["-c", script])
             .arg(held)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -600,6 +718,10 @@ for line in sys.stdin:
 
     fn read_held(&mut self) {
         writeln!(self.orders, "held").unwrap();
+    }
+
+    fn go(&mut self) {
+        writeln!(self.orders, "go").unwrap();
     }
 }
 

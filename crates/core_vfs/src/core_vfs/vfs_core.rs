@@ -433,23 +433,25 @@ impl VfsCore {
     /// - `EXDEV` if `parent` and `newparent` belong to different partitions.
     /// - `ENOENT` if either parent or the source entry is missing, or if
     ///   `RenameFlags::EXCHANGE` is set with a missing target.
-    /// - `ENOTDIR` if either parent is not a directory.
-    /// - `EEXIST` if `RenameFlags::NOREPLACE` is set and the target exists.
+    /// - `ENOTDIR` if either parent is not a directory, or if a directory would
+    ///   replace a non-directory.
+    /// - `EISDIR` if a non-directory would replace a directory.
+    /// - `ENOTEMPTY` if the directory to replace is not empty. The kernel
+    ///   leaves this check to the filesystem.
+    /// - `EEXIST` if `RenameFlags::NOREPLACE` is set and the target exists,
+    ///   including another name of the source inode.
     /// - `EINVAL` for `.` entries, moving a directory directly into itself, or
-    ///   moving a directory onto its own parent.
+    ///   exchanging an entry with its own parent. Moving an entry onto its own
+    ///   parent is `EEXIST` with `RenameFlags::NOREPLACE`, else `ENOTEMPTY`.
     ///
     /// TODO: Enforce the remaining POSIX `rename` checks:
-    /// - return `ENOTEMPTY` when overwriting a non-empty directory (not checked
-    ///   by the OS kernel before calling the filesystem),
-    /// - reject overwriting a directory with a non-directory (`EISDIR`) or a
-    ///   non-directory with a directory (`ENOTDIR`),
     /// - reject moving a directory into a deeper descendant (`EINVAL`, which
     ///   would create a detached parent cycle; `IntoSelf` only catches the
     ///   direct-child case),
     /// - reject combining `RenameFlags::NOREPLACE` with `RenameFlags::EXCHANGE`
     ///   (`EINVAL`).
     ///
-    /// The last three are enforced by the OS VFS layer for mounted callers
+    /// Both are enforced by the OS VFS layer for mounted callers
     /// today, but not for direct callers.
     pub fn rename(
         &self,
@@ -517,6 +519,9 @@ impl VfsCore {
             } => {
                 if is_no_replace {
                     return Err(VfsError::from_errno(libc::EEXIST));
+                }
+                if !is_exchange {
+                    check_replaceable(&context, src_child, tgt_child)?;
                 }
 
                 let dir = p.try_as_dir_mut()?;
@@ -594,6 +599,9 @@ impl VfsCore {
                 if is_no_replace {
                     return Err(VfsError::from_errno(libc::EEXIST));
                 }
+                if !is_exchange {
+                    check_replaceable(&context, src_child, tgt_child)?;
+                }
 
                 let src_dir = src_parent.try_as_dir_mut()?;
                 let tgt_dir = tgt_parent.try_as_dir_mut()?;
@@ -646,6 +654,9 @@ impl VfsCore {
                 tgt_parent,
                 child,
             } => {
+                if is_no_replace {
+                    return Err(VfsError::from_errno(libc::EEXIST));
+                }
                 let src_parent_attr = src_parent.getattr(&context)?;
                 let tgt_parent_attr = tgt_parent
                     .as_mut()
@@ -660,8 +671,19 @@ impl VfsCore {
                 }
             }
 
-            LockedRenameTopology::IntoSelf { .. } | LockedRenameTopology::RenameToParent { .. } => {
+            LockedRenameTopology::IntoSelf { .. } => {
                 return Err(VfsError::from_errno(libc::EINVAL));
+            }
+
+            // As Linux.
+            LockedRenameTopology::RenameToParent { .. } => {
+                return Err(VfsError::from_errno(if is_no_replace {
+                    libc::EEXIST
+                } else if is_exchange {
+                    libc::EINVAL
+                } else {
+                    libc::ENOTEMPTY
+                }));
             }
         };
 
@@ -1252,7 +1274,13 @@ impl VfsCore {
             .get_inode(parent)
             .ok_or_else(VfsError::not_found)?;
         let mut parent_inode = parent_inode_arc.lock().unwrap();
+        let is_detached = parent != InodeId::ROOT && parent_inode.parents.is_empty();
         let directory_backend = parent_inode.try_as_dir_mut()?;
+        // A rename or `rmdir` removed the directory after the caller found it.
+        // TODO: refuse `link` and `rename` into such a directory too.
+        if is_detached {
+            return Err(VfsError::not_found());
+        }
 
         let context = self.create_context(op);
         let new_inode_id = create(directory_backend, &context, name)?;
@@ -1352,4 +1380,18 @@ impl VfsCore {
             None,
         )
     }
+}
+
+/// Checks that `source` may replace `target` in a rename without `EXCHANGE`.
+/// Runs before the rename changes anything, so an error leaves the tree as it
+/// was. The caller holds both inode locks; `is_empty` may load the listing of
+/// a directory backend that has not loaded it yet.
+fn check_replaceable(context: &FsContext<'_>, source: &Inode, target: &mut Inode) -> VfsResult<()> {
+    let errno = match (source.is_dir(), target.is_dir()) {
+        (false, true) => libc::EISDIR,
+        (true, false) => libc::ENOTDIR,
+        (true, true) if !target.try_as_dir_mut()?.is_empty(context)? => libc::ENOTEMPTY,
+        _ => return Ok(()),
+    };
+    Err(VfsError::from_errno(errno))
 }

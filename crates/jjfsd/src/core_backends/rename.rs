@@ -104,20 +104,32 @@ impl InodeStates {
         if ![RenameFlags::empty(), NOREPLACE, EXCHANGE].contains(&flags) {
             return Err(errno(libc::EINVAL));
         }
+        // Before the core, which would say `ENOTEMPTY` for a directory
+        // moved over `.jj` or `.jj` moved over one: every change of `.jj` is
+        // `EPERM`. A source that is not there is `ENOENT`, from the core.
+        check_name(to.1, to.0 == InodeId::ROOT)?;
         let source = self.directory(from.0)?.find(from.0, from.1)?;
+        if source.is_some() {
+            check_name(from.1, from.0 == InodeId::ROOT)?;
+        }
         let target = self.directory(to.0)?.find(to.0, to.1)?;
         // The core says it if one is missing that must be there.
-        if let (Some((_, kind)), Some((target, _))) = (source, target) {
-            // The core forgets this if both are names of one file.
+        if let (Some((source_ino, kind)), Some((target, _))) = (source, target) {
+            // Only so that the error names the target: the core says it too.
             if flags == NOREPLACE {
                 return Err(already_exists(to.1));
             }
-            // It holds the source, for which the core says `EINVAL`.
+            // It holds the source. The core says `ENOTEMPTY`, for a file too.
             if target == from.0 && flags != EXCHANGE {
                 return Err(errno(match kind {
                     FileType::Directory => libc::ENOTEMPTY,
                     _ => libc::EISDIR,
                 }));
+            }
+            // Below itself: the kernel says it before the core would find
+            // the target not empty.
+            if kind == FileType::Directory && self.is_below(to.0, source_ino) {
+                return Err(errno(libc::EINVAL));
             }
         }
         *self.renaming() = Some(Renaming {
@@ -127,6 +139,23 @@ impl InodeStates {
             done: false,
         });
         Ok(RenameScope(self))
+    }
+
+    /// Whether `dir` is `ancestor` or below it, by the parents in the store.
+    /// A directory has one parent, and the exclusive guard keeps them. Can go
+    /// once `VfsCore::rename` refuses a move below itself (a TODO there).
+    fn is_below(&self, mut dir: InodeId, ancestor: InodeId) -> bool {
+        // Deeper than any path the kernel sends: a cycle cannot loop.
+        for _ in 0..libc::PATH_MAX {
+            if dir == ancestor {
+                return true;
+            }
+            match self.parents(dir).first() {
+                Some(&parent) if parent != dir => dir = parent,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The directory `ino`; `ENOENT` for one that is gone.

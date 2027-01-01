@@ -244,9 +244,11 @@ fn core_limit_an_observer_cannot_refuse_an_operation() {
     });
 }
 
-/// The checks that the core leaves to its caller, as its documentation says.
+/// The core refuses a rename over a name it cannot replace, but leaves the
+/// check for a directory that moves below itself to its caller, as its
+/// documentation says.
 #[test]
-fn core_limit_invalid_renames_are_accepted() {
+fn core_limit_a_directory_can_move_below_itself() {
     core_limit(|| {
         let naive = Naive::new(Vec::new());
         let op = naive.op();
@@ -256,15 +258,26 @@ fn core_limit_invalid_renames_are_accepted() {
                 .core
                 .rename(&op, from, name.as_ref(), to, new_name.as_ref(), flags)
         };
-        // Two names of one inode: a no-op, even where the target must be free.
+        let refused = |from, name: &str, to, new_name: &str, flags| {
+            rename(from, name, to, new_name, flags).unwrap_err().errno()
+        };
+        // Two names of one inode: the target exists.
         naive
             .core
             .link(&op, file, Naive::B, "alias".as_ref())
             .unwrap();
-        rename(Naive::A, "file", Naive::B, "alias", NOREPLACE).unwrap();
-        // A file replaces a directory that is not empty: `b` and `b/alias` go.
-        rename(Naive::A, "file", InodeId::ROOT, "b", EMPTY).unwrap();
-        assert_eq!(naive.find(InodeId::ROOT, "b"), Some(file));
+        assert_eq!(
+            refused(Naive::A, "file", Naive::B, "alias", NOREPLACE),
+            libc::EEXIST
+        );
+        // A file cannot replace a directory, nor a directory a file, nor a
+        // directory one that is not empty.
+        let root = InodeId::ROOT;
+        assert_eq!(refused(Naive::A, "file", root, "b", EMPTY), libc::EISDIR);
+        assert_eq!(refused(root, "c", Naive::A, "file", EMPTY), libc::ENOTDIR);
+        assert_eq!(refused(root, "c", root, "b", EMPTY), libc::ENOTEMPTY);
+        assert_eq!(naive.find(root, "b"), Some(Naive::B));
+        assert_eq!(naive.find(Naive::B, "alias"), Some(file));
         // A directory moves below itself and leaves the tree.
         let (sub, deep) = (InodeId::new(400), InodeId::new(500));
         naive.dir(sub, Some((Naive::C, "sub")));
@@ -584,7 +597,8 @@ fn every_operation_takes_effect_as_a_whole_and_survives_a_restart() {
     }
 }
 
-/// Includes what the core would accept, see `core_limit_invalid_renames_*`.
+/// Includes what the core would accept, see
+/// `core_limit_a_directory_can_move_below_itself`.
 #[test]
 fn a_refused_operation_changes_nothing() {
     use Op::*;

@@ -23,6 +23,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use crate::core_vfs::backends::InMemoryDirectoryBackend;
+use crate::core_vfs::error::VfsResult;
 use crate::core_vfs::fs_observer::FsObserver;
 use crate::core_vfs::fs_observer::FsObservers;
 use crate::core_vfs::inode::Inode;
@@ -314,16 +315,32 @@ impl TestVfs {
         to_parent: InodeId,
         to_name: impl AsRef<OsStr>,
     ) {
-        self.core
-            .rename(
-                &self.default_op,
-                from_parent,
-                from_name.as_ref(),
-                to_parent,
-                to_name.as_ref(),
-                RenameFlags::empty(),
-            )
-            .expect("rename must succeed");
+        self.try_rename(
+            from_parent,
+            from_name,
+            to_parent,
+            to_name,
+            RenameFlags::empty(),
+        )
+        .expect("rename must succeed");
+    }
+
+    pub fn try_rename(
+        &self,
+        from_parent: InodeId,
+        from_name: impl AsRef<OsStr>,
+        to_parent: InodeId,
+        to_name: impl AsRef<OsStr>,
+        flags: RenameFlags,
+    ) -> VfsResult<()> {
+        self.core.rename(
+            &self.default_op,
+            from_parent,
+            from_name.as_ref(),
+            to_parent,
+            to_name.as_ref(),
+            flags,
+        )
     }
 
     pub fn readdir_names(&self, dir_ino: InodeId) -> Vec<OsString> {

@@ -413,3 +413,35 @@ fn what_a_failed_checkout_brings_back_has_no_time_from_before() {
     }
     assert!(brought_back.iter().all(|times| *times > 0));
 }
+
+/// `l` to `k`, a snapshot, then `k` to `k2`: the checkout of the old tree
+/// keeps the symlink at `k2`, which still carries the origin `l`, so `l` stays
+/// moved away (see `CleanTimes::placed_again`).
+#[test]
+fn a_symlink_renamed_twice_around_a_snapshot_keeps_its_origin_moved_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = start(dir.path(), OLD);
+    time(&files, "l");
+    files.rename("l", "k");
+    let taken = files.snapshot().unwrap();
+    files.rename("k", "k2");
+    let root = files.cas().insert_tree(entries(files.cas(), OLD));
+    files.checkout(&root, Some(taken.snapshot_gen)).unwrap();
+    assert!(files.overlay.clean_times().is_moved_away("l"));
+}
+
+/// The checkout keeps only `new`, written after the snapshot and unrelated to
+/// the renamed `d`, so `d/l` is placed again.
+#[test]
+fn a_checkout_keeping_only_an_unrelated_file_places_the_old_path_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = start(dir.path(), OLD);
+    time(&files, "d/l");
+    files.rename("d", "x");
+    assert!(files.overlay.clean_times().is_moved_away("d/l"));
+    let taken = files.snapshot().unwrap();
+    files.create("", "new", b"built");
+    let root = files.cas().insert_tree(entries(files.cas(), OLD));
+    files.checkout(&root, Some(taken.snapshot_gen)).unwrap();
+    assert!(!files.overlay.clean_times().is_moved_away("d/l"));
+}

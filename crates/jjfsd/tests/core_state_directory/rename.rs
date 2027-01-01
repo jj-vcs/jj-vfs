@@ -899,7 +899,7 @@ fn a_renamed_file_keeps_its_time_and_the_old_name_does_not_get_it_back() {
     // A checkout ends what the store of the times knows of old paths, also if
     // it leaves this file where it is.
     let times = target.overlay.clean_times();
-    times.placed_again(&std::collections::HashSet::new());
+    times.placed_again(&std::collections::BTreeSet::new());
     assert_eq!(time("moved.rs"), file);
     let left = copy(state.path());
     let next = Target::start(&cas, &root, left.path());

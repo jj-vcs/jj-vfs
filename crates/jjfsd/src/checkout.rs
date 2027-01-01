@@ -234,9 +234,10 @@ pub struct Merge<'c, N, T> {
     /// can have one, but keeping an entry empties this all the same.
     clean: HashSet<INodeNo>,
     /// Tree paths where the apply pass kept a change or an entry and did not
-    /// look further: while there is any, the clean-time store keeps all its
-    /// moved-away paths (see `CleanTimes::placed_again`).
-    kept_at: HashSet<String>,
+    /// look further, and those that the nodes kept there still carry: the
+    /// clean-time store keeps its moved-away paths at, above or below them
+    /// (see `CleanTimes::placed_again`).
+    kept_at: BTreeSet<String>,
     trees: HashMap<TreeId, TreeEntries>,
     /// The source did not have a tree the first pass needs.
     missed: bool,
@@ -283,7 +284,7 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             mode_changes: Vec::new(),
             moves: Vec::new(),
             clean: HashSet::new(),
-            kept_at: HashSet::new(),
+            kept_at: BTreeSet::new(),
             trees: HashMap::new(),
             missed: false,
             clearing: false,
@@ -499,6 +500,10 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
                     },
                 );
                 kept_inside |= cur.is_some();
+                if apply && let Some((child, kind)) = cur {
+                    let carried = self.carried_path(ino, &name, child, kind)?;
+                    self.kept_at.extend(carried);
+                }
                 self.kept_at.insert(child_path);
                 continue;
             }
@@ -596,6 +601,36 @@ impl<'c, N: MergeNodes, T: TreeSource> Merge<'c, N, T> {
             return false;
         }
         Some(change.generation) > self.keep_at(path)
+    }
+
+    /// The tree path that `child` (of `kind`), entry `name` of `parent`,
+    /// which the merge keeps without looking into it, can still carry from
+    /// before a rename (see `CleanTimes::placed_again`): a clean file's or
+    /// symlink's origin path, and for a directory the root (`""`), as
+    /// anything renamed can be below it. So a kept new directory that is not
+    /// ignored still keeps every moved-away path.
+    fn carried_path(
+        &mut self,
+        parent: INodeNo,
+        name: &OsString,
+        child: INodeNo,
+        kind: FileType,
+    ) -> VfsResult<Option<String>> {
+        if kind == FileType::Directory {
+            return Ok(Some(String::new()));
+        }
+        // The store may not have made the node yet.
+        self.nodes.register(parent, name, child)?;
+        Ok(match kind {
+            FileType::RegularFile => {
+                (self.nodes.file(child)?).and_then(|file| file.origin_path().map(str::to_owned))
+            }
+            FileType::Symlink => (self.nodes.symlink(child)?).and_then(|symlink| match &*symlink {
+                JjSymlinkState::Clean { origin_path, .. } => Some(origin_path.clone()),
+                JjSymlinkState::Local { .. } => None,
+            }),
+            _ => None,
+        })
     }
 
     /// Keeps the file or symlink `child`, entry `name` of `parent`, as an

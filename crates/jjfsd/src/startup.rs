@@ -263,6 +263,11 @@ pub struct Signals {
     hangup: Signal,
     quit: Signal,
     received: usize,
+    /// [`Self::received`] when the stop began; `usize::MAX` before.
+    at_stop: usize,
+    /// A signal of this process alone, for tests that run beside others.
+    #[cfg(test)]
+    for_tests: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Signals {
@@ -275,6 +280,9 @@ impl Signals {
             hangup: signal(SignalKind::hangup())?,
             quit: signal(SignalKind::quit())?,
             received: 0,
+            at_stop: usize::MAX,
+            #[cfg(test)]
+            for_tests: Default::default(),
         })
     }
 
@@ -283,14 +291,54 @@ impl Signals {
         self.received
     }
 
+    /// Marks the start of the stop. The signal that started it, if any, has
+    /// been told of already, so it does not count as cutting the stop short.
+    pub fn begin_stop(&mut self) {
+        self.at_stop = self.received;
+    }
+
+    /// Whether a signal has come since [`Self::begin_stop`]: it cut a wait of
+    /// the stop short, and whoever sent it wants the stop to end.
+    pub fn cut_short(&self) -> bool {
+        self.received > self.at_stop
+    }
+
+    /// Whether a further signal has come since the one that [cut the stop
+    /// short](Self::cut_short): the stop starts no wait any more.
+    pub fn insisted(&self) -> bool {
+        self.received > self.at_stop.saturating_add(1)
+    }
+
+    /// As if [`Self::recv`] had told of one.
+    #[cfg(test)]
+    pub(crate) fn tell_of_one_for_tests(&mut self) {
+        self.received += 1;
+    }
+
+    /// Wakes [`Self::recv`] as a signal would; the next one if none waits.
+    #[cfg(test)]
+    pub(crate) fn sender_for_tests(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.for_tests.clone()
+    }
+
     /// Waits for the next of them.
     pub async fn recv(&mut self) {
-        tokio::select! {
-            _ = self.interrupt.recv() => {}
-            _ = self.terminate.recv() => {}
-            _ = self.hangup.recv() => {}
-            _ = self.quit.recv() => {}
-        }
+        let any = async {
+            tokio::select! {
+                _ = self.interrupt.recv() => {}
+                _ = self.terminate.recv() => {}
+                _ = self.hangup.recv() => {}
+                _ = self.quit.recv() => {}
+            }
+        };
+        #[cfg(test)]
+        let any = async {
+            tokio::select! {
+                () = any => {}
+                () = self.for_tests.notified() => {}
+            }
+        };
+        any.await;
         self.received += 1;
     }
 }

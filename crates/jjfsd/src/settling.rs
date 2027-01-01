@@ -274,9 +274,10 @@ async fn give_up(
         // At error level: jjfsd's default log filter shows nothing less.
         tracing::error!(
             "unmounting ({reason}) while jj-daemon's checkout of {tree} retires the writes no \
-             snapshot had seen, or before its answer left: jj-daemon keeps that operation, \
-             unpublished, and merges it when the next jjfsd attaches; an older jj-daemon drops \
-             it, and the writes it retired may be lost.{stays}",
+             snapshot had seen, or before its answer left: jj-daemon keeps that checkout pending, \
+             publishes it once a jjfsd serves its tree, and merges a snapshot's operation after a \
+             jjfsd restart (a command's checkout that jjfsd did not apply is dropped); an older \
+             jj-daemon drops it, and the writes it retired may be lost.{stays}",
             tree = checkout_tree(overlay),
             stays = what_stays(handler.at_the_next_start(), state_dir),
         );
@@ -455,7 +456,11 @@ enum Closed {
 /// A checkout that is retiring entries, or has retired them and whose answer
 /// has not been taken, gets at most [`APPLY_WAIT`] to finish and answer: its
 /// staging files are gone, so only that answer records the writes. A signal,
-/// or the stream gone with the answer untaken, ends that wait at once.
+/// or the stream gone with the answer untaken, ends that wait at once. If a
+/// signal has [cut the stop short](Signals::cut_short) already, the wait is
+/// [`CUT_SHORT_APPLY_WAIT`]: that signal came before this wait, so it cannot
+/// end it, and whoever sent it wants the stop to end. After a further signal
+/// ([`Signals::insisted`]) there is no wait at all.
 async fn close_checkouts(
     overlay: &Overlay,
     attach_state: &DirtySignal,
@@ -465,7 +470,15 @@ async fn close_checkouts(
     if checkout_answered(overlay, attach_state) {
         return Closed::Settled;
     }
-    let deadline = tokio::time::Instant::now() + APPLY_WAIT;
+    if signals.insisted() {
+        return Closed::Pending;
+    }
+    let wait = if signals.cut_short() {
+        CUT_SHORT_APPLY_WAIT
+    } else {
+        APPLY_WAIT
+    };
+    let deadline = tokio::time::Instant::now() + wait;
     let mut poll = tokio::time::interval(Duration::from_millis(10));
     loop {
         if checkout_answered(overlay, attach_state) {
@@ -542,8 +555,10 @@ pub async fn close_for_good(
         Closed::Pending => {
             tracing::error!(
                 "stopping while jj-daemon's checkout of {tree} retires writes, or before its \
-                 answer left: jj-daemon publishes that operation only on the answer and drops it \
-                 on the next attach, so those writes may be lost",
+                 answer left: jj-daemon keeps that checkout pending, publishes it once a jjfsd \
+                 serves its tree, and merges a snapshot's operation after a jjfsd restart (a \
+                 command's checkout that jjfsd did not apply is dropped); an older jj-daemon \
+                 drops it, and those writes may be lost",
                 tree = checkout_tree(overlay),
             );
             return false;
@@ -568,6 +583,24 @@ pub async fn close_for_good(
     settled
 }
 
+/// [`close_for_good`] for a stop whose programs may still write: first `refuse`
+/// (see [`refuse_changes`]). A refusal that is not done in time makes the stop
+/// unsettled, but not before the last look: that look is still told that the
+/// settles had `settled` everything, so it warns of a checkout that may lose
+/// writes, which no settle that gave up has warned of.
+pub async fn refuse_then_close_for_good(
+    refuse: impl FnOnce() + Send + 'static,
+    handler: &Arc<dyn CountsChanges>,
+    overlay: &Overlay,
+    attach_state: &DirtySignal,
+    state_dir: &Path,
+    settled: bool,
+    signals: &mut Signals,
+) -> bool {
+    let refused = refuse_changes(refuse).await;
+    close_for_good(handler, overlay, attach_state, state_dir, settled, signals).await && refused
+}
+
 /// How long the stop lets an answer the transport just took reach the socket
 /// before it drops the connection. A precaution: "taken" means that the
 /// connection's tasks hold the answer, not that they wrote it, and dropping
@@ -582,6 +615,12 @@ const ANSWER_GRACE: Duration = Duration::from_millis(200);
 /// that reads. With core_vfs that can take longer than this, and then the stop
 /// reports changes left (status 3) though the checkout has them.
 const APPLY_WAIT: Duration = Duration::from_secs(5);
+
+/// [`APPLY_WAIT`] once a signal has cut the stop short. Enough for a checkout
+/// that is about to answer, as retiring is local work; short, as the user
+/// asked for the end, like `FORGETTING` in jjfsd. A checkout that waits for
+/// the kernel to forget, which waits for a program, does not finish in either.
+const CUT_SHORT_APPLY_WAIT: Duration = Duration::from_secs(1);
 
 const SECOND_SIGNAL: &str = "a second signal cut the wait short";
 const TIMED_OUT: &str = "jj-daemon did not snapshot them in time";
@@ -1375,5 +1414,162 @@ mod tests {
         assert_eq!(stopped(Ok(()), false).unwrap(), Stopped::ChangesLeft);
         assert!(stopped(failed(), true).is_err());
         assert_eq!(stopped(Ok(()), true).unwrap(), Stopped::Clean);
+    }
+
+    /// The last look of a stop that a second signal cut short, if `cut_short`,
+    /// while a checkout retires entries and answers 100 ms later. Returns
+    /// whether each stop ended settled.
+    fn close_while_a_checkout_ends_soon(cut_short: bool) -> Vec<bool> {
+        let mut settled = vec![];
+        for stop in Stop::both() {
+            let mut signals = stop.signals;
+            signals.begin_stop();
+            if cut_short {
+                signals.tell_of_one_for_tests();
+                assert!(signals.cut_short());
+            }
+            assert!(stop.overlay.begin_checkout());
+            let overlay = Arc::clone(&stop.overlay);
+            let ender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                overlay.end_checkout(overlay.current_generation());
+            });
+            settled.push(stop.runtime.block_on(close_for_good(
+                &stop.handler,
+                &stop.overlay,
+                &stop.attach_state,
+                stop.state_dir.path(),
+                true,
+                &mut signals,
+            )));
+            ender.join().unwrap();
+        }
+        settled
+    }
+
+    #[test]
+    fn a_checkout_that_ends_soon_is_waited_for() {
+        assert_eq!(close_while_a_checkout_ends_soon(false), [true, true]);
+    }
+
+    /// A shorter wait, but one: its answer records writes that jjfsd retired.
+    #[test]
+    fn a_checkout_that_ends_soon_is_waited_for_after_a_second_signal() {
+        assert_eq!(close_while_a_checkout_ends_soon(true), [true, true]);
+    }
+
+    /// How the last look of a stop that `signals_before` signals came in ends
+    /// while a checkout retires entries and does not finish, and how long it
+    /// took. With `third_after`, another signal comes that long after the look
+    /// began.
+    fn close_while_a_checkout_does_not_end(
+        signals_before: usize,
+        third_after: Option<Duration>,
+    ) -> Vec<(bool, Duration)> {
+        let mut ended = vec![];
+        for stop in Stop::both() {
+            let mut signals = stop.signals;
+            signals.begin_stop();
+            for _ in 0..signals_before {
+                signals.tell_of_one_for_tests();
+            }
+            assert!(stop.overlay.begin_checkout());
+            if let Some(after) = third_after {
+                let send = signals.sender_for_tests();
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    send.notify_one();
+                });
+            }
+            let begun = std::time::Instant::now();
+            let settled = stop.runtime.block_on(close_for_good(
+                &stop.handler,
+                &stop.overlay,
+                &stop.attach_state,
+                stop.state_dir.path(),
+                true,
+                &mut signals,
+            ));
+            ended.push((settled, begun.elapsed()));
+        }
+        ended
+    }
+
+    /// The short wait has its bound: a stop that was cut short does not wait
+    /// [`APPLY_WAIT`] again.
+    #[test]
+    fn a_checkout_that_does_not_end_is_given_up_soon_after_a_second_signal() {
+        for (settled, took) in close_while_a_checkout_does_not_end(1, None) {
+            assert!(!settled);
+            // Literal, so that a wait of 0 s or 5 s fails.
+            assert!(took >= Duration::from_millis(900), "{took:?}");
+            assert!(took < Duration::from_millis(1600), "{took:?}");
+        }
+    }
+
+    /// A third signal ends the short wait at once.
+    #[test]
+    fn a_third_signal_ends_the_short_wait() {
+        let third_after = Duration::from_millis(100);
+        for (settled, took) in close_while_a_checkout_does_not_end(1, Some(third_after)) {
+            assert!(!settled);
+            assert!(took < third_after + Duration::from_millis(400), "{took:?}");
+        }
+    }
+
+    /// After a further signal, the last look starts no wait at all.
+    #[test]
+    fn a_further_signal_starts_no_wait_in_the_last_look() {
+        for (settled, took) in close_while_a_checkout_does_not_end(2, None) {
+            assert!(!settled);
+            assert!(took < Duration::from_millis(300), "{took:?}");
+        }
+    }
+
+    /// A refusal that is not done in time does not hide that a checkout may
+    /// lose the writes it retired, when no settle gave up and said so.
+    #[test]
+    fn a_late_refusal_does_not_hide_a_pending_checkout() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for stop in Stop::both() {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish();
+            let mut signals = stop.signals;
+            signals.begin_stop();
+            // Cut short, so that the last look waits only 1 s.
+            signals.tell_of_one_for_tests();
+            assert!(stop.overlay.begin_checkout());
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let settled = tracing::subscriber::with_default(subscriber, || {
+                stop.runtime.block_on(refuse_then_close_for_good(
+                    move || {
+                        let _ = held.recv();
+                    },
+                    &stop.handler,
+                    &stop.overlay,
+                    &stop.attach_state,
+                    stop.state_dir.path(),
+                    true,
+                    &mut signals,
+                ))
+            });
+            drop(release);
+            assert!(!settled);
+            let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(said.contains("those writes may be lost"), "{said}");
+        }
     }
 }

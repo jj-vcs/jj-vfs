@@ -272,6 +272,7 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
 
     let counter: Arc<dyn CountsChanges> = handler;
     let exit = handle.block_on(wait_for_exit(&mount, &mut control, &mut signals));
+    signals.begin_stop();
     let settle_because = |signals: &mut Signals, detached: &'static str| {
         handle.block_on(settle_before_unmount(Settle {
             handler: &counter,
@@ -327,7 +328,8 @@ fn run(args: Args, passthrough: bool) -> VfsResult<Stopped> {
     }
     let settle_late = |settled: bool, signals: &mut Signals| {
         overlay.limit_snapshot_reads(None);
-        if settled && !settled_now() {
+        // Not after a signal that cut the stop short: nobody waits again then.
+        if settled && !signals.cut_short() && !settled_now() {
             settle(signals)
         } else {
             settled

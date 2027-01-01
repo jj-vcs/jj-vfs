@@ -85,6 +85,34 @@ jobs:
           cargo check -p core_vfs --all-targets
           cargo check -p core_vfs_fuse --all-targets
 
+  # The other jobs run on Linux only, so a test target that does not compile on
+  # macOS would go unnoticed. This job only builds the tests; it runs none.
+  test-build-macos:
+    name: test build (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+
+      # On macOS fuser links libfuse from macFUSE, as on a developer's Mac.
+      # Nothing is mounted, so the kernel extension is never loaded.
+      - name: Install macFUSE
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install --cask macfuse
+
+      - name: Build the tests
+        run: cargo test --workspace --all-targets --all-features --no-run --locked
+
   test:
     name: Test
     runs-on: ubuntu-latest

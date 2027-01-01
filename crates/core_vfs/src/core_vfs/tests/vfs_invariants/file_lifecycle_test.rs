@@ -542,13 +542,18 @@ fn fallocate_within_size_keeps_bytes_and_size() {
 
 #[test]
 fn fallocate_unsupported_mode_returns_eopnotsupp() {
+    // Linux's FALLOC_FL_PUNCH_HOLE. The mode is fallocate(2)'s, as FUSE passes
+    // it, but libc doesn't expose the flag on macOS.
+    const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+    #[cfg(target_os = "linux")]
+    assert_eq!(FALLOC_FL_PUNCH_HOLE, libc::FALLOC_FL_PUNCH_HOLE);
     let vfs = TestVfs::new();
     let file = vfs.paths().write_file("/f", "abcd");
     let fh = vfs.open_rw(file);
 
     let err = vfs
         .core()
-        .fallocate(vfs.op(), file, fh, 0, 4, libc::FALLOC_FL_PUNCH_HOLE)
+        .fallocate(vfs.op(), file, fh, 0, 4, FALLOC_FL_PUNCH_HOLE)
         .unwrap_err();
     vfs.release(file, fh);
 

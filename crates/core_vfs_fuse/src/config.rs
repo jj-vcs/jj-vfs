@@ -31,6 +31,13 @@ pub struct SessionConfig {
     pub workers: NonZeroUsize,
     pub cache: CacheTtls,
     pub kernel: KernelOptions,
+    /// How long [`Session::mount`] waits for the mount helper, the kernel's
+    /// `FUSE_INIT` and the file system's `init`. After that it fails with
+    /// [`io::ErrorKind::TimedOut`], and jjfsd exits. 10 s by default.
+    ///
+    /// [`Session::mount`]: crate::Session::mount
+    /// [`io::ErrorKind::TimedOut`]: std::io::ErrorKind::TimedOut
+    pub mount_wait: Duration,
 }
 
 impl SessionConfig {
@@ -41,6 +48,7 @@ impl SessionConfig {
             workers,
             cache: CacheTtls::default(),
             kernel: KernelOptions::default(),
+            mount_wait: Duration::from_secs(10),
         }
     }
 

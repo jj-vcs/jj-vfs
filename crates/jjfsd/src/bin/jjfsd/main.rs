@@ -425,7 +425,7 @@ fn serve(
         Ok(session) => session,
         Err(error) => {
             control.abort();
-            return Err(transport_error(error));
+            return Err(mount_error(error, &mount));
         }
     };
     let _last = session.leaving(&invalidator).map(LastStep);
@@ -813,4 +813,45 @@ async fn finish(
 
 fn transport_error(error: TransportError) -> VfsError {
     VfsError::internal("the FUSE mount failed").with_source(error)
+}
+
+/// After a timeout a mount may still come at `mount`, and stays there.
+fn mount_error(error: TransportError, mount: &Path) -> VfsError {
+    match &error {
+        TransportError::Mount(source) if source.kind() == std::io::ErrorKind::TimedOut => {
+            VfsError::deadline_exceeded(format!(
+                "the FUSE mount at {0:?} did not finish in time; if a FUSE mount is still listed \
+                 there, remove it with: fusermount3 -uz {0:?}",
+                mount.display()
+            ))
+            .with_source(error)
+        }
+        _ => transport_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use core_vfs::core_vfs::error::VfsErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn a_mount_that_timed_out_exceeded_its_deadline_and_names_its_path() {
+        let error = |source| mount_error(TransportError::Mount(source), Path::new("/m"));
+        let timed_out = error(io::ErrorKind::TimedOut.into());
+        assert_eq!(timed_out.kind(), VfsErrorKind::DeadlineExceeded);
+        assert!(
+            timed_out
+                .message()
+                .is_some_and(|message| message.contains("fusermount3 -uz \"/m\"")),
+            "{timed_out}"
+        );
+        assert_eq!(
+            error(io::Error::other("refused")).kind(),
+            VfsErrorKind::Internal
+        );
+    }
 }

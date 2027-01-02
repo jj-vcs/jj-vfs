@@ -31,6 +31,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -102,19 +103,27 @@ pub fn fusermount(flags: &str, mountpoint: &Path) {
         .arg(mountpoint)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    let status = loop {
-        if let Some(status) = helper.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = helper.kill();
-            let _ = helper.wait();
-            panic!("fusermount3 {flags} has not ended after {PATIENCE:?}");
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    let Some(status) = wait_or_kill(&mut helper, PATIENCE) else {
+        panic!("fusermount3 {flags} has not ended after {PATIENCE:?}");
     };
     assert!(status.success(), "fusermount3 {flags} failed: {status}");
+}
+
+/// Waits up to `limit` for `child` to end. Kills it then, and does not wait
+/// for it: a process in a FUSE call may not end at once.
+pub fn wait_or_kill(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return None;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
 }
 
 /// Aborts the connection of a mount, as a dying kernel side would.

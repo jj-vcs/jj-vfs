@@ -183,10 +183,37 @@ impl Session {
         }
         options.acl = SessionACL::Owner;
         options.n_threads = Some(config.workers.get());
-        let path = mountpoint.canonicalize().map_err(TransportError::Mount)?;
-        let mut session =
-            fuser::Session::new(dispatch, &path, &options).map_err(TransportError::Mount)?;
-        let (device, mount) = OwnMount::of(&mut session, path).map_err(TransportError::Mount)?;
+        let mountpoint = mountpoint.to_owned();
+        // The helper, `FUSE_INIT` and the file system's `init` all run in
+        // `fuser::Session::new`, and none of them has a deadline of its own.
+        // After a timeout the invalidator is not attached yet, and the caller
+        // is expected to end. The worker and the helper may keep running, with
+        // the file system. A mount that completes later is left in place, as
+        // when a hung process is killed: fuser's unmounter goes by path, and by
+        // then the path may hold another mount. A setup that fails later still
+        // drops fuser's session inside the worker, as any failed setup does.
+        let (session, device, mount) = within(
+            config.mount_wait,
+            move || {
+                let path = mountpoint.canonicalize()?;
+                let mut session = fuser::Session::new(dispatch, &path, &options)?;
+                let (device, mount) = OwnMount::of(&mut session, path)?;
+                Ok((session, device, mount))
+            },
+            |mounted: io::Result<_>| match mounted {
+                Ok(mounted) => {
+                    tracing::warn!(
+                        "a mount came after its deadline and is left at {0:?}; remove it with: \
+                         fusermount3 -uz {0:?}",
+                        mounted.2.path().display()
+                    );
+                    std::mem::forget(mounted);
+                }
+                Err(error) => tracing::warn!(%error, "a mount that came after its deadline failed"),
+            },
+        )
+        .and_then(|mounted| mounted)
+        .map_err(TransportError::Mount)?;
         let kernel_cache = KernelCache::new(session.notifier());
         invalidator
             .attach(kernel_cache.clone())
@@ -385,6 +412,33 @@ impl Drop for Session {
             Err(error) => tracing::warn!(%error, "cannot unmount"),
         }
     }
+}
+
+/// Runs `work` on a thread of its own and returns its value if it comes within
+/// `wait`, or else `TimedOut`. A value that comes later goes to `late`, on that
+/// thread.
+fn within<T: Send + 'static>(
+    wait: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+    late: impl FnOnce(T) + Send + 'static,
+) -> io::Result<T> {
+    // No buffer: a `send` succeeds only if the caller takes the value, so
+    // either the caller or `late` gets it, never both or neither.
+    let (give, take) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("fuse-mount".to_owned())
+        .spawn(move || {
+            if let Err(mpsc::SendError(value)) = give.send(work()) {
+                late(value);
+            }
+        })?;
+    take.recv_timeout(wait).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the mount did not finish within {wait:?}"),
+        ),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::other("the mount thread panicked"),
+    })
 }
 
 // It mounts with what the tests of `own_mount` share, which is for Linux.

@@ -25,8 +25,11 @@ use fuser::Errno;
 /// kernel or of fuser, with its errno if there is one.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    /// Nothing is mounted: the mount was refused, or the file system's `init`
-    /// failed.
+    /// The mount was refused, or its setup failed after fuser mounted, in
+    /// which case fuser's unmounter removed the mount or failed to. With
+    /// [`io::ErrorKind::TimedOut`] the setup did not finish in time, and the
+    /// mount may already be there or still come (see "Failed setup" in the
+    /// crate docs).
     #[error("cannot mount: {0}")]
     Mount(#[source] io::Error),
     /// The unmount was refused, so the mount may still be there.

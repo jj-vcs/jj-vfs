@@ -12,19 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stops whose `FUSERMOUNT_PATH` names a helper that mounts, but does not
-//! unmount. A process of its own has that variable.
+//! Mounts and stops whose `FUSERMOUNT_PATH` names a helper that misbehaves. A
+//! process of its own has that variable.
 
 // The mounts of these tests, and what they ask of the kernel, need Linux.
 #![cfg(target_os = "linux")]
 
 mod common;
 
+use std::fs::File;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use common::FlatFs;
 use common::MountPoint;
@@ -34,7 +41,11 @@ use common::can_mount;
 use common::config;
 use common::fusermount;
 use common::mount_entry;
+use common::wait_or_kill;
+use core_vfs_fuse::Session;
+use core_vfs_fuse::SessionConfig;
 use core_vfs_fuse::TransportError;
+use tempfile::TempDir;
 
 #[test]
 fn the_chosen_helper_is_asked_and_its_refusal_reported() {
@@ -51,31 +62,16 @@ fn stop_with_a_helper_that_exits(status: i32, test: &str) {
     if !can_mount() {
         return;
     }
-    if let Some(helper) = std::env::var_os("FUSERMOUNT_PATH")
-        && std::env::var_os("CHILD_OF_THE_TEST").is_some()
-    {
-        return stops_with(Path::new(&helper));
+    if let Some(helper) = chosen_helper() {
+        return stops_with(&helper);
     }
-    let dir = tempfile::tempdir().unwrap();
-    let helper = dir.path().join("helper");
-    let written = Command::new("/bin/sh")
-        .args(["-c", r#"printf %s "$1" > "$0" && chmod +x "$0""#])
-        .arg(&helper)
-        .arg(format!(
+    passes_with_helper(
+        test,
+        &format!(
             "#!/bin/sh\ncase \"$1\" in -u) : > \"$0.asked\"; exit {status} ;; esac\nexec \
              fusermount3 \"$@\"\n"
-        ))
-        .status()
-        .unwrap();
-    assert!(written.success());
-    let ran = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env("FUSERMOUNT_PATH", &helper)
-        .env("CHILD_OF_THE_TEST", "1")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
-    assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        ),
+    );
 }
 
 fn stops_with(helper: &Path) {
@@ -108,5 +104,111 @@ fn stops_with(helper: &Path) {
             Err(TransportError::LeftBehind { .. }) if dead => {}
             other => panic!("dead {dead}: {other:?}"),
         }
+    }
+}
+
+/// A helper that never answers fails the mount after `mount_wait`, not when
+/// the helper ends, which here takes 5 s.
+#[test]
+fn a_mount_helper_that_hangs_times_out() {
+    const TEST: &str = "a_mount_helper_that_hangs_times_out";
+    if !can_mount() {
+        return;
+    }
+    if chosen_helper().is_some() {
+        return mount_times_out();
+    }
+    if MountPoint::new().owner.0 == 0 {
+        eprintln!("skipping: root mounts without a helper");
+        return;
+    }
+    // It says that it was asked, and as which process.
+    let dir = passes_with_helper(TEST, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 5\n");
+    let pid = std::fs::read_to_string(dir.path().join("helper.pid"))
+        .expect("the helper was not asked for the mount");
+    // Killed with the group of the child; a zombie is gone, too.
+    let gone = || {
+        std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .map_or(true, |stat| stat.contains(") Z "))
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !gone() {
+        assert!(Instant::now() < deadline, "the helper outlived the test");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn mount_times_out() {
+    let at = MountPoint::new();
+    let fs = Arc::new(FlatFs::new(at.owner, []));
+    let config = SessionConfig {
+        mount_wait: Duration::from_secs(1),
+        ..config(1)
+    };
+    let started = Instant::now();
+    let result = Session::mount(fs.clone(), &at.path, &config, &fs.invalidator);
+    let took = started.elapsed();
+    match result {
+        Err(TransportError::Mount(error)) if error.kind() == std::io::ErrorKind::TimedOut => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        took >= config.mount_wait && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+    assert!(mount_entry(&at.path).is_none());
+}
+
+/// The mount helper of this process, if [`passes_with_helper`] started it.
+fn chosen_helper() -> Option<PathBuf> {
+    std::env::var_os("CHILD_OF_THE_TEST")?;
+    std::env::var_os("FUSERMOUNT_PATH").map(PathBuf::from)
+}
+
+/// Runs `test` in a process of its own with `script` as its mount helper, and
+/// fails unless it passes there. Returns the directory of the helper.
+fn passes_with_helper(test: &str, script: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("helper");
+    let written = Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod +x "$0""#])
+        .arg(&helper)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let said = dir.path().join("said");
+    let out = File::create(&said).unwrap();
+    let mut child = Group(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("FUSERMOUNT_PATH", &helper)
+            .env("CHILD_OF_THE_TEST", "1")
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    // A stop test waits up to `PATIENCE` twice.
+    let limit = PATIENCE * 3;
+    let Some(status) = wait_or_kill(&mut child.0, limit) else {
+        panic!("{test} has not ended after {limit:?}");
+    };
+    let said = std::fs::read_to_string(&said).unwrap();
+    assert!(status.success() && said.contains("1 passed"), "{said}");
+    dir
+}
+
+/// A test child in a process group of its own, with the helpers it started.
+/// Dropping it kills the group, and reaps the child within a second.
+struct Group(Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let group = format!("-{}", self.0.id());
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+        let _ = wait_or_kill(&mut self.0, Duration::from_secs(1));
     }
 }

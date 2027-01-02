@@ -28,6 +28,7 @@ use core_vfs::core_vfs::error::VfsError;
 use core_vfs::core_vfs::error::VfsResult;
 use core_vfs::core_vfs::types::InodeId;
 
+use super::within;
 use crate::Invalidator;
 use crate::Left;
 use crate::TransportError;
@@ -127,4 +128,36 @@ fn only_a_kernel_that_waits_costs_the_programs_their_mount() {
         }
         session.unmount().unwrap();
     }
+}
+
+#[test]
+fn a_value_in_time_reaches_the_caller_and_not_late() {
+    let (tell, told) = mpsc::channel();
+    assert_eq!(
+        within(PATIENCE, || 7, move |value| tell.send(value).unwrap()).unwrap(),
+        7
+    );
+    // `late` is dropped uncalled when the thread ends.
+    assert_eq!(
+        told.recv_timeout(PATIENCE),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn a_late_value_times_out_and_reaches_late_once() {
+    let (release, released) = mpsc::channel::<()>();
+    let (tell, told) = mpsc::channel();
+    let waited = within(
+        Duration::from_millis(50),
+        move || released.recv_timeout(PATIENCE).map(|()| 7),
+        move |value| tell.send(value).unwrap(),
+    );
+    assert_eq!(waited.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    release.send(()).unwrap();
+    assert_eq!(told.recv_timeout(PATIENCE), Ok(Ok(7)));
+    assert_eq!(
+        told.recv_timeout(PATIENCE),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }

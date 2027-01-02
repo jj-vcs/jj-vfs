@@ -38,8 +38,14 @@
 //!   the connection by the kernel are clean ends. It comes after the last
 //!   reply, wherever that is sent from. The mount of an aborted connection is
 //!   removed then, but never one that someone else put in its place.
-//! * **Failed setup:** [`Session::mount`] leaves no mount behind, and drops the
-//!   file system before it returns.
+//! * **Failed setup:** [`Session::mount`] drops the file system before it
+//!   returns. A mount that fuser made is removed by fuser's unmounter, which
+//!   goes by path and may fail, so the mount can stay. Not after a timeout: the
+//!   caller is expected to end then, as jjfsd does. The helper and the worker
+//!   may keep running, the file system stays claimed and its `Drop` may never
+//!   run. A mount that completes later is left in place, unserved, until the
+//!   process ends, as when a hung process is killed; one whose setup fails
+//!   later is removed by fuser's unmounter, as above.
 //! * **Panics** of the file system fail the request and spare the worker.
 //! * **Invalidation:** requests only record into the [`Invalidator`]; one that
 //!   is sent while serving a request could wait for that request.
